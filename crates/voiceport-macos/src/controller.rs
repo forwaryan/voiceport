@@ -12,6 +12,7 @@ use crate::{
     lifecycle::{Lifecycle, Phase},
     local_audio::Incoming,
     local_models::{CHATGPT, Catalog, SessionSource},
+    local_runtime::AppModelAssets,
     plugin_process::{CLEANUP_WARNING, Custody, Failure},
     storage::Recording,
 };
@@ -50,6 +51,8 @@ struct Job {
     proxy: Option<String>,
     cancel: CancellationToken,
     source: SessionSource,
+    // The worker can outlive the controller's reference after cancellation.
+    app_assets: Option<Arc<AppModelAssets>>,
     incoming: Option<Incoming>,
     partial: PartialSlot,
     custody: Custody,
@@ -118,6 +121,9 @@ impl Worker {
                                 };
                             }
                             SessionSource::Local(model) => {
+                                if let Some(assets) = &job.app_assets {
+                                    assets.verify()?;
+                                }
                                 let partial = |text| {
                                     if let Ok(mut slot) = job.partial.lock() {
                                         *slot = Some((generation, text));
@@ -284,6 +290,19 @@ enum GuiStartOrigin<'a> {
     Shortcut(Option<&'a ApplicationTarget>),
 }
 
+enum StartProfile<'a> {
+    Gui(Option<&'a ApplicationTarget>),
+    Pinned(SessionSource, String),
+}
+
+struct GuiProfile {
+    source: SessionSource,
+    app_assets: Option<AppModelAssets>,
+    language: String,
+    context: GuiResultContext,
+    output: OutputPipeline,
+}
+
 pub struct Controller {
     pub state: Lifecycle,
     pub transcript: String,
@@ -302,6 +321,7 @@ pub struct Controller {
     pub(crate) file_jobs: crate::file_transcription::Jobs,
     discovery: Option<Receiver<Catalog>>,
     recorded_source: SessionSource,
+    recorded_app_assets: Option<Arc<AppModelAssets>>,
     partial: PartialSlot,
     #[cfg(test)]
     recorder: Recorder,
@@ -421,6 +441,7 @@ impl Controller {
             file_jobs: crate::file_transcription::Jobs::default(),
             discovery: None,
             recorded_source: SessionSource::ChatGpt,
+            recorded_app_assets: None,
             partial: Arc::new(Mutex::new(None)),
             #[cfg(test)]
             recorder: Recorder::new(),
@@ -637,6 +658,34 @@ impl Controller {
             None
         }
     }
+    pub(crate) fn active_app_source(&self) -> Option<(&str, &str)> {
+        self.active_app_rule()?;
+        Some((
+            self.gui_result_context.app_local_title.as_deref()?,
+            &self.recorded_language,
+        ))
+    }
+    pub(crate) fn app_source_issue(&self) -> Option<(&'static str, &str)> {
+        let receipt = self.gui_receipt.as_ref()?;
+        if receipt.generation != self.state.generation() {
+            return None;
+        }
+        let context = &self.gui_result_context;
+        if let Some(issue) = context.app_source_issue.as_deref() {
+            let title = if receipt.transcription == TranscriptionState::NotStarted {
+                "场景本机来源不可用 · 未录音"
+            } else {
+                "原本机模型不可用 · 录音已保留"
+            };
+            return Some((title, issue));
+        }
+        (context.app_local_title.is_some()
+            && receipt.block_reason == Some(BlockReason::TranscriptionFailed))
+        .then_some((
+            "场景本机转写失败 · 未切换来源",
+            "重试仍使用原模型和语言。若已有实时文字，请检查原输入位置。",
+        ))
+    }
     pub(crate) fn retained_gui_result(&self) -> Option<&RetainedGuiResult> {
         self.retained_gui_result.as_ref().filter(|result| {
             self.visible_transcript
@@ -665,6 +714,11 @@ impl Controller {
             });
         }
     }
+    fn discard_recording(&mut self) {
+        self.recording = None;
+        self.recorded_app_assets = None;
+    }
+
     fn cancel_capture(&mut self) {
         if self.capture.take().is_some() {
             self.seal_gui_capture(Some(CaptureDiagnostics::default()));
@@ -783,9 +837,13 @@ impl Controller {
         }
         self.mark_start_rejected(message);
     }
+    fn reject_app_local_start(&mut self, reason: BlockReason, error: String, automatic: bool) {
+        self.reject_gui_start(&error, reason, automatic);
+        self.gui_result_context.app_source_issue = Some(error);
+    }
     fn mark_start_rejected(&mut self, message: &str) {
         if self.interrupted_recording.take().is_some() {
-            self.recording = None;
+            self.discard_recording();
         }
         self.state.phase = Phase::Failed;
         self.state.retry_available = false;
@@ -818,18 +876,7 @@ impl Controller {
             self.message = audio::AUDIO_BUSY.into();
             return;
         }
-        let source = match self
-            .catalog
-            .snapshot(&self.source_id)
-            .and_then(SessionSource::pin)
-        {
-            Ok(source) => source,
-            Err(error) => {
-                self.reject_gui_start(&error, BlockReason::SourceUnavailable, self.automatic);
-                return;
-            }
-        };
-        let delivery_target = match start {
+        let shortcut_target = match start {
             GuiStartOrigin::Shortcut(target) if self.automatic => target,
             _ => None,
         };
@@ -837,12 +884,12 @@ impl Controller {
         let fixture = self.audio_lane.fixture.is_some();
         #[cfg(not(debug_assertions))]
         let fixture = false;
-        let frontmost = if fixture || delivery_target.is_some() {
+        let frontmost = if fixture || shortcut_target.is_some() {
             None
         } else {
             objc2_app_kit::NSWorkspace::sharedWorkspace().frontmostApplication()
         };
-        let origin = delivery_target
+        let origin = shortcut_target
             .map(|target| target.pid)
             .or_else(|| frontmost.as_ref().map(|app| app.processIdentifier()));
         let panel_target =
@@ -853,18 +900,14 @@ impl Controller {
             } else {
                 None
             };
-        let rule_target = match start {
-            GuiStartOrigin::Frontmost => panel_target.as_ref(),
-            GuiStartOrigin::Shortcut(target) => target,
-        };
-        if let Some((generation, use_speech)) = self.prepare_start_in_application(
-            source,
-            self.language.clone(),
-            self.automatic,
-            delivery_target,
-            true,
-            rule_target,
-        ) {
+        let mut original_application = None;
+        let start = self.prepare_gui_start(start, panel_target.as_ref(), |delivery, expected| {
+            delivery.begin_in_application_reporting(expected, Some(&mut original_application))
+        });
+        if let Some(application) = original_application {
+            self.gui_result_context.target = Some(application);
+        }
+        if let Some((generation, use_speech)) = start {
             self.overlay_origin_pid = origin;
             #[cfg(debug_assertions)]
             if self.audio_lane.fixture.is_some() {
@@ -944,37 +987,131 @@ impl Controller {
         language: String,
         automatic: bool,
     ) -> Option<(u64, bool)> {
-        self.prepare_start_in_application(source, language, automatic, None, false, None)
+        self.prepare_start_with(
+            StartProfile::Pinned(source, language),
+            automatic,
+            |delivery| delivery.begin_in_application_reporting(None, None),
+        )
     }
-    fn prepare_start_in_application(
+    fn app_rule_for_target(&self, target: Option<&ApplicationTarget>) -> AppRuleSelection<'_> {
+        let bundle_id = target
+            .filter(|target| target.pid > 0 && target.pid as u32 != std::process::id())
+            .map(|target| target.bundle.as_str());
+        self.workflows
+            .app_rules
+            .selection(bundle_id, &self.workflows.presets)
+    }
+
+    pub(crate) fn requires_app_local_source(&self, target: Option<&ApplicationTarget>) -> bool {
+        matches!(
+            self.app_rule_for_target(target),
+            AppRuleSelection::Application {
+                local_source: true,
+                ..
+            } | AppRuleSelection::MissingLocalScene(_)
+        )
+    }
+
+    fn gui_profile(
         &mut self,
-        source: SessionSource,
-        language: String,
-        automatic: bool,
         target: Option<&ApplicationTarget>,
-        gui: bool,
-        rule_target: Option<&ApplicationTarget>,
-    ) -> Option<(u64, bool)> {
-        let mut original_application = None;
-        let start =
-            self.prepare_start_with(source, language, automatic, gui, rule_target, |delivery| {
-                delivery.begin_in_application_reporting(
-                    target,
-                    gui.then_some(&mut original_application),
-                )
-            });
-        if let Some(application) = original_application {
-            self.gui_result_context.target = Some(application);
-        }
-        start
+        automatic: bool,
+    ) -> Option<GuiProfile> {
+        let (dictionary, output) = (
+            self.workflows.dictionary_enabled,
+            self.workflows.output_rules,
+        );
+        let (dictionary, output, label, local_preset) = match self.app_rule_for_target(target) {
+            AppRuleSelection::Global => (
+                dictionary,
+                output,
+                self.workflows.app_rules.enabled.then(|| "全局规则".into()),
+                None,
+            ),
+            AppRuleSelection::Manual(name) => (
+                dictionary,
+                output,
+                Some(format!("手动场景「{name}」")),
+                None,
+            ),
+            AppRuleSelection::Application {
+                preset,
+                local_source,
+            } => (
+                preset.dictionary_enabled,
+                preset.output_rules,
+                Some(format!("场景「{}」", preset.name)),
+                local_source.then_some(preset),
+            ),
+            AppRuleSelection::MissingLocalScene(name) => {
+                let error =
+                    format!("场景「{name}」已不存在。请检查应用输出规则；不会改用全局来源。");
+                self.reject_app_local_start(BlockReason::SourceUnavailable, error, automatic);
+                return None;
+            }
+        };
+        let (source, source_id, language, app_assets) = if let Some(preset) = local_preset {
+            match preset.prepare_app_local_source(&self.catalog) {
+                Ok((source, assets)) => (source, &preset.source_id, &preset.language, Some(assets)),
+                Err((reason, error)) => {
+                    self.reject_app_local_start(reason, error, automatic);
+                    return None;
+                }
+            }
+        } else {
+            match self
+                .catalog
+                .snapshot(&self.source_id)
+                .and_then(SessionSource::pin)
+            {
+                Ok(source) => (source, &self.source_id, &self.language, None),
+                Err(error) => {
+                    self.reject_gui_start(&error, BlockReason::SourceUnavailable, automatic);
+                    return None;
+                }
+            }
+        };
+        let mut context = GuiResultContext::at_start(
+            &source,
+            language,
+            &self.catalog,
+            source_id,
+            local_preset.is_some(),
+        );
+        context.app_rule = label;
+        Some(GuiProfile {
+            source,
+            app_assets,
+            language: language.clone(),
+            context,
+            output: self.workflows.output_for_session(dictionary, output),
+        })
     }
+    fn prepare_gui_start(
+        &mut self,
+        start: GuiStartOrigin<'_>,
+        frontmost: Option<&ApplicationTarget>,
+        capture_target: impl FnOnce(&mut Delivery, Option<&ApplicationTarget>) -> Result<(), String>,
+    ) -> Option<(u64, bool)> {
+        let (rule_target, expected) = match start {
+            GuiStartOrigin::Shortcut(target) => (target, target),
+            GuiStartOrigin::Frontmost => {
+                let matched = matches!(
+                    self.app_rule_for_target(frontmost),
+                    AppRuleSelection::Application { .. }
+                );
+                (frontmost, frontmost.filter(|_| matched))
+            }
+        };
+        self.prepare_start_with(StartProfile::Gui(rule_target), self.automatic, |delivery| {
+            capture_target(delivery, expected)
+        })
+    }
+
     fn prepare_start_with(
         &mut self,
-        source: SessionSource,
-        language: String,
+        profile: StartProfile<'_>,
         automatic: bool,
-        gui: bool,
-        rule_target: Option<&ApplicationTarget>,
         capture_target: impl FnOnce(&mut Delivery) -> Result<(), String>,
     ) -> Option<(u64, bool)> {
         if self.busy() {
@@ -984,6 +1121,20 @@ impl Controller {
             self.message = audio::AUDIO_BUSY.into();
             return None;
         }
+        let (source, language, app_assets, gui_settings) = match profile {
+            StartProfile::Pinned(source, language) => (source, language, None, None),
+            StartProfile::Gui(target) => {
+                let GuiProfile {
+                    source,
+                    app_assets,
+                    language,
+                    context,
+                    output,
+                } = self.gui_profile(target, automatic)?;
+                (source, language, app_assets, Some((context, output)))
+            }
+        };
+        let gui = gui_settings.is_some();
         if !voiceport_core::language::supported(&language)
             || matches!(&source, SessionSource::Local(model) if !model.kind.supports_language(&language))
         {
@@ -1025,47 +1176,21 @@ impl Controller {
                 }
             }
         }
-        if gui {
-            self.gui_result_context =
-                GuiResultContext::at_start(&source, &language, &self.catalog, &self.source_id);
+        self.recorded_output = if let Some((context, output)) = gui_settings {
+            self.gui_result_context = context;
             self.begin_recent_dictation(generation);
+            output
         } else {
             self.discard_recent_dictation_candidate();
-        }
-        self.cancel_capture();
-        self.recording = None;
-        self.interrupted_recording = None;
-        self.recorded_output = if gui {
-            let bundle_id = rule_target
-                .filter(|target| target.pid > 0 && target.pid as u32 != std::process::id())
-                .map(|target| target.bundle.as_str());
-            let rules = &self.workflows.app_rules;
-            let (dictionary, output) = (
-                self.workflows.dictionary_enabled,
-                self.workflows.output_rules,
-            );
-            let (dictionary, output, label) =
-                match rules.selection(bundle_id, &self.workflows.presets) {
-                    AppRuleSelection::Global => {
-                        (dictionary, output, rules.enabled.then(|| "全局规则".into()))
-                    }
-                    AppRuleSelection::Manual(name) => {
-                        (dictionary, output, Some(format!("手动场景「{name}」")))
-                    }
-                    AppRuleSelection::Application(preset) => (
-                        preset.dictionary_enabled,
-                        preset.output_rules,
-                        Some(format!("场景「{}」", preset.name)),
-                    ),
-                };
-            self.gui_result_context.app_rule = label;
-            self.workflows.output_for_session(dictionary, output)
-        } else {
             OutputPipeline::default()
         };
+        self.cancel_capture();
+        self.discard_recording();
+        self.interrupted_recording = None;
         self.testing = false;
         self.recorded_language = language;
         self.recorded_source = source;
+        self.recorded_app_assets = app_assets.map(Arc::new);
         self.recorded_microphone_uid = self.microphone_uid.clone();
         self.allow_delivery = automatic;
         let use_speech = self.recorded_source.uses_system_speech();
@@ -1106,7 +1231,7 @@ impl Controller {
         self.detach_gui_delivery();
         self.gui_diagnostics.abandon_stages();
         self.delivery.clear();
-        self.recording = None;
+        self.discard_recording();
         self.interrupted_recording = None;
         self.latest_output.clear_notice();
         self.transcript.clear();
@@ -1329,7 +1454,7 @@ impl Controller {
         }
         if !self.audio_lane.microphone_authorized() {
             self.interrupted_recording = None;
-            self.recording = None;
+            self.discard_recording();
             self.state.retry_available = false;
             self.message = "无法确认麦克风权限；未转写录音片段。".into();
             return false;
@@ -1344,6 +1469,13 @@ impl Controller {
     }
 
     fn retry_retained(&mut self, incomplete: bool) -> bool {
+        if let Some(assets) = &self.recorded_app_assets
+            && let Err(error) = assets.verify()
+        {
+            self.message = format!("原本机模型的快照已不可用，录音已保留。{error}");
+            self.gui_result_context.app_source_issue = Some(self.message.clone());
+            return false;
+        }
         let gui = self.current_gui_receipt().is_some();
         let previous = self.state.generation();
         let Some(generation) = self.state.retry() else {
@@ -1408,6 +1540,7 @@ impl Controller {
                 },
                 cancel: cancel.clone(),
                 source: self.recorded_source.clone(),
+                app_assets: self.recorded_app_assets.clone(),
                 incoming,
                 partial: self.partial.clone(),
                 incomplete: self.fragment_generation(self.state.generation()),
@@ -1627,7 +1760,7 @@ impl Controller {
             active.cancel.cancel();
             self.message = "正在取消并释放录音…".into();
         } else {
-            self.recording = None;
+            self.discard_recording();
             self.message = "听写已取消。".into();
         }
         self.wait_for_delivery();
@@ -1716,6 +1849,7 @@ impl Controller {
         );
         self.seal_gui_capture(Some(CaptureDiagnostics::default()));
         self.cancel_capture();
+        self.discard_recording();
         self.gui_diagnostics.abandon_stages();
         self.delivery.clear();
         self.wait_for_delivery();
@@ -1871,7 +2005,7 @@ impl Controller {
     fn finish_stopping(&mut self) {
         self.cancel_capture();
         if self.interrupted_recording.is_none() {
-            self.recording = None;
+            self.discard_recording();
         }
         if let Some(error) = self.stop_failure.take() {
             self.state.phase = Phase::Failed;
@@ -1989,6 +2123,7 @@ impl Controller {
                     }
                     if !microphone {
                         self.state.permissions(generation, false);
+                        self.discard_recording();
                         self.message = "请在系统设置中允许 VoicePort 使用麦克风。".into();
                         self.report_gui_transcription(
                             TranscriptionState::NotStarted,
@@ -2174,7 +2309,7 @@ impl Controller {
                             self.message = self.delivery_status.clone();
                         }
                         self.cancel_capture();
-                        self.recording = None;
+                        self.discard_recording();
                     }
                     Err(error) => {
                         self.message = error.message;
@@ -2452,20 +2587,16 @@ pub(crate) mod stop_failure_regression {
                     ..manual.clone()
                 })
                 .unwrap();
-            c.workflows.app_rules.set_enabled(true);
+            c.workflows.app_rules.enable_fixture();
             c.workflows
                 .app_rules
                 .assign(&editor.bundle, "编辑", &c.workflows.presets)
                 .unwrap();
             c.workflows.apply_preset_output(&manual);
-            c.prepare_start_with(
-                SessionSource::ChatGpt,
-                "zh".into(),
-                false,
-                true,
-                Some(&editor),
-                |_| panic!("synthetic panel-only session cannot capture an input target"),
-            )
+            c.language = "zh".into();
+            c.prepare_start_with(StartProfile::Gui(Some(&editor)), false, |_| {
+                panic!("synthetic panel-only session cannot capture an input target")
+            })
             .unwrap()
             .0
         });
@@ -2509,7 +2640,7 @@ pub(crate) mod stop_failure_regression {
         let failed = fixture.controller.gui_dictation_diagnostics().unwrap();
         assert_eq!(failed.capture.unwrap().generation, original);
         assert!(failed.timings.transcription_ms.is_some());
-        fixture.controller.workflows.app_rules.set_enabled(true);
+        fixture.controller.workflows.app_rules.enable_fixture();
         fixture.controller.retry();
         assert_eq!(
             fixture.controller.active_app_rule(),
@@ -2621,6 +2752,7 @@ pub(crate) mod stop_failure_regression {
         let mut fixture = Fixture::new(Input::Damaged);
         let c = &mut fixture.controller;
         c.recorded_source = SessionSource::Local(crate::local_models::Model {
+            managed: false,
             kind: crate::local_models::ModelKind::Paraformer,
             directory: "/synthetic/model".into(),
             runtime: "/synthetic/runtime".into(),
@@ -2689,6 +2821,7 @@ pub(crate) mod stop_failure_regression {
         c.language = "en".into();
         c.automatic = true;
         let source = SessionSource::Local(crate::local_models::Model {
+            managed: false,
             kind: crate::local_models::ModelKind::Whisper,
             directory: "/synthetic/model".into(),
             runtime: "/synthetic/runtime".into(),
@@ -2803,15 +2936,11 @@ pub(crate) mod stop_failure_regression {
         }
         fn start(c: &mut Controller) -> (u64, Rc<RefCell<ReceiverState>>) {
             let receiver = receiver();
+            c.language = "zh".into();
             let (generation, _) = c
-                .prepare_start_with(
-                    SessionSource::ChatGpt,
-                    "zh".into(),
-                    true,
-                    true,
-                    None,
-                    |delivery| delivery.begin_fixture(Box::new(Receiver(receiver.clone()))),
-                )
+                .prepare_start_with(StartProfile::Gui(None), true, |delivery| {
+                    delivery.begin_fixture(Box::new(Receiver(receiver.clone())))
+                })
                 .unwrap();
             assert_eq!(c.overlay_snapshot().stage, Some(Stage::Preparing));
             c.capture_started(generation, false, None, None);
@@ -2997,16 +3126,9 @@ pub(crate) mod stop_failure_regression {
         assert_eq!(c.gui_result_context().target, None);
         assert_eq!(c.transcript, "测试");
         let (panel, _) = c
-            .prepare_start_with(
-                SessionSource::ChatGpt,
-                "zh".into(),
-                false,
-                true,
-                None,
-                |_| {
-                    panic!("panel-only GUI must not capture a target");
-                },
-            )
+            .prepare_start_with(StartProfile::Gui(None), false, |_| {
+                panic!("panel-only GUI must not capture a target");
+            })
             .unwrap();
         let receipt = c.gui_dictation_receipt().unwrap();
         assert_eq!(receipt.generation, panel);
@@ -3216,6 +3338,8 @@ pub(crate) mod stop_failure_regression {
                 gui_delivery_without_devices();
                 #[cfg(debug_assertions)]
                 super::dictation_workflow_tests::verify_manual_scene_history_and_repaste(true);
+                #[cfg(all(debug_assertions, target_arch = "aarch64"))]
+                super::dictation_workflow_tests::verify_app_local_delivery_and_retry();
             }
             _ => panic!("unknown stop_failure case: {case}"),
         }
@@ -3289,6 +3413,7 @@ pub(crate) mod tests {
 
     fn local_source() -> SessionSource {
         SessionSource::Local(crate::local_models::Model {
+            managed: false,
             kind: crate::local_models::ModelKind::Paraformer,
             directory: "/synthetic/model".into(),
             runtime: "/synthetic/runtime".into(),
@@ -3811,14 +3936,9 @@ pub(crate) mod tests {
     fn late_permission_after_shortcut_release_cannot_capture_or_transcribe() {
         let mut c = Controller::new();
         let (generation, _) = c
-            .prepare_start_with(
-                SessionSource::ChatGpt,
-                String::new(),
-                false,
-                true,
-                None,
-                |_| panic!("panel-only start must not capture a target"),
-            )
+            .prepare_start_with(StartProfile::Gui(None), false, |_| {
+                panic!("panel-only start must not capture a target")
+            })
             .unwrap();
         c.poll_with_capture(
             |_| panic!("permission has not arrived"),

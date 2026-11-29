@@ -12,6 +12,23 @@ use std::{
 };
 use voiceport_core::CancellationToken;
 
+#[path = "local_runtime/app_engine.rs"]
+mod app_engine;
+#[cfg(all(debug_assertions, target_arch = "aarch64"))]
+pub(crate) use app_engine::fixture_catalog;
+pub(crate) use app_engine::{AppModelAssets, stage_app_model};
+#[cfg(all(test, debug_assertions, target_arch = "aarch64"))]
+pub(crate) use app_engine::{install_fixture_sherpa, write_fixture_weights};
+
+fn runtime_staging_directory() -> Result<tempfile::TempDir, String> {
+    use std::{fs::Permissions, os::unix::fs::PermissionsExt};
+    tempfile::Builder::new()
+        .prefix("voiceport-runtime-")
+        .permissions(Permissions::from_mode(0o700))
+        .tempdir_in("/private/tmp")
+        .map_err(|error| error.to_string())
+}
+
 #[cfg(target_arch = "aarch64")]
 #[path = "local_runtime/verified.rs"]
 mod verified;
@@ -444,6 +461,53 @@ pub(crate) fn probe(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(all(debug_assertions, target_arch = "aarch64"))]
+    #[test]
+    fn native_single_and_batch_decode_with_offline_recognizer_reuse() {
+        use std::fs;
+
+        let temp = tempfile::tempdir().unwrap();
+        let (_, libraries) = fixture_catalog(temp.path());
+        let directory = temp.path().join("whisper-tiny");
+        fs::create_dir(&directory).unwrap();
+        for name in [
+            "tiny-encoder.int8.onnx",
+            "tiny-decoder.int8.onnx",
+            "tiny-tokens.txt",
+        ] {
+            fs::write(directory.join(name), [1]).unwrap();
+        }
+        let model = Model::discover(
+            directory,
+            libraries[0].parent().unwrap(),
+            ModelKind::Whisper,
+        )
+        .unwrap();
+        let wave = temp.path().join("first.wav");
+        let later = temp.path().join("second.wav");
+        let audio = crate::plugin_runtime::wav(&[0.25; 16000]).unwrap();
+        fs::write(&wave, &audio).unwrap();
+        fs::write(&later, audio).unwrap();
+        let cancel = CancellationToken::new();
+        assert_eq!(
+            transcribe_file(&model, "en", &wave, &cancel, |_| {}).unwrap(),
+            "synthetic offline"
+        );
+        let mut batch = BatchRecognizer::open(&model, "en", &cancel).unwrap();
+        assert_eq!(
+            batch.transcribe(&wave, &cancel).unwrap(),
+            "synthetic offline"
+        );
+        // A new recognizer would reopen model files. The second file uses the
+        // already-loaded offline recognizer, with a fresh stream.
+        fs::remove_file(&model.encoder).unwrap();
+        assert_eq!(
+            batch.transcribe(&later, &cancel).unwrap(),
+            "synthetic offline"
+        );
+        assert!(transcribe_file(&model, "en", &later, &cancel, |_| {}).is_err());
+    }
+
     #[test]
     fn native_bridge_rejects_unknown_modes_before_loading_libraries() {
         let mut error = [0 as c_char; 256];
@@ -472,6 +536,7 @@ mod tests {
     #[test]
     fn cancelled_probe_does_not_open_even_missing_model_files() {
         let model = Model {
+            managed: false,
             kind: ModelKind::Whisper,
             directory: "/nonexistent-synthetic-model".into(),
             runtime: "/nonexistent-synthetic-runtime".into(),

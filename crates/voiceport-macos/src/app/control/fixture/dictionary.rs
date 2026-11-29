@@ -152,6 +152,85 @@ pub fn isolated_dictionary_exchange_regression(mtm: MainThreadMarker, cli: &Path
     assert_eq!(persisted().unwrap(), changed);
     assert_eq!(shown()["rules"], "changed → another edit");
     verify_large_readback(&fixture, &folder);
+    #[cfg(target_arch = "aarch64")]
+    {
+        use crate::{
+            dictation_app_rules::AppRules,
+            local_models::{PARAFORMER, SessionSource},
+        };
+
+        let model_root = folder.join("app-rule-models");
+        fs::create_dir(&model_root).unwrap();
+        let (catalog, _) = crate::local_runtime::fixture_catalog(&model_root);
+        let SessionSource::Local(model) = catalog.snapshot(PARAFORMER).unwrap() else {
+            unreachable!()
+        };
+        fixture.owner.with_controller(|c| {
+            let mut next = c.workflows.clone();
+            next.presets[0].source_id = PARAFORMER.into();
+            next.app_rules = AppRules::from_editor(
+                false,
+                "本机 com.example.Editor → Synthetic",
+                &next.presets,
+                &catalog,
+            )
+            .unwrap();
+            c.catalog = catalog;
+            fixture.owner.commit_workflows(c, next).unwrap();
+        });
+        call(&["app-rules", "enable", "on"], 0);
+        fixture.owner.with_controller(|c| {
+            let mut next = c.workflows.clone();
+            next.app_rules.prioritize_manual_scene("Synthetic");
+            fixture.owner.commit_workflows(c, next).unwrap();
+        });
+        let enabled = persisted().unwrap();
+        assert_eq!(enabled["app_rules"]["manual_scene"], "Synthetic");
+        let encoder = fs::OpenOptions::new()
+            .write(true)
+            .open(&model.encoder)
+            .unwrap();
+        let original_length = encoder.metadata().unwrap().len();
+        encoder.set_len(1).unwrap();
+        let assert_rejected = || {
+            let outcome = call(&["app-rules", "enable", "on"], 2);
+            assert_eq!(outcome["error"]["code"], "invalid_config");
+            assert!(
+                outcome["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("com.example.Editor")
+            );
+        };
+        assert_rejected();
+        assert_eq!(persisted().unwrap(), enabled);
+        assert_eq!(
+            call(&["app-rules", "list"], 0)["data"],
+            enabled["app_rules"]
+        );
+        call(&["app-rules", "enable", "off"], 0);
+        let disabled = persisted().unwrap();
+        assert_eq!(disabled["app_rules"]["enabled"], false);
+        assert_eq!(
+            disabled["app_rules"]["bindings"],
+            enabled["app_rules"]["bindings"]
+        );
+        assert_eq!(
+            disabled["app_rules"]["local_sources"],
+            enabled["app_rules"]["local_sources"]
+        );
+        assert_rejected();
+        assert_eq!(persisted().unwrap(), disabled);
+        encoder.set_len(original_length).unwrap();
+        call(&["app-rules", "enable", "on"], 0);
+        assert_eq!(
+            call(&["app-rules", "match", "com.example.Editor"], 0)["data"]["selection"],
+            "scene"
+        );
+        println!(
+            "PASS app-rules CLI rejects stale managed weights before saving and keeps manual override; disabling and re-enabling after repair work"
+        );
+    }
     println!(
         "PASS dictionary CLI -> owned socket -> Delegate -> isolated defaults: preview pages, merge, cancel, validation, snapshot, stale plan, private CSV round trip, maximum dictionary readback"
     );

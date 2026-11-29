@@ -80,6 +80,7 @@ impl ModelKind {
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Model {
+    pub(crate) managed: bool,
     pub kind: ModelKind,
     pub directory: PathBuf,
     pub runtime: PathBuf,
@@ -392,6 +393,7 @@ impl Model {
             _ => None,
         };
         let model = Self {
+            managed: false,
             kind,
             encoder: directory.join(encoder),
             decoder: directory.join(decoder),
@@ -428,7 +430,7 @@ fn cloud() -> Entry {
         source: Ok(SessionSource::ChatGpt),
     }
 }
-fn local_entry(id: &str, model: Model) -> Entry {
+pub(crate) fn local_entry(id: &str, model: Model) -> Entry {
     Entry {
         id: id.into(),
         title: title(id).into(),
@@ -526,12 +528,8 @@ pub(crate) fn validate_runtime_for(
     }
     Ok(())
 }
-pub(crate) fn validate_runtime(directory: &Path, architecture: &str) -> Result<(), String> {
-    if architecture != "aarch64" {
-        return Err("本地模型目前仅支持 Apple Silicon arm64。".into());
-    }
-    let version = runtime_version(directory)?;
-    let ort = match version.as_str() {
+pub(crate) fn runtime_libraries(version: &str) -> Result<[&'static str; 2], String> {
+    let ort = match version {
         RUNTIME_VERSION => "libonnxruntime.dylib",
         LEGACY_RUNTIME_VERSION => "libonnxruntime.1.23.2.dylib",
         _ => {
@@ -540,7 +538,13 @@ pub(crate) fn validate_runtime(directory: &Path, architecture: &str) -> Result<(
             ));
         }
     };
-    for name in ["libsherpa-onnx-c-api.dylib", ort] {
+    Ok([ort, "libsherpa-onnx-c-api.dylib"])
+}
+pub(crate) fn validate_runtime(directory: &Path, architecture: &str) -> Result<(), String> {
+    if architecture != "aarch64" {
+        return Err("本地模型目前仅支持 Apple Silicon arm64。".into());
+    }
+    for name in runtime_libraries(&runtime_version(directory)?)? {
         let path = directory.join(name);
         readable(&path)?;
         let mut header = [0; 8];

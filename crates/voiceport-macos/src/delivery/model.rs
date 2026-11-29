@@ -148,6 +148,17 @@ pub struct ApplicationTarget {
     pub bundle: String,
 }
 
+pub(super) fn verify_application(
+    expected: Option<&ApplicationTarget>,
+    pid: i32,
+    bundle: &str,
+) -> Result<(), Failure> {
+    if expected.is_some_and(|target| target.pid != pid || target.bundle != bundle) {
+        return Err(Failure::FocusApplicationChanged);
+    }
+    Ok(())
+}
+
 /// Offsets are UTF-16, but returned offsets are UTF-8 scalar boundaries. Reject
 /// overflow and surrogate splits rather than repairing malformed AX snapshots.
 pub fn byte_range(text: &str, range: TextRange) -> Option<Range<usize>> {

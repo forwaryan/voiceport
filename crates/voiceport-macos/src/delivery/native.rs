@@ -575,10 +575,8 @@ pub(super) fn capture(
     let app = frontmost_application()?;
     let pid = app.processIdentifier();
     let bundle = bundle_identifier(&app);
-    // Reject a changed shortcut target before any asynchronous preparation.
-    if expected.is_some_and(|target| target.pid != pid || target.bundle != bundle) {
-        return Err(Failure::FocusApplicationChanged);
-    }
+    // The application selected by the start action must still be frontmost.
+    model::verify_application(expected, pid, &bundle)?;
     // One monitor owns the session's immutable stop chord across capability
     // discovery, delayed focus and all clipboard fallback targets.
     let monitor = UserMonitor::start(stop_shortcut)?;

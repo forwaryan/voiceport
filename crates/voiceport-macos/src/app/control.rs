@@ -616,7 +616,7 @@ impl Delegate {
             } => self.control_scenes(c, request),
             Action::AppRules {
                 request: request @ (AppRulesRequest::List | AppRulesRequest::Match { .. }),
-            } => self.control_app_rules(c, request),
+            } => self.control_app_rules(c, request, pending.deadline),
             Action::Microphone {
                 request: voiceport_control::MicrophoneRequest::List,
             } => {
@@ -687,7 +687,7 @@ impl Delegate {
                 }
             }
             Action::Scenes { request } => self.control_scenes(c, request),
-            Action::AppRules { request } => self.control_app_rules(c, request),
+            Action::AppRules { request } => self.control_app_rules(c, request, pending.deadline),
             Action::DictationTranscribeFragment {
                 operation,
                 confirmation,
