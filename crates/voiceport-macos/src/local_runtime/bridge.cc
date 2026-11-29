@@ -107,14 +107,6 @@ extern "C" {
 void vp_local_close(Runtime *r) { delete r; }
 const char *vp_local_error(Runtime *r) { return r->error; }
 
-// Use the recognition loader and release its handles without creating a recognizer.
-bool vp_local_check_engine(const char *directory, const char *version, int mode,
-    char *error, size_t capacity) {
-  if (!check_runtime_configuration(version, mode, error, capacity)) return false;
-  Runtime runtime;
-  return load_runtime(&runtime, directory, version, error, capacity);
-}
-
 Runtime *vp_local_open(const char *directory, const char *encoder,
     const char *decoder, const char *joiner, const char *tokens, const char *language,
     const char *version, int mode, char *error, size_t capacity) {

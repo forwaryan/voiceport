@@ -58,6 +58,19 @@ impl Definition {
         self.assets.iter().map(|f| f.bytes).sum()
     }
 
+    pub(crate) fn validate_assets(&self, directory: &Path) -> Result<(), String> {
+        for asset in self.assets {
+            let metadata = directory
+                .join(asset.name)
+                .symlink_metadata()
+                .map_err(io_error)?;
+            if !metadata.is_file() || metadata.len() != asset.bytes {
+                return Err("模型副本格式或版本不兼容，请重新安装固定 ONNX 文件集。".into());
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn preview(&self) -> ModelPreview {
         if self.kind.streaming() {
             ModelPreview::Live
@@ -114,16 +127,10 @@ impl Paths {
     }
     pub fn discover(&self, d: &Definition) -> Result<Model, String> {
         let directory = self.model(d);
-        for asset in d.assets {
-            let metadata = directory
-                .join(asset.name)
-                .symlink_metadata()
-                .map_err(io_error)?;
-            if !metadata.is_file() || metadata.len() != asset.bytes {
-                return Err("模型副本格式或版本不兼容，请重新安装固定 ONNX 文件集。".into());
-            }
-        }
-        Model::discover(directory, &self.runtime_for_kind(d.kind), d.kind)
+        d.validate_assets(&directory)?;
+        let mut model = Model::discover(directory, &self.runtime_for_kind(d.kind), d.kind)?;
+        model.managed = true;
+        Ok(model)
     }
     pub(crate) fn discover_owned(&self, d: &Definition) -> Option<Result<Model, String>> {
         self.model(d).symlink_metadata().ok()?;

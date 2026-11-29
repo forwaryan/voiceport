@@ -3,7 +3,7 @@ use crate::{
     dictation_dictionary::{Dictionary, Rule},
     dictation_output::{OutputPipeline, OutputRules},
     local_models::{Catalog, Model, SessionSource},
-    local_runtime::stage_app_engine,
+    local_runtime::{AppModelAssets, stage_app_model},
 };
 use serde::{Deserialize, Serialize};
 use voiceport_control::DictationBlockReason as BlockReason;
@@ -101,11 +101,11 @@ impl Preset {
     pub(crate) fn prepare_app_local_source(
         &self,
         catalog: &Catalog,
-    ) -> Result<(SessionSource, tempfile::TempDir), (BlockReason, String)> {
-        let mut model = self.app_local_model(catalog)?;
-        let engine = stage_app_engine(&mut model)
+    ) -> Result<(SessionSource, AppModelAssets), (BlockReason, String)> {
+        let model = self.app_local_model(catalog)?;
+        let (model, assets) = stage_app_model(&model, &self.language)
             .map_err(|message| self.app_source_error(BlockReason::SourceUnavailable, &message))?;
-        Ok((SessionSource::Local(model), engine))
+        Ok((SessionSource::Local(model), assets))
     }
 
     fn app_local_model(&self, catalog: &Catalog) -> Result<Model, (BlockReason, String)> {

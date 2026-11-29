@@ -1154,6 +1154,7 @@ mod tests {
 
         let mut c = Controller::new();
         c.catalog.entries[0].source = Ok(SessionSource::Local(Model {
+            managed: false,
             kind: ModelKind::ParakeetUnified,
             directory: Default::default(),
             runtime: Default::default(),

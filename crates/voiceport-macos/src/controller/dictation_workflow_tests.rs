@@ -164,7 +164,7 @@ fn set_local_rule(c: &mut Controller, source_id: &str, language: &str, validate:
         &c.catalog,
     )
     .unwrap();
-    c.workflows.app_rules.set_enabled(true);
+    c.workflows.app_rules.enable_fixture();
 }
 
 fn editor() -> ApplicationTarget {
@@ -203,6 +203,7 @@ fn app_local_rejects_unavailable_and_external_sources_without_dispatch() {
         title: "Stale local".into(),
         detail: String::new(),
         source: Ok(SessionSource::Local(Model {
+            managed: false,
             kind: ModelKind::Paraformer,
             directory: absent.clone(),
             runtime: absent.clone(),
@@ -328,7 +329,7 @@ fn app_local_rejects_unavailable_and_external_sources_without_dispatch() {
         assert!(c.recorded_output.is_identity());
         c.cancel();
     }
-    c.workflows.app_rules.set_enabled(true);
+    c.workflows.app_rules.enable_fixture();
     assert!(
         c.prepare_start_with(
             StartProfile::Gui(Some(&editor())),
@@ -350,7 +351,8 @@ pub(super) fn verify_app_local_delivery_and_retry() {
         delivery::model::{Snapshot, TextRange},
         dictation_app_rules::AppRules,
         local_models::{LEGACY_RUNTIME_VERSION, ModelKind, PARAFORMER, RUNTIME_VERSION, title},
-        local_runtime::{fixture_catalog, install_fixture_sherpa, probe},
+        local_runtime::{fixture_catalog, install_fixture_sherpa, probe, write_fixture_weights},
+        model_library::{MODELS, Paths},
         storage::{NAMESPACE, Storage},
     };
     use std::{cell::RefCell, fs, rc::Rc};
@@ -358,9 +360,18 @@ pub(super) fn verify_app_local_delivery_and_retry() {
     let temp = tempfile::tempdir().unwrap();
     let (catalog, [ort, sherpa]) = fixture_catalog(temp.path());
     let library_bytes = fs::read(&sherpa).unwrap();
+    let ort_bytes = fs::read(&ort).unwrap();
+    let paths = Paths {
+        root: temp.path().into(),
+    };
+    let definition = MODELS.iter().find(|entry| entry.id == PARAFORMER).unwrap();
+    let installed = paths.model(definition);
+    let encoder = installed.join("encoder.int8.onnx");
     let cancel = CancellationToken::new();
     let storage = Storage::at(temp.path().canonicalize().unwrap().join(NAMESPACE));
-    for retry in [false, true] {
+    for (retry, damaged_snapshot) in [(false, false), (true, false), (true, true)] {
+        install_fixture_sherpa(temp.path(), &ort, &sherpa, LEGACY_RUNTIME_VERSION, false);
+        write_fixture_weights(&installed, 1);
         let mut rig = SyntheticDictations::new();
         let c = &mut rig.controller;
         c.catalog = catalog.clone();
@@ -417,17 +428,18 @@ pub(super) fn verify_app_local_delivery_and_retry() {
         let SessionSource::Local(ref model) = expected else {
             panic!("configured native source must reach the worker");
         };
-        let engine = c.recorded_app_engine.as_ref().unwrap().clone();
-        let frozen_library = engine.path().join(sherpa.file_name().unwrap());
+        let assets = c.recorded_app_assets.as_ref().unwrap().clone();
+        let frozen_library = assets.path().join(sherpa.file_name().unwrap());
         assert_eq!(model.kind, ModelKind::Paraformer);
-        assert_eq!(
-            model.directory,
-            temp.path().join("paraformer-bilingual-zh-en")
-        );
-        assert_eq!(model.runtime, engine.path());
+        assert_eq!(model.directory, assets.path().join("model"));
+        assert_eq!(model.runtime, assets.path());
         assert_ne!(frozen_library, sherpa);
         if retry {
-            // The installed ABI changes after admission, while the recording keeps its checked copy.
+            // Removing the installed copy and changing the ABI after admission
+            // must leave the recording and worker on their private asset set.
+            write_fixture_weights(&installed, 2);
+            fs::remove_dir_all(&installed).unwrap();
+            assert!(!installed.exists());
             install_fixture_sherpa(temp.path(), &ort, &sherpa, RUNTIME_VERSION, false);
             assert_ne!(fs::read(&sherpa).unwrap(), library_bytes);
         }
@@ -448,10 +460,27 @@ pub(super) fn verify_app_local_delivery_and_retry() {
             assert_eq!(job.language, "zh");
             assert!(job.proxy.is_none() && job.incoming.is_none());
             assert!(Arc::ptr_eq(job.recording.as_ref().unwrap(), &recording));
-            assert!(Arc::ptr_eq(job._app_engine.as_ref().unwrap(), &engine));
+            assert!(Arc::ptr_eq(job.app_assets.as_ref().unwrap(), &assets));
             probe(model, &job.language, &cancel).unwrap();
         };
         check_job(queued.try_recv().unwrap(), generation);
+        if retry {
+            write_fixture_weights(&installed, 2);
+            assert_eq!(
+                std::io::Read::bytes(fs::File::open(&encoder).unwrap())
+                    .next()
+                    .unwrap()
+                    .unwrap(),
+                2
+            );
+            assert_eq!(
+                std::io::Read::bytes(fs::File::open(&model.encoder).unwrap())
+                    .next()
+                    .unwrap()
+                    .unwrap(),
+                1
+            );
+        }
         c.source_id = CHATGPT.into();
         c.catalog = Catalog::pending(CHATGPT);
         c.workflows = Workflows::default();
@@ -469,6 +498,20 @@ pub(super) fn verify_app_local_delivery_and_retry() {
                 c.app_source_issue().unwrap().0,
                 "场景本机转写失败 · 未切换来源"
             );
+            if damaged_snapshot {
+                fs::remove_file(&model.encoder).unwrap();
+                c.retry();
+                assert_eq!(c.state.generation(), generation);
+                assert!(c.can_retry_recording());
+                assert!(Arc::ptr_eq(c.recording.as_ref().unwrap(), &recording));
+                assert!(c.app_source_issue().unwrap().1.contains("录音已保留"));
+                assert!(queued.try_recv().is_err());
+                assert_eq!(receiver.borrow().writes, 0);
+                println!(
+                    "app-local retry: missing private weight rejected before dispatch; original audio retained"
+                );
+                continue;
+            }
             c.retry();
             let next = c.state.generation();
             assert_ne!(next, generation);
@@ -502,22 +545,88 @@ pub(super) fn verify_app_local_delivery_and_retry() {
             assert_eq!(target.snapshot.text, "A中🙂B");
         }
         assert!(queued.try_recv().is_err());
-        assert!(c.recorded_app_engine.is_none());
-        drop(engine);
+        assert!(c.recorded_app_assets.is_none());
+        drop(assets);
         assert!(!frozen_library.exists());
     }
     println!(
-        "app-local source: synthetic native decode passed on the original and retry jobs' shared engine after the installed ABI changed; retry wrote nothing"
+        "app-local source: original and retry decoded with the same snapshot after model deletion, replacement and installed ABI change; retry wrote nothing"
     );
 
-    let assert_engine_rejected = |diagnostic: &str| {
-        let SessionSource::Local(model) = catalog.snapshot(PARAFORMER).unwrap() else {
-            unreachable!();
-        };
-        model.validate().unwrap(); // Header-only discovery still sees this entry.
-        let native_error = probe(&model, "zh", &cancel).unwrap_err();
-        assert!(native_error.contains(diagnostic), "{native_error}");
+    install_fixture_sherpa(temp.path(), &ort, &sherpa, LEGACY_RUNTIME_VERSION, false);
+    write_fixture_weights(&installed, 1);
+    let original = editor();
+    let changed = ApplicationTarget {
+        pid: 2,
+        bundle: "com.example.Other".into(),
+    };
+    for (local, observed, writes) in [
+        (true, &original, 1),
+        (true, &changed, 0),
+        (false, &original, 1),
+        (false, &changed, 0),
+    ] {
+        let mut rig = SyntheticDictations::new();
+        let c = &mut rig.controller;
+        c.automatic = true;
+        c.language = "en".into();
+        c.catalog = catalog.clone();
+        set_local_rule(c, PARAFORMER, "zh", false);
+        if !local {
+            c.workflows.app_rules = AppRules::from_editor(
+                true,
+                "com.example.Editor → 编辑",
+                &c.workflows.presets,
+                &c.catalog,
+            )
+            .unwrap();
+        }
+        let receiver = Rc::new(RefCell::new(ReceiverState {
+            snapshot: Snapshot {
+                text: "A|B".into(),
+                selection: TextRange {
+                    location: 1,
+                    length: 1,
+                },
+            },
+            writes: 0,
+            confirm: true,
+            failure: None,
+        }));
+        let (generation, speech) = c
+            .prepare_gui_start(
+                GuiStartOrigin::Frontmost,
+                Some(&original),
+                |delivery, expected| {
+                    assert_eq!(expected, Some(&original));
+                    delivery.begin_fixture_in_application(
+                        expected,
+                        observed,
+                        Box::new(SyntheticTarget(receiver.clone())),
+                    )
+                },
+            )
+            .unwrap();
+        assert_eq!(c.active_app_rule(), Some("场景「编辑」"));
+        assert_eq!(speech, !local);
+        assert_eq!(c.recorded_language, if local { "zh" } else { "en" });
+        assert_eq!(c.delivery_failure_stage(), (writes == 0).then_some("focus"));
+        c.capture_started(generation, false, None, None);
+        assert!(c.state.transcribe());
+        complete(c, generation, "  本机🙂  ");
+        assert_eq!(c.transcript, "本机🙂");
+        assert_eq!(receiver.borrow().writes, writes);
+        assert_eq!(
+            receiver.borrow().snapshot.text,
+            if writes == 0 { "A|B" } else { "A本机🙂B" }
+        );
+    }
+    println!(
+        "app-rule frontmost: stable target received final text, A→B left text in the panel without writing"
+    );
 
+    install_fixture_sherpa(temp.path(), &ort, &sherpa, RUNTIME_VERSION, false);
+    let assert_rejected = |diagnostic: &str| {
         let mut rejected = Controller::new();
         rejected.catalog = catalog.clone();
         set_local_rule(&mut rejected, PARAFORMER, "zh", false);
@@ -539,18 +648,18 @@ pub(super) fn verify_app_local_delivery_and_retry() {
         assert_eq!(receipt.block_reason, Some(BlockReason::SourceUnavailable));
         let (_, error) = rejected.app_source_issue().unwrap();
         assert!(error.contains(diagnostic), "{error}");
-        assert!(rejected.recorded_app_engine.is_none());
+        assert!(rejected.recorded_app_assets.is_none());
         assert!(rejected.events.try_recv().is_err());
         rejected.poll();
         assert_eq!(backend.counts(), (0, 0, 0, 0));
         asr.assert_no_job();
         println!(
-            "app-local engine: {diagnostic} rejected at save and before permission, device or ASR"
+            "app-local assets: {diagnostic} rejected at save and before permission, device or ASR"
         );
     };
-    assert_engine_rejected("Unsupported sherpa-onnx ABI: 2.0.1 (requires 1.12.37)");
+    assert_rejected("Unsupported sherpa-onnx ABI: 2.0.1 (requires 1.12.37)");
     install_fixture_sherpa(temp.path(), &ort, &sherpa, LEGACY_RUNTIME_VERSION, true);
-    assert_engine_rejected("Missing runtime symbol: SherpaOnnxDecodeOfflineStream");
+    assert_rejected("Missing runtime symbol: SherpaOnnxDecodeOfflineStream");
     install_fixture_sherpa(temp.path(), &ort, &sherpa, LEGACY_RUNTIME_VERSION, false);
     fs::OpenOptions::new()
         .write(true)
@@ -558,7 +667,46 @@ pub(super) fn verify_app_local_delivery_and_retry() {
         .unwrap()
         .set_len(8)
         .unwrap();
-    assert_engine_rejected("ONNX Runtime:");
+    assert_rejected("ONNX Runtime:");
+    fs::write(&ort, ort_bytes).unwrap();
+
+    // The discovery rules and both admission paths reject the same stale
+    // record even though the recognizer fixture would accept a one-byte marker.
+    write_fixture_weights(&installed, 1);
+    assert!(paths.discover(definition).is_ok());
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&encoder)
+        .unwrap()
+        .set_len(1)
+        .unwrap();
+    assert!(paths.discover(definition).is_err());
+    assert_rejected("固定 ONNX 文件集");
+    fs::remove_file(&encoder).unwrap();
+    assert!(paths.discover(definition).is_err());
+    assert_rejected("缺少可读的非空普通文件");
+    write_fixture_weights(&installed, 2);
+    assert!(paths.discover(definition).is_ok()); // Same sizes, incompatible contents.
+    assert_rejected("Cannot load streaming ASR model");
+
+    let external = Catalog::discover(temp.path(), sherpa.parent().unwrap(), PARAFORMER, "aarch64");
+    let mut external_start = Controller::new();
+    external_start.catalog = external;
+    write_fixture_weights(&installed, 1);
+    set_local_rule(&mut external_start, PARAFORMER, "zh", true);
+    let backend = Backend::new(storage);
+    let asr = external_start.install_audio_fixture(backend.clone());
+    write_fixture_weights(&installed, 2);
+    external_start.automatic = false;
+    external_start.start_from_shortcut(Some(&editor()));
+    assert!(
+        external_start
+            .message
+            .contains("Cannot load streaming ASR model")
+    );
+    assert!(external_start.events.try_recv().is_err());
+    assert_eq!(backend.counts(), (0, 0, 0, 0));
+    asr.assert_no_job();
 }
 
 #[cfg(debug_assertions)]
@@ -603,7 +751,7 @@ pub(super) fn verify_manual_scene_history_and_repaste(on_main: bool) {
     c.workflows.rules = parse_rules("vp → VoicePort").unwrap();
     c.workflows.add_preset(manual.clone()).unwrap();
     c.workflows.add_preset(bound).unwrap();
-    c.workflows.app_rules.set_enabled(true);
+    c.workflows.app_rules.enable_fixture();
     c.workflows
         .app_rules
         .assign(&editor.bundle, "绑定", &c.workflows.presets)
@@ -614,7 +762,7 @@ pub(super) fn verify_manual_scene_history_and_repaste(on_main: bool) {
 
     let (generation, receiver) = rig.begin_with_rule_target(true, false, Some(&editor));
     assert_eq!(rig.controller.active_app_rule(), Some("手动场景「手选」"));
-    rig.controller.workflows.app_rules.set_enabled(true);
+    rig.controller.workflows.app_rules.enable_fixture();
     assert_eq!(rig.controller.active_app_rule(), Some("手动场景「手选」"));
     const RAW: &str = "  vp🙂  ";
     const FINAL: &str = "VoicePort🙂";

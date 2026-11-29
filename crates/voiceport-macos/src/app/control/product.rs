@@ -347,6 +347,7 @@ impl Delegate {
         &self,
         c: &mut Controller,
         request: AppRulesRequest,
+        deadline: std::time::Instant,
     ) -> Response {
         match request {
             AppRulesRequest::List => return Response::ok(json!(c.workflows.app_rules)),
@@ -371,7 +372,14 @@ impl Delegate {
         }
         let mut next = c.workflows.clone();
         match request {
-            AppRulesRequest::Enable { enabled } => next.app_rules.set_enabled(enabled),
+            AppRulesRequest::Enable { enabled } => {
+                if let Err(message) = next
+                    .app_rules
+                    .set_enabled(enabled, &next.presets, &c.catalog)
+                {
+                    return err("invalid_config", &message);
+                }
+            }
             AppRulesRequest::Set { bundle_id, scene } => {
                 if let Err(message) = next.app_rules.assign(&bundle_id, &scene, &next.presets) {
                     return err("invalid_config", &message);
@@ -383,6 +391,12 @@ impl Delegate {
                 }
             }
             AppRulesRequest::List | AppRulesRequest::Match { .. } => unreachable!(),
+        }
+        if std::time::Instant::now() >= deadline {
+            return err(
+                "timeout",
+                "Application output rules request expired before saving.",
+            );
         }
         if self.commit_workflows(c, next).is_err() {
             return err("invalid_config", "Could not save application output rules.");

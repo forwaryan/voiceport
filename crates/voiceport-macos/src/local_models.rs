@@ -80,6 +80,7 @@ impl ModelKind {
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Model {
+    pub(crate) managed: bool,
     pub kind: ModelKind,
     pub directory: PathBuf,
     pub runtime: PathBuf,
@@ -392,6 +393,7 @@ impl Model {
             _ => None,
         };
         let model = Self {
+            managed: false,
             kind,
             encoder: directory.join(encoder),
             decoder: directory.join(decoder),
@@ -428,7 +430,7 @@ fn cloud() -> Entry {
         source: Ok(SessionSource::ChatGpt),
     }
 }
-fn local_entry(id: &str, model: Model) -> Entry {
+pub(crate) fn local_entry(id: &str, model: Model) -> Entry {
     Entry {
         id: id.into(),
         title: title(id).into(),

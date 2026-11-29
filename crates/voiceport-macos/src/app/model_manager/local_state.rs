@@ -275,12 +275,11 @@ mod tests {
             probe(&pending).recommendation_status(false),
             "已安装 · 正在刷新"
         );
-        let catalog = Catalog::discover(
-            &paths.root,
-            &paths.runtime(),
-            CHATGPT,
-            std::env::consts::ARCH,
-        );
+        let mut catalog = Catalog::pending(CHATGPT);
+        catalog.entries.push(crate::local_models::local_entry(
+            d.id,
+            paths.discover(d).unwrap(),
+        ));
         let available = probe(&catalog);
         assert_eq!(available.recommendation_status(false), "已安装");
         assert_eq!(available.recommendation_status(true), "使用中");

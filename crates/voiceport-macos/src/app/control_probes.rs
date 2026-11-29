@@ -170,6 +170,7 @@ mod tests {
                 title: "Local".into(),
                 detail: String::new(),
                 source: Ok(SessionSource::Local(Model {
+                    managed: false,
                     kind: ModelKind::Whisper,
                     directory: "never-opened".into(),
                     runtime: "never-opened".into(),

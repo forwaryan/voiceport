@@ -38,8 +38,48 @@ pub(crate) fn valid_bundle_id(id: &str) -> bool {
 }
 
 impl AppRules {
-    pub(crate) fn set_enabled(&mut self, enabled: bool) {
+    pub(crate) fn set_enabled(
+        &mut self,
+        enabled: bool,
+        presets: &[Preset],
+        catalog: &Catalog,
+    ) -> Result<(), String> {
+        if enabled {
+            self.validate_local_bindings(presets, catalog)
+                .map_err(|(bundle, error)| format!("应用规则 {bundle}：{error}"))?;
+        }
         self.enabled = enabled;
+        self.manual_scene = None;
+        Ok(())
+    }
+
+    fn validate_local_bindings(
+        &self,
+        presets: &[Preset],
+        catalog: &Catalog,
+    ) -> Result<(), (&str, String)> {
+        let mut validated = BTreeSet::new();
+        for id in &self.local_sources {
+            let Some(scene) = self.bindings.get(id) else {
+                continue;
+            };
+            if !validated.insert(scene) {
+                continue;
+            }
+            let preset = presets
+                .iter()
+                .find(|preset| &preset.name == scene)
+                .ok_or_else(|| (id.as_str(), format!("场景「{scene}」已不存在。")))?;
+            preset
+                .check_app_local_source(catalog)
+                .map_err(|(_, error)| (id.as_str(), error))?;
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn enable_fixture(&mut self) {
+        self.enabled = true;
         self.manual_scene = None;
     }
 
@@ -123,6 +163,7 @@ impl AppRules {
             enabled,
             ..Self::default()
         };
+        let mut local_lines = BTreeMap::new();
         for (index, line) in text.lines().enumerate() {
             if line.trim().is_empty() {
                 continue;
@@ -141,14 +182,13 @@ impl AppRules {
             next.assign(id, scene, presets)
                 .map_err(|error| format!("第 {line_number} 行：{error}"))?;
             if local.is_some() {
-                if enabled {
-                    let preset = presets.iter().find(|preset| preset.name == scene).unwrap();
-                    preset
-                        .check_app_local_source(catalog)
-                        .map_err(|(_, error)| format!("第 {line_number} 行：{error}"))?;
-                }
+                local_lines.insert(id, line_number);
                 next.local_sources.insert(id.into());
             }
+        }
+        if enabled {
+            next.validate_local_bindings(presets, catalog)
+                .map_err(|(id, error)| format!("第 {} 行：{error}", local_lines[id]))?;
         }
         Ok(next)
     }
@@ -328,7 +368,9 @@ mod tests {
             AppRuleSelection::Global
         ));
         let rules = &mut loaded.app_rules;
-        rules.set_enabled(true);
+        assert!(rules.set_enabled(true, &loaded.presets, &catalog).is_err());
+        assert!(!rules.enabled);
+        rules.enable_fixture();
         rules.assign(EDITOR, "写作", &loaded.presets).unwrap();
         assert!(matches!(
             rules.selection(Some(EDITOR), &loaded.presets),

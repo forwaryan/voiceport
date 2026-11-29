@@ -436,6 +436,7 @@ fn local_language_capability_matches_the_real_model_and_has_no_upload_gate() {
         title: "Local".into(),
         detail: String::new(),
         source: Ok(SessionSource::Local(Model {
+            managed: false,
             kind: ModelKind::ParakeetUnified,
             directory: "/synthetic".into(),
             runtime: "/synthetic".into(),

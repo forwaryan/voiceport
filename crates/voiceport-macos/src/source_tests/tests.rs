@@ -18,6 +18,7 @@ fn entry(id: &str) -> Entry {
         title: id.into(),
         detail: "synthetic source".into(),
         source: Ok(SessionSource::Local(Model {
+            managed: false,
             kind: ModelKind::Whisper,
             directory: id.into(),
             runtime: PathBuf::new(),

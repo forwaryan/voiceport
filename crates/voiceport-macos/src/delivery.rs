@@ -122,6 +122,19 @@ impl Delivery {
         self.begin_with_capture(|| Ok(native::Captured::Ordinary(target)))
     }
 
+    #[cfg(test)]
+    pub(crate) fn begin_fixture_in_application(
+        &mut self,
+        expected: Option<&model::ApplicationTarget>,
+        frontmost: &model::ApplicationTarget,
+        target: Box<dyn Target>,
+    ) -> Result<(), String> {
+        self.begin_with_capture(|| {
+            model::verify_application(expected, frontmost.pid, &frontmost.bundle)?;
+            Ok(native::Captured::Ordinary(target))
+        })
+    }
+
     fn begin_with_capture(
         &mut self,
         capture: impl FnOnce() -> Result<native::Captured, Failure>,
