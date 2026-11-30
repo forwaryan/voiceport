@@ -1,7 +1,6 @@
 //! Explicit GUI entry points for dictation output and manual presets.
 use super::*;
 use crate::{
-    dictation_app_rules::AppRuleSelection,
     dictation_output::OutputRules,
     dictation_workflows::{Preset, Workflows},
     dictionary_exchange as exchange,
@@ -10,6 +9,8 @@ use objc2_foundation::NSArray;
 use std::path::PathBuf;
 use voiceport_control::DictionaryImportMode;
 use voiceport_core::language;
+
+mod app_rules;
 
 const APPLY: &str = "应用场景";
 
@@ -48,66 +49,6 @@ impl Delegate {
 
     pub(super) fn show_presets(&self) {
         self.workflow_dialog(|| self.edit_presets());
-    }
-
-    pub(super) fn show_app_rules(&self) {
-        self.workflow_dialog(|| self.edit_app_rules());
-    }
-
-    fn edit_app_rules(&self) -> Result<(), String> {
-        let mut preferences = self
-            .ivars()
-            .controller
-            .borrow()
-            .as_ref()
-            .unwrap()
-            .workflows
-            .clone();
-        let view = self.workflow_view(171.);
-        let enabled =
-            self.workflow_checkbox(&view, "启用应用输出规则", preferences.app_rules.enabled, 0.);
-        let rules = self.workflow_text(
-            &view,
-            &preferences.app_rules.editor_text(),
-            "应用与场景绑定，可用本机前缀选择场景的模型和语言",
-            32.,
-            139.,
-            true,
-        );
-        let mut detail = String::from(
-            "每行填写 Bundle ID → 已保存的场景名称。默认只使用场景的输出规则。\n\n要让指定应用同时使用场景的本机模型和语言，请在该行开头加「本机 」：\n本机 com.example.Editor → 写作\n\n仅支持已就绪的 VoicePort 本机模型。模型或语言不可用时不开始录音，也不会改用全局来源。",
-        );
-        if let AppRuleSelection::Manual(name) =
-            preferences.app_rules.selection(None, &preferences.presets)
-        {
-            detail.push_str(&format!(
-                "\n\n当前优先使用手动场景「{name}」。勾选并保存可恢复应用匹配。"
-            ));
-        }
-        let alert = self.workflow_alert("应用输出规则", &detail, &["保存", "取消"]);
-        alert.setAccessoryView(Some(&view));
-        while alert.runModal() == NSAlertFirstButtonReturn && !self.ivars().quitting.get() {
-            let candidate = {
-                let slot = self.ivars().controller.borrow();
-                crate::dictation_app_rules::AppRules::from_editor(
-                    enabled.state() == NSControlStateValueOn,
-                    &rules.string().to_string(),
-                    &preferences.presets,
-                    &slot.as_ref().unwrap().catalog,
-                )
-            };
-            match candidate {
-                Ok(rules) => {
-                    preferences.app_rules = rules;
-                    return self.update_workflows(preferences);
-                }
-                Err(error) => {
-                    self.workflow_alert("检查应用输出规则", &error, &["返回编辑"])
-                        .runModal();
-                }
-            }
-        }
-        Ok(())
     }
 
     pub(super) fn show_original_transcript(&self) {
