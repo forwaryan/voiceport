@@ -161,6 +161,87 @@ def synthesize(run, args, manifest):
     run.report['synthesized_inputs'] = identities
 
 
+def live_samples(run, samples, manifest):
+    short, *rest = manifest['samples']
+    sequence = [short, *rest] * 2
+    parts = []
+    params = None
+    for sample in sequence:
+        with wave.open(str(samples / (sample['id'] + '.wav')), 'rb') as source:
+            audio_format = source.getparams()[:3]
+            if audio_format[:2] != (1, 2) or (params and params != audio_format):
+                raise MeasurementError('live samples require matching mono PCM16 WAVs')
+            params = audio_format
+            parts.append(source.readframes(source.getnframes()))
+    long = run.out / 'long.wav'
+    with wave.open(str(long), 'wb') as destination:
+        destination.setparams((*params, 0, 'NONE', 'not compressed'))
+        gap = b'\0\0' * (params[2] * manifest['synth']['gap_ms'] // 1000)
+        destination.writeframes(gap.join(parts))
+    return [('short', samples / (short['id'] + '.wav'), short['asr_language'], short['reference']),
+            ('long', long, '', ' '.join(sample['reference'] for sample in sequence))]
+
+
+def live_summary(rows, expected, reference):
+    successful = [row for row in rows if row['error'] is None]
+    failed = len(rows) - len(successful)
+    missing = expected - len(rows)
+    stats = summarize(successful) if successful else {}
+    for key in ('capture_first_frame_ms', 'first_nonempty_partial_ms', 'stop_to_final_ms',
+                'open_ms', 'final_ms'):
+        metric = stats.setdefault(key, {'n': 0})
+        metric.update(failed=failed, unobserved=expected - failed - metric['n'])
+    stats.update(successful=len(successful), failed=failed, unobserved=missing)
+    if rows:
+        stats['peak_phys_footprint_bytes'] = max(row['peak_phys_footprint_bytes'] for row in rows)
+    if successful:
+        score_model(stats, successful, reference)
+    return stats
+
+
+def score_model(stats, rows, reference):
+    reference = normalized(reference)
+    distance = sum(edits(reference, normalized(row['text'])) for row in rows)
+    characters = len(reference) * len(rows)
+    stats['cer'] = {'edits': distance, 'reference_characters': characters,
+                    'ratio': distance / characters}
+    stats['recognizer_open_share'] = percentiles([row['open_ms'] / row['final_ms'] for row in rows])
+
+
+def live_suite(run, args, manifest, samples, binary):
+    clips = live_samples(run, samples, manifest)
+    measurements = run.report['model_measurements']
+    run.report['live_inputs'] = inputs = {}
+    for name, path, language, reference in clips:
+        with wave.open(str(path), 'rb') as source:
+            seconds = source.getnframes() / source.getframerate()
+        inputs[name] = {**file_identity(path), 'audio_seconds': seconds, 'language': language,
+                        'reference': reference}
+        for phase in ('process_cold', 'process_warm'):
+            measurements[f'{name}/{phase}'] = live_summary([], args.runs, reference)
+    run.save()
+    for name, path, language, reference in clips:
+        argv = [binary, 'model-live', args.model_id, args.model_dir.resolve(),
+                args.runtime_dir.resolve(), path, language]
+        cold = []
+        try:
+            for index in range(1, args.runs + 1):
+                stdout = run.check(f'{name}-cold-{index}', [*argv, 1], 150, output=True)
+                cold.extend(measurement_rows(stdout, 'local_live_recognizer', 1))
+        finally:
+            measurements[f'{name}/process_cold'] = live_summary(cold, args.runs, reference)
+            run.save()
+        stdout = run.check(f'{name}-warm', [*argv, args.runs + 1], 150 * (args.runs + 1), output=True)
+        warmup, *warm = measurement_rows(stdout, 'local_live_recognizer', args.runs + 1)
+        stats = live_summary(warm, args.runs, reference)
+        stats['warmup_failed'] = warmup['error'] is not None
+        measurements[f'{name}/process_warm'] = stats
+        run.save()
+    if any(file_identity(path) != {key: inputs[name][key] for key in ('sha256', 'bytes')}
+           for name, path, _, _ in clips):
+        raise MeasurementError('live WAV inputs changed during measurement')
+
+
 def model_suite(run, args, manifest, binary):
     samples = args.samples_dir.resolve(strict=True)
     identities = json.loads((samples / 'samples.identity.json').read_text())
@@ -172,13 +253,29 @@ def model_suite(run, args, manifest, binary):
             raise MeasurementError(f'{name}: audio digest differs from its recorded identity')
     for origin, directory, known_suffix in (
         ('model', args.model_dir, ('.onnx', 'tokens.txt')),
-        ('runtime', args.runtime_dir, ('.dylib',)),
+        ('runtime', args.runtime_dir, ('.dylib', 'package.json')),
     ):
         files = sorted(path for path in directory.iterdir() if path.name.endswith(known_suffix))
         if not files or any(path.is_symlink() or not path.is_file() for path in files):
             raise MeasurementError(f'{origin}: supply an owned directory with regular input files')
         run.report[origin] = {path.name: file_identity(path) for path in files}
-    run.report.update(model_id=args.model_id, samples=identities['samples'], model_measurements={})
+    run.report.update(model_id=args.model_id, samples=identities['samples'], model_measurements={},
+                      sample_generator={key: value for key, value in identities.items() if key != 'samples'},
+                      model_input='paced_pcm' if args.live else 'file')
+    if args.live:
+        live_suite(run, args, manifest, samples, binary)
+    else:
+        file_suite(run, args, manifest, samples, binary)
+    before_and_after = [(args.model_dir, 'model'), (args.runtime_dir, 'runtime'), (samples, 'samples')]
+    for directory, key in before_and_after:
+        if any(file_identity(directory / name) != identity for name, identity in run.report[key].items()):
+            raise MeasurementError(f'{key} inputs changed during measurement')
+    if args.live and any(stats['failed'] or stats.get('warmup_failed')
+                         for stats in run.report['model_measurements'].values()):
+        raise MeasurementError('live recognizer failed in one or more rounds')
+
+
+def file_suite(run, args, manifest, samples, binary):
     for sample in manifest['samples']:
         name = sample['id']
         argv = [binary, 'model', args.model_id, args.model_dir.resolve(), args.runtime_dir.resolve(),
@@ -191,17 +288,9 @@ def model_suite(run, args, manifest, binary):
         warm = measurement_rows(stdout, 'local_file_recognizer', args.runs + 1)[1:]
         for label, rows in (('process_cold', cold), ('process_warm', warm)):
             stats = summarize(rows)
-            reference = normalized(sample['reference'])
-            distance = [edits(reference, normalized(row['text'])) for row in rows]
-            stats['cer'] = {'edits': sum(distance), 'reference_characters': len(reference) * len(rows),
-                            'ratio': sum(distance) / (len(reference) * len(rows))}
-            stats['recognizer_open_share'] = percentiles([row['open_ms'] / row['final_ms'] for row in rows])
+            score_model(stats, rows, sample['reference'])
             run.report['model_measurements'][f'{name}/{label}'] = stats
         run.save()
-    before_and_after = [(args.model_dir, 'model'), (args.runtime_dir, 'runtime'), (samples, 'samples')]
-    for directory, key in before_and_after:
-        if any(file_identity(directory / name) != identity for name, identity in run.report[key].items()):
-            raise MeasurementError(f'{key} inputs changed during measurement')
 
 
 def execute(args):
@@ -240,7 +329,7 @@ def execute(args):
                 else:
                     model_suite(run, args, manifest, binary)
             run.report['status'] = 'completed'
-        except (ValueError, OSError, subprocess.SubprocessError, KeyboardInterrupt) as error:
+        except (ValueError, OSError, wave.Error, subprocess.SubprocessError, KeyboardInterrupt) as error:
             run.report.update(status='failed', error=str(error))
             raise
         finally:
@@ -263,12 +352,13 @@ def main():
     fixture_parser.add_argument('--idle-seconds', type=int, default=60, choices=range(1, 61), metavar='1..60')
     fixture_parser.add_argument('--detached', action='store_true', help='also initialize offscreen AppKit views')
     model_parser.add_argument('--model-id', required=True)
+    model_parser.add_argument('--live', action='store_true', help='pace fixed short/long speech through streaming PCM')
     for name in ('model-dir', 'runtime-dir', 'samples-dir'):
         model_parser.add_argument('--' + name, type=Path, required=True)
     synth_parser.add_argument('--espeak', type=Path, required=True)
     try:
         execute(parser.parse_args())
-    except (ValueError, OSError, subprocess.SubprocessError, KeyboardInterrupt) as error:
+    except (ValueError, OSError, wave.Error, subprocess.SubprocessError, KeyboardInterrupt) as error:
         print(str(error), file=sys.stderr)
         return 1
     return 0
