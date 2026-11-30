@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use voiceport_control::DictionaryImportMode;
 use voiceport_core::language;
 
-mod app_rules;
+pub(in crate::app) mod app_rules;
 
 const APPLY: &str = "应用场景";
 
