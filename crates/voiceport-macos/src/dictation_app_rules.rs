@@ -3,8 +3,16 @@ use crate::{dictation_workflows::Preset, local_models::Catalog};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
-const MAX_RULES: usize = 32;
+pub(crate) const MAX_RULES: usize = 32;
+#[cfg(any(debug_assertions, test))]
 const LOCAL_PREFIX: &str = "本机 ";
+
+#[derive(Clone, Default)]
+pub(crate) struct RuleRow {
+    pub(crate) bundle_id: String,
+    pub(crate) scene: String,
+    pub(crate) local_source: bool,
+}
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(default)]
@@ -153,46 +161,89 @@ impl AppRules {
         }
     }
 
+    pub(crate) fn rows(&self) -> impl Iterator<Item = RuleRow> + '_ {
+        self.bindings.iter().map(|(id, scene)| RuleRow {
+            bundle_id: id.clone(),
+            scene: scene.clone(),
+            local_source: self.local_sources.contains(id),
+        })
+    }
+
+    pub(crate) fn from_rows(
+        enabled: bool,
+        rows: impl IntoIterator<Item = RuleRow>,
+        presets: &[Preset],
+        catalog: &Catalog,
+    ) -> Result<Self, (usize, String)> {
+        Self::validate_rows(
+            enabled,
+            rows.into_iter().map(Ok).enumerate(),
+            presets,
+            catalog,
+        )
+    }
+
+    fn validate_rows(
+        enabled: bool,
+        rows: impl IntoIterator<Item = (usize, Result<RuleRow, String>)>,
+        presets: &[Preset],
+        catalog: &Catalog,
+    ) -> Result<Self, (usize, String)> {
+        let mut next = Self {
+            enabled,
+            ..Self::default()
+        };
+        let mut local_lines = BTreeMap::new();
+        for (index, row) in rows {
+            let row = row.map_err(|error| (index, error))?;
+            let id = row.bundle_id.trim();
+            if next.bindings.contains_key(id) {
+                return Err((index, "Bundle ID 已有规则。".into()));
+            }
+            next.assign(id, &row.scene, presets)
+                .map_err(|error| (index, error))?;
+            if row.local_source {
+                local_lines.insert(id.to_owned(), index);
+                next.local_sources.insert(id.into());
+            }
+        }
+        if enabled {
+            next.validate_local_bindings(presets, catalog)
+                .map_err(|(id, error)| (local_lines[id], error))?;
+        }
+        Ok(next)
+    }
+
+    #[cfg(any(debug_assertions, test))]
     pub(crate) fn from_editor(
         enabled: bool,
         text: &str,
         presets: &[Preset],
         catalog: &Catalog,
     ) -> Result<Self, String> {
-        let mut next = Self {
-            enabled,
-            ..Self::default()
-        };
-        let mut local_lines = BTreeMap::new();
-        for (index, line) in text.lines().enumerate() {
+        let rows = text.lines().enumerate().filter_map(|(index, line)| {
             if line.trim().is_empty() {
-                continue;
+                return None;
             }
-            let line_number = index + 1;
-            let (id, scene) = line
-                .split_once('→')
-                .ok_or_else(|| format!("第 {line_number} 行应使用 Bundle ID → 场景名称。"))?;
-            let id = id.trim();
-            let local = id.strip_prefix(LOCAL_PREFIX);
-            let id = local.map_or(id, str::trim_start);
-            if next.bindings.contains_key(id) {
-                return Err(format!("第 {line_number} 行的 Bundle ID 已有规则。"));
-            }
-            let scene = scene.trim();
-            next.assign(id, scene, presets)
-                .map_err(|error| format!("第 {line_number} 行：{error}"))?;
-            if local.is_some() {
-                local_lines.insert(id, line_number);
-                next.local_sources.insert(id.into());
-            }
-        }
-        if enabled {
-            next.validate_local_bindings(presets, catalog)
-                .map_err(|(id, error)| format!("第 {} 行：{error}", local_lines[id]))?;
-        }
-        Ok(next)
+            let row = line.split_once('→').map(|(id, scene)| {
+                let id = id.trim();
+                let local = id.strip_prefix(LOCAL_PREFIX);
+                RuleRow {
+                    bundle_id: local.map_or(id, str::trim_start).into(),
+                    scene: scene.trim().into(),
+                    local_source: local.is_some(),
+                }
+            });
+            Some((
+                index,
+                row.ok_or_else(|| "应使用 Bundle ID → 场景名称。".into()),
+            ))
+        });
+        Self::validate_rows(enabled, rows, presets, catalog)
+            .map_err(|(index, error)| format!("第 {} 行：{error}", index + 1))
     }
 
+    #[cfg(test)]
     pub(crate) fn editor_text(&self) -> String {
         self.bindings
             .iter()
@@ -293,8 +344,10 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            AppRules::from_editor(true, &rules.editor_text(), &prefs.presets, &catalog).unwrap(),
-            *rules
+            AppRules::from_rows(true, rules.rows(), &prefs.presets, &catalog)
+                .unwrap()
+                .editor_text(),
+            rules.editor_text(),
         );
         assert!(
             AppRules::from_editor(
@@ -362,6 +415,26 @@ mod tests {
         );
         let saved = serde_json::to_string(&prefs).unwrap();
         let mut loaded = Workflows::load(Some(&saved)).unwrap();
+        assert_eq!(loaded.app_rules.editor_text(), RULES);
+        assert_eq!(
+            AppRules::from_rows(false, loaded.app_rules.rows(), &loaded.presets, &catalog).unwrap(),
+            loaded.app_rules,
+        );
+        let mut rows: Vec<_> = loaded.app_rules.rows().collect();
+        rows[0].local_source = false;
+        assert_eq!(
+            AppRules::from_rows(true, rows, &loaded.presets, &catalog)
+                .unwrap_err()
+                .0,
+            1,
+            "the stale local model is reported on the row that opts in",
+        );
+        let mut rows: Vec<_> = loaded.app_rules.rows().collect();
+        rows[1].bundle_id = rows[0].bundle_id.clone();
+        let (index, error) =
+            AppRules::from_rows(false, rows, &loaded.presets, &catalog).unwrap_err();
+        assert_eq!(index, 1);
+        assert!(error.contains("Bundle ID 已有规则"));
         assert_eq!(loaded.app_rules.editor_text(), RULES);
         assert!(matches!(
             loaded.app_rules.selection(Some(EDITOR), &loaded.presets),
