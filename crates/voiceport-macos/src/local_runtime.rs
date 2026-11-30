@@ -39,7 +39,9 @@ pub(crate) use verified::stage_verified_runtime;
 #[path = "local_runtime/performance.rs"]
 mod performance;
 #[cfg(debug_assertions)]
-pub(crate) use performance::performance_file;
+pub(crate) use performance::performance_model;
+#[cfg(all(debug_assertions, target_arch = "aarch64"))]
+pub(crate) use performance::verify_performance_model;
 
 unsafe extern "C" {
     fn vp_local_open(
@@ -348,9 +350,22 @@ pub fn transcribe_live(
     language: &str,
     incoming: Incoming,
     cancel: &CancellationToken,
+    partial: impl FnMut(String),
+) -> Result<String, String> {
+    receive_live(
+        &mut Session::new(model, language, cancel)?,
+        incoming,
+        cancel,
+        partial,
+    )
+}
+
+fn receive_live(
+    session: &mut Session,
+    incoming: Incoming,
+    cancel: &CancellationToken,
     mut partial: impl FnMut(String),
 ) -> Result<String, String> {
-    let mut session = Session::new(model, language, cancel)?;
     loop {
         check_cancel(cancel)?;
         incoming.check()?;
