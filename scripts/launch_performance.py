@@ -7,13 +7,15 @@ import json
 import os
 from pathlib import Path
 import platform
-import plistlib
+import signal
 import subprocess
 import sys
 import tempfile
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from check_bundle import APP_NAME, CLI, MAIN, TEST_MAIN
+from macos_artifacts import validate_identity_options, verify_app
 from performance_baseline import file_identity, percentiles
 from verification_run import (cleanup_group, deferred_termination, full_suite_lock,
                               run_check, termination_signals, write_report)
@@ -22,6 +24,11 @@ ROOT = Path(__file__).resolve().parents[1]
 DEADLINE = 5
 IDLE_SECONDS = 60
 METRICS = ('ipc_ready_ms', 'menu_ready_ms', 'first_click_ms', 'warm_click_ms', 'idle')
+BUTTON, CLOSED, OPEN, DISMISS, CLICK = range(5)  # Matches the native operation enum.
+
+
+class FirstRunWindow(ValueError):
+    pass
 
 
 def now():
@@ -32,17 +39,21 @@ def observation(status, **data):
     return {'status': status, **data}
 
 
-def observe(process, start, condition):
+def observe(process, start, condition, *, once=False):
     end = start + DEADLINE
     try:
         while now() < end and process.poll() is None:
-            ready = condition(end - now())
+            ready = condition(end)
             observed = now()
-            if process.poll() is not None:
+            if process.poll() is not None or observed > end:
                 break
-            if ready and observed <= end:
+            if ready:
                 return observation('valid', ms=(observed - start) * 1000)
-            time.sleep(0.01)
+            if once:
+                return observation('failed', reason='condition_not_satisfied')
+            time.sleep(min(0.01, end - observed))
+    except FirstRunWindow:
+        return observation('unavailable', reason='first_run_window')
     except (OSError, ValueError, KeyError, TypeError) as error:
         return observation('failed', reason=str(error))
     if process.poll() is None:
@@ -51,10 +62,12 @@ def observe(process, start, condition):
 
 
 def status(cli, bundle, sock, process, remaining, require_idle=False):
+    if remaining <= 0:
+        return False
     try:
         result = subprocess.run([cli, '--socket', sock, '--json', 'status', '--expect-bundle',
                                  bundle, '--expect-pid', str(process.pid)], capture_output=True,
-                                timeout=max(0.001, min(remaining, 0.5)), check=False)
+                                timeout=remaining, check=False)
     except subprocess.TimeoutExpired:
         return False
     reply = json.loads(result.stdout)
@@ -75,29 +88,40 @@ def menu_samples(native, process, session, start, row):
         row.update(dict.fromkeys(('menu_ready_ms', *clicks), observation(
             'unavailable', reason='accessibility_observation_unavailable')))
         return True
-    pid = process.pid
-    row['menu_ready_ms'] = observe(process, start, lambda _: native.vp_button(pid, session, 0))
+    def menu(action, deadline, posted=None):
+        result = native.vp_menu(process.pid, session, action, deadline, posted)
+        if result < 0:
+            raise ValueError(f'AX observation failed ({result})')
+        return result == 1
+
+    row['menu_ready_ms'] = observe(process, start, lambda deadline: menu(BUTTON, deadline))
     if not native.vp_can_click():
         row.update(dict.fromkeys(clicks, observation('unavailable', reason='event_posting_unavailable')))
         return True
     if row['menu_ready_ms']['status'] != 'valid':
         return True
     for key in clicks:
-        clicked = native.vp_button(pid, session, 1) if process.poll() is None else 0
-        if not clicked:
-            row[key] = observation('unavailable', reason='status_item_no_longer_targetable')
-            break
-        row[key] = observe(process, clicked, lambda _: native.vp_menu(pid, session, 0))
-        if row[key]['status'] != 'valid' or not native.vp_menu(pid, session, 2) or observe(
-                process, now(), lambda _: native.vp_menu(pid, session, 1))['status'] != 'valid':
-            row['menu_reset'] = 'unconfirmed'
+        posted = ctypes.c_double()
+        check = observe(process, now(), lambda deadline: menu(CLICK, deadline, ctypes.byref(posted)), once=True)
+        if not posted.value:
+            if check.get('reason') == 'condition_not_satisfied':
+                check = observation('unavailable', reason='closed_owned_status_item_unconfirmed')
+            row[key] = check
+            return False
+        row[key] = observe(process, posted.value, lambda deadline: menu(OPEN, deadline))
+        reset = now()
+        dismissed = observe(process, reset, lambda deadline: menu(DISMISS, deadline), once=True)
+        row['menu_reset'] = (observe(process, reset, lambda deadline: menu(CLOSED, deadline))
+                             if dismissed['status'] == 'valid' else dismissed)
+        if row['menu_reset']['status'] != 'valid' or row[key]['status'] != 'valid':
             return False
     return True
 
 
 def idle_sample(native, process, ready):
-    if observe(process, now(), ready)['status'] != 'valid':
-        return observation('failed', reason='idle_state_unconfirmed_before_window')
+    initial = observe(process, now(), ready)
+    if initial['status'] != 'valid':
+        return {**initial, 'phase': 'before_window'}
     before, after = (ctypes.c_uint64 * 4)(), (ctypes.c_uint64 * 4)()
     if not native.vp_usage(process.pid, before):
         return observation('failed', reason='start_counters_unavailable')
@@ -113,16 +137,25 @@ def idle_sample(native, process, ready):
     cpu, package, interrupt = (after[i] - before[i] for i in range(3))
     if elapsed < IDLE_SECONDS or min(cpu, package, interrupt) < 0:
         return observation('failed', reason='invalid_counter_window')
-    if observe(process, now(), ready)['status'] != 'valid':
-        return observation('failed', reason='idle_state_unconfirmed_after_window')
+    final = observe(process, now(), ready, once=True)
+    if final['status'] != 'valid':
+        return {**final, 'phase': 'after_window'}
     return observation('valid', window_seconds=elapsed, cpu_pct_single_core=cpu / elapsed / 1e7,
                        package_idle_wakeups=package, interrupt_wakeups=interrupt, rss_bytes=after[3])
+
+
+def refuse_running_app():
+    commands = subprocess.check_output(['/bin/ps', '-axww', '-o', 'comm='], text=True, timeout=3)
+    if any(Path(command.strip()).name in (MAIN, TEST_MAIN, 'voiceport-macos')
+           for command in commands.splitlines()):
+        raise ValueError('another VoicePort process is running in the guest')
 
 
 def sample(native, session, bundle, binary, cli, out, row):
     label = f"launch-{row['iteration']:02}"
     if not native.vp_console(session):
         raise ValueError('authorized Aqua console is no longer current')
+    refuse_running_app()
     with tempfile.TemporaryDirectory(prefix='vp-launch.', dir='/private/tmp') as private, (
             out / f'{label}.stdout').open('xb') as stdout, (out / f'{label}.stderr').open('xb') as stderr:
         sock = Path(private) / 'control.sock'
@@ -139,21 +172,48 @@ def sample(native, session, bundle, binary, cli, out, row):
                 row['pid'] = process.pid
             if pending:
                 raise KeyboardInterrupt
-            query = lambda remaining, idle=False: status(cli, bundle, sock, process, remaining, idle)
+            def query(deadline, idle=False):
+                return status(cli, bundle, sock, process, deadline - now(), idle)
+
             with ThreadPoolExecutor(max_workers=1) as pool:
                 ipc = pool.submit(observe, process, started, query)
                 reset = menu_samples(native, process, session, started, row)
                 row['ipc_ready_ms'] = ipc.result()
             if reset and row['ipc_ready_ms']['status'] == 'valid':
-                row['idle'] = idle_sample(native, process, lambda remaining: (
-                    native.vp_console(session) and native.vp_quiet(process.pid) and query(remaining, True)))
+                def ready(deadline):
+                    if not native.vp_console(session):
+                        raise ValueError('authorized Aqua console is no longer current')
+                    window = native.vp_window(process.pid, deadline)
+                    if window == 2:
+                        raise FirstRunWindow
+                    if window < 0:
+                        raise ValueError('app window observation failed')
+                    return window == 1 and query(deadline, True)
+
+                row['idle'] = idle_sample(native, process, ready)
         finally:
             if process is not None:
-                with deferred_termination() as pending:
-                    row['cleanup_confirmed'] = cleanup_group(process)
-                    row['exit_code'] = process.returncode
-                if pending:
-                    raise KeyboardInterrupt
+                settle_app(process, row)
+
+
+def settle_app(process, row):
+    with deferred_termination() as pending:
+        row['exit_before_cleanup'] = process.poll()
+        row['cleanup_confirmed'] = False
+        try:
+            row['cleanup_confirmed'] = cleanup_group(process)
+        except OSError as error:
+            row['cleanup_error'] = str(error)
+            try:
+                if process.poll() is None:
+                    process.kill()
+                    process.wait(timeout=2)
+            except (OSError, subprocess.SubprocessError) as child_error:
+                row['direct_child_cleanup_error'] = str(child_error)
+        finally:
+            row['exit_code'] = process.returncode
+    if pending:
+        raise KeyboardInterrupt
 
 
 def summarize(rows, requested):
@@ -179,16 +239,39 @@ def native_probe(out, report):
         raise ValueError('native probe build failed')
     native = ctypes.CDLL(str(library))
     native.vp_console.argtypes = (ctypes.c_uint,)
-    native.vp_button.argtypes = native.vp_menu.argtypes = (ctypes.c_int, ctypes.c_uint, ctypes.c_int)
-    native.vp_button.restype = ctypes.c_double
+    native.vp_menu.argtypes = (ctypes.c_int, ctypes.c_uint, ctypes.c_int, ctypes.c_double,
+                               ctypes.POINTER(ctypes.c_double))
+    native.vp_window.argtypes = (ctypes.c_int, ctypes.c_double)
     native.vp_usage.argtypes = (ctypes.c_int, ctypes.POINTER(ctypes.c_uint64))
     return native
+
+
+def release_bundle(app, version, build, team_id):
+    bundle = Path(os.path.abspath(app))
+    if bundle.resolve(strict=True) != bundle or bundle.name != APP_NAME + '.app' or any(
+            bundle.is_relative_to(path) for path in (Path('/Applications'), Path.home() / 'Applications')):
+        raise ValueError('use an unlinked staged VoicePort.app outside the installation directories')
+    validate_identity_options(version, build, 'distribution', None, team_id)
+    verify_app(bundle, version=version, build=build, signature='distribution', team_id=team_id)
+    return bundle
+
+
+def finish_report(report):
+    failed = 'error' in report or any(
+        row['exit_before_cleanup'] is not None or not row['cleanup_confirmed']
+        or row['exit_code'] not in (-signal.SIGTERM, -signal.SIGKILL)
+        or ('menu_reset' in row and row['menu_reset']['status'] != 'valid')
+        or any(row[key]['status'] in ('failed', 'timeout') for key in METRICS)
+        for row in report['rows'])
+    report.update(status='failed' if failed else 'completed', exit_code=int(failed),
+                  measurements=summarize(report['rows'], report['runs']))
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--authorized-isolated-vm', nargs=2, required=True, metavar=('BOOT_UUID', 'AQUA_SESSION_ID'))
     parser.add_argument('--app', type=Path, required=True, help='prebuilt staged VoicePort.app release bundle')
+    parser.add_argument('--release', nargs=3, required=True, metavar=('VERSION', 'BUILD', 'TEAM_ID'))
     parser.add_argument('--evidence-dir', type=Path, required=True)
     parser.add_argument('--runs', type=int, default=30, choices=range(1, 31), metavar='1..30')
     args = parser.parse_args()
@@ -214,19 +297,11 @@ def main():
                 native = native_probe(out, report)
                 if not native.vp_console(session):
                     raise ValueError('current Aqua console does not match the authorized session')
-                bundle = args.app.resolve(strict=True)
-                info = bundle / 'Contents/Info.plist'
-                binary, cli = (bundle / 'Contents/MacOS' / name for name in ('voiceport-app', 'voiceport'))
-                if bundle.name != 'VoicePort.app' or any(bundle.is_relative_to(path) for path in (
-                        Path('/Applications'), Path.home() / 'Applications')):
-                    raise ValueError('use a staged VoicePort.app outside the installation directories')
-                metadata = plistlib.loads(info.read_bytes())
-                if (metadata.get('CFBundleIdentifier') != 'io.github.forwaryan.voiceport'
-                        or metadata.get('CFBundleExecutable') != binary.name or any(
-                            path.resolve() != path or not path.is_file() or not os.access(path, os.X_OK)
-                            for path in (binary, cli))):
-                    raise ValueError('expected the release bundle identity and regular app/CLI executables')
-                inputs = (info, binary, cli)
+                bundle = release_bundle(args.app, *args.release)
+                report['release'] = dict(zip(('version', 'build', 'team_id'), args.release))
+                binary, cli = (bundle / 'Contents/MacOS' / name for name in (MAIN, CLI))
+                inputs = (bundle / 'Contents/Info.plist', binary, cli,
+                          bundle / 'Contents/_CodeSignature/CodeResources')
                 report['bundle'] = {path.name: file_identity(path) for path in inputs}
                 for iteration in range(1, args.runs + 1):
                     row = {key: observation('not_measured') for key in METRICS}
@@ -238,19 +313,17 @@ def main():
                         raise ValueError('owned app process group cleanup unconfirmed')
                 if any(file_identity(path) != report['bundle'][path.name] for path in inputs):
                     raise ValueError('release bundle inputs changed during measurement')
-                report['status'] = 'completed'
-            except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError, KeyboardInterrupt) as error:
-                report.update(status='failed', error=str(error))
+            except (OSError, ValueError, AssertionError, KeyError, TypeError,
+                    subprocess.SubprocessError, KeyboardInterrupt) as error:
+                report['error'] = str(error)
             finally:
-                report['measurements'] = summarize(report['rows'], args.runs)
+                finish_report(report)
                 write_report(out / 'report.json', report)
     except (OSError, ValueError, KeyboardInterrupt) as error:
         print(str(error), file=sys.stderr)
         return 1
     print(out / 'report.json')
-    return int(report['status'] != 'completed' or any(
-        row.get('menu_reset') or any(row[key]['status'] in ('failed', 'timeout') for key in METRICS)
-        for row in report['rows']))
+    return report['exit_code']
 
 
 if __name__ == '__main__':

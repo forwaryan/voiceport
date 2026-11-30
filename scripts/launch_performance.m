@@ -3,6 +3,7 @@
 #import <Foundation/Foundation.h>
 #import <Security/AuthSession.h>
 #include <libproc.h>
+#include <signal.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
 
@@ -26,94 +27,149 @@ int vp_console(unsigned session) {
 int vp_can_observe(void) { return AXIsProcessTrusted(); }
 int vp_can_click(void) { return CGPreflightPostEventAccess(); }
 
-static id attribute(AXUIElementRef node, CFStringRef name) {
+static double monotonic(void) { return clock_gettime_nsec_np(CLOCK_MONOTONIC) / 1e9; }
+
+// All elements created below inherit the system object's timeout for this process.
+typedef struct {
+    AXUIElementRef system;
+    double deadline;
+    AXError error;
+} Query;
+
+static bool budget(Query *q) {
+    double remaining = q->deadline - monotonic();
+    if (q->error || remaining <= 0) return false;
+    q->error = AXUIElementSetMessagingTimeout(q->system, (float)remaining);
+    return !q->error;
+}
+
+static id attribute(Query *q, AXUIElementRef node, CFStringRef name) {
+    if (!budget(q)) return nil;
     CFTypeRef value = NULL;
-    AXUIElementCopyAttributeValue(node, name, &value);
+    AXError result = AXUIElementCopyAttributeValue(node, name, &value);
+    if (result != kAXErrorNoValue) q->error = result;
     return CFBridgingRelease(value);
 }
 
-static id status_item(pid_t pid) {
+static id status_item(Query *q, pid_t pid) {
     id app = CFBridgingRelease(AXUIElementCreateApplication(pid));
-    AXUIElementSetMessagingTimeout((__bridge AXUIElementRef)app, 0.05);
-    id extras = attribute((__bridge AXUIElementRef)app, kAXExtrasMenuBarAttribute);
-    for (id item in extras ? attribute((__bridge AXUIElementRef)extras, kAXChildrenAttribute) : nil) {
-        if ([attribute((__bridge AXUIElementRef)item, kAXIdentifierAttribute) isEqual:@"voiceport.menu-bar"])
+    id extras = attribute(q, (__bridge AXUIElementRef)app, kAXExtrasMenuBarAttribute);
+    for (id item in extras ? attribute(q, (__bridge AXUIElementRef)extras, kAXChildrenAttribute) : nil) {
+        if ([attribute(q, (__bridge AXUIElementRef)item, kAXIdentifierAttribute) isEqual:@"voiceport.menu-bar"])
             return item;
     }
     return nil;
 }
 
-static bool on_screen(AXUIElementRef element, pid_t pid, CGPoint *point) {
+static bool frame(Query *q, AXUIElementRef element, CGRect *rect) {
+    id position = attribute(q, element, kAXPositionAttribute);
+    id bounds = attribute(q, element, kAXSizeAttribute);
+    return position && bounds && CFGetTypeID((__bridge CFTypeRef)position) == AXValueGetTypeID() &&
+           CFGetTypeID((__bridge CFTypeRef)bounds) == AXValueGetTypeID() &&
+           AXValueGetValue((__bridge AXValueRef)position, kAXValueCGPointType, &rect->origin) &&
+           AXValueGetValue((__bridge AXValueRef)bounds, kAXValueCGSizeType, &rect->size) &&
+           rect->size.width > 0 && rect->size.height > 0;
+}
+
+static bool on_screen(Query *q, AXUIElementRef element, pid_t pid, CGPoint *point) {
     pid_t actual;
-    CGPoint origin;
-    CGSize size;
-    id position = attribute(element, kAXPositionAttribute);
-    id bounds = attribute(element, kAXSizeAttribute);
-    if (AXUIElementGetPid(element, &actual) || actual != pid || !position || !bounds ||
-        !AXValueGetValue((__bridge AXValueRef)position, kAXValueCGPointType, &origin) ||
-        !AXValueGetValue((__bridge AXValueRef)bounds, kAXValueCGSizeType, &size) ||
-        !(size.width > 0 && size.height > 0)) return false;
-    *point = CGPointMake(origin.x + size.width / 2, origin.y + size.height / 2);
-    id system = CFBridgingRelease(AXUIElementCreateSystemWide());
-    AXUIElementSetMessagingTimeout((__bridge AXUIElementRef)system, 0.05);
+    q->error = AXUIElementGetPid(element, &actual);
+    CGRect rect;
+    if (q->error || actual != pid || !frame(q, element, &rect) || !budget(q)) return false;
+    *point = CGPointMake(CGRectGetMidX(rect), CGRectGetMidY(rect));
     AXUIElementRef hit = NULL;
-    AXUIElementCopyElementAtPosition((__bridge AXUIElementRef)system, point->x, point->y, &hit);
+    AXError result = AXUIElementCopyElementAtPosition(q->system, point->x, point->y, &hit);
+    if (result != kAXErrorNoValue) q->error = result;
     return [CFBridgingRelease(hit) isEqual:(__bridge id)element];
 }
 
-// Return the posting timestamp immediately before mouse-up, or 0 if unavailable.
-double vp_button(pid_t pid, unsigned session, int click) {
+enum { BUTTON, CLOSED, OPEN, DISMISS, CLICK };
+
+static bool send_click(Query *q, AXUIElementRef button, pid_t pid, unsigned session, double *posted) {
+    CGPoint point;
+    if (!on_screen(q, button, pid, &point) || !vp_can_click()) return false;
+    id down = CFBridgingRelease(CGEventCreateMouseEvent(NULL, kCGEventRightMouseDown, point, kCGMouseButtonRight));
+    id up = CFBridgingRelease(CGEventCreateMouseEvent(NULL, kCGEventRightMouseUp, point, kCGMouseButtonRight));
+    if (!down || !up || !vp_console(session) || kill(pid, 0) || monotonic() >= q->deadline) return false;
+    CGEventPost(kCGHIDEventTap, (__bridge CGEventRef)down);
+    *posted = monotonic();
+    CGEventPost(kCGHIDEventTap, (__bridge CGEventRef)up);
+    return true;
+}
+
+static bool menu_state(Query *q, AXUIElementRef button, pid_t pid, unsigned session, int action, double *posted) {
+    CGPoint point;
+    pid_t owner;
+    q->error = AXUIElementGetPid(button, &owner);
+    if (q->error || owner != pid) return false;
+    if (action == BUTTON) return on_screen(q, button, pid, &point);
+    id shown = attribute(q, button, kAXShownMenuUIElementAttribute);
+    if (q->error || monotonic() >= q->deadline) return false;
+    if (action == CLOSED) return !shown;
+    if (action == CLICK) return !shown && send_click(q, button, pid, session, posted);
+    if (!shown) return false;
+    AXUIElementRef menu = (__bridge AXUIElementRef)shown;
+    if (CFGetTypeID(menu) != AXUIElementGetTypeID()) return false;
+    q->error = AXUIElementGetPid(menu, &owner);
+    if (q->error || owner != pid) return false;
+    if (action == DISMISS) {
+        if (!budget(q)) return false;
+        q->error = AXUIElementPerformAction(menu, kAXCancelAction);
+        return !q->error;
+    }
+    for (id child in attribute(q, menu, kAXChildrenAttribute)) {
+        AXUIElementRef target = (__bridge AXUIElementRef)child;
+        if (![attribute(q, target, kAXTitleAttribute) isEqual:@"打开结果与设置…"] ||
+            ![attribute(q, target, kAXEnabledAttribute) isEqual:@YES] ||
+            !on_screen(q, target, pid, &point) || !budget(q)) continue;
+        CFArrayRef actions = NULL;
+        q->error = AXUIElementCopyActionNames(target, &actions);
+        return [CFBridgingRelease(actions) containsObject:(__bridge id)kAXPressAction];
+    }
+    return false;
+}
+
+// 1 is a positive observation, 0 is pending, negative preserves the observation error.
+int vp_menu(pid_t pid, unsigned session, int action, double deadline, double *posted) {
+    if (!vp_console(session)) return -1;
     @autoreleasepool {
-        id item = status_item(pid);
-        CGPoint point;
-        if (!item || !on_screen((__bridge AXUIElementRef)item, pid, &point)) return 0;
-        if (!click) return 1;
-        if (!vp_console(session) || !vp_can_click()) return 0;
-        id down = CFBridgingRelease(CGEventCreateMouseEvent(NULL, kCGEventRightMouseDown, point, kCGMouseButtonRight));
-        id up = CFBridgingRelease(CGEventCreateMouseEvent(NULL, kCGEventRightMouseUp, point, kCGMouseButtonRight));
-        if (!down || !up) return 0;
-        CGEventPost(kCGHIDEventTap, (__bridge CGEventRef)down);
-        double started = clock_gettime_nsec_np(CLOCK_MONOTONIC) / 1e9;
-        CGEventPost(kCGHIDEventTap, (__bridge CGEventRef)up);
-        return started;
+        id system = CFBridgingRelease(AXUIElementCreateSystemWide());
+        Query q = {(__bridge AXUIElementRef)system, deadline, kAXErrorSuccess};
+        id item = status_item(&q, pid);
+        if (!item && action == BUTTON && q.error == kAXErrorInvalidUIElement) return 0;
+        bool observed = item && menu_state(&q, (__bridge AXUIElementRef)item, pid, session, action, posted);
+        return q.error ? q.error : observed;
     }
 }
 
-// Require the live menu's enabled command, advertised press action and screen hit.
-int vp_menu(pid_t pid, unsigned session, int action) {
-    @autoreleasepool {
-        id item = status_item(pid);
-        if (!item) return 0;
-        CFTypeRef shown = NULL;
-        AXError result = AXUIElementCopyAttributeValue((__bridge AXUIElementRef)item,
-                                                        kAXShownMenuUIElementAttribute, &shown);
-        id menu = CFBridgingRelease(shown);
-        if (action == 1) return result == kAXErrorNoValue || (result == kAXErrorSuccess && !menu);
-        if (result != kAXErrorSuccess || !menu) return 0;
-        if (action == 2) return vp_console(session) &&
-            AXUIElementPerformAction((__bridge AXUIElementRef)menu, kAXCancelAction) == kAXErrorSuccess;
-        for (id child in attribute((__bridge AXUIElementRef)menu, kAXChildrenAttribute)) {
-            AXUIElementRef target = (__bridge AXUIElementRef)child;
-            CGPoint point;
-            if (![attribute(target, kAXTitleAttribute) isEqual:@"打开结果与设置…"] ||
-                ![attribute(target, kAXEnabledAttribute) isEqual:@YES] || !on_screen(target, pid, &point)) continue;
-            CFArrayRef actions = NULL;
-            AXUIElementCopyActionNames(target, &actions);
-            return [CFBridgingRelease(actions) containsObject:(__bridge id)kAXPressAction];
-        }
-        return 0;
-    }
-}
-
-int vp_quiet(pid_t pid) {
+// 2 identifies the first-run panel, 1 confirms no ordinary window, 0 means occupied.
+int vp_window(pid_t pid, double deadline) {
     @autoreleasepool {
         NSArray *windows = CFBridgingRelease(CGWindowListCopyWindowInfo(kCGWindowListOptionOnScreenOnly, kCGNullWindowID));
+        if (!windows) return -1;
+        bool occupied = false;
         for (NSDictionary *window in windows) {
-            if ([window[(__bridge NSString *)kCGWindowOwnerPID] intValue] == pid &&
-                [window[(__bridge NSString *)kCGWindowLayer] intValue] < CGWindowLevelForKey(kCGMainMenuWindowLevelKey))
-                return 0;
+            if ([window[(__bridge NSString *)kCGWindowOwnerPID] intValue] != pid ||
+                [window[(__bridge NSString *)kCGWindowLayer] intValue] >= CGWindowLevelForKey(kCGMainMenuWindowLevelKey)) continue;
+            occupied = true;
+            NSString *title = window[(__bridge NSString *)kCGWindowName];
+            if ([title isEqual:@"VoicePort · 首次使用与自检"]) return 2;
+            NSDictionary *bounds = window[(__bridge NSString *)kCGWindowBounds];
+            CGRect visible;
+            if (title.length || !vp_can_observe() || !bounds ||
+                !CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)bounds, &visible)) continue;
+            id system = CFBridgingRelease(AXUIElementCreateSystemWide());
+            id app = CFBridgingRelease(AXUIElementCreateApplication(pid));
+            Query q = {(__bridge AXUIElementRef)system, deadline, kAXErrorSuccess};
+            for (id candidate in attribute(&q, (__bridge AXUIElementRef)app, kAXWindowsAttribute)) {
+                AXUIElementRef element = (__bridge AXUIElementRef)candidate;
+                CGRect ax;
+                if ([attribute(&q, element, kAXTitleAttribute) isEqual:@"VoicePort · 首次使用与自检"] &&
+                    frame(&q, element, &ax) && CGRectEqualToRect(ax, visible)) return 2;
+            }
+            if (q.error) return -1;
         }
-        return windows != nil;
+        return !occupied;
     }
 }
 
