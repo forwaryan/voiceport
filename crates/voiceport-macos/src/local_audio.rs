@@ -33,13 +33,21 @@ pub struct Input {
     sender: SyncSender<Packet>,
     finished: Arc<AtomicBool>,
     fault: Arc<AtomicU8>,
+    retry_recording: bool,
 }
 pub struct Incoming {
     pub receiver: Receiver<Packet>,
     finished: Arc<AtomicBool>,
     fault: Arc<AtomicU8>,
+    pub(crate) retry_recording: bool,
 }
 pub fn channel() -> (Input, Incoming) {
+    channel_with_retry(true)
+}
+pub(crate) fn trial_channel() -> (Input, Incoming) {
+    channel_with_retry(false)
+}
+fn channel_with_retry(retry_recording: bool) -> (Input, Incoming) {
     let (sender, receiver) = mpsc::sync_channel(QUEUE_PACKETS);
     let finished = Arc::new(AtomicBool::new(false));
     let fault = Arc::new(AtomicU8::new(0));
@@ -48,11 +56,13 @@ pub fn channel() -> (Input, Incoming) {
             sender,
             finished: finished.clone(),
             fault: fault.clone(),
+            retry_recording,
         },
         Incoming {
             receiver,
             finished,
             fault,
+            retry_recording,
         },
     )
 }
@@ -63,11 +73,21 @@ impl Input {
             Ok(()) => Ok(()),
             Err(TrySendError::Full(_)) => {
                 self.fault.store(1, Ordering::Release);
-                Err("本地转写音频队列已满，请停止并重试保留的录音。".into())
+                Err(if self.retry_recording {
+                    "本地转写音频队列已满，请停止并重试保留的录音。"
+                } else {
+                    "本地转写音频队列已满。"
+                }
+                .into())
             }
             Err(TrySendError::Disconnected(_)) => {
                 self.fault.store(2, Ordering::Release);
-                Err("本地转写线程已断开，请重试保留的录音。".into())
+                Err(if self.retry_recording {
+                    "本地转写线程已断开，请重试保留的录音。"
+                } else {
+                    "本地转写线程已断开。"
+                }
+                .into())
             }
         }
     }
@@ -79,7 +99,8 @@ impl Incoming {
     pub fn check(&self) -> Result<(), String> {
         match self.fault.load(Ordering::Acquire) {
             0 => Ok(()),
-            1 => Err("本地转写音频队列溢出，录音需手动重试。".into()),
+            1 if self.retry_recording => Err("本地转写音频队列溢出，录音需手动重试。".into()),
+            1 => Err("本地转写音频队列溢出。".into()),
             _ => Err("本地音频工作线程已断开。".into()),
         }
     }
@@ -260,16 +281,31 @@ mod tests {
     }
     #[test]
     fn overflow_is_latched_even_after_stop_and_receiver_failure_is_explicit() {
-        let (input, incoming) = channel();
-        for _ in 0..QUEUE_PACKETS {
-            input.send(packet(16000., 1, 1)).unwrap();
+        for (open, full, overflow, disconnected) in [
+            (
+                channel as fn() -> (Input, Incoming),
+                "本地转写音频队列已满，请停止并重试保留的录音。",
+                "本地转写音频队列溢出，录音需手动重试。",
+                "本地转写线程已断开，请重试保留的录音。",
+            ),
+            (
+                trial_channel,
+                "本地转写音频队列已满。",
+                "本地转写音频队列溢出。",
+                "本地转写线程已断开。",
+            ),
+        ] {
+            let (input, incoming) = open();
+            for _ in 0..QUEUE_PACKETS {
+                input.send(packet(16000., 1, 1)).unwrap();
+            }
+            assert_eq!(input.send(packet(16000., 1, 1)).unwrap_err(), full);
+            input.finish();
+            assert_eq!(incoming.completed().unwrap_err(), overflow);
+            let (input, incoming) = open();
+            drop(incoming);
+            assert_eq!(input.send(packet(16000., 1, 1)).unwrap_err(), disconnected);
         }
-        assert!(input.send(packet(16000., 1, 1)).is_err());
-        input.finish();
-        assert!(incoming.completed().is_err());
-        let (input, incoming) = channel();
-        drop(incoming);
-        assert!(input.send(packet(16000., 1, 1)).is_err());
     }
     #[test]
     fn endpoint_reset_accumulates_full_text_without_repeating_current_partial() {

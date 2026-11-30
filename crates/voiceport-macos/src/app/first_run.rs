@@ -673,12 +673,21 @@ pub fn first_run_field_fixture() -> Result<(), &'static str> {
     assert!(panel.result.stringValue().to_string().starts_with("通过"));
     assert!(!panel.window.isVisible());
     #[cfg(all(debug_assertions, target_arch = "aarch64"))]
-    trial_fixture(&delegate, panel);
+    {
+        trial_fixture(&delegate, panel, Phase::Recording);
+        // Close each offscreen window once. A closed window is never reopened
+        // or ordered front by this fixture.
+        let delegate = Delegate::new(mtm);
+        trial_fixture(&delegate, Panel::new(&delegate), Phase::Transcribing);
+        println!(
+            "first-run trial: readiness, PCM and stop, result, failure, close and stale reply passed"
+        );
+    }
     Ok(())
 }
 
 #[cfg(all(debug_assertions, target_arch = "aarch64"))]
-fn trial_fixture(delegate: &Delegate, panel: Panel) {
+fn trial_fixture(delegate: &Delegate, panel: Panel, close_phase: Phase) {
     use crate::{
         audio::devices::fixture::Backend,
         local_models::{self, Model, ModelKind},
@@ -757,35 +766,93 @@ fn trial_fixture(delegate: &Delegate, panel: Panel) {
     assert_eq!(backend.counts(), (0, 0, 0, 0));
     asr.assert_no_job();
     backend.set_authorized(true);
+    let start = || {
+        let attached = backend.counts().2;
+        render();
+        assert_eq!(panel.trial.title().to_string(), "试一次仅转写");
+        click();
+        until(Phase::Recording, &|c| c.capture_level().is_some());
+        assert_eq!(backend.counts().2, attached + 1);
+        render();
+        assert_eq!(panel.trial.title().to_string(), "停止并转写");
+        assert!(!shown().contains("Synthetic capture result"));
+        let mut generation = 0;
+        delegate.with_controller(|c| generation = c.state.generation());
+        generation
+    };
+    let stop = || {
+        click();
+        until(Phase::Transcribing, &|c| !c.finalizing_capture());
+    };
+    let settled = |phase, result| {
+        until(phase, &|c| !c.audio_input_busy());
+        delegate.with_controller(|c| {
+            assert_eq!(c.first_run_trial(), result);
+            assert_eq!(c.transcript, "Previous dictation");
+            assert!(c.automatic && !c.has_recent_dictations());
+            assert!(c.gui_dictation_receipt().is_none() && !c.has_retained_recording());
+            assert!(!c.state.retry_available);
+        });
+        asr.assert_no_job();
+        let (_, _, attached, released) = backend.counts();
+        assert_eq!(attached, released);
+        let entries: Vec<_> = fs::read_dir(store.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(entries, ["owner.json"]);
+        assert!(store.path().join("owner.json").is_file());
+    };
+    for (outcome, expected) in [
+        (Ok("Synthetic capture result"), "Synthetic capture result"),
+        (Ok(""), "没有识别到语音。"),
+        (Err("合成模型执行失败。"), "合成模型执行失败。 请重新试录。"),
+    ] {
+        let generation = start();
+        stop();
+        asr.take_live_local(generation, true);
+        asr.send_result(generation, outcome);
+        let phase = if outcome.is_ok() {
+            Phase::Ready
+        } else {
+            Phase::Failed
+        };
+        settled(phase, Some(outcome.unwrap_or_default()));
+        render();
+        assert_eq!(shown(), expected);
+    }
+    let generation = start();
+    let (incoming, cancel) = asr.take_live_local(generation, false);
+    drop(incoming);
+    until(Phase::Stopping, &|_| cancel.is_cancelled());
+    asr.stale_reply(generation); // A late worker reply cannot publish after a capture failure.
+    settled(Phase::Failed, Some(""));
     render();
-    click();
-    until(Phase::Recording, &|c| c.capture_level().is_some());
-    assert_eq!(backend.counts().2, 1);
-    render();
-    assert_eq!(panel.trial.title().to_string(), "停止并转写");
-    click();
-    until(Phase::Transcribing, &|c| !c.finalizing_capture());
-    delegate.with_controller(|c| asr.complete_live_local(c.state.generation(), "zh"));
-    until(Phase::Ready, &|c| !c.audio_input_busy());
-    render();
-    assert_eq!(shown(), "Synthetic capture result");
-    delegate.with_controller(|c| {
-        assert_eq!(c.transcript, "Previous dictation");
-        assert!(c.automatic && !c.has_recent_dictations());
-        assert!(c.gui_dictation_receipt().is_none() && !c.has_retained_recording());
-    });
-    click();
-    render();
-    assert!(!shown().contains("Synthetic capture result"));
+    assert_eq!(shown(), "本地转写线程已断开。 请重新试录。");
+
+    let generation = start();
+    if close_phase == Phase::Transcribing {
+        stop();
+    }
+    let (incoming, cancel) = asr.take_live_local(generation, close_phase == Phase::Transcribing);
     panel.window.close();
+    assert_eq!(shown(), "", "closed during {close_phase:?}");
+    assert!(cancel.is_cancelled(), "closed during {close_phase:?}");
     delegate.with_controller(|c| assert!(c.first_run_trial().is_none()));
-    until(Phase::Idle, &|c| !c.audio_input_busy());
-    asr.assert_no_job();
-    // Storage keeps its namespace marker after releasing all recording leases.
-    assert_eq!(fs::read_dir(store.path()).unwrap().count(), 1);
-    println!(
-        "first-run trial: repaired readiness, explicit synthetic capture, isolated result and close passed"
-    );
+    drop(incoming);
+    asr.stale_reply(generation);
+    settled(Phase::Idle, None);
+    assert!(shown().is_empty());
+
+    let next = start();
+    stop();
+    asr.take_live_local(next, true);
+    asr.stale_reply(generation);
+    until(Phase::Transcribing, &|c| c.first_run_trial() == Some(""));
+    render();
+    assert!(!shown().contains("Late result"));
+    asr.send_result(next, Ok(""));
+    settled(Phase::Ready, Some(""));
 }
 
 #[cfg(test)]

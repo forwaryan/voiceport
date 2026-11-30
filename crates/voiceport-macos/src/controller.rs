@@ -380,24 +380,41 @@ impl AudioFixtureAsr {
     }
 
     #[cfg(target_arch = "aarch64")]
-    pub fn complete_live_local(&self, generation: u64, language: &str) {
+    pub fn take_live_local(
+        &self,
+        generation: u64,
+        finalized: bool,
+    ) -> (Incoming, CancellationToken) {
         let job = self.jobs.try_recv().unwrap();
-        assert_eq!(
-            (job.generation, job.language.as_str()),
-            (generation, language)
-        );
-        assert!(job.source.is_local() && job.incoming.is_some() && job.proxy.is_none());
+        assert_eq!((job.generation, job.language.as_str()), (generation, "zh"));
+        assert!(job.source.is_local() && job.proxy.is_none());
         assert!(!job.sample && !job.incomplete);
-        job.recording
-            .as_ref()
-            .unwrap()
-            .validate_finalized()
+        let incoming = job.incoming.unwrap();
+        assert!(!incoming.retry_recording);
+        let pcm = incoming
+            .receiver
+            .recv_timeout(Duration::from_secs(1))
             .unwrap();
-        self.send_result(generation, "Synthetic capture result");
+        assert_eq!((pcm.rate, pcm.channels), (48_000.0, 1));
+        assert_eq!(pcm.samples, [0.125; 1024]);
+        if finalized {
+            job.recording
+                .as_ref()
+                .unwrap()
+                .validate_finalized()
+                .unwrap();
+            incoming.receiver.try_iter().for_each(drop);
+            assert!(matches!(
+                incoming.receiver.try_recv(),
+                Err(TryRecvError::Disconnected)
+            ));
+            incoming.completed().unwrap();
+        }
+        (incoming, job.cancel)
     }
 
     pub fn stale_reply(&self, generation: u64) {
-        self.send_result(generation, "Late result from interrupted capture");
+        self.send_result(generation, Ok("Late result from interrupted capture"));
     }
 
     pub fn complete_checked(&self, generation: u64, incomplete: bool, language: &str) -> bool {
@@ -418,16 +435,16 @@ impl AudioFixtureAsr {
             .unwrap()
             .validate_finalized()
             .unwrap();
-        self.send_result(generation, "Synthetic capture result");
+        self.send_result(generation, Ok("Synthetic capture result"));
         true
     }
 
-    fn send_result(&self, generation: u64, text: &str) {
+    pub fn send_result(&self, generation: u64, result: Result<&str, &str>) {
         self.results
             .send(Completion {
                 generation,
                 elapsed: None,
-                result: Ok(text.into()),
+                result: result.map(str::to_owned).map_err(Failure::from),
             })
             .unwrap();
     }
@@ -1347,7 +1364,15 @@ impl Controller {
         self.settle_capture_failure(message, None);
     }
 
-    fn settle_capture_failure(&mut self, mut message: String, fragment: Option<Arc<Recording>>) {
+    fn trial_failure_message(&self, mut message: String) -> String {
+        if self.first_run_trial().is_some() {
+            message.push_str(" 请重新试录。");
+        }
+        message
+    }
+
+    fn settle_capture_failure(&mut self, message: String, fragment: Option<Arc<Recording>>) {
+        let mut message = self.trial_failure_message(message);
         // A live local job must still settle before a separate explicit request
         // can use the finalized fragment; its old completion is not a result.
         self.started = None;
@@ -1605,11 +1630,21 @@ impl Controller {
                 Err(TrySendError::Disconnected(_)) => {
                     self.active = None; // Rejected Job never reached a worker.
                     self.worker = None;
-                    return Err("转写线程已退出，请手动重试。".to_string());
+                    return Err(if self.first_run_trial().is_some() {
+                        "转写线程已退出。"
+                    } else {
+                        "转写线程已退出，请手动重试。"
+                    }
+                    .into());
                 }
                 Err(TrySendError::Full(_)) => {
                     self.active = None;
-                    return Err("转写线程仍忙，请稍后手动重试。".to_string());
+                    return Err(if self.first_run_trial().is_some() {
+                        "转写线程仍忙。"
+                    } else {
+                        "转写线程仍忙，请稍后手动重试。"
+                    }
+                    .into());
                 }
             }
             Ok::<(), String>(())
@@ -1636,7 +1671,7 @@ impl Controller {
                 }
                 self.state.phase = Phase::Failed;
                 self.state.retry_available = self.recording.is_some();
-                self.message = message;
+                self.message = self.trial_failure_message(message);
                 self.report_gui_transcription(
                     TranscriptionState::Failed,
                     Some(BlockReason::TranscriptionFailed),
@@ -1892,7 +1927,7 @@ impl Controller {
 
     fn fail_start(&mut self, message: String) {
         self.state.phase = Phase::Failed;
-        self.message = message;
+        self.message = self.trial_failure_message(message);
         self.report_gui_transcription(
             TranscriptionState::NotStarted,
             Some(BlockReason::CaptureFailed),
@@ -2106,7 +2141,12 @@ impl Controller {
                                 TranscriptionState::Failed,
                                 Some(BlockReason::TranscriptionFailed),
                             );
-                            self.message = "转写工作线程已退出，录音保留供手动重试。".into();
+                            self.message = if self.first_run_trial().is_some() {
+                                "转写工作线程已退出。请重新试录。"
+                            } else {
+                                "转写工作线程已退出，录音保留供手动重试。"
+                            }
+                            .into();
                         }
                     }
                 }
@@ -2186,7 +2226,11 @@ impl Controller {
                         continue;
                     }
                     let (local, incoming) = if self.recorded_source.is_local() {
-                        let (input, incoming) = crate::local_audio::channel();
+                        let (input, incoming) = if self.first_run_trial().is_some() {
+                            crate::local_audio::trial_channel()
+                        } else {
+                            crate::local_audio::channel()
+                        };
                         (Some(input), Some(incoming))
                     } else {
                         (None, None)
@@ -2222,8 +2266,12 @@ impl Controller {
                 AudioEvent::Failed(message)
                     if self.state.phase == Phase::Recording && self.recorded_source.is_local() =>
                 {
-                    self.stop();
-                    self.message = message;
+                    if self.first_run_trial().is_some() {
+                        self.fail_capture(message);
+                    } else {
+                        self.stop();
+                        self.message = message;
+                    }
                 }
                 AudioEvent::Failed(message) if self.state.phase == Phase::Recording => {
                     self.message = message;
@@ -2315,7 +2363,7 @@ impl Controller {
                                     "本机转写完成。".into()
                                 }
                             }
-                            Err(error) => error.message,
+                            Err(error) => self.trial_failure_message(error.message),
                         };
                         self.cancel_capture();
                     }
