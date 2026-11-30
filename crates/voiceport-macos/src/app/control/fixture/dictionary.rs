@@ -7,6 +7,7 @@ use crate::{
 
 pub fn isolated_dictionary_exchange_regression(mtm: MainThreadMarker, cli: &Path) {
     let _app = NSApplication::sharedApplication(mtm);
+    super::super::super::dictation_workflows::app_rules::isolated_editor_regression(mtm);
     let temporary = tempfile::tempdir_in("/tmp").unwrap();
     let folder = temporary.path().canonicalize().unwrap();
     let defaults = Defaults::new();
