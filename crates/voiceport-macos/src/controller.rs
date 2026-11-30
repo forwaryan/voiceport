@@ -379,6 +379,23 @@ impl AudioFixtureAsr {
         self.complete_checked(generation, false, "")
     }
 
+    #[cfg(target_arch = "aarch64")]
+    pub fn complete_live_local(&self, generation: u64, language: &str) {
+        let job = self.jobs.try_recv().unwrap();
+        assert_eq!(
+            (job.generation, job.language.as_str()),
+            (generation, language)
+        );
+        assert!(job.source.is_local() && job.incoming.is_some() && job.proxy.is_none());
+        assert!(!job.sample && !job.incomplete);
+        job.recording
+            .as_ref()
+            .unwrap()
+            .validate_finalized()
+            .unwrap();
+        self.send_result(generation, "Synthetic capture result");
+    }
+
     pub fn stale_reply(&self, generation: u64) {
         self.send_result(generation, "Late result from interrupted capture");
     }

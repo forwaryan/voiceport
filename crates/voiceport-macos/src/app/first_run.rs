@@ -706,21 +706,16 @@ fn trial_fixture(delegate: &Delegate, panel: Panel) {
     c.set_recent_dictations_enabled(true);
     c.source_id = "synthetic-local".into();
     let render = |c: &Controller| panel.render_trial(c, c.capture_permission_status().0, true);
+    let shown = || panel.trial_text.string().to_string();
     render(&c);
     assert_eq!(panel.trial.title().to_string(), "打开语音模型…");
-    assert!(panel.trial_text.string().to_string().contains("来源不可用"));
+    assert!(shown().contains("来源不可用"));
     c.catalog
         .entries
         .push(local_models::local_entry(&c.source_id, model));
     c.language = "ja".into();
     render(&c);
-    assert!(
-        panel
-            .trial_text
-            .string()
-            .to_string()
-            .contains("不支持所选语言")
-    );
+    assert!(shown().contains("不支持所选语言"));
     c.language = "zh".into();
     render(&c);
     assert_eq!(panel.trial.title().to_string(), "试一次仅转写");
@@ -731,6 +726,7 @@ fn trial_fixture(delegate: &Delegate, panel: Panel) {
         delegate.with_controller(|c| panel.render_trial(c, c.capture_permission_status().0, true))
     };
     let click = || unsafe { panel.trial.performClick(None) };
+    let shown = || panel.trial_text.string().to_string();
     let until = |phase, check: &dyn Fn(&Controller) -> bool| {
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
@@ -738,11 +734,16 @@ fn trial_fixture(delegate: &Delegate, panel: Panel) {
             delegate.with_controller(|c| {
                 delegate.poll_dictation(c);
                 ready = c.state.phase == phase && check(c);
+                assert!(
+                    ready || Instant::now() < deadline,
+                    "trial did not reach {phase:?}: {:?}, {}",
+                    c.state.phase,
+                    c.message
+                );
             });
             if ready {
                 break;
             }
-            assert!(Instant::now() < deadline, "trial did not reach {phase:?}");
             std::thread::sleep(Duration::from_millis(5));
         }
     };
@@ -758,18 +759,16 @@ fn trial_fixture(delegate: &Delegate, panel: Panel) {
     backend.set_authorized(true);
     render();
     click();
-    until(Phase::Recording, &|_| backend.counts().2 == 1);
+    until(Phase::Recording, &|c| c.capture_level().is_some());
+    assert_eq!(backend.counts().2, 1);
     render();
     assert_eq!(panel.trial.title().to_string(), "停止并转写");
     click();
-    until(Phase::Transcribing, &|c| !c.audio_input_busy());
-    delegate.with_controller(|c| assert!(asr.complete(c.state.generation())));
-    until(Phase::Ready, &|_| true);
+    until(Phase::Transcribing, &|c| !c.finalizing_capture());
+    delegate.with_controller(|c| asr.complete_live_local(c.state.generation(), "zh"));
+    until(Phase::Ready, &|c| !c.audio_input_busy());
     render();
-    assert_eq!(
-        panel.trial_text.string().to_string(),
-        "Synthetic capture result"
-    );
+    assert_eq!(shown(), "Synthetic capture result");
     delegate.with_controller(|c| {
         assert_eq!(c.transcript, "Previous dictation");
         assert!(c.automatic && !c.has_recent_dictations());
@@ -777,18 +776,13 @@ fn trial_fixture(delegate: &Delegate, panel: Panel) {
     });
     click();
     render();
-    assert!(
-        !panel
-            .trial_text
-            .string()
-            .to_string()
-            .contains("Synthetic capture result")
-    );
+    assert!(!shown().contains("Synthetic capture result"));
     panel.window.close();
     delegate.with_controller(|c| assert!(c.first_run_trial().is_none()));
     until(Phase::Idle, &|c| !c.audio_input_busy());
     asr.assert_no_job();
-    assert!(!store.path().exists());
+    // Storage keeps its namespace marker after releasing all recording leases.
+    assert_eq!(fs::read_dir(store.path()).unwrap().count(), 1);
     println!(
         "first-run trial: repaired readiness, explicit synthetic capture, isolated result and close passed"
     );
