@@ -22,7 +22,7 @@ Choose the command for the question:
 | Configure or preview dictation output | `dictionary show/set/preview`, `dictionary output show/set/preview`, `scenes list/add/remove/apply` | Local settings and panel-only sample preview. Applying a scene requires native confirmation |
 | Configure or check application output rules | `app-rules list/enable/set/remove/match` | Saved Bundle ID bindings and matching; enabling verifies opted-in local sources |
 | Copy or repaste an existing GUI result | `dictation copy-last`, `dictation paste-last --target-pid PID --target-bundle ID` | Explicit clipboard or focused-field action with content-free receipts |
-| Examine recent GUI dictation | `history list`, then explicitly requested `history show ID` | Bounded, process-local metadata and separately requested text |
+| Examine recent GUI dictation | `history list`, then explicitly requested `history show ID` | Process-local metadata with optional application Bundle ID and actual source. Read text only on request. |
 | Transcribe a file locally without the App | `transcribe-local AUDIO --model ID` | Final text from one explicitly chosen installed model; no socket, network, or download |
 | Transcribe and export a chosen audio file using the App | `app open files`, `file sources/plan/start/status/result/export` | Reviewable source/destination, operation ID, explicit text and new export file |
 | Check a QQ installation | `qq doctor [--qq ABSOLUTE_APP_PATH]` | Read-only installation report; inspect `data.blockers`, not just exit 0; no bridge or transcription proof |

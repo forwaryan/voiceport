@@ -178,6 +178,13 @@ pub(in crate::app) fn run(mtm: MainThreadMarker) {
     assert!(window.makeFirstResponder(Some(&controls.rows[0])));
     with_controller(&owner, &mut source, || click(&controls.rows[0]));
     assert_eq!(controls.text.string().to_string(), "第一条🙂");
+    assert!(
+        controls
+            .context
+            .stringValue()
+            .to_string()
+            .starts_with(UNKNOWN_APPLICATION)
+    );
     assert_eq!(
         page.ivars().selection.borrow().as_deref(),
         Some(first_id.as_str())
@@ -366,6 +373,75 @@ pub(in crate::app) fn run(mtm: MainThreadMarker) {
     assert!(!controls.clear.isEnabled() && controls.rows.iter().all(|row| row.isHidden()));
     assert!(page.ivars().entries.borrow().is_empty());
     println!("workbench recent dictations: late confirmation did not restore cleared history");
+
+    use crate::{
+        local_models::{CHATGPT, Entry, SessionSource},
+        plugin_runtime::Snapshot,
+        plugins::{Source, Store},
+    };
+    let (editor, first_target) = source.begin_in_application("com.example.Editor", false);
+    source.finish(editor, "两个应用的相同听写");
+    let plugin = Source {
+        id: "fixture-http".into(),
+        name: "合成 HTTP 来源".into(),
+        plugin_id: crate::plugins::HTTP.into(),
+        plugin_version: "1".into(),
+        enabled: true,
+        config: [
+            ("endpoint".into(), "http://127.0.0.1:9/transcribe".into()),
+            ("model".into(), "fixture".into()),
+        ]
+        .into(),
+        credential_refs: Default::default(),
+    };
+    let snapshot = Snapshot::configured(&Store::default(), &plugin).unwrap();
+    source.controller.source_id = plugin.id.clone();
+    source.controller.catalog.entries.push(Entry {
+        id: plugin.id,
+        title: plugin.name,
+        detail: String::new(),
+        source: Ok(SessionSource::Plugin(Box::new(snapshot))),
+    });
+    let (notes, second_target) = source.begin_in_application("com.example.Notes", false);
+    source.controller.source_id = CHATGPT.into();
+    source.finish(notes, "两个应用的相同听写");
+    assert_eq!(
+        (first_target.borrow().writes, second_target.borrow().writes),
+        (0, 0)
+    );
+    page.refresh(&source.controller);
+    assert_eq!(controls.application.numberOfItems(), 3);
+    assert!(controls.context.isHidden());
+    with_controller(&owner, &mut source, || {
+        controls.search.setStringValue(ns_string!("相同听写"));
+        controls.delivery.selectItemAtIndex(4);
+        for (bundle, origin) in [
+            ("com.example.Notes", "合成 HTTP 来源"),
+            ("com.example.Editor", "ChatGPT"),
+        ] {
+            controls
+                .application
+                .selectItemWithTitle(&NSString::from_str(bundle));
+            apply_filter(&controls.application);
+            assert!(controls.rows[1].isHidden() && controls.context.isHidden());
+            click(&controls.rows[0]);
+            let context = controls.context.stringValue().to_string();
+            assert!(context.contains(bundle) && context.contains(origin));
+            let slot = owner.ivars().controller.borrow();
+            page.copy_with(slot.as_ref().unwrap(), &controls.copy, |text| {
+                assert_eq!(text, "两个应用的相同听写");
+                true
+            });
+        }
+        click(&controls.clear);
+    });
+    assert_eq!(controls.application.numberOfItems(), 1);
+    assert!(controls.context.isHidden() && controls.context.stringValue().is_empty());
+    assert!(controls.context.toolTip().is_none() && controls.text.string().is_empty());
+    assert!(page.ivars().entries.borrow().is_empty());
+    println!(
+        "workbench recent dictations: same panel-only text by app, frozen source, in-memory copy and clear removes metadata"
+    );
 
     let (failed, target) = source.begin(true, true);
     target.borrow_mut().snapshot.selection = crate::delivery::model::TextRange {
