@@ -361,6 +361,7 @@ pub struct Controller {
     gui_diagnostics: GuiDiagnostics,
     stop_failure: Option<String>,
     testing: bool,
+    first_run_trial: Option<(u64, String)>,
 }
 #[cfg(debug_assertions)]
 pub(crate) struct AudioFixtureAsr {
@@ -481,6 +482,7 @@ impl Controller {
             gui_diagnostics: GuiDiagnostics::default(),
             stop_failure: None,
             testing: false,
+            first_run_trial: None,
         }
     }
     pub(crate) fn set_stop_shortcut(
@@ -927,6 +929,34 @@ impl Controller {
             );
         }
     }
+    /// Use the pinned local capture path and keep the result off delivery/history surfaces.
+    pub(crate) fn start_first_run_trial(&mut self, source: SessionSource) {
+        let permissions = self.capture_permission_status();
+        if source.is_local()
+            && permissions.0 == "authorized"
+            && let Some(generation) =
+                self.start_pinned_with_permissions(source, self.language.clone(), false, || {
+                    permissions
+                })
+        {
+            self.first_run_trial = Some((generation, String::new()));
+        }
+    }
+
+    pub(crate) fn first_run_trial(&self) -> Option<&str> {
+        self.first_run_trial
+            .as_ref()
+            .filter(|(generation, _)| self.state.accepts(*generation))
+            .map(|(_, text)| text.as_str())
+    }
+
+    pub(crate) fn close_first_run_trial(&mut self) {
+        if self.first_run_trial().is_some() && !self.state.can_start() {
+            self.cancel();
+        }
+        self.first_run_trial = None;
+    }
+
     /// Start a background-pinned source without changing GUI preferences.
     /// Only an accepted start returns a generation that a CLI operation may own.
     pub(crate) fn start_pinned(
@@ -1155,6 +1185,7 @@ impl Controller {
             return None;
         }
         let generation = self.state.begin()?;
+        self.first_run_trial = None;
         if gui {
             self.begin_gui_receipt(generation, automatic);
             self.gui_owns_delivery = automatic;
@@ -1305,6 +1336,7 @@ impl Controller {
         self.started = None;
         let lost = fragment.is_some() || self.capture_has_input_loss();
         self.cancel_capture();
+        let fragment = fragment.filter(|_| self.first_run_trial().is_none());
         let offered = fragment.is_some();
         self.recording = fragment;
         self.interrupted_recording =
@@ -1750,6 +1782,7 @@ impl Controller {
         self.delivery_settle = None;
         let worker_active = self.active.is_some();
         self.state.cancel(worker_active);
+        self.first_run_trial = None;
         self.discard_recent_dictation_candidate();
         self.gui_diagnostics.abandon_stages();
         self.delivery.clear();
@@ -1781,7 +1814,7 @@ impl Controller {
     }
 
     fn update_dictation_partial(&mut self, generation: u64, text: String) {
-        if self.capture_suspends_preview() {
+        if self.capture_suspends_preview() || self.first_run_trial().is_some() {
             return;
         }
         self.transcript = text;
@@ -1865,11 +1898,13 @@ impl Controller {
         if !self.state.permissions(generation, true) {
             return;
         }
-        self.latest_output.clear_notice();
-        self.transcript.clear();
-        self.visible_transcript = None;
-        self.retained_gui_result = None;
-        self.raw_transcript = None;
+        if self.first_run_trial().is_none() {
+            self.latest_output.clear_notice();
+            self.transcript.clear();
+            self.visible_transcript = None;
+            self.retained_gui_result = None;
+            self.raw_transcript = None;
+        }
         self.started = Some(Instant::now());
         if let Some(incoming) = incoming {
             self.recording = lease;
@@ -2248,8 +2283,26 @@ impl Controller {
                 completion.result.is_ok(),
                 self.recording.is_some(),
             ) {
-                match completion.result {
-                    Ok(text) => {
+                let trial = self
+                    .first_run_trial
+                    .as_mut()
+                    .filter(|(generation, _)| *generation == completion.generation);
+                match (trial, completion.result) {
+                    (Some((_, result)), outcome) => {
+                        self.message = match outcome {
+                            Ok(text) => {
+                                *result = text;
+                                if result.trim().is_empty() {
+                                    "没有识别到语音。".into()
+                                } else {
+                                    "本机转写完成。".into()
+                                }
+                            }
+                            Err(error) => error.message,
+                        };
+                        self.cancel_capture();
+                    }
+                    (None, Ok(text)) => {
                         let incomplete = self.fragment_generation(completion.generation);
                         self.apply_dictation_final(text);
                         if incomplete {
@@ -2311,7 +2364,7 @@ impl Controller {
                         self.cancel_capture();
                         self.discard_recording();
                     }
-                    Err(error) => {
+                    (None, Err(error)) => {
                         self.message = error.message;
                         self.report_gui_transcription(
                             TranscriptionState::Failed,
@@ -2341,6 +2394,10 @@ impl Controller {
         }
         if self.state.phase == Phase::Delivering && !self.delivery.has_pending() {
             self.state.phase = self.delivery_settle.take().unwrap_or(Phase::Ready);
+        }
+        if self.first_run_trial().is_some() && self.state.can_start() {
+            self.state.retry_available = false;
+            self.discard_recording();
         }
         self.observe_recent_dictation();
         self.poll_repaste();

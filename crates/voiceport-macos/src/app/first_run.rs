@@ -1,6 +1,6 @@
 //! Read-only readiness plus explicit repairs and an AppKit-owned input check.
 use super::*;
-use crate::audio::Recorder;
+use crate::{audio::Recorder, local_models::SessionSource};
 use objc2_foundation::NSURL;
 use std::{
     path::Path,
@@ -20,8 +20,51 @@ pub(super) enum PermissionCheck {
     Speech,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TrialAction {
+    Wait(&'static str),
+    Microphone,
+    Models(&'static str),
+    Start,
+    Stop,
+}
+
+fn trial_action(c: &Controller, microphone: &str, unlocked: bool) -> TrialAction {
+    use TrialAction::*;
+    if c.first_run_trial().is_some() && !c.state.can_start() {
+        return if c.state.phase == Phase::Recording {
+            Stop
+        } else {
+            Wait("")
+        };
+    }
+    if !unlocked || c.busy() || c.audio_input_busy() {
+        return Wait("请先结束当前操作。");
+    }
+    if c.discovering() {
+        return Wait("正在检查当前来源…");
+    }
+    match microphone {
+        "authorized" => {}
+        "notDetermined" | "denied" => return Microphone,
+        _ => return Wait("麦克风授权当前不可用。"),
+    }
+    match c.catalog.snapshot(&c.source_id) {
+        Ok(SessionSource::Local(model)) if !model.kind.supports_language(&c.language) => {
+            Models("当前模型不支持所选语言。")
+        }
+        Ok(SessionSource::Local(_)) => Start,
+        Ok(_) => Models("请先选择本机语音模型。"),
+        Err(_) => Models("当前来源不可用，请检查已安装的模型与引擎。"),
+    }
+}
+
 pub(super) struct Panel {
     window: Retained<NSWindow>,
+    source: Retained<NSTextField>,
+    trial: Retained<NSButton>,
+    trial_text: Retained<NSTextView>,
+    trial_action: Cell<TrialAction>,
     microphone: Retained<NSTextField>,
     speech: Retained<NSTextField>,
     accessibility: Retained<NSTextField>,
@@ -42,7 +85,7 @@ impl Panel {
         let window = unsafe {
             NSWindow::initWithContentRect_styleMask_backing_defer(
                 NSWindow::alloc(mtm),
-                rect(0., 0., 560., 468.),
+                rect(0., 0., 560., 593.),
                 NSWindowStyleMask::Titled | NSWindowStyleMask::Closable,
                 NSBackingStoreType::Buffered,
                 false,
@@ -54,15 +97,27 @@ impl Panel {
         let name = voiceport_core::test_build::application_name();
         window.setTitle(&NSString::from_str(&format!("{name} · 首次使用与自检")));
         let view = window.contentView().expect("first-run content view");
-        let heading = delegate.label(&view, "听写就绪检查", rect(24., 416., 510., 28.), 21.);
+        window.setDelegate(Some(ProtocolObject::from_ref(delegate)));
+        let heading = delegate.label(&view, "听写就绪检查", rect(24., 542., 510., 28.), 21.);
         heading.setFont(Some(&NSFont::systemFontOfSize_weight(21., unsafe {
             NSFontWeightSemibold
         })));
-        delegate.caption(
-            &view,
-            "按需处理权限，或选择仅转写。",
-            rect(24., 391., 510., 20.),
-        );
+        let source = delegate.label(&view, "", rect(24., 488., 338., 42.), 13.);
+        let trial = delegate.button(&view, "检查中…", sel!(firstRunTrial:), 369., 494., 167.);
+        trial.setBezelColor(Some(&NSColor::controlAccentColor()));
+        trial.setEnabled(false);
+        let scroll = NSTextView::scrollableTextView(mtm);
+        scroll.setFrame(rect(24., 388., 512., 94.));
+        scroll.setBorderType(NSBorderType::BezelBorder);
+        let trial_text = scroll
+            .documentView()
+            .unwrap()
+            .downcast::<NSTextView>()
+            .unwrap();
+        trial_text.setEditable(false);
+        trial_text.setSelectable(true);
+        trial_text.setAccessibilityLabel(Some(ns_string!("仅转写试用结果")));
+        view.addSubview(&scroll);
         delegate.surface(&view, rect(24., 191., 512., 188.));
         let row = |title, y, selector| {
             delegate.label(&view, title, rect(38., y + 12., 323., 20.), 13.);
@@ -112,10 +167,14 @@ impl Panel {
             132.,
         );
         let close = delegate.button(&view, "完成", sel!(closeFirstRunChecks:), 428., 13., 108.);
-        close.setKeyEquivalent(ns_string!("\r"));
+        close.setKeyEquivalent(ns_string!("\u{1b}"));
         window.center();
         Self {
             window,
+            source,
+            trial,
+            trial_text,
+            trial_action: Cell::new(TrialAction::Wait("")),
             microphone,
             speech,
             accessibility,
@@ -188,6 +247,42 @@ impl Panel {
         self.transcribe_only.setEnabled(can_repair);
     }
 
+    fn render_trial(&self, c: &Controller, microphone: &str, unlocked: bool) {
+        use TrialAction::*;
+        set_label(
+            &self.source,
+            &format!("当前来源 · {}", quick_panel::selected_title(c)),
+        );
+        let action = trial_action(c, microphone, unlocked);
+        self.trial_action.set(action);
+        let (title, guidance) = match action {
+            Wait(reason) => ("试一次仅转写", reason),
+            Microphone => ("准备麦克风权限…", "完成授权后回到此窗口。"),
+            Models(reason) => ("打开语音模型…", reason),
+            Start => (
+                "试一次仅转写",
+                "点击开始，在说完后点「停止并转写」。结果只保留在此窗口。",
+            ),
+            Stop => ("停止并转写", "正在录音，说完后点击停止。"),
+        };
+        if self.trial.title().to_string() != title {
+            self.trial.setTitle(&NSString::from_str(title));
+        }
+        self.trial.setEnabled(!matches!(action, Wait(_)));
+        let text = match (action, c.first_run_trial()) {
+            (Start | Wait(_), Some(text)) if !text.trim().is_empty() => text,
+            (Start | Wait(""), Some(_)) => &c.message,
+            _ => guidance,
+        };
+        self.set_trial_text(text);
+    }
+
+    fn set_trial_text(&self, text: &str) {
+        if self.trial_text.string().to_string() != text {
+            self.trial_text.setString(&NSString::from_str(text));
+        }
+    }
+
     fn check_input(&self) -> Result<(), &'static str> {
         let result = field::check(&self.field);
         let message = match result {
@@ -226,6 +321,70 @@ impl Delegate {
         }
     }
 
+    pub(super) fn first_run_window_will_close(&self, notification: &NSNotification) -> bool {
+        let Some(panel) = self.ivars().first_run.get() else {
+            return false;
+        };
+        let window = notification
+            .object()
+            .and_then(|obj| obj.downcast::<NSWindow>().ok());
+        if !window
+            .as_deref()
+            .is_some_and(|window| std::ptr::eq(window, &*panel.window))
+        {
+            return false;
+        }
+        self.with_controller(Controller::close_first_run_trial);
+        panel.set_trial_text("");
+        true
+    }
+
+    pub(super) fn run_first_run_trial(&self, sender: &NSButton) {
+        let Some(panel) = self
+            .ivars()
+            .first_run
+            .get()
+            .filter(|p| std::ptr::eq(&*p.trial, sender))
+        else {
+            return;
+        };
+        let unlocked = self.can_prepare_permissions() && !self.ivars().control.borrow().preparing();
+        let mut repair = None;
+        self.with_controller(|c| {
+            let action = trial_action(c, c.capture_permission_status().0, unlocked);
+            if action != panel.trial_action.get() {
+                return;
+            }
+            match action {
+                TrialAction::Wait(_) => {}
+                TrialAction::Stop => c.stop(),
+                TrialAction::Start => {
+                    c.close_first_run_trial();
+                    if let Ok(SessionSource::Local(model)) = c.catalog.snapshot(&c.source_id) {
+                        if model.validate().is_ok() {
+                            c.start_first_run_trial(SessionSource::Local(model));
+                        } else {
+                            repair = Some(TrialAction::Models("当前来源不可用。"));
+                        }
+                    }
+                }
+                _ => {
+                    c.close_first_run_trial();
+                    repair = Some(action);
+                }
+            }
+        });
+        match repair {
+            Some(TrialAction::Microphone) => {
+                self.prepare_permission_check(PermissionCheck::Microphone)
+            }
+            Some(TrialAction::Models(_)) => self.manage_models_action(sel!(manageModels:), None),
+            _ => {}
+        }
+        panel.updated.set(None);
+        self.refresh();
+    }
+
     pub(super) fn run_first_run_check(&self) {
         let Some(panel) = self
             .ivars()
@@ -257,7 +416,7 @@ impl Delegate {
             return;
         }
         panel.updated.set(Some(now));
-        let (microphone, speech) = Recorder::permission_status();
+        let (microphone, speech) = c.capture_permission_status();
         let bundle = NSBundle::mainBundle().bundlePath().to_string();
         let pid = std::process::id();
         let status = Response::ok(serde_json::json!({
@@ -273,6 +432,8 @@ impl Delegate {
             &self.ivars().shortcut_binding.get().label(),
             self.can_prepare_permissions() && !c.busy(),
         );
+        let unlocked = self.can_prepare_permissions() && !self.ivars().control.borrow().preparing();
+        panel.render_trial(c, microphone, unlocked);
     }
 
     fn can_prepare_permissions(&self) -> bool {
@@ -511,7 +672,126 @@ pub fn first_run_field_fixture() -> Result<(), &'static str> {
     panel.check_input()?;
     assert!(panel.result.stringValue().to_string().starts_with("通过"));
     assert!(!panel.window.isVisible());
+    #[cfg(all(debug_assertions, target_arch = "aarch64"))]
+    trial_fixture(&delegate, panel);
     Ok(())
+}
+
+#[cfg(all(debug_assertions, target_arch = "aarch64"))]
+fn trial_fixture(delegate: &Delegate, panel: Panel) {
+    use crate::{
+        audio::devices::fixture::Backend,
+        local_models::{self, Model, ModelKind},
+        storage::{NAMESPACE, Storage},
+    };
+    use std::fs;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let runtime = root.join("runtime");
+    fs::create_dir(&runtime).unwrap();
+    fs::write(runtime.join("package.json"), br#"{"version":"1.12.37"}"#).unwrap();
+    for name in local_models::runtime_libraries("1.12.37").unwrap() {
+        fs::write(runtime.join(name), [0xcf, 0xfa, 0xed, 0xfe, 0x0c, 0, 0, 1]).unwrap();
+    }
+    for name in ["encoder.int8.onnx", "decoder.int8.onnx", "tokens.txt"] {
+        fs::write(root.join(name), b"synthetic").unwrap();
+    }
+    let model = Model::discover(root.clone(), &runtime, ModelKind::Paraformer).unwrap();
+    let store = Storage::at(root.join(NAMESPACE));
+    let backend = Backend::new(store.clone());
+    let mut c = Controller::new();
+    let asr = c.install_audio_fixture(backend.clone());
+    c.transcript = "Previous dictation".into();
+    c.set_recent_dictations_enabled(true);
+    c.source_id = "synthetic-local".into();
+    let render = |c: &Controller| panel.render_trial(c, c.capture_permission_status().0, true);
+    render(&c);
+    assert_eq!(panel.trial.title().to_string(), "打开语音模型…");
+    assert!(panel.trial_text.string().to_string().contains("来源不可用"));
+    c.catalog
+        .entries
+        .push(local_models::local_entry(&c.source_id, model));
+    c.language = "ja".into();
+    render(&c);
+    assert!(
+        panel
+            .trial_text
+            .string()
+            .to_string()
+            .contains("不支持所选语言")
+    );
+    c.language = "zh".into();
+    render(&c);
+    assert_eq!(panel.trial.title().to_string(), "试一次仅转写");
+    delegate.ivars().first_run.set(panel).ok().unwrap();
+    delegate.ivars().controller.replace(Some(c));
+    let panel = delegate.ivars().first_run.get().unwrap();
+    let render = || {
+        delegate.with_controller(|c| panel.render_trial(c, c.capture_permission_status().0, true))
+    };
+    let click = || unsafe { panel.trial.performClick(None) };
+    let until = |phase, check: &dyn Fn(&Controller) -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let mut ready = false;
+            delegate.with_controller(|c| {
+                delegate.poll_dictation(c);
+                ready = c.state.phase == phase && check(c);
+            });
+            if ready {
+                break;
+            }
+            assert!(Instant::now() < deadline, "trial did not reach {phase:?}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    backend.set_authorized(false);
+    click(); // A stale ready button must not start after permission is revoked.
+    until(Phase::Idle, &|_| true);
+    render();
+    assert_eq!(panel.trial.title().to_string(), "准备麦克风权限…");
+    render(); // Return without a grant: the same repair stays available.
+    assert_eq!(panel.trial.title().to_string(), "准备麦克风权限…");
+    assert_eq!(backend.counts(), (0, 0, 0, 0));
+    asr.assert_no_job();
+    backend.set_authorized(true);
+    render();
+    click();
+    until(Phase::Recording, &|_| backend.counts().2 == 1);
+    render();
+    assert_eq!(panel.trial.title().to_string(), "停止并转写");
+    click();
+    until(Phase::Transcribing, &|c| !c.audio_input_busy());
+    delegate.with_controller(|c| assert!(asr.complete(c.state.generation())));
+    until(Phase::Ready, &|_| true);
+    render();
+    assert_eq!(
+        panel.trial_text.string().to_string(),
+        "Synthetic capture result"
+    );
+    delegate.with_controller(|c| {
+        assert_eq!(c.transcript, "Previous dictation");
+        assert!(c.automatic && !c.has_recent_dictations());
+        assert!(c.gui_dictation_receipt().is_none() && !c.has_retained_recording());
+    });
+    click();
+    render();
+    assert!(
+        !panel
+            .trial_text
+            .string()
+            .to_string()
+            .contains("Synthetic capture result")
+    );
+    panel.window.close();
+    delegate.with_controller(|c| assert!(c.first_run_trial().is_none()));
+    until(Phase::Idle, &|c| !c.audio_input_busy());
+    asr.assert_no_job();
+    assert!(!store.path().exists());
+    println!(
+        "first-run trial: repaired readiness, explicit synthetic capture, isolated result and close passed"
+    );
 }
 
 #[cfg(test)]
