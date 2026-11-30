@@ -12,6 +12,7 @@ struct EditorState {
     list: Retained<NSPopUpButton>,
     id: Retained<NSTextField>,
     scene: Retained<NSPopUpButton>,
+    missing_scene: RefCell<Option<String>>,
     scope: Retained<NSPopUpButton>,
     feedback: Retained<NSTextField>,
     add: OnceCell<Retained<NSButton>>,
@@ -145,6 +146,7 @@ impl Editor {
             list,
             id,
             scene,
+            missing_scene: RefCell::new(None),
             scope,
             feedback,
             add: OnceCell::new(),
@@ -223,13 +225,14 @@ impl Editor {
             state.id.abortEditing();
             state.id.setStringValue(&NSString::from_str(&row.bundle_id));
             let slot = state.owner.ivars().controller.borrow();
-            if let Some(preset) = slot.as_ref().and_then(|c| {
-                c.workflows
-                    .presets
-                    .get((state.scene.indexOfSelectedItem() - 1) as usize)
-            }) {
-                row.scene.clone_from(&preset.name);
-            }
+            let selected = state.scene.indexOfSelectedItem();
+            row.scene = if selected == 0 {
+                state.missing_scene.borrow().clone().unwrap_or_default()
+            } else {
+                slot.as_ref()
+                    .and_then(|c| c.workflows.presets.get((selected - 1) as usize))
+                    .map_or_else(String::new, |preset| preset.name.clone())
+            };
             row.local_source = state.scope.indexOfSelectedItem() == 1;
         }
     }
@@ -255,11 +258,11 @@ impl Editor {
             state.list.selectItemAtIndex(index as isize);
             state.id.setStringValue(&NSString::from_str(&row.bundle_id));
             let selected = presets.iter().position(|p| p.name == row.scene);
-            let placeholder = if selected.is_none() && !row.scene.is_empty() {
-                format!("已缺失 · {}", row.scene)
-            } else {
-                "选择听写场景…".into()
-            };
+            let missing = (selected.is_none() && !row.scene.is_empty()).then(|| row.scene.clone());
+            let placeholder = missing
+                .as_ref()
+                .map_or_else(|| "选择听写场景…".into(), |name| format!("已缺失 · {name}"));
+            state.missing_scene.replace(missing);
             state
                 .scene
                 .itemAtIndex(0)
@@ -418,6 +421,18 @@ pub(in crate::app) fn isolated_editor_regression(mtm: MainThreadMarker) {
     );
     unsafe { state.add.get().unwrap().performClick(None) };
     assert_eq!(state.selected.get(), 1);
+    let select = |index| {
+        state.list.selectItemAtIndex(index);
+        assert!(unsafe {
+            NSApplication::sharedApplication(mtm).sendAction_to_from(
+                sel!(selectAppRule:),
+                Some(&*editor),
+                Some(&*state.list),
+            )
+        });
+    };
+    select(0);
+    select(1);
     assert_eq!(state.rows.borrow()[0].scene, "已删除场景");
     assert!(!editor.try_save(|_| panic!("unfilled rule must not reach commit")));
     assert_eq!(state.selected.get(), 0);
@@ -433,16 +448,18 @@ pub(in crate::app) fn isolated_editor_regression(mtm: MainThreadMarker) {
     state.scope.selectItemAtIndex(0);
     editor.preview();
     assert!(state.feedback.stringValue().to_string().contains("English"));
-    state.list.selectItemAtIndex(1);
-    assert!(unsafe {
-        NSApplication::sharedApplication(mtm).sendAction_to_from(
-            sel!(selectAppRule:),
-            Some(&*editor),
-            Some(&*state.list),
-        )
-    });
+    select(1);
     unsafe { state.remove.get().unwrap().performClick(None) };
     assert_eq!(state.rows.borrow().len(), 1);
+    assert_eq!(state.scene.indexOfSelectedItem(), 1);
+    state.scene.selectItemAtIndex(0);
+    assert!(
+        !editor.try_save(|_| panic!("the ordinary placeholder must not keep the previous scene"))
+    );
+    assert_eq!(state.selected.get(), 0);
+    assert!(state.rows.borrow()[0].scene.is_empty());
+    assert!(state.feedback.stringValue().to_string().contains("第 1 行"));
+    state.scene.selectItemAtIndex(1);
     if let Some(field_editor) = state.id.currentEditor() {
         field_editor.setString(ns_string!("com.example.Edited"));
     } else {
