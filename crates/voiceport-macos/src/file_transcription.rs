@@ -13,13 +13,16 @@ use std::{
     io::Write,
     net::IpAddr,
     os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt, PermissionsExt},
-    path::Path,
+    path::{Path, PathBuf},
     sync::{
         Arc,
         mpsc::{self, Receiver, TryRecvError},
     },
 };
-use voiceport_core::{CancellationToken, TranscriptionClient, audio::MAXIMUM_AUDIO_BYTES};
+use voiceport_core::{
+    CancellationToken, TranscriptionClient,
+    audio::{MAXIMUM_AUDIO_BYTES, MAXIMUM_LOCAL_FILES},
+};
 
 const RECEIPTS: usize = 4;
 // Leave room for Status + response envelope even if every transcript byte
@@ -377,7 +380,6 @@ impl ExportFormat {
 }
 
 pub(crate) struct Work {
-    input: Input,
     plan: Plan,
     cancel: CancellationToken,
     custody: Custody,
@@ -386,9 +388,11 @@ pub(crate) struct Work {
 impl Work {
     fn execute(
         self,
+        open_input: impl FnOnce() -> Result<Input, Error>,
         transcribe: impl FnOnce(&Plan, &Path, &CancellationToken, &Custody) -> Result<String, Error>,
     ) -> Result<String, Error> {
-        let snapshot = self.input.stage(&self.cancel)?;
+        check_cancel(&self.cancel)?;
+        let snapshot = open_input()?.stage(&self.cancel)?;
         let path = if matches!(self.plan.source, SessionSource::ChatGpt) {
             // The portable ChatGPT client uploads its input bytes as-is. Give
             // it only resampled audio, never source containers or metadata.
@@ -669,6 +673,7 @@ fn check_cancel(cancel: &CancellationToken) -> Result<(), Error> {
 
 struct Active {
     status: Status,
+    batch_row: Option<usize>,
     receiver: Receiver<(u64, Result<String, Error>)>,
     completion: Option<Result<String, Error>>,
     cancel: CancellationToken,
@@ -686,6 +691,7 @@ pub(crate) struct Jobs {
     active: Option<Active>,
     completed: VecDeque<Completed>,
     page_operation: Option<String>,
+    page_batch: [Option<Completed>; MAXIMUM_LOCAL_FILES],
     #[cfg(any(test, debug_assertions))]
     transcriber: Option<Transcriber>,
 }
@@ -700,6 +706,25 @@ impl Jobs {
         input: Input,
         plan: Plan,
         accept_upload: bool,
+    ) -> Result<Status, Error> {
+        self.start_input(move || Ok(input), plan, accept_upload, None)
+    }
+
+    pub(crate) fn start_local_path(
+        &mut self,
+        row: usize,
+        path: PathBuf,
+        plan: Plan,
+    ) -> Result<Status, Error> {
+        self.start_input(move || Input::open(&path), plan, false, Some(row))
+    }
+
+    fn start_input(
+        &mut self,
+        open_input: impl FnOnce() -> Result<Input, Error> + Send + std::panic::UnwindSafe + 'static,
+        plan: Plan,
+        accept_upload: bool,
+        batch_row: Option<usize>,
     ) -> Result<Status, Error> {
         if self.busy() {
             return Err(BUSY);
@@ -723,7 +748,6 @@ impl Jobs {
         let cancel = CancellationToken::new();
         let custody = Custody::default();
         let work = Work {
-            input,
             plan,
             cancel: cancel.clone(),
             custody: custody.clone(),
@@ -734,7 +758,7 @@ impl Jobs {
         std::thread::Builder::new()
             .name("voiceport-file-transcription".into())
             .spawn(move || {
-                let result = std::panic::catch_unwind(|| work.execute(transcriber))
+                let result = std::panic::catch_unwind(|| work.execute(open_input, transcriber))
                     .unwrap_or(Err(TRANSCRIPTION));
                 let _ = sender.send((generation, result));
             })
@@ -742,6 +766,7 @@ impl Jobs {
         self.generation = generation;
         self.active = Some(Active {
             status: status.clone(),
+            batch_row,
             receiver,
             completion: None,
             cancel,
@@ -792,6 +817,14 @@ impl Jobs {
                 None
             }
         };
+        let completed = Completed {
+            status: active.status,
+            text,
+        };
+        if let Some(row) = active.batch_row {
+            self.page_batch[row] = Some(completed);
+            return;
+        }
         if self.completed.len() == RECEIPTS {
             let oldest_unpinned = self
                 .completed
@@ -802,10 +835,11 @@ impl Jobs {
                 .expect("at most one page operation is pinned");
             self.completed.remove(oldest_unpinned);
         }
-        self.completed.push_front(Completed {
-            status: active.status,
-            text,
-        });
+        self.completed.push_front(completed);
+    }
+
+    pub(crate) fn clear_page_batch(&mut self) {
+        self.page_batch.fill_with(|| None);
     }
 
     // Other automation may run while the user chooses an export location.
@@ -826,6 +860,7 @@ impl Jobs {
     fn completed(&self, operation: &str) -> Result<&Completed, Error> {
         self.completed
             .iter()
+            .chain(self.page_batch.iter().flatten())
             .find(|job| job.status.operation == operation)
             .ok_or(MISSING)
     }

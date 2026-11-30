@@ -5,6 +5,11 @@ use block2::RcBlock;
 use objc2::{Message, rc::Weak};
 use objc2_foundation::{NSArray, NSURL};
 use std::{collections::HashSet, ffi::CStr, os::unix::ffi::OsStrExt, path::PathBuf};
+use voiceport_core::audio::MAXIMUM_LOCAL_FILES;
+
+#[path = "file_transcription_batch.rs"]
+mod batch;
+use batch::Batch;
 
 const SINGLE_FILE: service::Error =
     service::Error::new("invalid_file_count", "请只选择一个本地音频文件。");
@@ -28,6 +33,7 @@ pub(super) struct Page {
     view: Retained<DropArea>,
     choose: Retained<NSButton>,
     file_label: Retained<NSTextField>,
+    batch_files: Retained<NSPopUpButton>,
     source: Retained<NSPopUpButton>,
     destination: Retained<NSTextField>,
     start: Retained<NSButton>,
@@ -40,6 +46,7 @@ pub(super) struct Page {
     save_markdown: Retained<NSButton>,
     panel: RefCell<Option<Retained<NSSavePanel>>>,
     selection: RefCell<Option<Selection>>,
+    batch: RefCell<Option<Batch>>,
     plan: RefCell<Option<Plan>>,
     language: RefCell<String>,
     operation: RefCell<Option<PageOperation>>,
@@ -104,6 +111,15 @@ fn path_from_url(url: &NSURL) -> Option<PathBuf> {
     let bytes = unsafe { CStr::from_ptr(buffer.as_ptr()) }.to_bytes();
     let path = PathBuf::from(std::ffi::OsStr::from_bytes(bytes));
     path.is_absolute().then_some(path)
+}
+
+fn file_name(path: &std::path::Path) -> String {
+    path.file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .chars()
+        .map(|c| if c.is_control() { '�' } else { c })
+        .collect()
 }
 
 fn single_url(urls: &NSArray<NSURL>) -> Result<PathBuf, service::Error> {
@@ -186,6 +202,14 @@ impl Page {
         file_label.setLineBreakMode(NSLineBreakMode::ByTruncatingMiddle);
         file_label.setMaximumNumberOfLines(1);
         file_label.setAccessibilityIdentifier(Some(ns_string!("voiceport.file.selection")));
+        let batch_files = owner.popup(
+            &area,
+            &[],
+            sel!(selectFileBatchRow:),
+            rect(149., 385., 399., 30.),
+        );
+        batch_files.setAccessibilityLabel(Some(ns_string!("批次文件与状态")));
+        batch_files.setHidden(true);
         let source_label = owner.label(&area, "来源", rect(24., 354., 74., 22.), 13.);
         let source = owner.popup(
             &area,
@@ -267,8 +291,9 @@ impl Page {
         for view in fixed_width {
             view.setAutoresizingMask(NSAutoresizingMaskOptions::ViewMinYMargin);
         }
-        let flexible_width: [&NSView; 6] = [
+        let flexible_width: [&NSView; 7] = [
             &file_label,
+            &batch_files,
             &source,
             &destination,
             &activity,
@@ -295,6 +320,7 @@ impl Page {
             view: area,
             choose,
             file_label,
+            batch_files,
             source,
             destination,
             start,
@@ -307,6 +333,7 @@ impl Page {
             save_markdown,
             panel: RefCell::new(None),
             selection: RefCell::new(None),
+            batch: RefCell::new(None),
             plan: RefCell::new(None),
             language: RefCell::new(String::new()),
             operation: RefCell::new(None),
@@ -321,9 +348,10 @@ impl Page {
         self.view.clone().into_super()
     }
 
-    pub(super) fn key_views(&self) -> [&NSView; 7] {
+    pub(super) fn key_views(&self) -> [&NSView; 8] {
         [
             &self.choose,
+            &self.batch_files,
             &self.source,
             &self.start,
             &self.cancel,
@@ -345,6 +373,10 @@ impl Page {
             match selection.and_then(|path| Input::open(&path).map(|input| (path, input))) {
                 Ok(selected) => selected,
                 Err(error) => {
+                    if self.batch.borrow().is_some() {
+                        set_label(&self.notice, error.message);
+                        return false;
+                    }
                     self.selection.borrow_mut().take();
                     self.plan.borrow_mut().take();
                     set_label(&self.file_label, FILE_HINT);
@@ -356,13 +388,7 @@ impl Page {
                     return false;
                 }
             };
-        let name: String = path
-            .file_name()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .chars()
-            .map(|c| if c.is_control() { '�' } else { c })
-            .collect();
+        let name = file_name(&path);
         set_label(&self.file_label, &name);
         self.file_label.setToolTip(Some(&NSString::from_str(&name)));
         self.selection.replace(Some(Selection {
@@ -372,64 +398,95 @@ impl Page {
         }));
         set_label(&self.notice, "");
         owner.with_controller(|controller| {
-            *self.language.borrow_mut() = controller.language.clone();
-            let current_title = controller
-                .catalog
-                .entries
-                .iter()
-                .find(|entry| entry.id == controller.source_id)
-                .map_or("当前听写来源", |entry| entry.title.as_str());
-            let mut rows = vec![(controller.source_id.clone(), current_title.to_owned())];
-            rows.extend(
-                service::sources(&controller.catalog, &controller.language)
-                    .into_iter()
-                    .filter(|target| target.source != controller.source_id)
-                    .map(|target| (target.source, target.source_name)),
-            );
-            disambiguate_source_titles(&mut rows);
-            picker::set_rows(&self.source, &rows);
+            if self.batch.borrow_mut().take().is_some() {
+                controller.file_jobs.clear_page_batch();
+            }
+            let local = self.local_plan().map(|plan| plan.target.source);
+            self.prepare_sources(controller, local.as_deref());
+            self.refresh(controller);
         });
-        self.select_source(owner);
         true
     }
 
-    fn select_source(&self, owner: &Delegate) {
-        if self.selection.borrow().is_none() || !self.choose.isEnabled() {
-            return;
+    fn prepare_sources(&self, controller: &Controller, local: Option<&str>) {
+        *self.language.borrow_mut() = controller.language.clone();
+        let current_title = controller
+            .catalog
+            .entries
+            .iter()
+            .find(|entry| entry.id == controller.source_id)
+            .map_or("当前听写来源", |entry| entry.title.as_str());
+        let mut rows = vec![(controller.source_id.clone(), current_title.to_owned())];
+        rows.extend(
+            service::sources(&controller.catalog, &controller.language)
+                .into_iter()
+                .filter(|target| target.source != controller.source_id)
+                .map(|target| (target.source, target.source_name)),
+        );
+        disambiguate_source_titles(&mut rows);
+        picker::set_rows(&self.source, &rows);
+        if let Some(index) = rows.iter().position(|(id, _)| Some(id.as_str()) == local) {
+            self.source.selectItemAtIndex(index as isize);
         }
-        owner.with_controller(|controller| {
-            let plan = picker::selected_id(&self.source)
-                .ok_or("所选来源不可用，请重新选择。")
-                .and_then(|id| {
-                    service::Plan::resolve(&controller.catalog, &id, &self.language.borrow())
-                        .map_err(|error| error.message)
-                });
-            match plan {
-                Ok(plan) => {
-                    let label = plan.target.destination.label();
-                    let language = voiceport_core::language::LANGUAGES
-                        .iter()
-                        .find(|(code, _)| *code == plan.target.language)
-                        .map_or("自动检测", |(_, name)| name);
-                    let detail = format!("音频去向：{label} · {language}");
-                    set_label(&self.destination, &detail);
-                    self.destination
-                        .setToolTip(Some(&NSString::from_str(&detail)));
-                    *self.plan.borrow_mut() = Some(plan);
-                }
-                Err(message) => {
-                    set_label(&self.destination, message);
-                    self.destination
-                        .setToolTip(Some(&NSString::from_str(message)));
-                    self.plan.borrow_mut().take();
-                }
+        self.resolve_selected_source(controller);
+    }
+
+    fn local_plan(&self) -> Option<Plan> {
+        self.plan.borrow().clone().filter(|plan| {
+            plan.target.destination == service::Destination::OnDevice
+                && picker::selected_id(&self.source).as_deref() == Some(plan.target.source.as_str())
+        })
+    }
+
+    fn select_source(&self, owner: &Delegate) {
+        if self.source.isEnabled() {
+            owner.with_controller(|controller| {
+                self.resolve_selected_source(controller);
+                self.refresh(controller);
+            });
+        }
+    }
+
+    fn resolve_selected_source(&self, controller: &Controller) {
+        let plan = picker::selected_id(&self.source)
+            .ok_or("所选来源不可用，请重新选择。")
+            .and_then(|id| {
+                service::Plan::resolve(&controller.catalog, &id, &self.language.borrow())
+                    .map_err(|error| error.message)
+            });
+        match plan {
+            Ok(plan) => {
+                let label = plan.target.destination.label();
+                let language = voiceport_core::language::LANGUAGES
+                    .iter()
+                    .find(|(code, _)| *code == plan.target.language)
+                    .map_or("自动检测", |(_, name)| name);
+                let detail = format!("音频去向：{label} · {language}");
+                set_label(&self.destination, &detail);
+                self.destination
+                    .setToolTip(Some(&NSString::from_str(&detail)));
+                *self.plan.borrow_mut() = Some(plan);
             }
-            self.refresh(controller);
-        });
+            Err(message) => {
+                set_label(&self.destination, message);
+                self.destination
+                    .setToolTip(Some(&NSString::from_str(message)));
+                self.plan.borrow_mut().take();
+            }
+        }
     }
 
     fn start(&self, owner: &Delegate) {
         if owner.ivars().quitting.get() || !self.start.isEnabled() {
+            return;
+        }
+        if self.batch.borrow().is_some() {
+            owner.with_controller(|controller| {
+                if let Some(batch) = self.batch.borrow_mut().as_mut() {
+                    batch.start(controller);
+                }
+                self.refresh(controller);
+            });
             return;
         }
         let Some(plan) = self.plan.borrow().clone() else {
@@ -478,6 +535,27 @@ impl Page {
     }
 
     fn refresh(&self, controller: &Controller) {
+        let batch = self.batch.borrow();
+        self.batch_files.setHidden(batch.is_none());
+        self.file_label.setHidden(batch.is_some());
+        if let Some(batch) = batch.as_ref() {
+            self.refresh_batch(batch, controller);
+            return;
+        }
+        if self.selection.borrow().is_none() && self.panel.borrow().is_none() {
+            if controller.discovering() && self.source.numberOfItems() != 0 {
+                self.source.removeAllItems();
+                self.plan.borrow_mut().take();
+                set_label(&self.destination, "");
+                self.destination.setToolTip(None);
+            } else if !controller.discovering()
+                && (self.source.numberOfItems() == 0
+                    || *self.language.borrow() != controller.language)
+            {
+                let local = picker::selected_id(&self.source);
+                self.prepare_sources(controller, local.as_deref());
+            }
+        }
         let operation = self.operation.borrow();
         let current = operation
             .as_ref()
@@ -506,7 +584,8 @@ impl Page {
         let new_selection = selected && !attempted;
         let can_select = !pending && self.panel.borrow().is_none();
         self.choose.setEnabled(can_select);
-        self.source.setEnabled(can_select && selected);
+        self.source
+            .setEnabled(can_select && !controller.discovering());
         let plan = self.plan.borrow();
         self.start
             .setEnabled(can_select && !controller.busy() && selected && plan.is_some());
@@ -560,25 +639,39 @@ impl Page {
             };
             set_label(&self.notice, message);
         }
-        let result_job = operation.as_ref().filter(|_| has_result);
-        let desired = result_job.map(|job| job.id.as_str());
+        let text = current.and_then(|(_, text)| text);
+        self.show_result(
+            operation
+                .as_ref()
+                .and_then(|job| text.map(|text| (job.id.as_str(), job.file_name.as_str(), text))),
+        );
+    }
+
+    fn show_result(&self, result: Option<(&str, &str, &str)>) {
+        let desired = result.map(|(id, _, _)| id);
         let mut displayed = self.displayed_result.borrow_mut();
         if displayed.as_deref() != desired {
-            let text = current.and_then(|(_, text)| text).unwrap_or_default();
-            self.result.setString(&NSString::from_str(text));
+            self.result
+                .setString(&NSString::from_str(result.map_or("", |(_, _, text)| text)));
             *displayed = desired.map(str::to_owned);
-            let caption = result_job.map_or_else(
+            let caption = result.map_or_else(
                 || RESULT_HINT.into(),
-                |job| format!("{} · 仅在此页显示", job.file_name),
+                |(_, name, _)| format!("{name} · 仅在此页显示"),
             );
             set_label(&self.result_caption, &caption);
             self.result_caption
-                .setToolTip(result_job.map(|_| NSString::from_str(&caption)).as_deref());
+                .setToolTip(result.map(|_| NSString::from_str(&caption)).as_deref());
         }
     }
 
     fn finish_open(&self, owner: &Delegate, urls: &NSArray<NSURL>) {
-        self.accept_selection(owner, single_url(urls));
+        if urls.count() > 1
+            && let Some(plan) = self.local_plan()
+        {
+            self.accept_batch(owner, urls, plan);
+        } else {
+            self.accept_selection(owner, single_url(urls));
+        }
     }
 
     fn finish_export(
@@ -654,10 +747,16 @@ impl Delegate {
         let panel = NSOpenPanel::openPanel(self.mtm());
         panel.setCanChooseFiles(true);
         panel.setCanChooseDirectories(false);
-        panel.setAllowsMultipleSelection(false);
+        let local = page.local_plan().is_some();
+        panel.setAllowsMultipleSelection(local);
         panel.setResolvesAliases(false);
         panel.setTreatsFilePackagesAsDirectories(false);
-        panel.setMessage(Some(ns_string!("WAV、M4A 或 MP3，最多 20 MB / 180 秒。")));
+        let message = if local {
+            format!("最多 {MAXIMUM_LOCAL_FILES} 个 WAV、M4A 或 MP3，每个最多 20 MB / 180 秒。")
+        } else {
+            "WAV、M4A 或 MP3，最多 20 MB / 180 秒。选择 VoicePort 本机模型后可多选。".into()
+        };
+        panel.setMessage(Some(&NSString::from_str(&message)));
         #[allow(deprecated)]
         panel.setAllowedFileTypes(Some(&NSArray::from_slice(&[
             ns_string!("wav"),
@@ -685,14 +784,26 @@ impl Delegate {
         self.file_page().select_source(self);
     }
 
+    pub(super) fn select_file_batch_result(&self) {
+        let page = self.file_page();
+        page.displayed_error.set(None);
+        set_label(&page.notice, "");
+        self.with_controller(|controller| page.refresh(controller));
+    }
+
     pub(super) fn start_file_transcription(&self) {
         self.file_page().start(self);
     }
 
     pub(super) fn cancel_file_transcription(&self) {
         let page = self.file_page();
+        if !page.cancel.isEnabled() {
+            return;
+        }
         self.with_controller(|controller| {
-            if let Some(operation) = page.operation.borrow().as_ref() {
+            if let Some(batch) = page.batch.borrow_mut().as_mut() {
+                batch.cancel(&mut controller.file_jobs);
+            } else if let Some(operation) = page.operation.borrow().as_ref() {
                 let _ = controller.file_jobs.cancel(&operation.id);
             }
             page.refresh(controller);
@@ -704,7 +815,7 @@ impl Delegate {
         if self.ivars().quitting.get() || !page.save_text.isEnabled() {
             return;
         }
-        let Some(operation) = page.operation.borrow().as_ref().map(|job| job.id.clone()) else {
+        let Some(operation) = page.export_operation() else {
             return;
         };
         #[cfg(debug_assertions)]
@@ -746,7 +857,14 @@ impl Delegate {
 
     pub(super) fn refresh_file_page(&self) {
         if let Some(page) = self.ivars().file_page.get() {
-            self.with_controller(|controller| page.refresh(controller));
+            self.with_controller(|controller| {
+                if !self.ivars().quitting.get()
+                    && let Some(batch) = page.batch.borrow_mut().as_mut()
+                {
+                    batch.advance(controller);
+                }
+                page.refresh(controller);
+            });
         }
     }
 
