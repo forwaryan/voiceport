@@ -30,6 +30,40 @@ impl AppModelAssets {
     }
 }
 
+// Original inputs to a failed preparation; only file metadata is consulted again.
+pub(crate) struct AppModelInputs(Vec<(PathBuf, Metadata)>);
+
+impl AppModelInputs {
+    pub(crate) fn capture(model: &Model) -> Option<Self> {
+        let package = model.runtime.join("package.json");
+        let original = model_file(&package).ok()?.metadata().ok()?;
+        let version = runtime_version(&model.runtime).ok()?;
+        let libraries = runtime_libraries(&version).ok()?;
+        let mut files = vec![(package, original)];
+        for path in weight_paths(model)
+            .cloned()
+            .chain(libraries.map(|name| model.runtime.join(name)))
+        {
+            let metadata = model_file(&path).ok()?.metadata().ok()?;
+            files.push((path, metadata));
+        }
+        Some(Self(files))
+    }
+
+    pub(crate) fn unchanged(&self) -> bool {
+        self.0
+            .iter()
+            .all(|(path, original)| verify_unchanged(path, original).is_ok())
+    }
+}
+
+fn weight_paths(model: &Model) -> impl Iterator<Item = &PathBuf> {
+    [&model.encoder, &model.tokens]
+        .into_iter()
+        .chain((model.decoder != model.encoder).then_some(&model.decoder))
+        .chain(model.joiner.iter())
+}
+
 pub(crate) fn stage_app_model(
     model: &Model,
     language: &str,
@@ -48,13 +82,7 @@ pub(crate) fn stage_app_model(
     let stage = runtime_staging_directory()?;
     let weights = stage.path().join("model");
     fs::create_dir(&weights).map_err(|error| error.to_string())?;
-    let mut sources = vec![&model.encoder, &model.tokens];
-    if model.decoder != model.encoder {
-        sources.push(&model.decoder);
-    }
-    sources.extend(model.joiner.iter());
-    let snapshots = sources
-        .into_iter()
+    let snapshots = weight_paths(model)
         .map(|path| {
             let file = model_file(path).map_err(|error| asset_error(path, error))?;
             let original = file.metadata().map_err(|error| asset_error(path, error))?;

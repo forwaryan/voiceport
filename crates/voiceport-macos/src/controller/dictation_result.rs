@@ -1,7 +1,7 @@
 //! Presentation metadata for the visible GUI result. No transcript or audio is stored here.
 use super::{Catalog, SessionSource};
-use crate::local_models::Model;
 use crate::plugins::{Adapter, validate_endpoint};
+use crate::{local_models::Model, local_runtime::AppModelInputs};
 use std::net::IpAddr;
 use voiceport_control::{GuiDictationDiagnostics, GuiDictationReceipt};
 
@@ -31,8 +31,12 @@ pub(super) struct FailedAppBinding {
 pub(super) struct FailedAppModel {
     pub(super) source_id: String,
     pub(super) language: String,
-    // A model that passed preflight but failed private staging or initialization.
-    pub(super) preparation_model: Option<Model>,
+    pub(super) preparation: FailedAppPreparation,
+}
+
+pub(super) enum FailedAppPreparation {
+    Preflight,
+    Stage(Model, Option<AppModelInputs>),
 }
 
 impl GuiResultContext {

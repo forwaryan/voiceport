@@ -472,6 +472,67 @@ pub(super) fn isolated_recovery_regression(mtm: MainThreadMarker) {
     d.with_controller(|c| c.workflows = Workflows::default());
     stale(&current);
 
+    #[cfg(target_arch = "aarch64")]
+    {
+        use crate::{
+            local_models::{PARAFORMER, RUNTIME_VERSION, SessionSource, local_entry},
+            local_runtime::{fixture_catalog, install_fixture_sherpa},
+            model_library::{MODELS, Paths},
+        };
+        let root = tempfile::tempdir().unwrap();
+        let (catalog, [ort, sherpa]) = fixture_catalog(root.path());
+        let paths = Paths {
+            root: root.path().into(),
+        };
+        let definition = MODELS.iter().find(|model| model.id == PARAFORMER).unwrap();
+        let good = root.path().join("replacement.dylib");
+        std::fs::copy(&sherpa, &good).unwrap();
+        install_fixture_sherpa(root.path(), &ort, &sherpa, RUNTIME_VERSION, false);
+        let mut generation = 0;
+        d.with_controller(|c| {
+            c.catalog = catalog.clone();
+            SyntheticDictations::reject_missing_scene_model(c, false);
+            assert!(
+                c.app_source_issue()
+                    .unwrap()
+                    .1
+                    .contains("Unsupported sherpa-onnx ABI")
+            );
+            generation = c.state.generation();
+        });
+        let failed_engine = open("检查此规则…");
+        refresh_tracking();
+        assert!(std::ptr::eq(&*failed_engine, &*check_item("检查此规则…")));
+        d.with_controller(|c| {
+            c.state.phase = Phase::Permissions;
+            assert!(c.busy());
+        });
+        stale(&failed_engine);
+        d.with_controller(|c| c.state.phase = Phase::Failed);
+        assert!(d.context_recovery_for(&failed_engine).is_some());
+
+        std::fs::rename(good, &sherpa).unwrap();
+        d.with_controller(|c| {
+            let model = paths.discover(definition).unwrap();
+            assert_eq!(
+                c.catalog.snapshot(PARAFORMER).unwrap(),
+                SessionSource::Local(model.clone())
+            );
+            c.catalog.entries.retain(|entry| entry.id != PARAFORMER);
+            c.catalog.entries.push(local_entry(PARAFORMER, model));
+            assert_eq!(c.state.generation(), generation);
+            assert_eq!(c.state.phase, Phase::Failed);
+        });
+        assert!(
+            d.context_recovery_for(&failed_engine).is_none(),
+            "same-path engine replacement left the old sender eligible"
+        );
+        stale(&failed_engine);
+        refresh_tracking();
+        assert_eq!(menu.numberOfItems(), baseline_items);
+        println!("status menu recovery: same-path engine replacement revoked the original sender");
+    }
+
     let storage = Storage::at(folder.path().canonicalize().unwrap().join(NAMESPACE));
     d.with_controller(|c| SyntheticDictations::retain_interrupted(c, &storage));
     let fragment = open("查看保留片段…");

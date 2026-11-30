@@ -12,14 +12,16 @@ use crate::{
     lifecycle::{Lifecycle, Phase},
     local_audio::Incoming,
     local_models::{CHATGPT, Catalog, SessionSource},
-    local_runtime::AppModelAssets,
+    local_runtime::{AppModelAssets, AppModelInputs},
     plugin_process::{CLEANUP_WARNING, Custody, Failure},
     storage::Recording,
 };
 #[path = "controller/dictation_result.rs"]
 mod dictation_result;
 pub(crate) use dictation_result::FailedAppRule;
-use dictation_result::{FailedAppBinding, FailedAppModel, GuiResultContext, RetainedGuiResult};
+use dictation_result::{
+    FailedAppBinding, FailedAppModel, FailedAppPreparation, GuiResultContext, RetainedGuiResult,
+};
 #[cfg(test)]
 #[path = "controller/dictation_workflow_tests.rs"]
 mod dictation_workflow_tests;
@@ -712,13 +714,13 @@ impl Controller {
                 && preset.source_id == failed.source_id
                 && preset.language == failed.language =>
             {
-                match (
-                    &failed.preparation_model,
-                    preset.app_local_model(&self.catalog),
-                ) {
-                    (None, Err((_, issue))) => issue,
-                    // A preflight pass is not proof that a recognizer can be initialized.
-                    (Some(previous), Ok(current)) if *previous == current => {
+                match (&failed.preparation, preset.app_local_model(&self.catalog)) {
+                    (FailedAppPreparation::Preflight, Err((_, issue))) => issue,
+                    // Preflight does not initialize the engine. Attribute the old
+                    // diagnosis only to the same model and unchanged original files.
+                    (FailedAppPreparation::Stage(previous, Some(inputs)), Ok(current))
+                        if *previous == current && inputs.unchanged() =>
+                    {
                         context.app_source_issue.clone()?
                     }
                     _ => return None,
@@ -1118,6 +1120,7 @@ impl Controller {
         };
         let (source, source_id, language, app_assets) = if let Some(preset) = local_preset {
             let model = preset.app_local_model(&self.catalog);
+            let inputs = model.as_ref().ok().and_then(AppModelInputs::capture);
             match model
                 .as_ref()
                 .map_err(Clone::clone)
@@ -1128,7 +1131,9 @@ impl Controller {
                     let failed = FailedAppModel {
                         source_id: preset.source_id.clone(),
                         language: preset.language.clone(),
-                        preparation_model: model.ok(),
+                        preparation: model.map_or(FailedAppPreparation::Preflight, |model| {
+                            FailedAppPreparation::Stage(model, inputs)
+                        }),
                     };
                     self.reject_app_local_start(
                         reason,
