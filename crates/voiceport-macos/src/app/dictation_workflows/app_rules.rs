@@ -272,7 +272,7 @@ impl Delegate {
             }
             editor.store_row();
             match response {
-                NSAlertThirdButtonReturn => {
+                response if response == NSAlertThirdButtonReturn => {
                     state.rows.borrow_mut().push(RuleRow::default());
                     editor.display_row(count);
                     alert.window().makeFirstResponder(Some(&state.id));
@@ -282,7 +282,7 @@ impl Delegate {
                     state.rows.borrow_mut().remove(index);
                     editor.display_row(index.min(count.saturating_sub(2)));
                 }
-                NSAlertFirstButtonReturn => {
+                response if response == NSAlertFirstButtonReturn => {
                     let candidate = AppRules::from_rows(
                         enabled.state() == NSControlStateValueOn,
                         state.rows.borrow().iter().cloned(),
