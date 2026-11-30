@@ -169,9 +169,11 @@ impl Drop for Native {
         }
     }
 }
+pub(crate) const TRANSCRIPTION_CANCELLED: &str = "本地转写已取消。";
+
 fn check_cancel(cancel: &CancellationToken) -> Result<(), String> {
     if cancel.is_cancelled() {
-        Err("本地转写已取消。".into())
+        Err(TRANSCRIPTION_CANCELLED.into())
     } else {
         Ok(())
     }

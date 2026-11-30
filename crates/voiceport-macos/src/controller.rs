@@ -791,6 +791,13 @@ impl Controller {
         });
         AudioFixtureAsr { jobs, results }
     }
+    #[cfg(all(debug_assertions, target_arch = "aarch64"))]
+    pub(crate) fn emit_fixture_audio_failure(&self, generation: u64, reason: &str) {
+        self.events_tx
+            .send((generation, AudioEvent::Failed(reason.into())))
+            .unwrap();
+    }
+
     pub(crate) fn opening_microphone(&self) -> bool {
         self.state.phase == Phase::Permissions && self.capture.is_some()
     }
@@ -2196,6 +2203,7 @@ impl Controller {
         {
             self.update_dictation_partial(generation, text);
         }
+        let mut trial_receiver_disconnected = false;
         while let Ok((generation, event)) = self.events.try_recv() {
             if !self.state.accepts(generation) {
                 continue;
@@ -2267,6 +2275,8 @@ impl Controller {
                     if self.state.phase == Phase::Recording && self.recorded_source.is_local() =>
                 {
                     if self.first_run_trial().is_some() {
+                        trial_receiver_disconnected =
+                            message == crate::local_audio::TRIAL_RECEIVER_DISCONNECTED;
                         self.fail_capture(message);
                     } else {
                         self.stop();
@@ -2342,6 +2352,14 @@ impl Controller {
             }
             self.active = None;
             if self.state.phase == Phase::Stopping {
+                // A failed local recognizer drops the PCM receiver before its error arrives.
+                if trial_receiver_disconnected
+                    && self.state.accepts(completion.generation)
+                    && let Err(error) = completion.result
+                    && error.message != crate::local_runtime::TRANSCRIPTION_CANCELLED
+                {
+                    self.stop_failure = Some(self.trial_failure_message(error.message));
+                }
                 self.finish_stopping();
             } else if self.state.complete(
                 completion.generation,

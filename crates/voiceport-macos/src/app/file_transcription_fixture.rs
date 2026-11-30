@@ -574,7 +574,10 @@ pub fn isolated_file_transcription_regression(mtm: MainThreadMarker) {
 }
 
 fn local_batch(app: &NSApplication, owner: &Delegate, folder: &Path) {
-    use crate::local_models::{Entry, Model, ModelKind, SessionSource, WHISPER};
+    use crate::{
+        lifecycle::Phase,
+        local_models::{Entry, Model, ModelKind, SessionSource, WHISPER},
+    };
     static CALLS: std::sync::Mutex<Vec<u8>> = std::sync::Mutex::new(Vec::new());
     static BLOCK: AtomicBool = AtomicBool::new(false);
     let page = owner.file_page();
@@ -675,6 +678,21 @@ fn local_batch(app: &NSApplication, owner: &Delegate, folder: &Path) {
             .title()
             .to_string()
     };
+    let storage = crate::storage::Storage::at(folder.join(crate::storage::NAMESPACE));
+    let backend = crate::audio::devices::fixture::Backend::new(storage);
+    let start_trial = |c: &mut Controller| {
+        c.start_first_run_trial(c.catalog.snapshot(WHISPER).unwrap());
+    };
+    owner.with_controller(|c| {
+        let _asr = c.install_audio_fixture(backend.clone());
+        start_trial(c);
+        assert_eq!(c.state.phase, Phase::Permissions);
+    });
+    act(&page.start);
+    assert!(page.export_operation().is_none() && CALLS.lock().unwrap().is_empty());
+    owner.with_controller(Controller::close_first_run_trial);
+    owner.refresh_file_page();
+    assert!(page.start.isEnabled());
     act(&page.start);
     let first = page.export_operation().unwrap();
     owner.with_controller(|c| {
@@ -688,13 +706,13 @@ fn local_batch(app: &NSApplication, owner: &Delegate, folder: &Path) {
             std::thread::sleep(Duration::from_millis(4));
         }
         assert!(!c.file_jobs.has_active() && c.busy());
-        let storage = crate::storage::Storage::at(folder.join(crate::storage::NAMESPACE));
-        let backend = crate::audio::devices::fixture::Backend::new(storage);
-        let _asr = c.install_audio_fixture(backend.clone());
         let before = backend.counts();
+        let generation = c.state.generation();
         c.start_from_shortcut(None);
+        start_trial(c);
         assert_eq!(backend.counts(), before);
-        assert_eq!(c.state.generation(), 0);
+        assert_eq!(c.state.generation(), generation);
+        assert!(c.first_run_trial().is_none());
         let plan = Plan::resolve(&c.catalog, WHISPER, "en").unwrap();
         let input = Input::open(&paths[0]).unwrap();
         assert_eq!(
@@ -726,7 +744,17 @@ fn local_batch(app: &NSApplication, owner: &Delegate, folder: &Path) {
     select(1);
     assert_eq!(page.result.string().to_string(), "row 2");
     assert_eq!(*CALLS.lock().unwrap(), [1, 3, 2]);
-    owner.with_controller(|c| assert!(!c.busy()));
+    let mut generation_after_trial = 0;
+    owner.with_controller(|c| {
+        assert!(!c.busy());
+        start_trial(c);
+        assert_eq!(c.state.phase, Phase::Permissions);
+        c.close_first_run_trial();
+        assert!(!c.busy());
+        generation_after_trial = c.state.generation();
+    });
+    assert_eq!(backend.counts(), (0, 0, 0, 0));
+    println!("PASS file batch and first-run trial block each other and release admission");
 
     write(1, 0);
     write(2, 4);
@@ -773,7 +801,7 @@ fn local_batch(app: &NSApplication, owner: &Delegate, folder: &Path) {
     }
     owner.with_controller(|c| {
         assert!(!c.busy());
-        assert_eq!(c.state.generation(), 0);
+        assert_eq!(c.state.generation(), generation_after_trial);
         assert!(c.gui_dictation_receipt().is_none());
         assert_eq!(c.input_method(), None);
     });

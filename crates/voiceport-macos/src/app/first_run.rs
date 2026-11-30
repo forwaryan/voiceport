@@ -830,6 +830,30 @@ fn trial_fixture(delegate: &Delegate, panel: Panel, close_phase: Phase) {
     render();
     assert_eq!(shown(), "本地转写线程已断开。 请重新试录。");
 
+    use crate::{local_audio::TRIAL_RECEIVER_DISCONNECTED, local_runtime::TRANSCRIPTION_CANCELLED};
+    let model_error = "合成识别器载入失败。";
+    let overflow = "本地转写音频队列已满。";
+    for (audio_error, asr_error, expected) in [
+        (TRIAL_RECEIVER_DISCONNECTED, model_error, model_error),
+        (
+            TRIAL_RECEIVER_DISCONNECTED,
+            TRANSCRIPTION_CANCELLED,
+            TRIAL_RECEIVER_DISCONNECTED,
+        ),
+        (overflow, model_error, overflow),
+    ] {
+        let generation = start();
+        let (incoming, cancel) = asr.take_live_local(generation, false);
+        delegate.with_controller(|c| c.emit_fixture_audio_failure(generation, audio_error));
+        asr.send_result(generation, Err(asr_error));
+        // Both queues contain their same-generation failure before the first poll.
+        settled(Phase::Failed, Some(""));
+        assert!(cancel.is_cancelled());
+        drop(incoming);
+        render();
+        assert_eq!(shown(), format!("{expected} 请重新试录。"));
+    }
+
     let generation = start();
     if close_phase == Phase::Transcribing {
         stop();

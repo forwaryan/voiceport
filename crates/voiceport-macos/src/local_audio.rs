@@ -8,6 +8,7 @@ pub const RATE: usize = 16_000;
 pub const MAX_SAMPLES: usize = RATE * 180;
 pub const MAX_PACKET_FRAMES: usize = 8192;
 const QUEUE_PACKETS: usize = 128;
+pub(crate) const TRIAL_RECEIVER_DISCONNECTED: &str = "本地转写线程已断开。";
 #[derive(Debug)]
 pub struct Packet {
     pub rate: f64,
@@ -85,7 +86,7 @@ impl Input {
                 Err(if self.retry_recording {
                     "本地转写线程已断开，请重试保留的录音。"
                 } else {
-                    "本地转写线程已断开。"
+                    TRIAL_RECEIVER_DISCONNECTED
                 }
                 .into())
             }
