@@ -95,20 +95,23 @@ impl Preset {
         &self,
         catalog: &Catalog,
     ) -> Result<(), (BlockReason, String)> {
-        self.prepare_app_local_source(catalog).map(|_| ())
+        self.stage_app_local_source(&self.app_local_model(catalog)?)
+            .map(|_| ())
     }
 
-    pub(crate) fn prepare_app_local_source(
+    pub(crate) fn stage_app_local_source(
         &self,
-        catalog: &Catalog,
+        model: &Model,
     ) -> Result<(SessionSource, AppModelAssets), (BlockReason, String)> {
-        let model = self.app_local_model(catalog)?;
-        let (model, assets) = stage_app_model(&model, &self.language)
+        let (model, assets) = stage_app_model(model, &self.language)
             .map_err(|message| self.app_source_error(BlockReason::SourceUnavailable, &message))?;
         Ok((SessionSource::Local(model), assets))
     }
 
-    fn app_local_model(&self, catalog: &Catalog) -> Result<Model, (BlockReason, String)> {
+    pub(crate) fn app_local_model(
+        &self,
+        catalog: &Catalog,
+    ) -> Result<Model, (BlockReason, String)> {
         let source = catalog
             .snapshot(&self.source_id)
             .map_err(|message| self.app_source_error(BlockReason::SourceUnavailable, &message))?;

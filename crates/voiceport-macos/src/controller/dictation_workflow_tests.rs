@@ -648,6 +648,10 @@ pub(super) fn verify_app_local_delivery_and_retry() {
         assert_eq!(receipt.block_reason, Some(BlockReason::SourceUnavailable));
         let (_, error) = rejected.app_source_issue().unwrap();
         assert!(error.contains(diagnostic), "{error}");
+        assert_eq!(
+            rejected.failed_app_binding(),
+            Some(("com.example.Editor", "编辑"))
+        );
         assert!(rejected.recorded_app_assets.is_none());
         assert!(rejected.events.try_recv().is_err());
         rejected.poll();

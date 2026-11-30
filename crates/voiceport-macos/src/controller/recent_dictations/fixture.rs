@@ -77,11 +77,14 @@ impl SyntheticDictations {
         }
     }
 
-    pub(crate) fn reject_missing_scene_model(c: &mut Controller) {
+    pub(crate) fn reject_missing_scene_model(c: &mut Controller, missing_scene: bool) {
         c.workflows = Workflows::load(Some(
-            r#"{"presets":[{"name":"写作","source_id":"fixture-missing-model","language":"zh","dictionary_enabled":false}],"app_rules":{"enabled":true,"bindings":{"com.example.Editor":"写作"},"local_sources":["com.example.Editor"]}}"#,
+            r#"{"presets":[{"name":"写作","source_id":"orca:paraformer-bilingual-zh-en","language":"zh","dictionary_enabled":false}],"app_rules":{"enabled":true,"bindings":{"com.example.Editor":"写作"},"local_sources":["com.example.Editor"]}}"#,
         ))
         .unwrap();
+        if missing_scene {
+            c.workflows.presets.clear();
+        }
         let target = ApplicationTarget {
             pid: 1,
             bundle: "com.example.Editor".into(),

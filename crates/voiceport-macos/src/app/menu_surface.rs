@@ -168,13 +168,8 @@ impl Snapshot {
 impl Delegate {
     pub(super) fn refresh_menu_snapshot(&self, c: &Controller, trusted: bool) -> Snapshot {
         let iv = self.ivars();
-        if iv.context_menu_visible.get()
-            && let Some((recovery, item)) = iv.menu_recovery.borrow().as_ref()
-            && !item.isHidden()
-            && Recovery::read(self, c) != Some(*recovery)
-        {
-            // Never repurpose an item that AppKit may already be tracking.
-            item.setHidden(true);
+        if iv.context_menu_visible.get() {
+            self.update_context_recovery(Recovery::read(self, c));
         }
         let next = Snapshot::read(self, c, trusted);
         let mut cached = iv.menu_snapshot.borrow_mut();
@@ -189,20 +184,30 @@ impl Delegate {
         if let Some(snapshot) = self.ivars().menu_snapshot.borrow().as_ref() {
             self.apply_context_menu(snapshot);
         }
-        self.prepare_context_recovery();
+        self.update_context_recovery(self.current_recovery());
         self.apply_overlay_menu();
         self.prepare_update_menu();
     }
 
-    fn prepare_context_recovery(&self) {
+    fn update_context_recovery(&self, next: Option<Recovery>) {
         let iv = self.ivars();
         let Some(menu) = iv.context_menu.get() else {
             return;
         };
+        if iv
+            .menu_recovery
+            .borrow()
+            .as_ref()
+            .map(|(recovery, _)| *recovery)
+            == next
+        {
+            return;
+        }
+        // Use a fresh sender whenever the projection changes, including while tracking.
         if let Some((_, previous)) = iv.menu_recovery.take() {
             menu.removeItem(&previous);
         }
-        if let Some(recovery) = self.current_recovery() {
+        if let Some(recovery) = next {
             let item = self.menu_item(recovery.title(), sel!(showContextRecovery:), "");
             menu.insertItem_atIndex(&item, 1);
             iv.menu_recovery.replace(Some((recovery, item)));
@@ -216,10 +221,8 @@ impl Delegate {
     fn context_recovery_for(&self, sender: &NSMenuItem) -> Option<Recovery> {
         let displayed = self.ivars().menu_recovery.borrow();
         let (recovery, item) = displayed.as_ref()?;
-        (std::ptr::eq(sender, &**item)
-            && !item.isHidden()
-            && self.current_recovery() == Some(*recovery))
-        .then_some(*recovery)
+        (std::ptr::eq(sender, &**item) && self.current_recovery() == Some(*recovery))
+            .then_some(*recovery)
     }
 
     pub(super) fn show_context_recovery(&self, sender: &NSMenuItem) {
@@ -359,16 +362,27 @@ pub(super) fn isolated_recovery_regression(mtm: MainThreadMarker) {
     d.ivars().context_menu_visible.set(true);
     d.prepare_context_menu();
     assert!(d.ivars().menu_recovery.borrow().is_none()); // Still awaiting readback.
+    let menu = d.ivars().context_menu.get().unwrap();
+    let baseline_items = menu.numberOfItems();
     rig.controller = d.ivars().controller.take().unwrap();
     target.borrow_mut().failure = Some(Failure::FocusElementChanged);
     target.borrow_mut().confirm = true;
     rig.poll();
     d.ivars().controller.replace(Some(rig.controller));
 
-    let open = |kind: RecoveryKind, title: &str| {
-        d.prepare_context_menu();
+    let refresh_tracking = || {
+        d.with_controller(|c| {
+            d.refresh_menu_snapshot(c, false);
+        });
+    };
+    refresh_tracking();
+    assert_eq!(menu.numberOfItems(), baseline_items + 1);
+    assert!(d.ivars().menu_recovery.borrow().is_some());
+    let check_item = |kind: RecoveryKind, title: &str| {
         let (recovery, item) = d.ivars().menu_recovery.borrow().as_ref().unwrap().clone();
         assert_eq!(recovery.kind, kind);
+        assert_eq!(menu.numberOfItems(), baseline_items + 1);
+        assert_eq!(menu.indexOfItem(&item), 1);
         assert_eq!(item.title().to_string(), title);
         assert_eq!(item.action(), Some(sel!(showContextRecovery:)));
         assert_eq!(d.context_recovery_for(&item), Some(recovery));
@@ -381,26 +395,75 @@ pub(super) fn isolated_recovery_regression(mtm: MainThreadMarker) {
         }
         assert!(d.ivars().window.get().is_none());
     };
-    let receipt = open(RecoveryKind::Delivery, "查看投递回执…");
+    let open = |kind, title| {
+        d.prepare_context_menu();
+        check_item(kind, title)
+    };
+    let receipt = check_item(RecoveryKind::Delivery, "查看投递回执…");
+    refresh_tracking();
+    assert!(std::ptr::eq(
+        &*receipt,
+        &*check_item(RecoveryKind::Delivery, "查看投递回执…")
+    ));
     assert_eq!(target.borrow().writes, 1);
     d.with_controller(|c| c.transcript.clear());
     stale(&receipt); // Click before the menu refresh sees the cleared text.
-    d.with_controller(|c| {
-        d.refresh_menu_snapshot(c, false);
-    });
-    assert!(receipt.isHidden());
+    refresh_tracking();
+    assert_eq!(menu.numberOfItems(), baseline_items);
+    assert_eq!(menu.indexOfItem(&receipt), -1);
     assert_eq!(target.borrow().writes, 1);
 
-    d.with_controller(SyntheticDictations::reject_missing_scene_model);
+    d.with_controller(|c| SyntheticDictations::reject_missing_scene_model(c, true));
     let rule = open(RecoveryKind::SceneRule, "检查此规则…");
-    d.with_controller(SyntheticDictations::reject_missing_scene_model);
-    stale(&rule); // Same action in a new session, before refresh or reopening.
-    let current = open(RecoveryKind::SceneRule, "检查此规则…");
+    d.with_controller(|c| {
+        c.workflows
+            .presets
+            .push(crate::dictation_workflows::Preset {
+                name: "写作".into(),
+                source_id: crate::local_models::PARAFORMER.into(),
+                language: "zh".into(),
+                dictionary_enabled: false,
+                output_rules: Default::default(),
+            });
+    });
     stale(&rule);
+    refresh_tracking();
+    assert_eq!(menu.numberOfItems(), baseline_items);
+
+    let folder = tempfile::tempdir().unwrap();
+    d.with_controller(|c| SyntheticDictations::reject_missing_scene_model(c, false));
+    let old_model = open(RecoveryKind::SceneRule, "检查此规则…");
+    d.with_controller(|c| SyntheticDictations::reject_missing_scene_model(c, false));
+    stale(&old_model); // Same action in a new session, before refresh or reopening.
+    refresh_tracking();
+    let current = check_item(RecoveryKind::SceneRule, "检查此规则…");
+    stale(&old_model);
+    #[cfg(target_arch = "aarch64")]
+    {
+        // These headers pass catalog preflight but cannot initialize a recognizer.
+        use crate::local_models::{Catalog, PARAFORMER};
+        let runtime = folder.path().join("runtime");
+        let weights = folder.path().join("paraformer-bilingual-zh-en");
+        std::fs::create_dir(&runtime).unwrap();
+        std::fs::create_dir(&weights).unwrap();
+        std::fs::write(runtime.join("package.json"), br#"{"version":"1.12.37"}"#).unwrap();
+        for name in ["libsherpa-onnx-c-api.dylib", "libonnxruntime.1.23.2.dylib"] {
+            std::fs::write(runtime.join(name), [0xcf, 0xfa, 0xed, 0xfe, 0x0c, 0, 0, 1]).unwrap();
+        }
+        for name in ["encoder.int8.onnx", "decoder.int8.onnx", "tokens.txt"] {
+            std::fs::write(weights.join(name), [1]).unwrap();
+        }
+        d.with_controller(|c| {
+            c.catalog = Catalog::discover(folder.path(), &runtime, PARAFORMER, "aarch64");
+            assert!(c.catalog.snapshot(PARAFORMER).is_ok());
+        });
+        stale(&current);
+        refresh_tracking();
+        assert_eq!(menu.numberOfItems(), baseline_items);
+    }
     d.with_controller(|c| c.workflows = Workflows::default());
     stale(&current);
 
-    let folder = tempfile::tempdir().unwrap();
     let storage = Storage::at(folder.path().canonicalize().unwrap().join(NAMESPACE));
     d.with_controller(|c| SyntheticDictations::retain_interrupted(c, &storage));
     let fragment = open(RecoveryKind::Fragment, "查看保留片段…");

@@ -18,7 +18,7 @@ use crate::{
 };
 #[path = "controller/dictation_result.rs"]
 mod dictation_result;
-use dictation_result::{GuiResultContext, RetainedGuiResult};
+use dictation_result::{FailedAppBinding, FailedAppModel, GuiResultContext, RetainedGuiResult};
 #[cfg(test)]
 #[path = "controller/dictation_workflow_tests.rs"]
 mod dictation_workflow_tests;
@@ -691,20 +691,36 @@ impl Controller {
         if self.state.phase != Phase::Failed || !self.state.accepts(receipt.generation) {
             return None;
         }
-        let (bundle, scene) = self.gui_result_context.failed_app_binding.as_ref()?;
+        let binding = self.gui_result_context.failed_app_binding.as_ref()?;
         let selection = self
             .workflows
             .app_rules
-            .selection(Some(bundle), &self.workflows.presets);
-        let current_scene = match selection {
-            AppRuleSelection::Application {
-                preset,
-                local_source: true,
-            } => &preset.name,
-            AppRuleSelection::MissingLocalScene(name) => name,
-            _ => return None,
+            .selection(Some(&binding.bundle), &self.workflows.presets);
+        let still_current = match (selection, &binding.model) {
+            (AppRuleSelection::MissingLocalScene(name), None) => name == binding.scene,
+            (
+                AppRuleSelection::Application {
+                    preset,
+                    local_source: true,
+                },
+                Some(failed),
+            ) => {
+                preset.name == binding.scene
+                    && preset.source_id == failed.source_id
+                    && preset.language == failed.language
+                    && match (
+                        &failed.preparation_model,
+                        preset.app_local_model(&self.catalog),
+                    ) {
+                        (None, Err(_)) => true,
+                        // A preflight pass is not proof that a recognizer can be initialized.
+                        (Some(previous), Ok(current)) => *previous == current,
+                        _ => false,
+                    }
+            }
+            _ => false,
         };
-        (current_scene == scene).then_some((bundle, scene))
+        still_current.then_some((&binding.bundle, &binding.scene))
     }
     pub(crate) fn retained_gui_result(&self) -> Option<&RetainedGuiResult> {
         self.retained_gui_result.as_ref().filter(|result| {
@@ -864,10 +880,15 @@ impl Controller {
         automatic: bool,
         target: Option<&ApplicationTarget>,
         scene: String,
+        model: Option<FailedAppModel>,
     ) {
         self.reject_gui_start(&error, reason, automatic);
         self.gui_result_context.app_source_issue = Some(error);
-        self.gui_result_context.failed_app_binding = target.map(|t| (t.bundle.clone(), scene));
+        self.gui_result_context.failed_app_binding = target.map(|t| FailedAppBinding {
+            bundle: t.bundle.clone(),
+            scene,
+            model,
+        });
     }
     fn mark_start_rejected(&mut self, message: &str) {
         if self.interrupted_recording.take().is_some() {
@@ -1080,20 +1101,32 @@ impl Controller {
                     automatic,
                     target,
                     name.to_owned(),
+                    None,
                 );
                 return None;
             }
         };
         let (source, source_id, language, app_assets) = if let Some(preset) = local_preset {
-            match preset.prepare_app_local_source(&self.catalog) {
+            let model = preset.app_local_model(&self.catalog);
+            match model
+                .as_ref()
+                .map_err(Clone::clone)
+                .and_then(|model| preset.stage_app_local_source(model))
+            {
                 Ok((source, assets)) => (source, &preset.source_id, &preset.language, Some(assets)),
                 Err((reason, error)) => {
+                    let failed = FailedAppModel {
+                        source_id: preset.source_id.clone(),
+                        language: preset.language.clone(),
+                        preparation_model: model.ok(),
+                    };
                     self.reject_app_local_start(
                         reason,
                         error,
                         automatic,
                         target,
                         preset.name.clone(),
+                        Some(failed),
                     );
                     return None;
                 }
