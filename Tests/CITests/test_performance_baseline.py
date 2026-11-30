@@ -1,6 +1,11 @@
+import json
 from pathlib import Path
 import sys
+import tempfile
+from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
+import wave
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'scripts'))
 from performance_baseline import live_summary
@@ -35,3 +40,86 @@ class LiveBaselineTests(unittest.TestCase):
         self.assertEqual(stats['open_ms'], dict(n=0, failed=1, unobserved=1))
         self.assertNotIn('cer', stats)
         self.assertNotIn('recognizer_open_share', stats)
+
+    def test_successful_round_with_missing_construction_still_counts_for_cer(self):
+        stats = live_summary([live_row(open_ms=None)], 1, '你好')
+        self.assertEqual(stats['open_ms'], dict(n=0, failed=0, unobserved=1))
+        self.assertEqual(stats['recognizer_open_share'], dict(n=0))
+        self.assertEqual(stats['cer']['ratio'], 0)
+
+    def test_live_requires_correct_iteration_even_for_one_round(self):
+        from performance_baseline import MeasurementError, live_rows
+
+        row = live_row(scene='local_live_recognizer', iteration=99)
+        with self.assertRaises(MeasurementError):
+            live_rows((json.dumps(row) + '\n').encode(), 1)
+
+    def test_file_mode_ignores_unrelated_package_backup(self):
+        from performance_baseline import MANIFEST, file_identity, model_suite
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / 'assets.onnx').write_bytes(b'model')
+            (root / 'keep.dylib').write_bytes(b'runtime')
+            (root / 'backup-package.json').mkdir()
+            (root / 'package.json').write_text('{}')
+            (root / 'samples.identity.json').write_text(json.dumps(
+                dict(manifest=file_identity(MANIFEST), samples={})))
+            run = SimpleNamespace(report={})
+            args = SimpleNamespace(samples_dir=root, model_dir=root, runtime_dir=root,
+                                   model_id='fixture', live=False)
+            with patch('performance_baseline.file_suite') as file_suite:
+                model_suite(run, args, {'samples': []}, None)
+                file_suite.assert_called_once()
+            self.assertEqual(set(run.report['runtime']), {'keep.dylib', 'package.json'})
+
+    def test_live_rejects_empty_or_truncated_component(self):
+        from performance_baseline import MeasurementError, live_samples
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            samples = [dict(id='short', reference='甲', asr_language='zh'),
+                       dict(id='broken', reference='乙', asr_language='zh')]
+            manifest = dict(samples=samples, synth=dict(gap_ms=100))
+            for scenario in ('empty', 'truncated'):
+                with self.subTest(scenario=scenario):
+                    for sample in samples:
+                        path = root / (sample['id'] + '.wav')
+                        broken = sample['id'] == 'broken'
+                        with wave.open(str(path), 'wb') as output:
+                            output.setparams((1, 2, 16000, 0, 'NONE', 'not compressed'))
+                            output.writeframes(b'\x00\x01' * (0 if broken and scenario == 'empty' else 20))
+                        if broken and scenario == 'truncated':
+                            path.write_bytes(path.read_bytes()[:-4])
+                    with self.assertRaises(MeasurementError):
+                        live_samples(SimpleNamespace(out=root), root, manifest)
+
+    def test_live_preserves_warm_rows_before_child_failure(self):
+        from performance_baseline import MeasurementError, Run, live_suite
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            sample = dict(id='short', reference='你好', asr_language='zh')
+            with wave.open(str(root / 'short.wav'), 'wb') as output:
+                output.setparams((1, 2, 16000, 0, 'NONE', 'not compressed'))
+                output.writeframes(b'\x00\x01' * 20)
+            binary = root / 'fake_asr'
+            sample_line = live_row(scene='local_live_recognizer')
+            command = ('import json, sys\n'
+                       f'row = {sample_line!r}\n'
+                       'for index in range(1, min(int(sys.argv[-1]), 2) + 1):\n'
+                       '    print(json.dumps(dict(row, iteration=index)), flush=True)\n'
+                       'if int(sys.argv[-1]) > 1:\n'
+                       '    print("{", end="", flush=True)\n'
+                       '    sys.exit(7)\n')
+            binary.write_text(f'#!{sys.executable}\n{command}')
+            binary.chmod(0o700)
+            run = Run(root / 'proof')
+            run.report['model_measurements'] = {}
+            args = SimpleNamespace(runs=2, model_id='fixture', model_dir=root, runtime_dir=root)
+            with self.assertRaises(MeasurementError):
+                live_suite(run, args, dict(samples=[sample], synth=dict(gap_ms=100)), root, binary)
+            warm = run.report['model_measurements']['short/process_warm']
+            self.assertEqual((warm['successful'], warm['unobserved'], warm['warmup_failed']), (1, 1, False))
+            self.assertEqual(run.report['checks'][-1]['exit_code'], 7)
+            self.assertTrue(run.report['checks'][-1]['cleanup_confirmed'])

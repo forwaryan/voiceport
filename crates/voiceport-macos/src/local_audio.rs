@@ -58,7 +58,16 @@ pub fn channel() -> (Input, Incoming) {
 }
 impl Input {
     pub fn send(&self, packet: Packet) -> Result<(), String> {
+        self.send_observed(packet, || {})
+    }
+
+    pub(crate) fn send_observed(
+        &self,
+        packet: Packet,
+        before_enqueue: impl FnOnce(),
+    ) -> Result<(), String> {
         packet.validate()?;
+        before_enqueue();
         match self.sender.try_send(packet) {
             Ok(()) => Ok(()),
             Err(TrySendError::Full(_)) => {

@@ -8,6 +8,45 @@ fn ms(duration: Duration) -> f64 {
     duration.as_secs_f64() * 1000.0
 }
 
+#[cfg(target_arch = "aarch64")]
+pub(crate) fn verify_performance_model(
+    id: &str,
+    directory: &Path,
+    runtime: &Path,
+) -> Result<(), String> {
+    use std::io::Read;
+
+    let definition = crate::model_library::MODELS
+        .iter()
+        .find(|item| item.id == id)
+        .ok_or("expected a catalog model ID")?;
+    if !definition.kind.streaming() || !definition.kind.supports_language("zh") {
+        return Err("live samples require streaming Chinese and automatic language".into());
+    }
+    for asset in definition.assets {
+        let file = crate::local_models::model_file(&directory.join(asset.name))
+            .map_err(|error| error.to_string())?;
+        let mut file = file.take(asset.bytes + 1);
+        let mut hash = ring::digest::Context::new(&ring::digest::SHA256);
+        let mut chunk = [0_u8; 64 * 1024];
+        let mut bytes = 0_u64;
+        loop {
+            let size = file.read(&mut chunk).map_err(|error| error.to_string())?;
+            if size == 0 {
+                break;
+            }
+            bytes += size as u64;
+            hash.update(&chunk[..size]);
+        }
+        if bytes != asset.bytes || crate::model_library::hex(hash.finish().as_ref()) != asset.sha256
+        {
+            return Err(format!("{} does not match the pinned model", asset.name));
+        }
+    }
+    drop(stage_verified_runtime(runtime)?);
+    Ok(())
+}
+
 pub(crate) fn performance_model(args: [&str; 6], live: bool, peak_footprint: impl Fn() -> u64) {
     let [id, directory, runtime, sample, language, runs] = args;
     let (directory, runtime, sample) =
@@ -91,15 +130,18 @@ fn measure_live(model: &Model, language: &str, clip: &Packet) -> Value {
             let construct = StageTimer::start(Instant::now);
             let mut opened = None;
             let mut partial = None;
-            let result = Session::new(model, language, &cancel).and_then(|session| {
+            let mut done = None;
+            let result = Session::new(model, language, &cancel).and_then(|mut session| {
                 opened = construct.finish(Instant::now);
-                receive_live(session, incoming, &cancel, |text| {
+                let result = receive_live(&mut session, incoming, &cancel, |text| {
                     if partial.is_none() && !text.trim().is_empty() {
                         partial = Some(Instant::now());
                     }
-                })
+                });
+                done = Some(Instant::now()); // Still inside the session's lifetime.
+                result
             });
-            (result, opened, partial, Instant::now())
+            (result, opened, partial, done)
         });
         let mut first_frame = None;
         let mut sent = 0;
@@ -108,16 +150,23 @@ fn measure_live(model: &Model, language: &str, clip: &Packet) -> Value {
             sent += samples.len();
             let due = start + Duration::from_secs_f64(sent as f64 / clip.rate);
             thread::sleep(due.saturating_duration_since(Instant::now()));
-            let observed = Instant::now();
-            input_result = input.send(Packet {
-                rate: clip.rate,
-                channels: 1,
-                samples: samples.to_vec(),
-            });
+            let mut observed = None;
+            input_result = input.send_observed(
+                Packet {
+                    rate: clip.rate,
+                    channels: 1,
+                    samples: samples.to_vec(),
+                },
+                || {
+                    if first_frame.is_none() {
+                        observed = Some(Instant::now());
+                    }
+                },
+            );
             if input_result.is_err() {
                 break;
             }
-            first_frame.get_or_insert(observed);
+            first_frame = first_frame.or(observed);
         }
         let stop = if input_result.is_ok() {
             let now = Instant::now();
@@ -134,9 +183,9 @@ fn measure_live(model: &Model, language: &str, clip: &Packet) -> Value {
             "first_nonempty_partial_ms": partial.filter(|time| stop.is_some_and(|stop| *time < stop))
                 .and_then(|time| start_timer.finish(|| time)).map(ms),
             "stop_to_final_ms": stop.filter(|_| result.is_ok())
-                .and_then(|stop| done.checked_duration_since(stop)).map(ms),
+                .and_then(|stop| done?.checked_duration_since(stop)).map(ms),
             "open_ms": opened.map(ms),
-            "final_ms": result.as_ref().ok().and_then(|_| start_timer.finish(|| done)).map(ms),
+            "final_ms": done.filter(|_| result.is_ok()).and_then(|done| start_timer.finish(|| done)).map(ms),
             "error": result.as_ref().err(),
             "text": result.ok(),
         })
@@ -153,6 +202,13 @@ fn paced_pcm_uses_native_stream_and_rejects_silence() {
     else {
         panic!("expected local fixture source");
     };
+    let reason = verify_performance_model(
+        crate::local_models::PARAFORMER,
+        &model.directory,
+        &model.runtime,
+    )
+    .unwrap_err();
+    assert!(reason.contains("does not match the pinned model"));
     let mut clip = Packet {
         rate: RATE as f64,
         channels: 1,

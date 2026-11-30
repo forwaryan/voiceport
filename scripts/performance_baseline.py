@@ -88,8 +88,8 @@ class Run:
 def measurement_rows(content, scene, count):
     rows = [json.loads(line) for line in content.splitlines()]
     selected = [row for row in rows if row['scene'] == scene]
-    if len(selected) != count or (count > 1 and
-                                  [r['iteration'] for r in selected] != list(range(1, count + 1))):
+    if len(selected) != count or (not scene.startswith('idle_') and
+                                 [r.get('iteration') for r in selected] != list(range(1, count + 1))):
         raise MeasurementError(f'{scene}: expected {count} ordered observations')
     return selected
 
@@ -172,7 +172,11 @@ def live_samples(run, samples, manifest):
             if audio_format[:2] != (1, 2) or (params and params != audio_format):
                 raise MeasurementError('live samples require matching mono PCM16 WAVs')
             params = audio_format
-            parts.append(source.readframes(source.getnframes()))
+            frames = source.getnframes()
+            part = source.readframes(frames)
+            if not frames or len(part) != frames * 2:
+                raise MeasurementError(f"{sample['id']}: empty or truncated live sample")
+            parts.append(part)
     long = run.out / 'long.wav'
     with wave.open(str(long), 'wb') as destination:
         destination.setparams((*params, 0, 'NONE', 'not compressed'))
@@ -182,13 +186,56 @@ def live_samples(run, samples, manifest):
             ('long', long, '', ' '.join(sample['reference'] for sample in sequence))]
 
 
+LIVE_TIMINGS = ('capture_first_frame_ms', 'first_nonempty_partial_ms', 'stop_to_final_ms',
+                'open_ms', 'final_ms')
+LIVE_ROW_KEYS = {*LIVE_TIMINGS, 'scene', 'iteration', 'text', 'error', 'peak_phys_footprint_bytes'}
+
+
+def live_rows(content, count, partial=False):
+    rows = []
+    for line in content.splitlines(keepends=True):
+        try:
+            row = json.loads(line)
+            if (not line.endswith(b'\n') or not isinstance(row, dict) or row.keys() != LIVE_ROW_KEYS
+                    or row['scene'] != 'local_live_recognizer' or len(rows) == count
+                    or type(row['iteration']) is not int or row['iteration'] != len(rows) + 1
+                    or (not isinstance(row['text'], str) if row['error'] is None
+                        else not isinstance(row['error'], str) or row['text'] is not None)
+                    or type(row['peak_phys_footprint_bytes']) is not int
+                    or row['peak_phys_footprint_bytes'] < 0
+                    or any(row[key] is not None and (type(row[key]) not in (int, float)
+                           or not math.isfinite(row[key]) or row[key] < 0) for key in LIVE_TIMINGS)):
+                raise ValueError('invalid live row')
+        except (ValueError, OverflowError) as error:
+            if partial:
+                break  # Preserve only the valid, complete prefix.
+            raise MeasurementError('invalid or out-of-order live observation') from error
+        rows.append(row)
+    if not partial and len(rows) != count:
+        raise MeasurementError(f'live: expected {count} ordered observations')
+    return rows
+
+
+def live_check(run, rows, label, argv, count):
+    try:
+        stdout = run.check(label, [*argv, count], 150 * count, output=True)
+    except MeasurementError:
+        check = run.report['checks'][-1]
+        if check['label'] == label and check['cleanup_confirmed'] and 'stdout_bytes' in check:
+            with Path(check['stdout']).open('rb') as source:
+                stdout = source.read(1024 * 1024 + 1)
+            if len(stdout) <= 1024 * 1024:
+                rows.extend(live_rows(stdout, count, partial=True))
+        raise
+    rows.extend(live_rows(stdout, count))
+
+
 def live_summary(rows, expected, reference):
     successful = [row for row in rows if row['error'] is None]
     failed = len(rows) - len(successful)
     missing = expected - len(rows)
     stats = summarize(successful) if successful else {}
-    for key in ('capture_first_frame_ms', 'first_nonempty_partial_ms', 'stop_to_final_ms',
-                'open_ms', 'final_ms'):
+    for key in LIVE_TIMINGS:
         metric = stats.setdefault(key, {'n': 0})
         metric.update(failed=failed, unobserved=expected - failed - metric['n'])
     stats.update(successful=len(successful), failed=failed, unobserved=missing)
@@ -205,7 +252,9 @@ def score_model(stats, rows, reference):
     characters = len(reference) * len(rows)
     stats['cer'] = {'edits': distance, 'reference_characters': characters,
                     'ratio': distance / characters}
-    stats['recognizer_open_share'] = percentiles([row['open_ms'] / row['final_ms'] for row in rows])
+    shares = [row['open_ms'] / row['final_ms'] for row in rows
+              if row['open_ms'] is not None and row['final_ms'] is not None and row['final_ms'] > 0]
+    stats['recognizer_open_share'] = percentiles(shares) if shares else {'n': 0}
 
 
 def live_suite(run, args, manifest, samples, binary):
@@ -226,17 +275,18 @@ def live_suite(run, args, manifest, samples, binary):
         cold = []
         try:
             for index in range(1, args.runs + 1):
-                stdout = run.check(f'{name}-cold-{index}', [*argv, 1], 150, output=True)
-                cold.extend(measurement_rows(stdout, 'local_live_recognizer', 1))
+                live_check(run, cold, f'{name}-cold-{index}', argv, 1)
         finally:
             measurements[f'{name}/process_cold'] = live_summary(cold, args.runs, reference)
             run.save()
-        stdout = run.check(f'{name}-warm', [*argv, args.runs + 1], 150 * (args.runs + 1), output=True)
-        warmup, *warm = measurement_rows(stdout, 'local_live_recognizer', args.runs + 1)
-        stats = live_summary(warm, args.runs, reference)
-        stats['warmup_failed'] = warmup['error'] is not None
-        measurements[f'{name}/process_warm'] = stats
-        run.save()
+        warm = []
+        try:
+            live_check(run, warm, f'{name}-warm', argv, args.runs + 1)
+        finally:
+            stats = live_summary(warm[1:], args.runs, reference)
+            stats['warmup_failed'] = warm[0]['error'] is not None if warm else None
+            measurements[f'{name}/process_warm'] = stats
+            run.save()
     if any(file_identity(path) != {key: inputs[name][key] for key in ('sha256', 'bytes')}
            for name, path, _, _ in clips):
         raise MeasurementError('live WAV inputs changed during measurement')
@@ -253,9 +303,13 @@ def model_suite(run, args, manifest, binary):
             raise MeasurementError(f'{name}: audio digest differs from its recorded identity')
     for origin, directory, known_suffix in (
         ('model', args.model_dir, ('.onnx', 'tokens.txt')),
-        ('runtime', args.runtime_dir, ('.dylib', 'package.json')),
+        ('runtime', args.runtime_dir, ('.dylib',)),
     ):
         files = sorted(path for path in directory.iterdir() if path.name.endswith(known_suffix))
+        if files and origin == 'runtime':
+            package = directory / 'package.json'
+            if package.exists() or package.is_symlink():
+                files.append(package)
         if not files or any(path.is_symlink() or not path.is_file() for path in files):
             raise MeasurementError(f'{origin}: supply an owned directory with regular input files')
         run.report[origin] = {path.name: file_identity(path) for path in files}
@@ -263,6 +317,10 @@ def model_suite(run, args, manifest, binary):
                       sample_generator={key: value for key, value in identities.items() if key != 'samples'},
                       model_input='paced_pcm' if args.live else 'file')
     if args.live:
+        run.report['model_asset_identity'] = 'unverified'
+        run.check('model-asset-identity', [binary, 'model-live-check', args.model_id,
+                                          args.model_dir.resolve(), args.runtime_dir.resolve()], 150)
+        run.report['model_asset_identity'] = 'catalog_and_runtime_pins_matched'
         live_suite(run, args, manifest, samples, binary)
     else:
         file_suite(run, args, manifest, samples, binary)
