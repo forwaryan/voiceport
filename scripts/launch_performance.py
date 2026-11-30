@@ -31,6 +31,13 @@ class FirstRunWindow(ValueError):
     pass
 
 
+class ObservationError(ValueError):
+    def __init__(self, reason, code, *, retry=False):
+        super().__init__(reason)
+        self.code = code
+        self.retry = retry
+
+
 def now():
     return time.clock_gettime(time.CLOCK_MONOTONIC)
 
@@ -41,24 +48,37 @@ def observation(status, **data):
 
 def observe(process, start, condition, *, once=False):
     end = start + DEADLINE
-    try:
-        while now() < end and process.poll() is None:
+    detail = {}
+    while now() < end and process.poll() is None:
+        error = None
+        try:
             ready = condition(end)
-            observed = now()
-            if process.poll() is not None or observed > end:
-                break
-            if ready:
-                return observation('valid', ms=(observed - start) * 1000)
+        except (OSError, ValueError, KeyError, TypeError) as failure:
+            error = failure
+            ready = False
+        observed = now()
+        if error is not None:
+            detail = {'reason': str(error)}
+            if isinstance(error, ObservationError):
+                detail['error_code'] = error.code
+        if observed > end:
+            return observation('timeout', **detail)
+        if process.poll() is not None:
+            break
+        if ready:
+            prior = {'prior_error_code': detail['error_code']} if 'error_code' in detail else {}
+            return observation('valid', ms=(observed - start) * 1000, **prior)
+        if isinstance(error, FirstRunWindow):
+            return observation('unavailable', reason='first_run_window')
+        if isinstance(error, ObservationError) and error.retry:
             if once:
-                return observation('failed', reason='condition_not_satisfied')
-            time.sleep(min(0.01, end - observed))
-    except FirstRunWindow:
-        return observation('unavailable', reason='first_run_window')
-    except (OSError, ValueError, KeyError, TypeError) as error:
-        return observation('failed', reason=str(error))
+                return observation('timeout', **detail)
+        elif error is not None or once:
+            return observation('failed', **(detail or {'reason': 'condition_not_satisfied'}))
+        time.sleep(min(0.01, end - observed))
     if process.poll() is None:
-        return observation('timeout')
-    return observation('failed', exit_code=process.returncode)
+        return observation('timeout', **detail)
+    return observation('failed', exit_code=process.returncode, **detail)
 
 
 def status(cli, bundle, sock, process, remaining, require_idle=False):
@@ -71,9 +91,11 @@ def status(cli, bundle, sock, process, remaining, require_idle=False):
     except subprocess.TimeoutExpired:
         return False
     reply = json.loads(result.stdout)
-    if reply['schema_version'] == 1 and reply['status'] == 'error' and reply['error']['code'] in (
-            'app_not_running', 'busy'):
-        return False
+    if reply['schema_version'] == 1 and reply['status'] == 'error':
+        code = reply['error']['code']
+        if code in ('app_not_running', 'busy'):
+            return False
+        raise ObservationError('CLI status returned an error', code, retry=code == 'timeout')
     if reply['schema_version'] != 1 or result.returncode or reply['status'] != 'ok':
         raise ValueError('unexpected CLI status response')
     data = reply['data']
@@ -91,7 +113,7 @@ def menu_samples(native, process, session, start, row):
     def menu(action, deadline, posted=None):
         result = native.vp_menu(process.pid, session, action, deadline, posted)
         if result < 0:
-            raise ValueError(f'AX observation failed ({result})')
+            raise ObservationError('AX observation failed', result)
         return result == 1
 
     row['menu_ready_ms'] = observe(process, start, lambda deadline: menu(BUTTON, deadline))
@@ -123,17 +145,17 @@ def idle_sample(native, process, ready):
     if initial['status'] != 'valid':
         return {**initial, 'phase': 'before_window'}
     before, after = (ctypes.c_uint64 * 4)(), (ctypes.c_uint64 * 4)()
-    if not native.vp_usage(process.pid, before):
+    started, ended = ctypes.c_double(), ctypes.c_double()
+    if not native.vp_usage(process.pid, before, ctypes.byref(started)):
         return observation('failed', reason='start_counters_unavailable')
-    started = now()
     try:
         process.wait(timeout=IDLE_SECONDS)
         return observation('failed', reason='process_exited_during_idle', exit_code=process.returncode)
     except subprocess.TimeoutExpired:
         pass
-    if not native.vp_usage(process.pid, after):
+    if not native.vp_usage(process.pid, after, ctypes.byref(ended)):
         return observation('failed', reason='end_counters_unavailable')
-    elapsed = now() - started
+    elapsed = ended.value - started.value
     cpu, package, interrupt = (after[i] - before[i] for i in range(3))
     if elapsed < IDLE_SECONDS or min(cpu, package, interrupt) < 0:
         return observation('failed', reason='invalid_counter_window')
@@ -187,7 +209,7 @@ def sample(native, session, bundle, binary, cli, out, row):
                     if window == 2:
                         raise FirstRunWindow
                     if window < 0:
-                        raise ValueError('app window observation failed')
+                        raise ObservationError('app window observation failed', window)
                     return window == 1 and query(deadline, True)
 
                 row['idle'] = idle_sample(native, process, ready)
@@ -242,7 +264,7 @@ def native_probe(out, report):
     native.vp_menu.argtypes = (ctypes.c_int, ctypes.c_uint, ctypes.c_int, ctypes.c_double,
                                ctypes.POINTER(ctypes.c_double))
     native.vp_window.argtypes = (ctypes.c_int, ctypes.c_double)
-    native.vp_usage.argtypes = (ctypes.c_int, ctypes.POINTER(ctypes.c_uint64))
+    native.vp_usage.argtypes = (ctypes.c_int, ctypes.POINTER(ctypes.c_uint64), ctypes.POINTER(ctypes.c_double))
     return native
 
 

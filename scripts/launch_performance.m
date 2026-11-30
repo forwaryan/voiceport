@@ -47,7 +47,11 @@ static id attribute(Query *q, AXUIElementRef node, CFStringRef name) {
     if (!budget(q)) return nil;
     CFTypeRef value = NULL;
     AXError result = AXUIElementCopyAttributeValue(node, name, &value);
-    if (result != kAXErrorNoValue) q->error = result;
+    // Identifier and title are candidate filters. Separators and other
+    // unrelated elements can legitimately omit either attribute.
+    bool optional = CFEqual(name, kAXIdentifierAttribute) || CFEqual(name, kAXTitleAttribute);
+    if (result != kAXErrorNoValue && !(optional && result == kAXErrorAttributeUnsupported))
+        q->error = result;
     return CFBridgingRelease(value);
 }
 
@@ -167,15 +171,16 @@ int vp_window(pid_t pid, double deadline) {
                 if ([attribute(&q, element, kAXTitleAttribute) isEqual:@"VoicePort · 首次使用与自检"] &&
                     frame(&q, element, &ax) && CGRectEqualToRect(ax, visible)) return 2;
             }
-            if (q.error) return -1;
+            if (q.error) return q.error;
         }
         return !occupied;
     }
 }
 
-int vp_usage(pid_t pid, uint64_t *values) {
+int vp_usage(pid_t pid, uint64_t *values, double *sampled) {
     struct rusage_info_v4 sample;
     if (proc_pid_rusage(pid, RUSAGE_INFO_V4, (rusage_info_t *)&sample)) return 0;
+    *sampled = monotonic();
     values[0] = sample.ri_user_time + sample.ri_system_time;
     values[1] = sample.ri_pkg_idle_wkups;
     values[2] = sample.ri_interrupt_wkups;

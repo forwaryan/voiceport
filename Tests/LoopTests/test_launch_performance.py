@@ -98,6 +98,42 @@ class LaunchPerformanceTests(unittest.TestCase):
                                           SimpleNamespace(pid=22), 2.75))
         self.assertEqual(run.call_args.kwargs['timeout'], 2.75)
 
+    def test_structured_ipc_timeout_keeps_its_code_and_retries_within_budget(self):
+        bundle = Path('/synthetic/VoicePort.app')
+        process = SimpleNamespace(pid=22, poll=lambda: None)
+        timeout = subprocess.CompletedProcess([], 1, json.dumps(dict(
+            schema_version=1, status='error', error={'code': 'timeout'})))
+        ready = subprocess.CompletedProcess([], 0, json.dumps(dict(schema_version=1, status='ok', data=dict(
+            pid=22, bundle_path=str(bundle), readiness={'instance': 'matched'}))))
+        for once, duration, expected in ((False, 1, 'valid'), (False, 5, 'timeout'), (True, 1, 'timeout')):
+            with self.subTest(once=once, duration=duration):
+                clock = [10]
+                outcomes = iter([timeout, ready])
+
+                def run(*args, **kwargs):
+                    clock[0] += duration
+                    return next(outcomes)
+
+                with patch.object(probe, 'now', side_effect=lambda: clock[0]), patch.object(
+                        probe.subprocess, 'run', side_effect=run) as client, patch.object(probe.time, 'sleep'):
+                    observed = probe.observe(process, 10, lambda deadline: probe.status(
+                        'voiceport', bundle, 'private.sock', process, deadline - probe.now()), once=once)
+                self.assertEqual(observed['status'], expected)
+                code_key = 'prior_error_code' if expected == 'valid' else 'error_code'
+                self.assertEqual(observed[code_key], 'timeout')
+                self.assertEqual([call.kwargs['timeout'] for call in client.call_args_list],
+                                 [5, 4] if expected == 'valid' else [5])
+
+    def test_late_ax_error_preserves_native_code_as_timeout(self):
+        app = SimpleNamespace(pid=22, poll=lambda: None)
+        native = Mock()
+        native.vp_menu.return_value = -25204
+        with patch.object(probe, 'now', side_effect=[10, 16]):
+            row = {}
+            self.assertTrue(probe.menu_samples(native, app, 7, 10, row))
+        self.assertEqual(row['menu_ready_ms']['status'], 'timeout')
+        self.assertEqual(row['menu_ready_ms']['error_code'], -25204)
+
     def test_idle_end_is_checked_once_even_if_state_recovers(self):
         native = Mock()
         app = Mock()
@@ -109,11 +145,41 @@ class LaunchPerformanceTests(unittest.TestCase):
             raise subprocess.TimeoutExpired('synthetic-app', timeout)
 
         app.wait.side_effect = wait
+
+        def usage(pid, values, sampled):
+            ctypes.cast(sampled, ctypes.POINTER(ctypes.c_double))[0] = clock[0]
+            return 1
+
+        native.vp_usage.side_effect = usage
         ready = Mock(side_effect=[True, False, True])
         with patch.object(probe, 'now', side_effect=lambda: clock[0]):
             row = probe.idle_sample(native, app, ready)
         self.assertEqual([call.args[0] for call in ready.call_args_list], [15, 75])
         self.assertEqual(row, dict(status='failed', phase='after_window', reason='condition_not_satisfied'))
+
+    def test_idle_interval_includes_pause_after_first_counter_read(self):
+        native = Mock()
+        clock = [0]
+
+        def usage(pid, values, sampled=None):
+            values[0] = clock[0] * 1_000_000_000
+            if sampled is not None:
+                ctypes.cast(sampled, ctypes.POINTER(ctypes.c_double))[0] = clock[0]
+            if clock[0] == 0:
+                clock[0] += 6
+            return 1
+
+        def wait(timeout):
+            clock[0] += timeout
+            raise subprocess.TimeoutExpired('synthetic-app', timeout)
+
+        native.vp_usage.side_effect = usage
+        app = Mock()
+        app.wait.side_effect = wait
+        app.poll.return_value = None
+        with patch.object(probe, 'now', side_effect=lambda: clock[0]):
+            row = probe.idle_sample(native, app, lambda _: True)
+        self.assertEqual((row['status'], row['window_seconds'], row['cpu_pct_single_core']), ('valid', 66, 100))
 
     def test_first_run_window_gets_its_own_reason_before_idle_sampling(self):
         native = Mock()
@@ -126,10 +192,12 @@ class LaunchPerformanceTests(unittest.TestCase):
 
     def test_idle_uses_counter_deltas_and_end_rss(self):
         native = Mock()
-        snapshots = iter([(0, 3, 4, 100), (6_000_000_000, 7, 11, 300)])
+        snapshots = iter([(0, (0, 3, 4, 100)), (60, (6_000_000_000, 7, 11, 300))])
 
-        def usage(pid, values):
-            values[:] = next(snapshots)
+        def usage(pid, values, sampled):
+            stamp, counters = next(snapshots)
+            values[:] = counters
+            ctypes.cast(sampled, ctypes.POINTER(ctypes.c_double))[0] = stamp
             return 1
 
         native.vp_usage.side_effect = usage
