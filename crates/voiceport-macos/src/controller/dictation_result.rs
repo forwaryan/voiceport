@@ -1,6 +1,7 @@
 //! Presentation metadata for the visible GUI result. No transcript or audio is stored here.
 use super::{Catalog, SessionSource};
 use crate::plugins::{Adapter, validate_endpoint};
+use crate::{local_models::Model, local_runtime::AppModelInputs};
 use std::net::IpAddr;
 use voiceport_control::{GuiDictationDiagnostics, GuiDictationReceipt};
 
@@ -11,6 +12,31 @@ pub(crate) struct GuiResultContext {
     pub(super) app_rule: Option<String>,
     pub(super) app_local_title: Option<String>,
     pub(super) app_source_issue: Option<String>,
+    pub(super) failed_app_binding: Option<FailedAppBinding>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct FailedAppRule {
+    pub(crate) bundle_id: String,
+    pub(crate) scene: String,
+    pub(crate) issue: String,
+}
+
+pub(super) struct FailedAppBinding {
+    pub(super) bundle: String,
+    pub(super) scene: String,
+    pub(super) model: Option<FailedAppModel>,
+}
+
+pub(super) struct FailedAppModel {
+    pub(super) source_id: String,
+    pub(super) language: String,
+    pub(super) preparation: FailedAppPreparation,
+}
+
+pub(super) enum FailedAppPreparation {
+    Preflight,
+    Stage(Model, Option<AppModelInputs>),
 }
 
 impl GuiResultContext {

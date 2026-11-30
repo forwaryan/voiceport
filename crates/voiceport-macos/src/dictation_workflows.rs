@@ -3,7 +3,7 @@ use crate::{
     dictation_dictionary::{Dictionary, Rule},
     dictation_output::{OutputPipeline, OutputRules},
     local_models::{Catalog, Model, SessionSource},
-    local_runtime::{AppModelAssets, stage_app_model},
+    local_runtime::{AppModelAssets, AppModelFailure, stage_app_model},
 };
 use serde::{Deserialize, Serialize};
 use voiceport_control::DictationBlockReason as BlockReason;
@@ -95,16 +95,21 @@ impl Preset {
         &self,
         catalog: &Catalog,
     ) -> Result<(), (BlockReason, String)> {
-        self.prepare_app_local_source(catalog).map(|_| ())
+        self.stage_app_local_source(&self.app_local_model(catalog)?)
+            .map(|_| ())
+            .map_err(|failure| (BlockReason::SourceUnavailable, failure.message))
     }
 
-    pub(crate) fn prepare_app_local_source(
+    pub(crate) fn stage_app_local_source(
         &self,
-        catalog: &Catalog,
-    ) -> Result<(SessionSource, AppModelAssets), (BlockReason, String)> {
-        let model = self.app_local_model(catalog)?;
-        let (model, assets) = stage_app_model(&model, &self.language)
-            .map_err(|message| self.app_source_error(BlockReason::SourceUnavailable, &message))?;
+        model: &Model,
+    ) -> Result<(SessionSource, AppModelAssets), AppModelFailure> {
+        let (model, assets) = stage_app_model(model, &self.language).map_err(|mut failure| {
+            failure.message = self
+                .app_source_error(BlockReason::SourceUnavailable, &failure.message)
+                .1;
+            failure
+        })?;
         Ok((SessionSource::Local(model), assets))
     }
 

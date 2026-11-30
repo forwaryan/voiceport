@@ -736,6 +736,12 @@ impl Page {
         }
     }
 
+    pub(super) fn open_details(&self) {
+        if self.diagnostic_scroll.isHidden() {
+            self.toggle_details();
+        }
+    }
+
     pub(super) fn toggle_details(&self) {
         let open = self.diagnostic_scroll.isHidden();
         if open && !self.disclosure.isEnabled() {

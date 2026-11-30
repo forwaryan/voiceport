@@ -59,11 +59,15 @@ impl Definition {
     }
 
     pub(crate) fn validate_assets(&self, directory: &Path) -> Result<(), String> {
+        self.validate_assets_with(|name| directory.join(name).symlink_metadata())
+    }
+
+    pub(crate) fn validate_assets_with(
+        &self,
+        mut metadata: impl FnMut(&str) -> std::io::Result<std::fs::Metadata>,
+    ) -> Result<(), String> {
         for asset in self.assets {
-            let metadata = directory
-                .join(asset.name)
-                .symlink_metadata()
-                .map_err(io_error)?;
+            let metadata = metadata(asset.name).map_err(io_error)?;
             if !metadata.is_file() || metadata.len() != asset.bytes {
                 return Err("模型副本格式或版本不兼容，请重新安装固定 ONNX 文件集。".into());
             }

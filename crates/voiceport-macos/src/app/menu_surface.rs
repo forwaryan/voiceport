@@ -1,10 +1,74 @@
 //! In-memory status for both menu-bar surfaces. Device discovery has its own
 //! read-only worker so an idle menu query does not reserve the recording lane.
 use super::*;
+use crate::controller::FailedAppRule;
 use std::{
     sync::mpsc::{self, Receiver, TryRecvError},
     time::{Duration, Instant},
 };
+use voiceport_control::{DeliveryState, TranscriptionState};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum RecoveryKind {
+    SceneRule(FailedAppRule),
+    Fragment,
+    Delivery,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Recovery {
+    generation: u64,
+    kind: RecoveryKind,
+}
+
+impl Recovery {
+    fn read(d: &Delegate, c: &Controller) -> Option<Self> {
+        let iv = d.ivars();
+        if c.busy()
+            || d.settings_locked()
+            || iv.quitting.get()
+            || iv.permission_rx.borrow().is_some()
+            || iv.pending_hotkey.borrow().is_some()
+            || iv
+                .control
+                .try_borrow()
+                .map_or(true, |control| control.preparing())
+        {
+            return None;
+        }
+        let generation = c.state.generation();
+        let kind = match c.state.phase {
+            Phase::Failed => c
+                .failed_app_rule()
+                .map(RecoveryKind::SceneRule)
+                .or_else(|| {
+                    interrupted_dictation::FragmentPlan::read_gui(c).map(|_| RecoveryKind::Fragment)
+                })?,
+            Phase::Ready
+                if !c.transcript.trim().is_empty()
+                    && matches!(c.visible_transcript, Some(crate::controller::VisibleTranscript::Final(id)) if id == generation)
+                    && c.gui_dictation_receipt().is_some_and(|receipt| {
+                        receipt.session == generation
+                            && receipt.generation == generation
+                            && receipt.transcription == TranscriptionState::Completed
+                            && receipt.delivery.state == DeliveryState::Uncertain
+                    }) =>
+            {
+                RecoveryKind::Delivery
+            }
+            _ => return None,
+        };
+        Some(Self { generation, kind })
+    }
+
+    fn title(&self) -> &'static str {
+        match self.kind {
+            RecoveryKind::SceneRule(_) => "检查此规则…",
+            RecoveryKind::Fragment => "查看保留片段…",
+            RecoveryKind::Delivery => "查看投递回执…",
+        }
+    }
+}
 
 #[derive(Clone, PartialEq, Eq)]
 pub(super) struct Snapshot {
@@ -106,8 +170,12 @@ impl Snapshot {
 
 impl Delegate {
     pub(super) fn refresh_menu_snapshot(&self, c: &Controller, trusted: bool) -> Snapshot {
+        let iv = self.ivars();
+        if iv.context_menu_visible.get() {
+            self.update_context_recovery(Recovery::read(self, c));
+        }
         let next = Snapshot::read(self, c, trusted);
-        let mut cached = self.ivars().menu_snapshot.borrow_mut();
+        let mut cached = iv.menu_snapshot.borrow_mut();
         if cached.as_ref() != Some(&next) {
             self.publish_menu_snapshot(cached.as_ref(), &next);
             *cached = Some(next.clone());
@@ -119,8 +187,66 @@ impl Delegate {
         if let Some(snapshot) = self.ivars().menu_snapshot.borrow().as_ref() {
             self.apply_context_menu(snapshot);
         }
+        self.update_context_recovery(self.current_recovery());
         self.apply_overlay_menu();
         self.prepare_update_menu();
+    }
+
+    fn update_context_recovery(&self, next: Option<Recovery>) {
+        let iv = self.ivars();
+        let Some(menu) = iv.context_menu.get() else {
+            return;
+        };
+        if iv
+            .menu_recovery
+            .borrow()
+            .as_ref()
+            .map(|(recovery, _)| recovery)
+            == next.as_ref()
+        {
+            return;
+        }
+        // Use a fresh sender whenever the projection changes, including while tracking.
+        if let Some((_, previous)) = iv.menu_recovery.take() {
+            menu.removeItem(&previous);
+        }
+        if let Some(recovery) = next {
+            let item = self.menu_item(recovery.title(), sel!(showContextRecovery:), "");
+            menu.insertItem_atIndex(&item, 1);
+            iv.menu_recovery.replace(Some((recovery, item)));
+        }
+    }
+
+    fn current_recovery(&self) -> Option<Recovery> {
+        Recovery::read(self, self.ivars().controller.try_borrow().ok()?.as_ref()?)
+    }
+
+    fn context_recovery_for(&self, sender: &NSMenuItem) -> Option<Recovery> {
+        let displayed = self.ivars().menu_recovery.borrow();
+        let (recovery, item) = displayed.as_ref()?;
+        if !std::ptr::eq(sender, &**item) {
+            return None;
+        }
+        self.current_recovery()
+            .filter(|current| current == recovery)
+    }
+
+    pub(super) fn show_context_recovery(&self, sender: &NSMenuItem) {
+        let Some(recovery) = self.context_recovery_for(sender) else {
+            return;
+        };
+        if let RecoveryKind::SceneRule(rule) = &recovery.kind {
+            self.show_failed_app_rule(recovery.generation, rule);
+        } else {
+            self.show_workbench_page(workbench::Page::Result);
+            if recovery.kind == RecoveryKind::Delivery
+                && self.current_recovery() == Some(recovery)
+                && let Some(page) = self.ivars().dictation_result.get()
+            {
+                page.open_details();
+                self.refresh();
+            }
+        }
     }
 
     pub(super) fn apply_overlay_menu(&self) {
@@ -220,6 +346,244 @@ impl Delegate {
             );
         }
     }
+}
+
+#[cfg(debug_assertions)]
+pub(super) fn isolated_recovery_regression(mtm: MainThreadMarker) {
+    use crate::{
+        controller::recent_dictations::fixture::SyntheticDictations,
+        delivery::model::Failure,
+        dictation_workflows::Workflows,
+        storage::{NAMESPACE, Storage},
+    };
+
+    let d = Delegate::new(mtm);
+    d.build_context_menu();
+    let mut rig = SyntheticDictations::new();
+    let (generation, target) = rig.begin(true, true);
+    target.borrow_mut().confirm = false;
+    rig.finish(generation, "Synthetic current result");
+    d.ivars().controller.replace(Some(rig.controller));
+    d.ivars().context_menu_visible.set(true);
+    d.prepare_context_menu();
+    assert!(d.ivars().menu_recovery.borrow().is_none()); // Still awaiting readback.
+    let menu = d.ivars().context_menu.get().unwrap();
+    let baseline_items = menu.numberOfItems();
+    rig.controller = d.ivars().controller.take().unwrap();
+    target.borrow_mut().failure = Some(Failure::FocusElementChanged);
+    target.borrow_mut().confirm = true;
+    rig.poll();
+    d.ivars().controller.replace(Some(rig.controller));
+
+    let refresh_tracking = || {
+        d.with_controller(|c| {
+            d.refresh_menu_snapshot(c, false);
+        });
+    };
+    refresh_tracking();
+    assert_eq!(menu.numberOfItems(), baseline_items + 1);
+    assert!(d.ivars().menu_recovery.borrow().is_some());
+    let check_item = |title: &str| {
+        let (recovery, item) = d.ivars().menu_recovery.borrow().as_ref().unwrap().clone();
+        assert_eq!(recovery.title(), title);
+        assert_eq!(menu.numberOfItems(), baseline_items + 1);
+        assert_eq!(menu.indexOfItem(&item), 1);
+        assert_eq!(item.title().to_string(), title);
+        assert_eq!(item.action(), Some(sel!(showContextRecovery:)));
+        assert_eq!(d.context_recovery_for(&item), Some(recovery));
+        item
+    };
+    let stale = |item: &NSMenuItem| {
+        assert_eq!(d.context_recovery_for(item), None);
+        unsafe {
+            let _: () = msg_send![&*d, showContextRecovery: item];
+        }
+        assert!(d.ivars().window.get().is_none());
+    };
+    let open = |title| {
+        d.prepare_context_menu();
+        check_item(title)
+    };
+    let receipt = check_item("查看投递回执…");
+    refresh_tracking();
+    assert!(std::ptr::eq(&*receipt, &*check_item("查看投递回执…")));
+    assert_eq!(target.borrow().writes, 1);
+    d.with_controller(|c| c.transcript.clear());
+    stale(&receipt); // Click before the menu refresh sees the cleared text.
+    refresh_tracking();
+    assert_eq!(menu.numberOfItems(), baseline_items);
+    assert_eq!(menu.indexOfItem(&receipt), -1);
+    assert_eq!(target.borrow().writes, 1);
+
+    d.with_controller(|c| SyntheticDictations::reject_missing_scene_model(c, true));
+    let rule = open("检查此规则…");
+    d.with_controller(|c| {
+        c.workflows
+            .presets
+            .push(crate::dictation_workflows::Preset {
+                name: "写作".into(),
+                source_id: crate::local_models::PARAFORMER.into(),
+                language: "zh".into(),
+                dictionary_enabled: false,
+                output_rules: Default::default(),
+            });
+    });
+    stale(&rule);
+    refresh_tracking();
+    assert_eq!(menu.numberOfItems(), baseline_items);
+
+    let folder = tempfile::tempdir().unwrap();
+    d.with_controller(|c| SyntheticDictations::reject_missing_scene_model(c, false));
+    let old_model = open("检查此规则…");
+    d.with_controller(|c| SyntheticDictations::reject_missing_scene_model(c, false));
+    stale(&old_model); // Same action in a new session, before refresh or reopening.
+    refresh_tracking();
+    let previous_issue = check_item("检查此规则…");
+    stale(&old_model);
+    d.with_controller(|c| {
+        c.catalog = crate::local_models::Catalog::pending(crate::local_models::PARAFORMER);
+    });
+    stale(&previous_issue); // The same rule now has a different preflight issue.
+    refresh_tracking();
+    let current = check_item("检查此规则…");
+    #[cfg(target_arch = "aarch64")]
+    {
+        // These headers pass catalog preflight but cannot initialize a recognizer.
+        use crate::local_models::{Catalog, PARAFORMER};
+        let runtime = folder.path().join("runtime");
+        let weights = folder.path().join("paraformer-bilingual-zh-en");
+        std::fs::create_dir(&runtime).unwrap();
+        std::fs::create_dir(&weights).unwrap();
+        std::fs::write(runtime.join("package.json"), br#"{"version":"1.12.37"}"#).unwrap();
+        for name in ["libsherpa-onnx-c-api.dylib", "libonnxruntime.1.23.2.dylib"] {
+            std::fs::write(runtime.join(name), [0xcf, 0xfa, 0xed, 0xfe, 0x0c, 0, 0, 1]).unwrap();
+        }
+        for name in ["encoder.int8.onnx", "decoder.int8.onnx", "tokens.txt"] {
+            std::fs::write(weights.join(name), [1]).unwrap();
+        }
+        d.with_controller(|c| {
+            c.catalog = Catalog::discover(folder.path(), &runtime, PARAFORMER, "aarch64");
+            assert!(c.catalog.snapshot(PARAFORMER).is_ok());
+        });
+        stale(&current);
+        refresh_tracking();
+        assert_eq!(menu.numberOfItems(), baseline_items);
+    }
+    d.with_controller(|c| c.workflows = Workflows::default());
+    stale(&current);
+
+    #[cfg(target_arch = "aarch64")]
+    {
+        use crate::{
+            local_models::{PARAFORMER, RUNTIME_VERSION, SessionSource, local_entry},
+            local_runtime::{fixture_catalog, install_fixture_sherpa, with_fixture_stage_input},
+            model_library::{MODELS, Paths},
+        };
+        let root = tempfile::tempdir().unwrap();
+        let (catalog, [ort, sherpa]) = fixture_catalog(root.path());
+        let paths = Paths {
+            root: root.path().into(),
+        };
+        let definition = MODELS.iter().find(|model| model.id == PARAFORMER).unwrap();
+        let good = root.path().join("replacement.dylib");
+        std::fs::copy(&sherpa, &good).unwrap();
+        install_fixture_sherpa(root.path(), &ort, &sherpa, RUNTIME_VERSION, false);
+        let mut generation = 0;
+        d.with_controller(|c| {
+            c.catalog = catalog.clone();
+            SyntheticDictations::reject_missing_scene_model(c, false);
+            assert!(
+                c.app_source_issue()
+                    .unwrap()
+                    .1
+                    .contains("Unsupported sherpa-onnx ABI")
+            );
+            generation = c.state.generation();
+        });
+        let failed_engine = open("检查此规则…");
+        refresh_tracking();
+        assert!(std::ptr::eq(&*failed_engine, &*check_item("检查此规则…")));
+        d.with_controller(|c| {
+            c.state.phase = Phase::Permissions;
+            assert!(c.busy());
+        });
+        stale(&failed_engine);
+        d.with_controller(|c| c.state.phase = Phase::Failed);
+        assert!(d.context_recovery_for(&failed_engine).is_some());
+
+        std::fs::rename(good, &sherpa).unwrap();
+        d.with_controller(|c| {
+            let model = paths.discover(definition).unwrap();
+            assert_eq!(
+                c.catalog.snapshot(PARAFORMER).unwrap(),
+                SessionSource::Local(model.clone())
+            );
+            c.catalog.entries.retain(|entry| entry.id != PARAFORMER);
+            c.catalog.entries.push(local_entry(PARAFORMER, model));
+            assert_eq!(c.state.generation(), generation);
+            assert_eq!(c.state.phase, Phase::Failed);
+        });
+        assert!(
+            d.context_recovery_for(&failed_engine).is_none(),
+            "same-path engine replacement left the old sender eligible"
+        );
+        stale(&failed_engine);
+        refresh_tracking();
+        assert_eq!(menu.numberOfItems(), baseline_items);
+        println!("status menu recovery: same-path engine replacement revoked the original sender");
+
+        // Preflight sees the good A; the actual staging opens the incompatible B.
+        let incoming = root.path().join("incoming");
+        std::fs::create_dir(&incoming).unwrap();
+        let wrong_abi = incoming.join(sherpa.file_name().unwrap());
+        install_fixture_sherpa(root.path(), &ort, &wrong_abi, RUNTIME_VERSION, false);
+        let repair = root.path().join("repaired.dylib");
+        std::fs::copy(&sherpa, &repair).unwrap();
+        let runtime = sherpa.clone();
+        with_fixture_stage_input(
+            move || std::fs::rename(wrong_abi, runtime).unwrap(),
+            || {
+                d.with_controller(|c| {
+                    SyntheticDictations::reject_missing_scene_model(c, false);
+                    assert!(
+                        c.app_source_issue()
+                            .unwrap()
+                            .1
+                            .contains("Unsupported sherpa-onnx ABI")
+                    );
+                    generation = c.state.generation();
+                });
+            },
+        );
+        assert!(
+            d.current_recovery().is_some(),
+            "the engine actually staged and rejected must remain eligible for recovery"
+        );
+        let rejected = open("检查此规则…");
+        stale(&failed_engine);
+        assert!(d.context_recovery_for(&rejected).is_some());
+        std::fs::rename(repair, sherpa).unwrap();
+        d.with_controller(|c| assert_eq!(c.state.generation(), generation));
+        stale(&rejected);
+        refresh_tracking();
+        assert_eq!(menu.numberOfItems(), baseline_items);
+        println!("status menu recovery: attributed failure to the engine actually staged");
+    }
+
+    let storage = Storage::at(folder.path().canonicalize().unwrap().join(NAMESPACE));
+    d.with_controller(|c| SyntheticDictations::retain_interrupted(c, &storage));
+    let fragment = open("查看保留片段…");
+    d.with_controller(|c| {
+        assert!(c.gui_fragment_retained());
+        assert_eq!(c.state.phase, Phase::Failed);
+        c.cancel();
+        assert!(!c.gui_fragment_retained());
+    });
+    stale(&fragment);
+    d.prepare_context_menu();
+    assert!(d.ivars().menu_recovery.borrow().is_none());
+    assert_eq!(target.borrow().writes, 1);
+    println!("status menu recovery: three native items and stale selector rejection passed");
 }
 
 fn set_menu_title(item: &NSMenuItem, text: &str) {

@@ -157,7 +157,8 @@ fn main() {
             NSRange::new(0, 3)
         );
         assert!(!page.disclosure.isAccessibilityExpanded());
-        page.toggle_details();
+        page.open_details();
+        page.open_details();
         refresh(18, true);
         assert!(page.disclosure.isAccessibilityExpanded());
         assert_eq!(

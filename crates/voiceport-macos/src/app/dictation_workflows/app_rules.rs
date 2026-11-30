@@ -1,5 +1,8 @@
 use super::*;
-use crate::dictation_app_rules::{AppRuleSelection, AppRules, MAX_RULES, RuleRow, valid_bundle_id};
+use crate::{
+    controller::FailedAppRule,
+    dictation_app_rules::{AppRuleSelection, AppRules, MAX_RULES, RuleRow, valid_bundle_id},
+};
 use objc2::{Message, runtime::Sel};
 
 struct EditorState {
@@ -99,7 +102,12 @@ define_class!(
 );
 
 impl Editor {
-    fn new(owner: &Delegate, preferences: &Workflows) -> Retained<Self> {
+    fn new(
+        owner: &Delegate,
+        preferences: &Workflows,
+        row: usize,
+        issue: Option<&str>,
+    ) -> Retained<Self> {
         let mtm = owner.mtm();
         let view = owner.workflow_view(270.);
         let enabled = owner.workflow_checkbox(
@@ -195,7 +203,7 @@ impl Editor {
             rect(295., 0., 115., 32.),
         );
         save.setKeyEquivalent(ns_string!("\r"));
-        editor.display_row(0, None);
+        editor.display_row(row, issue);
         editor
     }
 
@@ -396,17 +404,7 @@ pub(in crate::app) fn isolated_editor_regression(mtm: MainThreadMarker) {
     }"#)).unwrap();
     let saved = controller.workflows.app_rules.clone();
     owner.ivars().controller.replace(Some(controller));
-    let editor = Editor::new(
-        &owner,
-        &owner
-            .ivars()
-            .controller
-            .borrow()
-            .as_ref()
-            .unwrap()
-            .workflows
-            .clone(),
-    );
+    let (_, editor) = owner.app_rule_editor(None).unwrap();
     let state = editor.ivars();
     let alert = NSAlert::new(mtm);
     alert.setAccessoryView(Some(&state.view));
@@ -489,19 +487,70 @@ pub(in crate::app) fn isolated_editor_regression(mtm: MainThreadMarker) {
     println!(
         "PASS app rule editor controls: draft isolation, missing scene, rejected source, row error and injected commit failure; no audio or source change"
     );
+
+    use crate::controller::recent_dictations::fixture::SyntheticDictations;
+    let mut controller = Controller::new();
+    SyntheticDictations::reject_missing_scene_model(&mut controller, true);
+    let generation = controller.state.generation();
+    let rule = controller.failed_app_rule().unwrap();
+    let saved = controller.workflows.app_rules.clone();
+    let receipt = controller.gui_dictation_receipt();
+    owner.ivars().controller.replace(Some(controller));
+    let (_, editor) = owner.app_rule_editor(Some((generation, &rule))).unwrap();
+    let state = editor.ivars();
+    assert_eq!(state.list.indexOfSelectedItem(), 1);
+    assert_eq!(state.id.stringValue().to_string(), "com.example.Editor");
+    assert_eq!(state.missing_scene.borrow().as_deref(), Some("写作"));
+    assert_eq!(state.scope.indexOfSelectedItem(), 1);
+    assert_eq!(state.feedback.stringValue().to_string(), rule.issue);
+    owner.with_controller(|c| {
+        assert_eq!(c.workflows.app_rules, saved);
+        assert_eq!(c.source_id, crate::local_models::CHATGPT);
+        assert_eq!(c.state.generation(), generation);
+        assert_eq!(c.gui_dictation_receipt(), receipt);
+        assert!(c.workflows.app_rules.remove(&rule.bundle_id));
+    });
+    assert!(owner.app_rule_editor(Some((generation, &rule))).is_none());
+    println!("PASS app rule recovery: exact saved row, current issue and stale binding rejection");
 }
 
 impl Delegate {
     pub(in crate::app) fn show_app_rules(&self) {
+        self.present_app_rules(None);
+    }
+
+    pub(in crate::app) fn show_failed_app_rule(&self, generation: u64, rule: &FailedAppRule) {
+        self.present_app_rules(Some((generation, rule)));
+    }
+
+    fn app_rule_editor(
+        &self,
+        recovery: Option<(u64, &FailedAppRule)>,
+    ) -> Option<(Workflows, Retained<Editor>)> {
+        let slot = self.ivars().controller.borrow();
+        let c = slot.as_ref()?;
+        let preferences = c.workflows.clone();
+        let (row, issue) = if let Some((generation, rule)) = recovery {
+            if !c.state.accepts(generation) || c.failed_app_rule().as_ref() != Some(rule) {
+                return None;
+            }
+            let row = preferences.app_rules.rows().position(|row| {
+                row.bundle_id == rule.bundle_id && row.scene == rule.scene && row.local_source
+            })?;
+            (row, Some(rule.issue.as_str()))
+        } else {
+            (0, None)
+        };
+        drop(slot);
+        let editor = Editor::new(self, &preferences, row, issue);
+        Some((preferences, editor))
+    }
+
+    fn present_app_rules(&self, recovery: Option<(u64, &FailedAppRule)>) {
         self.workflow_dialog(|| {
-            let preferences = self
-                .ivars()
-                .controller
-                .borrow()
-                .as_ref()
-                .unwrap()
-                .workflows
-                .clone();
+            let Some((preferences, editor)) = self.app_rule_editor(recovery) else {
+                return Ok(());
+            };
             let mut detail = String::from(if preferences.presets.is_empty() {
                 "请先在「听写场景…」保存场景。"
             } else {
@@ -514,7 +563,6 @@ impl Delegate {
                     "\n当前优先使用手动场景「{name}」。勾选并保存可恢复应用匹配。"
                 ));
             }
-            let editor = Editor::new(self, &preferences);
             let alert = self.workflow_alert("应用输出规则", &detail, &["取消"]);
             let state = editor.ivars();
             alert.setAccessoryView(Some(&state.view));
@@ -526,6 +574,9 @@ impl Delegate {
                 &state.enabled
             };
             alert.window().setInitialFirstResponder(Some(initial));
+            if recovery.is_some() {
+                NSApplication::sharedApplication(self.mtm()).activate();
+            }
             alert.runModal();
             Ok(())
         });

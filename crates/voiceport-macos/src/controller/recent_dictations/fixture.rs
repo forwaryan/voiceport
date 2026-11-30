@@ -77,6 +77,36 @@ impl SyntheticDictations {
         }
     }
 
+    pub(crate) fn reject_missing_scene_model(c: &mut Controller, missing_scene: bool) {
+        c.workflows = Workflows::load(Some(
+            r#"{"presets":[{"name":"写作","source_id":"orca:paraformer-bilingual-zh-en","language":"zh","dictionary_enabled":false}],"app_rules":{"enabled":true,"bindings":{"com.example.A":"写作","com.example.Editor":"写作"},"local_sources":["com.example.Editor"]}}"#,
+        ))
+        .unwrap();
+        if missing_scene {
+            c.workflows.presets.clear();
+        }
+        let target = ApplicationTarget {
+            pid: 1,
+            bundle: "com.example.Editor".into(),
+        };
+        assert!(
+            c.prepare_start_with(StartProfile::Gui(Some(&target)), true, |_| {
+                panic!("invalid model reached input capture")
+            })
+            .is_none()
+        );
+    }
+
+    pub(crate) fn retain_interrupted(c: &mut Controller, storage: &crate::storage::Storage) {
+        let generation = c.state.begin().unwrap();
+        c.begin_gui_receipt(generation, false);
+        assert!(c.state.permissions(generation, true));
+        c.settle_capture_failure(
+            "synthetic interruption".into(),
+            Some(Arc::new(storage.create_recording().unwrap())),
+        );
+    }
+
     pub(crate) fn set_focus_safe(&mut self, safe: bool) {
         self.controller.recent_dictations.fixture_focus_safe = Some(safe);
     }

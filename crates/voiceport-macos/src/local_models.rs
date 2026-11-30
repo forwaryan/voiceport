@@ -504,6 +504,10 @@ fn readable(path: &Path) -> Result<(), String> {
 }
 pub(crate) fn runtime_version(directory: &Path) -> Result<String, String> {
     let file = model_file(&directory.join("package.json")).map_err(|e| e.to_string())?;
+    read_runtime_version(&file)
+}
+
+pub(crate) fn read_runtime_version(file: &File) -> Result<String, String> {
     if file.metadata().map_err(|e| e.to_string())?.len() > 65536 {
         return Err("本地运行时元数据过大。".into());
     }

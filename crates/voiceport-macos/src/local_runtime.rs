@@ -14,11 +14,11 @@ use voiceport_core::CancellationToken;
 
 #[path = "local_runtime/app_engine.rs"]
 mod app_engine;
-#[cfg(all(debug_assertions, target_arch = "aarch64"))]
-pub(crate) use app_engine::fixture_catalog;
-pub(crate) use app_engine::{AppModelAssets, stage_app_model};
 #[cfg(all(test, debug_assertions, target_arch = "aarch64"))]
-pub(crate) use app_engine::{install_fixture_sherpa, write_fixture_weights};
+pub(crate) use app_engine::write_fixture_weights;
+pub(crate) use app_engine::{AppModelAssets, AppModelFailure, AppModelInputs, stage_app_model};
+#[cfg(all(debug_assertions, target_arch = "aarch64"))]
+pub(crate) use app_engine::{fixture_catalog, install_fixture_sherpa, with_fixture_stage_input};
 
 fn runtime_staging_directory() -> Result<tempfile::TempDir, String> {
     use std::{fs::Permissions, os::unix::fs::PermissionsExt};
