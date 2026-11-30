@@ -115,7 +115,7 @@ impl Fixture<'_> {
         let mut slot = self.owner.ivars().controller.borrow_mut();
         let c = slot.as_mut().unwrap();
         std::mem::swap(c, &mut rig.controller);
-        let (generation, receiver) = rig.begin_in_application("com.example.VoicePortFixture");
+        let (generation, receiver) = rig.begin_in_application("com.example.VoicePortFixture", true);
         rig.finish(generation, text);
         std::mem::swap(c, &mut rig.controller);
         receiver.borrow().writes
@@ -324,6 +324,44 @@ pub fn isolated_control_regression(mtm: MainThreadMarker, cli: &Path) {
         true
     );
     assert!(super::super::recent_dictations::preference(&defaults.store));
+    let pressed = crate::delivery::model::ApplicationTarget {
+        pid: 42,
+        bundle: "com.example.A".into(),
+    };
+    let switched = crate::delivery::model::ApplicationTarget {
+        pid: 42,
+        bundle: "com.example.B".into(),
+    };
+    let relaunched = crate::delivery::model::ApplicationTarget {
+        pid: 43,
+        ..pressed.clone()
+    };
+    fixture.owner.with_controller(|c| {
+        std::mem::swap(c, &mut rig.controller);
+        for (automatic, observed, safe) in [
+            (false, Some(&switched), true),
+            (true, Some(&switched), true),
+            (false, Some(&relaunched), true),
+            (false, Some(&pressed), false),
+            (false, None, true),
+        ] {
+            rig.set_focus_safe(safe);
+            let (generation, receiver) =
+                rig.begin_observed(true, automatic, Some(&pressed), observed);
+            rig.set_focus_safe(true);
+            rig.finish(generation, "panel result must not be disclosed by history");
+            assert_eq!(receiver.borrow().writes, 0);
+            assert_eq!(
+                rig.controller.transcript,
+                "panel result must not be disclosed by history"
+            );
+        }
+        std::mem::swap(c, &mut rig.controller);
+    });
+    assert_eq!(
+        call(&["history", "list"], 0)["data"],
+        json!({"enabled":true,"entries":[]})
+    );
     fixture.finish_gui(&mut rig, "expired");
     let oldest = call(&["history", "list"], 0)["data"]["entries"][0]["id"]
         .as_str()

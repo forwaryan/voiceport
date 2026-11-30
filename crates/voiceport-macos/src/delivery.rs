@@ -21,9 +21,28 @@ const PREPARING: &str = "正在准备原输入框，请保持当前输入位置�
 
 #[derive(Default)]
 pub(crate) struct OriginalApplication {
-    pub keep_history: bool,
     pub name: Option<String>,
-    pub history_bundle_id: Option<String>,
+    pub history_focus: Option<HistoryFocus>,
+}
+
+/// A single observation of the original application and its non-sensitive focus.
+pub(crate) struct HistoryFocus(Option<String>);
+
+impl HistoryFocus {
+    pub(crate) fn checked(
+        expected: Option<&model::ApplicationTarget>,
+        pid: i32,
+        bundle: &str,
+        safe: bool,
+    ) -> Option<Self> {
+        (safe && pid > 0 && model::verify_application(expected, pid, bundle).is_ok()).then(|| {
+            Self(crate::dictation_app_rules::valid_bundle_id(bundle).then(|| bundle.to_owned()))
+        })
+    }
+
+    pub(crate) fn bundle_id(self) -> Option<String> {
+        self.0
+    }
 }
 
 enum Session {
@@ -129,7 +148,7 @@ impl Delivery {
         self.begin_with_capture(|| Ok(native::Captured::Ordinary(target)))
     }
 
-    #[cfg(test)]
+    #[cfg(debug_assertions)]
     pub(crate) fn begin_fixture_in_application(
         &mut self,
         expected: Option<&model::ApplicationTarget>,
@@ -796,8 +815,10 @@ impl Delivery {
     pub fn secure_input() -> bool {
         native::secure_input()
     }
-    pub(crate) fn history_focus_safe() -> bool {
-        native::history_focus_safe()
+    pub(crate) fn history_focus(
+        expected: Option<&model::ApplicationTarget>,
+    ) -> Option<HistoryFocus> {
+        native::history_focus(expected)
     }
     /// Use only in response to an explicit user permission-button click.
     pub fn request_accessibility() {

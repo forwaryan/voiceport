@@ -379,7 +379,7 @@ pub(in crate::app) fn run(mtm: MainThreadMarker) {
         plugin_runtime::Snapshot,
         plugins::{Source, Store},
     };
-    let (editor, _) = source.begin_in_application("com.example.Editor");
+    let (editor, first_target) = source.begin_in_application("com.example.Editor", false);
     source.finish(editor, "两个应用的相同听写");
     let plugin = Source {
         id: "fixture-http".into(),
@@ -402,19 +402,19 @@ pub(in crate::app) fn run(mtm: MainThreadMarker) {
         detail: String::new(),
         source: Ok(SessionSource::Plugin(Box::new(snapshot))),
     });
-    let (notes, _) = source.begin_in_application("com.example.Notes");
+    let (notes, second_target) = source.begin_in_application("com.example.Notes", false);
     source.controller.source_id = CHATGPT.into();
     source.finish(notes, "两个应用的相同听写");
-    source.set_focus_safe(false);
-    let (blocked, _) = source.begin_in_application("com.example.Private");
-    source.finish(blocked, "不能保留");
-    source.set_focus_safe(true);
+    assert_eq!(
+        (first_target.borrow().writes, second_target.borrow().writes),
+        (0, 0)
+    );
     page.refresh(&source.controller);
     assert_eq!(controls.application.numberOfItems(), 3);
     assert!(controls.context.isHidden());
     with_controller(&owner, &mut source, || {
         controls.search.setStringValue(ns_string!("相同听写"));
-        controls.delivery.selectItemAtIndex(1);
+        controls.delivery.selectItemAtIndex(4);
         for (bundle, origin) in [
             ("com.example.Notes", "合成 HTTP 来源"),
             ("com.example.Editor", "ChatGPT"),
@@ -440,7 +440,7 @@ pub(in crate::app) fn run(mtm: MainThreadMarker) {
     assert!(controls.context.toolTip().is_none() && controls.text.string().is_empty());
     assert!(page.ivars().entries.borrow().is_empty());
     println!(
-        "workbench recent dictations: same text by app, frozen source, in-memory copy, unsafe focus excluded and clear removes metadata"
+        "workbench recent dictations: same panel-only text by app, frozen source, in-memory copy and clear removes metadata"
     );
 
     let (failed, target) = source.begin(true, true);

@@ -92,18 +92,30 @@ impl SyntheticDictations {
     pub(crate) fn begin_in_application(
         &mut self,
         bundle_id: &str,
+        automatic: bool,
     ) -> (u64, Rc<RefCell<ReceiverState>>) {
-        let (generation, receiver) = self.begin(true, true);
-        self.controller
-            .bind_recent_application(generation, Some(bundle_id.into()));
-        (generation, receiver)
+        let app = ApplicationTarget {
+            pid: 42,
+            bundle: bundle_id.into(),
+        };
+        self.begin_observed(true, automatic, Some(&app), Some(&app))
     }
 
     pub(in crate::controller) fn begin_with_rule_target(
         &mut self,
         gui: bool,
         automatic: bool,
-        rule_target: Option<&ApplicationTarget>,
+        target: Option<&ApplicationTarget>,
+    ) -> (u64, Rc<RefCell<ReceiverState>>) {
+        self.begin_observed(gui, automatic, target, target)
+    }
+
+    pub(crate) fn begin_observed(
+        &mut self,
+        gui: bool,
+        automatic: bool,
+        target: Option<&ApplicationTarget>,
+        observed: Option<&ApplicationTarget>,
     ) -> (u64, Rc<RefCell<ReceiverState>>) {
         let receiver = Rc::new(RefCell::new(ReceiverState {
             snapshot: Snapshot {
@@ -118,16 +130,40 @@ impl SyntheticDictations {
             failure: None,
         }));
         let controller = &mut self.controller;
-        let profile = if gui {
-            StartProfile::Gui(rule_target)
+        let (generation, _) = if gui {
+            let safe = controller.recent_dictations.fixture_focus_safe.unwrap();
+            let sample = |expected: Option<&ApplicationTarget>| {
+                let (pid, bundle) = observed.map_or((1, ""), |app| (app.pid, app.bundle.as_str()));
+                crate::delivery::HistoryFocus::checked(expected, pid, bundle, safe)
+            };
+            let start = target.map_or(GuiStartOrigin::Frontmost, |app| {
+                GuiStartOrigin::Shortcut(Some(app))
+            });
+            let previous = std::mem::replace(&mut controller.automatic, automatic);
+            let prepared = controller.prepare_gui_start(
+                start,
+                None,
+                |delivery, expected, original| {
+                    original.history_focus = sample(expected);
+                    let receiver = Box::new(SyntheticTarget(receiver.clone()));
+                    if let Some(app) = observed {
+                        delivery.begin_fixture_in_application(expected, app, receiver)
+                    } else {
+                        delivery.begin_fixture(receiver)
+                    }
+                },
+                sample,
+            );
+            controller.automatic = previous;
+            prepared
         } else {
-            StartProfile::Pinned(SessionSource::ChatGpt, "zh".into())
-        };
-        let (generation, _) = controller
-            .prepare_start_with(profile, automatic, |delivery| {
-                delivery.begin_fixture(Box::new(SyntheticTarget(receiver.clone())))
-            })
-            .unwrap();
+            controller.prepare_start_with(
+                StartProfile::Pinned(SessionSource::ChatGpt, "zh".into()),
+                automatic,
+                |delivery| delivery.begin_fixture(Box::new(SyntheticTarget(receiver.clone()))),
+            )
+        }
+        .unwrap();
         controller
             .events_tx
             .send((
@@ -162,7 +198,7 @@ impl SyntheticDictations {
     }
 
     pub(crate) fn retry_after_confirmed_preview(&mut self, final_text: &str) {
-        let (original, target) = self.begin_in_application("com.example.VoicePortRetry");
+        let (original, target) = self.begin_in_application("com.example.VoicePortRetry", true);
         self.controller
             .update_dictation_partial(original, "Synthetic preview".into());
         assert_eq!(target.borrow().writes, 1);

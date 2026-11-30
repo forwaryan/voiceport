@@ -211,7 +211,7 @@ pub(in crate::app::quick_panel) fn run(
     assert_eq!(target.borrow().writes, 1);
 
     let unchanged = source.controller.list_recent_dictations(5);
-    let (late_sensitive, target) = source.begin_in_application("com.example.LateSensitive");
+    let (late_sensitive, target) = source.begin_in_application("com.example.LateSensitive", true);
     target.borrow_mut().confirm = false;
     source.finish(late_sensitive, "后续检查前的文字");
     let provisional = source.controller.list_recent_dictations(1).remove(0);

@@ -900,18 +900,15 @@ impl Controller {
             } else {
                 None
             };
-        let mut original_application = crate::delivery::OriginalApplication {
-            keep_history: self.recent_dictations_enabled(),
-            ..Default::default()
-        };
-        let start = self.prepare_gui_start(start, panel_target.as_ref(), |delivery, expected| {
-            delivery.begin_in_application_reporting(expected, Some(&mut original_application))
-        });
-        if let Some(application) = original_application.name {
-            self.gui_result_context.target = Some(application);
-        }
+        let start = self.prepare_gui_start(
+            start,
+            panel_target.as_ref(),
+            |delivery, expected, original| {
+                delivery.begin_in_application_reporting(expected, Some(original))
+            },
+            Delivery::history_focus,
+        );
         if let Some((generation, use_speech)) = start {
-            self.bind_recent_application(generation, original_application.history_bundle_id);
             self.overlay_origin_pid = origin;
             #[cfg(debug_assertions)]
             if self.audio_lane.fixture.is_some() {
@@ -1095,7 +1092,12 @@ impl Controller {
         &mut self,
         start: GuiStartOrigin<'_>,
         frontmost: Option<&ApplicationTarget>,
-        capture_target: impl FnOnce(&mut Delivery, Option<&ApplicationTarget>) -> Result<(), String>,
+        capture_target: impl FnOnce(
+            &mut Delivery,
+            Option<&ApplicationTarget>,
+            &mut crate::delivery::OriginalApplication,
+        ) -> Result<(), String>,
+        panel_focus: impl FnOnce(Option<&ApplicationTarget>) -> Option<crate::delivery::HistoryFocus>,
     ) -> Option<(u64, bool)> {
         let (rule_target, expected) = match start {
             GuiStartOrigin::Shortcut(target) => (target, target),
@@ -1107,9 +1109,22 @@ impl Controller {
                 (frontmost, frontmost.filter(|_| matched))
             }
         };
-        self.prepare_start_with(StartProfile::Gui(rule_target), self.automatic, |delivery| {
-            capture_target(delivery, expected)
-        })
+        let mut original = crate::delivery::OriginalApplication::default();
+        let prepared =
+            self.prepare_start_with(StartProfile::Gui(rule_target), self.automatic, |delivery| {
+                capture_target(delivery, expected, &mut original)
+            });
+        if let Some(name) = original.name {
+            self.gui_result_context.target = Some(name);
+        }
+        let (generation, _) = prepared?;
+        let focus = match start {
+            GuiStartOrigin::Shortcut(None) => None,
+            _ if self.automatic => original.history_focus,
+            _ => panel_focus(rule_target),
+        };
+        self.begin_recent_dictation(generation, focus);
+        prepared
     }
 
     fn prepare_start_with(
@@ -1180,12 +1195,11 @@ impl Controller {
                 }
             }
         }
+        self.discard_recent_dictation_candidate();
         self.recorded_output = if let Some((context, output)) = gui_settings {
             self.gui_result_context = context;
-            self.begin_recent_dictation(generation);
             output
         } else {
-            self.discard_recent_dictation_candidate();
             OutputPipeline::default()
         };
         self.cancel_capture();

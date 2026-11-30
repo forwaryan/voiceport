@@ -95,17 +95,6 @@ impl RecentDictations {
         removed
     }
 
-    fn begin(&mut self, generation: u64, focus_safe: bool) {
-        self.latest_candidate = focus_safe.then_some(generation);
-        self.candidate = self
-            .latest_candidate
-            .filter(|_| self.enabled)
-            .map(|generation| Candidate {
-                generation,
-                application_bundle_id: None,
-            });
-    }
-
     fn record(
         &mut self,
         generation: u64,
@@ -243,7 +232,7 @@ impl Controller {
         if let Some(focus_safe) = self.recent_dictations.fixture_focus_safe {
             return focus_safe;
         }
-        crate::delivery::Delivery::history_focus_safe()
+        crate::delivery::Delivery::history_focus(None).is_some()
     }
 
     fn history_secure_input_active(&self) -> bool {
@@ -254,32 +243,32 @@ impl Controller {
         crate::delivery::Delivery::secure_input()
     }
 
-    pub(super) fn begin_recent_dictation(&mut self, generation: u64) {
-        let safe = self.history_focus_safe();
-        self.recent_dictations.begin(generation, safe);
-    }
-
-    pub(super) fn bind_recent_application(&mut self, generation: u64, bundle_id: Option<String>) {
-        if let Some(candidate) = &mut self.recent_dictations.candidate
-            && candidate.generation == generation
-        {
-            candidate.application_bundle_id =
-                bundle_id.filter(|id| crate::dictation_app_rules::valid_bundle_id(id));
-        }
+    pub(super) fn begin_recent_dictation(
+        &mut self,
+        generation: u64,
+        focus: Option<crate::delivery::HistoryFocus>,
+    ) {
+        let history = &mut self.recent_dictations;
+        history.latest_candidate = focus.as_ref().map(|_| generation);
+        history.candidate = focus.filter(|_| history.enabled).map(|focus| Candidate {
+            generation,
+            application_bundle_id: focus.bundle_id(),
+        });
     }
 
     pub(super) fn retry_recent_dictation(&mut self, previous: u64, generation: u64) {
-        if self.recent_dictations.latest_candidate == Some(previous) {
-            let candidate = self.recent_dictations.candidate.take();
-            self.begin_recent_dictation(generation);
-            if self.recent_dictations.candidate.is_some() {
-                self.recent_dictations.candidate = candidate
-                    .filter(|candidate| candidate.generation == previous)
-                    .map(|candidate| Candidate {
-                        generation,
-                        ..candidate
-                    });
-            }
+        if self.recent_dictations.latest_candidate != Some(previous) {
+            return;
+        }
+        if !self.history_focus_safe() {
+            self.discard_recent_dictation_candidate();
+            return;
+        }
+        let history = &mut self.recent_dictations;
+        history.latest_candidate = Some(generation);
+        if let Some(candidate) = &mut history.candidate {
+            debug_assert_eq!(candidate.generation, previous);
+            candidate.generation = generation;
         }
     }
 

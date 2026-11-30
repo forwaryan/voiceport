@@ -238,16 +238,34 @@ fn history_role_safe(element: &OwnedCf) -> bool {
         }
 }
 
-/// Observe only secure-input state and AX role metadata, without capturing a target.
-pub(super) fn history_focus_safe() -> bool {
+fn history_observation(
+    expected: Option<&model::ApplicationTarget>,
+    pid: libc::pid_t,
+    bundle: &str,
+    safe: bool,
+) -> Option<super::HistoryFocus> {
+    // Do not use an AX role if the application changed while we were reading it.
+    let unchanged = safe
+        && !secure_input()
+        && NSWorkspace::sharedWorkspace()
+            .frontmostApplication()
+            .is_some_and(|app| app.processIdentifier() == pid && bundle_identifier(&app) == bundle);
+    super::HistoryFocus::checked(expected, pid, bundle, unchanged)
+}
+
+/// Observe one application's identity and AX role without preparing delivery.
+pub(super) fn history_focus(
+    expected: Option<&model::ApplicationTarget>,
+) -> Option<super::HistoryFocus> {
     if secure_input() {
-        return false;
+        return None;
     }
-    match frontmost() {
-        Ok((pid, _)) if trusted() => focused(pid).is_ok_and(|element| history_role_safe(&element)),
-        Err(Failure::Application) => true, // VoicePort's own dictation interface.
-        _ => false,                        // The external focus could be sensitive.
-    }
+    let app = NSWorkspace::sharedWorkspace().frontmostApplication()?;
+    let pid = app.processIdentifier();
+    let bundle = bundle_identifier(&app);
+    let safe = pid == unsafe { libc::getpid() }
+        || (pid > 0 && trusted() && focused(pid).is_ok_and(|element| history_role_safe(&element)));
+    history_observation(expected, pid, &bundle, safe)
 }
 
 /// Explicit diagnostic: reads only target metadata, never field text or permissions.
@@ -604,12 +622,9 @@ pub(super) fn capture(
         }
         Err(failure) => return Err(failure),
     };
-    if let Some(application) = original_application
-        && application.keep_history
-        && !secure_input()
-        && history_role_safe(&element)
-    {
-        application.history_bundle_id = Some(bundle.clone());
+    if let Some(application) = original_application {
+        application.history_focus =
+            history_observation(expected, pid, &bundle, history_role_safe(&element));
     }
     captured_target(pid, bundle, element, monitor, false)
 }
