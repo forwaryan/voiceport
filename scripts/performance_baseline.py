@@ -1,14 +1,17 @@
 #!/usr/bin/env python3
 """Run the owned macOS performance fixture and score fixed synthetic speech."""
 import argparse
+from contextlib import nullcontext
 import hashlib
 import json
 import math
 import os
 import platform
 from pathlib import Path
+import shutil
 import subprocess
 import sys
+import tempfile
 import unicodedata
 import wave
 
@@ -162,28 +165,29 @@ def synthesize(run, args, manifest):
 
 
 def live_samples(run, samples, manifest):
-    short, *rest = manifest['samples']
-    sequence = [short, *rest] * 2
+    short = manifest['samples'][0]
     parts = []
     params = None
-    for sample in sequence:
+    for sample in manifest['samples']:
         with wave.open(str(samples / (sample['id'] + '.wav')), 'rb') as source:
             audio_format = source.getparams()[:3]
             if audio_format[:2] != (1, 2) or (params and params != audio_format):
                 raise MeasurementError('live samples require matching mono PCM16 WAVs')
             params = audio_format
             frames = source.getnframes()
-            part = source.readframes(frames)
+            part = source.readframes(frames + 1)  # Detect bytes left over after the last full frame.
             if not frames or len(part) != frames * 2:
-                raise MeasurementError(f"{sample['id']}: empty or truncated live sample")
+                raise MeasurementError(f"{sample['id']}: empty, truncated or misaligned live PCM")
             parts.append(part)
     long = run.out / 'long.wav'
     with wave.open(str(long), 'wb') as destination:
         destination.setparams((*params, 0, 'NONE', 'not compressed'))
         gap = b'\0\0' * (params[2] * manifest['synth']['gap_ms'] // 1000)
-        destination.writeframes(gap.join(parts))
+        destination.writeframes(gap.join(parts * 2))
+    long.chmod(0o400)
+    reference = ' '.join(sample['reference'] for sample in manifest['samples'])
     return [('short', samples / (short['id'] + '.wav'), short['asr_language'], short['reference']),
-            ('long', long, '', ' '.join(sample['reference'] for sample in sequence))]
+            ('long', long, '', f'{reference} {reference}')]
 
 
 LIVE_TIMINGS = ('capture_first_frame_ms', 'first_nonempty_partial_ms', 'stop_to_final_ms',
@@ -191,7 +195,7 @@ LIVE_TIMINGS = ('capture_first_frame_ms', 'first_nonempty_partial_ms', 'stop_to_
 LIVE_ROW_KEYS = {*LIVE_TIMINGS, 'scene', 'iteration', 'text', 'error', 'peak_phys_footprint_bytes'}
 
 
-def live_rows(content, count, partial=False):
+def live_rows(content, count):
     rows = []
     for line in content.splitlines(keepends=True):
         try:
@@ -206,28 +210,30 @@ def live_rows(content, count, partial=False):
                     or any(row[key] is not None and (type(row[key]) not in (int, float)
                            or not math.isfinite(row[key]) or row[key] < 0) for key in LIVE_TIMINGS)):
                 raise ValueError('invalid live row')
-        except (ValueError, OverflowError) as error:
-            if partial:
-                break  # Preserve only the valid, complete prefix.
-            raise MeasurementError('invalid or out-of-order live observation') from error
+        except (ValueError, OverflowError):
+            return rows, False
         rows.append(row)
-    if not partial and len(rows) != count:
-        raise MeasurementError(f'live: expected {count} ordered observations')
-    return rows
+    return rows, len(rows) == count
 
 
 def live_check(run, rows, label, argv, count):
+    error = None
     try:
         stdout = run.check(label, [*argv, count], 150 * count, output=True)
-    except MeasurementError:
+    except MeasurementError as failure:
+        error = failure
+        stdout = b''
         check = run.report['checks'][-1]
-        if check['label'] == label and check['cleanup_confirmed'] and 'stdout_bytes' in check:
+        if (check['label'] == label and check['cleanup_confirmed']
+                and check.get('stdout_bytes', math.inf) <= 1024 * 1024):
             with Path(check['stdout']).open('rb') as source:
                 stdout = source.read(1024 * 1024 + 1)
-            if len(stdout) <= 1024 * 1024:
-                rows.extend(live_rows(stdout, count, partial=True))
-        raise
-    rows.extend(live_rows(stdout, count))
+    prefix, complete = live_rows(stdout if len(stdout) <= 1024 * 1024 else b'', count)
+    rows.extend(prefix)
+    if error is not None:
+        raise error
+    if not complete:
+        raise MeasurementError(f'{label}: expected {count} complete, ordered live observations')
 
 
 def live_summary(rows, expected, reference):
@@ -292,8 +298,30 @@ def live_suite(run, args, manifest, samples, binary):
         raise MeasurementError('live WAV inputs changed during measurement')
 
 
+def pin_inputs(directory, files):
+    directory.mkdir(mode=0o700)
+    pinned = []
+    for source in files:
+        destination = directory / source.name
+        shutil.copyfile(source, destination)
+        destination.chmod(0o400)
+        pinned.append(destination)
+    return pinned
+
+
 def model_suite(run, args, manifest, binary):
+    # One owned copy for the digest, preflight and every child, including warmup.
+    context = tempfile.TemporaryDirectory(prefix='inputs-', dir=run.out) if args.live else nullcontext()
+    with context as directory:
+        measure_model_suite(run, args, manifest, binary, Path(directory) if directory else None)
+
+
+def measure_model_suite(run, args, manifest, binary, snapshot):
     samples = args.samples_dir.resolve(strict=True)
+    if snapshot:
+        names = ['samples.identity.json', *(sample['id'] + '.wav' for sample in manifest['samples'])]
+        pin_inputs(snapshot / 'samples', [samples / name for name in names])
+        samples = snapshot / 'samples'
     identities = json.loads((samples / 'samples.identity.json').read_text())
     if identities['manifest'] != file_identity(MANIFEST):
         raise MeasurementError('audio manifest digest does not match the fixed text manifest')
@@ -312,7 +340,13 @@ def model_suite(run, args, manifest, binary):
                 files.append(package)
         if not files or any(path.is_symlink() or not path.is_file() for path in files):
             raise MeasurementError(f'{origin}: supply an owned directory with regular input files')
+        if snapshot:
+            files = pin_inputs(snapshot / origin, files)
         run.report[origin] = {path.name: file_identity(path) for path in files}
+    if snapshot:
+        args = argparse.Namespace(**(vars(args) | {'model_dir': snapshot / 'model',
+                                                   'runtime_dir': snapshot / 'runtime'}))
+        run.report['input_snapshot'] = 'private_read_only_copies'
     run.report.update(model_id=args.model_id, samples=identities['samples'], model_measurements={},
                       sample_generator={key: value for key, value in identities.items() if key != 'samples'},
                       model_input='paced_pcm' if args.live else 'file')
