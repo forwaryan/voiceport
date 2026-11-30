@@ -292,6 +292,9 @@ fn source_selection(app: &NSApplication, input: &Path) {
     println!(
         "PASS AppKit source identities and unique titles; missing/stale ID clears plan; 0 requests before consent, 1 to tail and 0 to other sources; delivery:none; input unchanged"
     );
+    local_batch(app, owner, input.parent().unwrap());
+    assert_no_request(&wrong);
+    assert_no_request(&tail);
 }
 
 fn wait_for_state(owner: &Delegate, page: &Page, state: State) {
@@ -335,6 +338,7 @@ pub fn isolated_file_transcription_regression(mtm: MainThreadMarker) {
     host.addSubview(&view);
     let [
         choose,
+        files,
         source,
         start_control,
         cancel,
@@ -343,6 +347,7 @@ pub fn isolated_file_transcription_regression(mtm: MainThreadMarker) {
         markdown,
     ] = page.key_views();
     assert!(choose.isDescendantOf(&view) && source.isDescendantOf(&view));
+    assert!(files.isDescendantOf(&view) && files.isHidden());
     assert!(start_control.isDescendantOf(&view) && cancel.isDescendantOf(&view));
     assert!(
         result.isDescendantOf(&view)
@@ -566,4 +571,213 @@ pub fn isolated_file_transcription_regression(mtm: MainThreadMarker) {
         "PASS AppKit chooser/drop -> decoded file -> authorized fixture -> selectable result -> explicit TXT/Markdown; no-clobber; input unchanged; delivery:none; dictation generation unchanged"
     );
     source_selection(&app, &input);
+}
+
+fn local_batch(app: &NSApplication, owner: &Delegate, folder: &Path) {
+    use crate::local_models::{Entry, Model, ModelKind, SessionSource, WHISPER};
+    static CALLS: std::sync::Mutex<Vec<u8>> = std::sync::Mutex::new(Vec::new());
+    static BLOCK: AtomicBool = AtomicBool::new(false);
+    let page = owner.file_page();
+    owner.with_controller(|c| {
+        c.catalog.entries.push(Entry {
+            id: WHISPER.into(),
+            title: "Synthetic local model".into(),
+            detail: String::new(),
+            source: Ok(SessionSource::Local(Model {
+                kind: ModelKind::Whisper,
+                managed: false,
+                directory: folder.to_owned(),
+                runtime: PathBuf::new(),
+                encoder: PathBuf::new(),
+                decoder: PathBuf::new(),
+                joiner: None,
+                tokens: PathBuf::new(),
+            })),
+        });
+        c.file_jobs.use_test_transcriber(|plan, path, cancel, _| {
+            assert_eq!(plan.target.source, WHISPER);
+            assert_eq!(plan.target.language, "en");
+            assert_eq!(plan.target.destination, service::Destination::OnDevice);
+            let sample = *fs::read(path).unwrap().last().unwrap();
+            CALLS.lock().unwrap().push(sample);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while BLOCK.load(Ordering::SeqCst) && !cancel.is_cancelled() {
+                assert!(Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(4));
+            }
+            use crate::local_runtime::FileError;
+            match sample {
+                0 => Err(service::local_batch_error(FileError::NoSpeech)),
+                4 => Err(service::local_batch_error(FileError::NoText)),
+                _ => Ok(format!("row {sample}")),
+            }
+        });
+        page.prepare_sources(c, None);
+    });
+    let act = |control: &NSControl| {
+        assert!(unsafe {
+            app.sendAction_to_from(control.action().unwrap(), Some(owner), Some(control))
+        })
+    };
+    page.source.selectItemAtIndex(
+        page.source
+            .indexOfItemWithTitle(ns_string!("Synthetic local model")),
+    );
+    act(&page.source);
+    let paths =
+        ["batch-first.wav", "batch-bad.wav", "batch-last.wav"].map(|name| folder.join(name));
+    let url = |path: &Path| NSURL::fileURLWithPath(&NSString::from_str(path.to_str().unwrap()));
+    let urls = paths.each_ref().map(|path| url(path));
+    let choose = |urls: &[&NSURL]| {
+        page.fixture.borrow_mut().as_mut().unwrap().open = Some(NSArray::from_slice(urls));
+        act(&page.choose);
+    };
+    choose(&[&*urls[0]; MAXIMUM_LOCAL_FILES + 1]);
+    assert!(page.batch.borrow().is_none());
+    assert!(page.notice.stringValue().to_string().contains("16"));
+    let write = |index: usize, value: u8| {
+        let mut audio = crate::plugin_runtime::sample();
+        *audio.last_mut().unwrap() = value;
+        fs::write(&paths[index], audio).unwrap();
+    };
+    write(0, 1);
+    choose(&[&urls[0]]);
+    act(&page.start);
+    wait_for_state(owner, page, State::Ready);
+    assert_eq!(page.result.string().to_string(), "row 1");
+    CALLS.lock().unwrap().clear();
+    choose(&[&urls[0], &urls[1], &urls[2]]);
+    assert!(
+        page.batch.borrow().is_some(),
+        "local multiselect after single-file success"
+    );
+    assert!(page.start.isEnabled() && !page.source.isEnabled());
+    assert!(CALLS.lock().unwrap().is_empty());
+    fs::write(&paths[1], b"corrupt").unwrap();
+    write(2, 3);
+    let settle = || {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !page.choose.isEnabled() {
+            owner.with_controller(|c| c.file_jobs.poll());
+            owner.refresh_file_page();
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(4));
+        }
+    };
+    let select = |index| {
+        page.batch_files.selectItemAtIndex(index);
+        act(&page.batch_files);
+    };
+    let title = |index| {
+        page.batch_files
+            .itemAtIndex(index)
+            .unwrap()
+            .title()
+            .to_string()
+    };
+    act(&page.start);
+    let first = page.export_operation().unwrap();
+    owner.with_controller(|c| {
+        c.language = "zh".into();
+        c.source_id = "first".into();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        // Isolate the real tick gap after file polling and before the page starts the next row.
+        while c.file_jobs.status(&first).unwrap().state != State::Ready {
+            c.file_jobs.poll();
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(4));
+        }
+        assert!(!c.file_jobs.has_active() && c.busy());
+        let storage = crate::storage::Storage::at(folder.join(crate::storage::NAMESPACE));
+        let backend = crate::audio::devices::fixture::Backend::new(storage);
+        let _asr = c.install_audio_fixture(backend.clone());
+        let before = backend.counts();
+        c.start_from_shortcut(None);
+        assert_eq!(backend.counts(), before);
+        assert_eq!(c.state.generation(), 0);
+        let plan = Plan::resolve(&c.catalog, WHISPER, "en").unwrap();
+        let input = Input::open(&paths[0]).unwrap();
+        assert_eq!(
+            c.start_prepared_file(input, plan, true).unwrap_err().code,
+            "busy"
+        );
+        assert_eq!(*CALLS.lock().unwrap(), [1]);
+    });
+    settle();
+    assert!(
+        title(0).starts_with("已完成")
+            && title(1).starts_with("失败")
+            && title(2).starts_with("已完成")
+    );
+    select(1);
+    assert!(page.notice.stringValue().to_string().contains("完整解码"));
+    assert!(!page.save_text.isEnabled());
+    assert_eq!(*CALLS.lock().unwrap(), [1, 3]);
+    for (index, value) in [(0, 1), (2, 3)] {
+        select(index);
+        let output = folder.join(format!("row-{value}.txt"));
+        page.fixture.borrow_mut().as_mut().unwrap().save = Some(url(&output));
+        act(&page.save_text);
+        assert_eq!(fs::read_to_string(output).unwrap(), format!("row {value}"));
+    }
+    write(1, 2);
+    act(&page.start);
+    settle();
+    select(1);
+    assert_eq!(page.result.string().to_string(), "row 2");
+    assert_eq!(*CALLS.lock().unwrap(), [1, 3, 2]);
+    owner.with_controller(|c| assert!(!c.busy()));
+
+    write(1, 0);
+    write(2, 4);
+    choose(&[&urls[1], &urls[2]]);
+    act(&page.start);
+    settle();
+    for (index, code, message) in [
+        (0, "no_speech", "未检测到可转写的声音。"),
+        (1, "empty_transcript", "未识别到文字。"),
+    ] {
+        select(index);
+        assert_eq!(page.notice.stringValue().to_string(), message);
+        assert!(!page.save_text.isEnabled());
+        owner.with_controller(|c| {
+            let id = page.export_operation().unwrap();
+            let status = c.file_jobs.status(&id).unwrap();
+            assert_eq!(status.state, State::Failed);
+            assert_eq!(status.error.as_ref().unwrap().code, code);
+        });
+    }
+    assert_eq!(*CALLS.lock().unwrap(), [1, 3, 2, 0, 4]);
+    CALLS.lock().unwrap().clear();
+
+    choose(&[&urls[0], &urls[1], &urls[2]]);
+    BLOCK.store(true, Ordering::SeqCst);
+    act(&page.start);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while CALLS.lock().unwrap().is_empty() {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(4));
+    }
+    act(&page.cancel);
+    settle();
+    BLOCK.store(false, Ordering::SeqCst);
+    assert!((0..3).all(|index| title(index).starts_with("已取消")));
+    assert!(!page.start.isEnabled() && !page.save_text.isEnabled());
+    assert_eq!(*CALLS.lock().unwrap(), [1]);
+    for index in [1, 2] {
+        select(index);
+        assert!(
+            page.export_operation().is_none(),
+            "cancelled queued row was never started"
+        );
+    }
+    owner.with_controller(|c| {
+        assert!(!c.busy());
+        assert_eq!(c.state.generation(), 0);
+        assert!(c.gui_dictation_receipt().is_none());
+        assert_eq!(c.input_method(), None);
+    });
+    println!(
+        "PASS local file batch: single-to-multi selection, input cap, ordered mixed results, frozen local plan, Busy between files, silence and empty-text diagnostics, independent export, failed-only retry, cancellation, zero loopback/delivery"
+    );
 }
