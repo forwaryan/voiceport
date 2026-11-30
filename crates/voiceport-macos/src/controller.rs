@@ -361,6 +361,7 @@ pub struct Controller {
     gui_diagnostics: GuiDiagnostics,
     stop_failure: Option<String>,
     testing: bool,
+    first_run_trial: Option<(u64, String)>,
 }
 #[cfg(debug_assertions)]
 pub(crate) struct AudioFixtureAsr {
@@ -378,8 +379,42 @@ impl AudioFixtureAsr {
         self.complete_checked(generation, false, "")
     }
 
+    #[cfg(target_arch = "aarch64")]
+    pub fn take_live_local(
+        &self,
+        generation: u64,
+        finalized: bool,
+    ) -> (Incoming, CancellationToken) {
+        let job = self.jobs.try_recv().unwrap();
+        assert_eq!((job.generation, job.language.as_str()), (generation, "zh"));
+        assert!(job.source.is_local() && job.proxy.is_none());
+        assert!(!job.sample && !job.incomplete);
+        let incoming = job.incoming.unwrap();
+        assert!(!incoming.retry_recording);
+        let pcm = incoming
+            .receiver
+            .recv_timeout(Duration::from_secs(1))
+            .unwrap();
+        assert_eq!((pcm.rate, pcm.channels), (48_000.0, 1));
+        assert_eq!(pcm.samples, [0.125; 1024]);
+        if finalized {
+            job.recording
+                .as_ref()
+                .unwrap()
+                .validate_finalized()
+                .unwrap();
+            incoming.receiver.try_iter().for_each(drop);
+            assert!(matches!(
+                incoming.receiver.try_recv(),
+                Err(TryRecvError::Disconnected)
+            ));
+            incoming.completed().unwrap();
+        }
+        (incoming, job.cancel)
+    }
+
     pub fn stale_reply(&self, generation: u64) {
-        self.send_result(generation, "Late result from interrupted capture");
+        self.send_result(generation, Ok("Late result from interrupted capture"));
     }
 
     pub fn complete_checked(&self, generation: u64, incomplete: bool, language: &str) -> bool {
@@ -400,16 +435,16 @@ impl AudioFixtureAsr {
             .unwrap()
             .validate_finalized()
             .unwrap();
-        self.send_result(generation, "Synthetic capture result");
+        self.send_result(generation, Ok("Synthetic capture result"));
         true
     }
 
-    fn send_result(&self, generation: u64, text: &str) {
+    pub fn send_result(&self, generation: u64, result: Result<&str, &str>) {
         self.results
             .send(Completion {
                 generation,
                 elapsed: None,
-                result: Ok(text.into()),
+                result: result.map(str::to_owned).map_err(Failure::from),
             })
             .unwrap();
     }
@@ -481,6 +516,7 @@ impl Controller {
             gui_diagnostics: GuiDiagnostics::default(),
             stop_failure: None,
             testing: false,
+            first_run_trial: None,
         }
     }
     pub(crate) fn set_stop_shortcut(
@@ -755,6 +791,13 @@ impl Controller {
         });
         AudioFixtureAsr { jobs, results }
     }
+    #[cfg(all(debug_assertions, target_arch = "aarch64"))]
+    pub(crate) fn emit_fixture_audio_failure(&self, generation: u64, reason: &str) {
+        self.events_tx
+            .send((generation, AudioEvent::Failed(reason.into())))
+            .unwrap();
+    }
+
     pub(crate) fn opening_microphone(&self) -> bool {
         self.state.phase == Phase::Permissions && self.capture.is_some()
     }
@@ -928,6 +971,34 @@ impl Controller {
             );
         }
     }
+    /// Use the pinned local capture path and keep the result off delivery/history surfaces.
+    pub(crate) fn start_first_run_trial(&mut self, source: SessionSource) {
+        let permissions = self.capture_permission_status();
+        if source.is_local()
+            && permissions.0 == "authorized"
+            && let Some(generation) =
+                self.start_pinned_with_permissions(source, self.language.clone(), false, || {
+                    permissions
+                })
+        {
+            self.first_run_trial = Some((generation, String::new()));
+        }
+    }
+
+    pub(crate) fn first_run_trial(&self) -> Option<&str> {
+        self.first_run_trial
+            .as_ref()
+            .filter(|(generation, _)| self.state.accepts(*generation))
+            .map(|(_, text)| text.as_str())
+    }
+
+    pub(crate) fn close_first_run_trial(&mut self) {
+        if self.first_run_trial().is_some() && !self.state.can_start() {
+            self.cancel();
+        }
+        self.first_run_trial = None;
+    }
+
     /// Start a background-pinned source without changing GUI preferences.
     /// Only an accepted start returns a generation that a CLI operation may own.
     pub(crate) fn start_pinned(
@@ -1174,6 +1245,7 @@ impl Controller {
             return None;
         }
         let generation = self.state.begin()?;
+        self.first_run_trial = None;
         if gui {
             self.begin_gui_receipt(generation, automatic);
             self.gui_owns_delivery = automatic;
@@ -1317,12 +1389,20 @@ impl Controller {
         self.settle_capture_failure(message, None);
     }
 
+    fn trial_failure_message(&self, mut message: String) -> String {
+        if self.first_run_trial().is_some() {
+            message.push_str(" 请重新试录。");
+        }
+        message
+    }
+
     fn settle_capture_failure(&mut self, mut message: String, fragment: Option<Arc<Recording>>) {
         // A live local job must still settle before a separate explicit request
         // can use the finalized fragment; its old completion is not a result.
         self.started = None;
         let lost = fragment.is_some() || self.capture_has_input_loss();
         self.cancel_capture();
+        let fragment = fragment.filter(|_| self.first_run_trial().is_none());
         let offered = fragment.is_some();
         self.recording = fragment;
         self.interrupted_recording =
@@ -1343,7 +1423,7 @@ impl Controller {
             self.state.phase = Phase::Stopping;
         }
         self.state.retry_available = offered;
-        self.message = message;
+        self.message = self.trial_failure_message(message);
         self.report_gui_transcription(
             TranscriptionState::Failed,
             Some(if offered {
@@ -1574,11 +1654,21 @@ impl Controller {
                 Err(TrySendError::Disconnected(_)) => {
                     self.active = None; // Rejected Job never reached a worker.
                     self.worker = None;
-                    return Err("转写线程已退出，请手动重试。".to_string());
+                    return Err(if self.first_run_trial().is_some() {
+                        "转写线程已退出。"
+                    } else {
+                        "转写线程已退出，请手动重试。"
+                    }
+                    .into());
                 }
                 Err(TrySendError::Full(_)) => {
                     self.active = None;
-                    return Err("转写线程仍忙，请稍后手动重试。".to_string());
+                    return Err(if self.first_run_trial().is_some() {
+                        "转写线程仍忙。"
+                    } else {
+                        "转写线程仍忙，请稍后手动重试。"
+                    }
+                    .into());
                 }
             }
             Ok::<(), String>(())
@@ -1605,7 +1695,7 @@ impl Controller {
                 }
                 self.state.phase = Phase::Failed;
                 self.state.retry_available = self.recording.is_some();
-                self.message = message;
+                self.message = self.trial_failure_message(message);
                 self.report_gui_transcription(
                     TranscriptionState::Failed,
                     Some(BlockReason::TranscriptionFailed),
@@ -1768,6 +1858,7 @@ impl Controller {
         self.delivery_settle = None;
         let worker_active = self.active.is_some();
         self.state.cancel(worker_active);
+        self.first_run_trial = None;
         self.discard_recent_dictation_candidate();
         self.gui_diagnostics.abandon_stages();
         self.delivery.clear();
@@ -1799,7 +1890,7 @@ impl Controller {
     }
 
     fn update_dictation_partial(&mut self, generation: u64, text: String) {
-        if self.capture_suspends_preview() {
+        if self.capture_suspends_preview() || self.first_run_trial().is_some() {
             return;
         }
         self.transcript = text;
@@ -1860,7 +1951,7 @@ impl Controller {
 
     fn fail_start(&mut self, message: String) {
         self.state.phase = Phase::Failed;
-        self.message = message;
+        self.message = self.trial_failure_message(message);
         self.report_gui_transcription(
             TranscriptionState::NotStarted,
             Some(BlockReason::CaptureFailed),
@@ -1883,11 +1974,13 @@ impl Controller {
         if !self.state.permissions(generation, true) {
             return;
         }
-        self.latest_output.clear_notice();
-        self.transcript.clear();
-        self.visible_transcript = None;
-        self.retained_gui_result = None;
-        self.raw_transcript = None;
+        if self.first_run_trial().is_none() {
+            self.latest_output.clear_notice();
+            self.transcript.clear();
+            self.visible_transcript = None;
+            self.retained_gui_result = None;
+            self.raw_transcript = None;
+        }
         self.started = Some(Instant::now());
         if let Some(incoming) = incoming {
             self.recording = lease;
@@ -2028,7 +2121,7 @@ impl Controller {
         if let Some(error) = self.stop_failure.take() {
             self.state.phase = Phase::Failed;
             self.state.retry_available = self.interrupted_recording.is_some();
-            self.message = error;
+            self.message = self.trial_failure_message(error);
         } else {
             self.state.phase = Phase::Idle;
             self.message = "听写已取消。".into();
@@ -2072,7 +2165,12 @@ impl Controller {
                                 TranscriptionState::Failed,
                                 Some(BlockReason::TranscriptionFailed),
                             );
-                            self.message = "转写工作线程已退出，录音保留供手动重试。".into();
+                            self.message = if self.first_run_trial().is_some() {
+                                "转写工作线程已退出。请重新试录。"
+                            } else {
+                                "转写工作线程已退出，录音保留供手动重试。"
+                            }
+                            .into();
                         }
                     }
                 }
@@ -2152,7 +2250,11 @@ impl Controller {
                         continue;
                     }
                     let (local, incoming) = if self.recorded_source.is_local() {
-                        let (input, incoming) = crate::local_audio::channel();
+                        let (input, incoming) = if self.first_run_trial().is_some() {
+                            crate::local_audio::trial_channel()
+                        } else {
+                            crate::local_audio::channel()
+                        };
                         (Some(input), Some(incoming))
                     } else {
                         (None, None)
@@ -2188,8 +2290,12 @@ impl Controller {
                 AudioEvent::Failed(message)
                     if self.state.phase == Phase::Recording && self.recorded_source.is_local() =>
                 {
-                    self.stop();
-                    self.message = message;
+                    if self.first_run_trial().is_some() {
+                        self.fail_capture(message);
+                    } else {
+                        self.stop();
+                        self.message = message;
+                    }
                 }
                 AudioEvent::Failed(message) if self.state.phase == Phase::Recording => {
                     self.message = message;
@@ -2260,14 +2366,42 @@ impl Controller {
             }
             self.active = None;
             if self.state.phase == Phase::Stopping {
+                // The receiver can disconnect in an earlier poll than the recognizer failure.
+                if self.first_run_trial().is_some()
+                    && self.state.accepts(completion.generation)
+                    && self.stop_failure.as_deref()
+                        == Some(crate::local_audio::TRIAL_RECEIVER_DISCONNECTED)
+                    && let Err(error) = completion.result
+                    && error.message != crate::local_runtime::TRANSCRIPTION_CANCELLED
+                {
+                    self.stop_failure = Some(error.message);
+                }
                 self.finish_stopping();
             } else if self.state.complete(
                 completion.generation,
                 completion.result.is_ok(),
                 self.recording.is_some(),
             ) {
-                match completion.result {
-                    Ok(text) => {
+                let trial = self
+                    .first_run_trial
+                    .as_mut()
+                    .filter(|(generation, _)| *generation == completion.generation);
+                match (trial, completion.result) {
+                    (Some((_, result)), outcome) => {
+                        self.message = match outcome {
+                            Ok(text) => {
+                                *result = text;
+                                if result.trim().is_empty() {
+                                    "没有识别到语音。".into()
+                                } else {
+                                    "本机转写完成。".into()
+                                }
+                            }
+                            Err(error) => self.trial_failure_message(error.message),
+                        };
+                        self.cancel_capture();
+                    }
+                    (None, Ok(text)) => {
                         let incomplete = self.fragment_generation(completion.generation);
                         self.apply_dictation_final(text);
                         if incomplete {
@@ -2329,7 +2463,7 @@ impl Controller {
                         self.cancel_capture();
                         self.discard_recording();
                     }
-                    Err(error) => {
+                    (None, Err(error)) => {
                         self.message = error.message;
                         self.report_gui_transcription(
                             TranscriptionState::Failed,
@@ -2359,6 +2493,10 @@ impl Controller {
         }
         if self.state.phase == Phase::Delivering && !self.delivery.has_pending() {
             self.state.phase = self.delivery_settle.take().unwrap_or(Phase::Ready);
+        }
+        if self.first_run_trial().is_some() && self.state.can_start() {
+            self.state.retry_available = false;
+            self.discard_recording();
         }
         self.observe_recent_dictation();
         self.poll_repaste();
