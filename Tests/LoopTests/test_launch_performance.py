@@ -68,6 +68,41 @@ class LaunchPerformanceTests(unittest.TestCase):
                                  [105, 205] if can_close else [105])
                 self.assertEqual(row['warm_click_ms']['status'], 'valid' if can_close else 'not_measured')
 
+    def test_posted_click_must_finish_within_its_dispatch_deadline(self):
+        app = SimpleNamespace(pid=22, poll=lambda: None)
+        for late_click, openings in ((1, 0), (2, 1), (None, 2)):
+            with self.subTest(late_click=late_click):
+                native = Mock()
+                clock = [10.0]
+                calls = []
+
+                def menu(pid, session, action, deadline, posted):
+                    calls.append((action, deadline))
+                    if action == probe.CLICK:
+                        click = sum(op == probe.CLICK for op, _ in calls)
+                        clock[0] = deadline + 1 if click == late_click else deadline - 4
+                        ctypes.cast(posted, ctypes.POINTER(ctypes.c_double))[0] = clock[0]
+                    if action == probe.OPEN:
+                        clock[0] += 0.125
+                    return 1
+
+                native.vp_menu.side_effect = menu
+                row = {'warm_click_ms': {'status': 'not_measured'}}
+                with patch.object(probe, 'now', side_effect=lambda: clock[0]):
+                    completed = probe.menu_samples(native, app, 7, 10, row)
+                timely = {'status': 'valid', 'ms': 125}
+                late = {'status': 'timeout', 'phase': 'click_dispatch', 'posted': True}
+                self.assertEqual(row['first_click_ms'], late if late_click == 1 else timely)
+                warm = {1: {'status': 'not_measured'}, 2: late, None: timely}
+                self.assertEqual(row['warm_click_ms'], warm[late_click])
+                self.assertEqual(completed, late_click is None)
+                self.assertEqual(row['menu_reset']['status'], 'valid')
+                operations = [op for op, _ in calls]
+                self.assertEqual(operations.count(probe.CLICK), 1 if late_click == 1 else 2)
+                self.assertEqual(operations.count(probe.OPEN), openings)
+                self.assertEqual([op for op, _ in calls[-2:]], [probe.DISMISS, probe.CLOSED])
+                self.assertEqual(calls[-2][1], calls[-1][1])
+
     def test_ax_observation_failure_and_unconfirmed_target_never_become_click_samples(self):
         app = SimpleNamespace(pid=22, poll=lambda: None)
         for checks, expected in (([-25204], 'failed'), ([1, 0], 'unavailable')):

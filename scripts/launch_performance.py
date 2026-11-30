@@ -125,12 +125,14 @@ def menu_samples(native, process, session, start, row):
     for key in clicks:
         posted = ctypes.c_double()
         check = observe(process, now(), lambda deadline: menu(CLICK, deadline, ctypes.byref(posted)), once=True)
-        if not posted.value:
-            if check.get('reason') == 'condition_not_satisfied':
+        if check['status'] == 'valid' and posted.value:
+            row[key] = observe(process, posted.value, lambda deadline: menu(OPEN, deadline))
+        else:
+            if check['status'] == 'valid' or check.get('reason') == 'condition_not_satisfied':
                 check = observation('unavailable', reason='closed_owned_status_item_unconfirmed')
-            row[key] = check
-            return False
-        row[key] = observe(process, posted.value, lambda deadline: menu(OPEN, deadline))
+            row[key] = {**check, 'phase': 'click_dispatch', 'posted': bool(posted.value)}
+            if not posted.value:
+                return False
         reset = now()
         dismissed = observe(process, reset, lambda deadline: menu(DISMISS, deadline), once=True)
         row['menu_reset'] = (observe(process, reset, lambda deadline: menu(CLOSED, deadline))
