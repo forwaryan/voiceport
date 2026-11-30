@@ -115,7 +115,7 @@ impl Fixture<'_> {
         let mut slot = self.owner.ivars().controller.borrow_mut();
         let c = slot.as_mut().unwrap();
         std::mem::swap(c, &mut rig.controller);
-        let (generation, receiver) = rig.begin(true, true);
+        let (generation, receiver) = rig.begin_in_application("com.example.VoicePortFixture");
         rig.finish(generation, text);
         std::mem::swap(c, &mut rig.controller);
         receiver.borrow().writes
@@ -349,7 +349,10 @@ pub fn isolated_control_regression(mtm: MainThreadMarker, cli: &Path) {
     let history = call(&["history", "list"], 0);
     assert_eq!(history["data"]["entries"].as_array().unwrap().len(), 5);
     assert!(!history.to_string().contains(HISTORY_TEXT));
-    let id = history["data"]["entries"][0]["id"].as_str().unwrap();
+    let entry = &history["data"]["entries"][0];
+    assert_eq!(entry["applicationBundleId"], "com.example.VoicePortFixture");
+    assert!(entry["source"].as_str().unwrap().contains("ChatGPT"));
+    let id = entry["id"].as_str().unwrap();
     // The final sigma matches all three forms; a full ß can match ss.
     for query in [
         "  gUi SELECTION 聽寫  ",

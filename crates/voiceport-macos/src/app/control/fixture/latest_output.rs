@@ -307,10 +307,10 @@ pub(super) fn verify(fixture: &Fixture<'_>, rig: &mut SyntheticDictations) {
     assert_eq!(retry["delivery"]["state"], "confirmed");
     assert_eq!(retry["delivery"]["confirmedOperations"], 1);
     let history = call(&["history", "list"], 0);
-    assert_eq!(
-        history["data"]["entries"][0]["delivery"]["state"],
-        "notSent"
-    );
+    let entry = &history["data"]["entries"][0];
+    assert_eq!(entry["delivery"]["state"], "notSent");
+    assert_eq!(entry["applicationBundleId"], "com.example.VoicePortRetry");
+    assert!(entry["source"].as_str().unwrap().contains("ChatGPT"));
     assert_eq!(
         call(
             &[

@@ -19,6 +19,13 @@ const RETAINED: &str = "无法确认原输入框支持安全写入，文字保�
 const PASTE_REQUESTED: &str = "已请求原输入位置粘贴，请检查输入框；最终文字已复制。";
 const PREPARING: &str = "正在准备原输入框，请保持当前输入位置。";
 
+#[derive(Default)]
+pub(crate) struct OriginalApplication {
+    pub keep_history: bool,
+    pub name: Option<String>,
+    pub history_bundle_id: Option<String>,
+}
+
 enum Session {
     Ordinary(OwnedSpan<Box<dyn Target>>),
     Keyboard(ChunkedInput<Box<dyn Target>>),
@@ -103,7 +110,7 @@ impl Delivery {
     pub(crate) fn begin_in_application_reporting(
         &mut self,
         target: Option<&model::ApplicationTarget>,
-        original_application: Option<&mut Option<String>>,
+        original_application: Option<&mut OriginalApplication>,
     ) -> Result<(), String> {
         let shortcut = self.stop_shortcut;
         self.begin_with_capture(|| native::capture(target, shortcut, original_application))

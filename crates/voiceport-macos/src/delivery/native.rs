@@ -224,28 +224,27 @@ fn focused(pid: libc::pid_t) -> Result<OwnedCf, Failure> {
     focus::resolve(pid).map(|resolved| resolved.element)
 }
 
+fn history_role_safe(element: &OwnedCf) -> bool {
+    let ordinary = |value: OwnedCf| {
+        value
+            .string(1_000)
+            .is_some_and(|role| role != "AXSecureTextField")
+    };
+    attribute(element.0, "AXRole").is_ok_and(ordinary)
+        && match attribute(element.0, "AXSubrole") {
+            Ok(value) => ordinary(value),
+            Err(AX_UNSUPPORTED | AX_NO_VALUE) => true,
+            Err(_) => false,
+        }
+}
+
 /// Observe only secure-input state and AX role metadata, without capturing a target.
 pub(super) fn history_focus_safe() -> bool {
     if secure_input() {
         return false;
     }
     match frontmost() {
-        Ok((pid, _)) if trusted() => {
-            let Ok(element) = focused(pid) else {
-                return false;
-            };
-            let ordinary = |value: OwnedCf| {
-                value
-                    .string(1_000)
-                    .is_some_and(|role| role != "AXSecureTextField")
-            };
-            attribute(element.0, "AXRole").is_ok_and(ordinary)
-                && match attribute(element.0, "AXSubrole") {
-                    Ok(value) => ordinary(value),
-                    Err(AX_UNSUPPORTED | AX_NO_VALUE) => true,
-                    Err(_) => false,
-                }
-        }
+        Ok((pid, _)) if trusted() => focused(pid).is_ok_and(|element| history_role_safe(&element)),
         Err(Failure::Application) => true, // VoicePort's own dictation interface.
         _ => false,                        // The external focus could be sensitive.
     }
@@ -561,7 +560,7 @@ fn normalize_composer_placeholder(mut snapshot: Snapshot, placeholder: &str) -> 
 pub(super) fn capture(
     expected: Option<&crate::delivery::model::ApplicationTarget>,
     stop_shortcut: Option<model::StopShortcut>,
-    original_application: Option<&mut Option<String>>,
+    mut original_application: Option<&mut super::OriginalApplication>,
 ) -> Result<Captured, Failure> {
     if !main_thread() {
         return Err(Failure::MainThread);
@@ -580,8 +579,8 @@ pub(super) fn capture(
     // One monitor owns the session's immutable stop chord across capability
     // discovery, delayed focus and all clipboard fallback targets.
     let monitor = UserMonitor::start(stop_shortcut)?;
-    if let Some(original_application) = original_application {
-        *original_application = app
+    if let Some(original_application) = original_application.as_deref_mut() {
+        original_application.name = app
             .localizedName()
             .map(|name| name.to_string())
             .filter(|name| !name.trim().is_empty())
@@ -605,6 +604,13 @@ pub(super) fn capture(
         }
         Err(failure) => return Err(failure),
     };
+    if let Some(application) = original_application
+        && application.keep_history
+        && !secure_input()
+        && history_role_safe(&element)
+    {
+        application.history_bundle_id = Some(bundle.clone());
+    }
     captured_target(pid, bundle, element, monitor, false)
 }
 

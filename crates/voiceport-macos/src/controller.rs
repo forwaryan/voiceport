@@ -900,14 +900,18 @@ impl Controller {
             } else {
                 None
             };
-        let mut original_application = None;
+        let mut original_application = crate::delivery::OriginalApplication {
+            keep_history: self.recent_dictations_enabled(),
+            ..Default::default()
+        };
         let start = self.prepare_gui_start(start, panel_target.as_ref(), |delivery, expected| {
             delivery.begin_in_application_reporting(expected, Some(&mut original_application))
         });
-        if let Some(application) = original_application {
+        if let Some(application) = original_application.name {
             self.gui_result_context.target = Some(application);
         }
         if let Some((generation, use_speech)) = start {
+            self.bind_recent_application(generation, original_application.history_bundle_id);
             self.overlay_origin_pid = origin;
             #[cfg(debug_assertions)]
             if self.audio_lane.fixture.is_some() {

@@ -211,10 +211,14 @@ pub(in crate::app::quick_panel) fn run(
     assert_eq!(target.borrow().writes, 1);
 
     let unchanged = source.controller.list_recent_dictations(5);
-    let (late_sensitive, target) = source.begin(true, true);
+    let (late_sensitive, target) = source.begin_in_application("com.example.LateSensitive");
     target.borrow_mut().confirm = false;
     source.finish(late_sensitive, "后续检查前的文字");
     let provisional = source.controller.list_recent_dictations(1).remove(0);
+    assert_eq!(
+        provisional.application_bundle_id.as_deref(),
+        Some("com.example.LateSensitive")
+    );
     assert_eq!(
         provisional.delivery.state,
         DeliveryState::AwaitingConfirmation

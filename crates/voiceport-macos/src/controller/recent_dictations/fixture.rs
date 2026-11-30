@@ -89,6 +89,16 @@ impl SyntheticDictations {
         self.begin_with_rule_target(gui, automatic, None)
     }
 
+    pub(crate) fn begin_in_application(
+        &mut self,
+        bundle_id: &str,
+    ) -> (u64, Rc<RefCell<ReceiverState>>) {
+        let (generation, receiver) = self.begin(true, true);
+        self.controller
+            .bind_recent_application(generation, Some(bundle_id.into()));
+        (generation, receiver)
+    }
+
     pub(in crate::controller) fn begin_with_rule_target(
         &mut self,
         gui: bool,
@@ -152,7 +162,7 @@ impl SyntheticDictations {
     }
 
     pub(crate) fn retry_after_confirmed_preview(&mut self, final_text: &str) {
-        let (original, target) = self.begin(true, true);
+        let (original, target) = self.begin_in_application("com.example.VoicePortRetry");
         self.controller
             .update_dictation_partial(original, "Synthetic preview".into());
         assert_eq!(target.borrow().writes, 1);
