@@ -11,6 +11,7 @@ pub(crate) struct GuiResultContext {
     pub(super) app_rule: Option<String>,
     pub(super) app_local_title: Option<String>,
     pub(super) app_source_issue: Option<String>,
+    pub(super) failed_app_binding: Option<(String, String)>,
 }
 
 impl GuiResultContext {

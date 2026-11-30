@@ -54,6 +54,7 @@ pub fn isolated_shortcut_regression(mtm: MainThreadMarker) {
     {
         workbench::isolated_regression(mtm);
         source_page::fixture::native(mtm);
+        menu_surface::isolated_recovery_regression(mtm);
     }
 }
 
@@ -186,6 +187,7 @@ struct Ivars {
     menu_device: RefCell<menu_surface::DeviceRefresh>,
     menu_toggle: OnceCell<Retained<NSMenuItem>>,
     menu_state: OnceCell<Retained<NSMenuItem>>,
+    menu_recovery: RefCell<Option<(menu_surface::Recovery, Retained<NSMenuItem>)>>,
     menu_shortcut: OnceCell<Retained<NSMenuItem>>,
     menu_cancel: OnceCell<Retained<NSMenuItem>>,
     menu_copy: OnceCell<Retained<NSMenuItem>>,
@@ -396,6 +398,10 @@ define_class!(
             });
             if let Some(plan) = fragment { self.confirm_interrupted_dictation(plan); }
             self.refresh();
+        }
+        #[unsafe(method(showContextRecovery:))]
+        fn context_recovery_action(&self, sender: &NSMenuItem) {
+            self.show_context_recovery(sender);
         }
         #[unsafe(method(copyText:))]
         fn copy_action(&self, _sender: Option<&AnyObject>) {

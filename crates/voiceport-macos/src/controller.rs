@@ -686,6 +686,26 @@ impl Controller {
             "重试仍使用原模型和语言。若已有实时文字，请检查原输入位置。",
         ))
     }
+    pub(crate) fn failed_app_binding(&self) -> Option<(&str, &str)> {
+        let receipt = self.gui_receipt.as_ref()?;
+        if self.state.phase != Phase::Failed || !self.state.accepts(receipt.generation) {
+            return None;
+        }
+        let (bundle, scene) = self.gui_result_context.failed_app_binding.as_ref()?;
+        let selection = self
+            .workflows
+            .app_rules
+            .selection(Some(bundle), &self.workflows.presets);
+        let current_scene = match selection {
+            AppRuleSelection::Application {
+                preset,
+                local_source: true,
+            } => &preset.name,
+            AppRuleSelection::MissingLocalScene(name) => name,
+            _ => return None,
+        };
+        (current_scene == scene).then_some((bundle, scene))
+    }
     pub(crate) fn retained_gui_result(&self) -> Option<&RetainedGuiResult> {
         self.retained_gui_result.as_ref().filter(|result| {
             self.visible_transcript
@@ -837,9 +857,17 @@ impl Controller {
         }
         self.mark_start_rejected(message);
     }
-    fn reject_app_local_start(&mut self, reason: BlockReason, error: String, automatic: bool) {
+    fn reject_app_local_start(
+        &mut self,
+        reason: BlockReason,
+        error: String,
+        automatic: bool,
+        target: Option<&ApplicationTarget>,
+        scene: String,
+    ) {
         self.reject_gui_start(&error, reason, automatic);
         self.gui_result_context.app_source_issue = Some(error);
+        self.gui_result_context.failed_app_binding = target.map(|t| (t.bundle.clone(), scene));
     }
     fn mark_start_rejected(&mut self, message: &str) {
         if self.interrupted_recording.take().is_some() {
@@ -1046,7 +1074,13 @@ impl Controller {
             AppRuleSelection::MissingLocalScene(name) => {
                 let error =
                     format!("场景「{name}」已不存在。请检查应用输出规则；不会改用全局来源。");
-                self.reject_app_local_start(BlockReason::SourceUnavailable, error, automatic);
+                self.reject_app_local_start(
+                    BlockReason::SourceUnavailable,
+                    error,
+                    automatic,
+                    target,
+                    name.to_owned(),
+                );
                 return None;
             }
         };
@@ -1054,7 +1088,13 @@ impl Controller {
             match preset.prepare_app_local_source(&self.catalog) {
                 Ok((source, assets)) => (source, &preset.source_id, &preset.language, Some(assets)),
                 Err((reason, error)) => {
-                    self.reject_app_local_start(reason, error, automatic);
+                    self.reject_app_local_start(
+                        reason,
+                        error,
+                        automatic,
+                        target,
+                        preset.name.clone(),
+                    );
                     return None;
                 }
             }

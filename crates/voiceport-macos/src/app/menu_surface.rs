@@ -5,6 +5,67 @@ use std::{
     sync::mpsc::{self, Receiver, TryRecvError},
     time::{Duration, Instant},
 };
+use voiceport_control::{DeliveryState, TranscriptionState};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RecoveryKind {
+    SceneRule,
+    Fragment,
+    Delivery,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Recovery {
+    generation: u64,
+    kind: RecoveryKind,
+}
+
+impl Recovery {
+    fn read(d: &Delegate, c: &Controller) -> Option<Self> {
+        let iv = d.ivars();
+        if c.busy()
+            || d.settings_locked()
+            || iv.quitting.get()
+            || iv.permission_rx.borrow().is_some()
+            || iv.pending_hotkey.borrow().is_some()
+            || iv
+                .control
+                .try_borrow()
+                .map_or(true, |control| control.preparing())
+        {
+            return None;
+        }
+        let generation = c.state.generation();
+        let kind = match c.state.phase {
+            Phase::Failed if c.failed_app_binding().is_some() => RecoveryKind::SceneRule,
+            Phase::Failed if interrupted_dictation::FragmentPlan::read_gui(c).is_some() => {
+                RecoveryKind::Fragment
+            }
+            Phase::Ready
+                if !c.transcript.trim().is_empty()
+                    && matches!(c.visible_transcript, Some(crate::controller::VisibleTranscript::Final(id)) if id == generation)
+                    && c.gui_dictation_receipt().is_some_and(|receipt| {
+                        receipt.session == generation
+                            && receipt.generation == generation
+                            && receipt.transcription == TranscriptionState::Completed
+                            && receipt.delivery.state == DeliveryState::Uncertain
+                    }) =>
+            {
+                RecoveryKind::Delivery
+            }
+            _ => return None,
+        };
+        Some(Self { generation, kind })
+    }
+
+    fn title(self) -> &'static str {
+        match self.kind {
+            RecoveryKind::SceneRule => "检查此规则…",
+            RecoveryKind::Fragment => "查看保留片段…",
+            RecoveryKind::Delivery => "查看投递回执…",
+        }
+    }
+}
 
 #[derive(Clone, PartialEq, Eq)]
 pub(super) struct Snapshot {
@@ -106,8 +167,17 @@ impl Snapshot {
 
 impl Delegate {
     pub(super) fn refresh_menu_snapshot(&self, c: &Controller, trusted: bool) -> Snapshot {
+        let iv = self.ivars();
+        if iv.context_menu_visible.get()
+            && let Some((recovery, item)) = iv.menu_recovery.borrow().as_ref()
+            && !item.isHidden()
+            && Recovery::read(self, c) != Some(*recovery)
+        {
+            // Never repurpose an item that AppKit may already be tracking.
+            item.setHidden(true);
+        }
         let next = Snapshot::read(self, c, trusted);
-        let mut cached = self.ivars().menu_snapshot.borrow_mut();
+        let mut cached = iv.menu_snapshot.borrow_mut();
         if cached.as_ref() != Some(&next) {
             self.publish_menu_snapshot(cached.as_ref(), &next);
             *cached = Some(next.clone());
@@ -119,8 +189,56 @@ impl Delegate {
         if let Some(snapshot) = self.ivars().menu_snapshot.borrow().as_ref() {
             self.apply_context_menu(snapshot);
         }
+        self.prepare_context_recovery();
         self.apply_overlay_menu();
         self.prepare_update_menu();
+    }
+
+    fn prepare_context_recovery(&self) {
+        let iv = self.ivars();
+        let Some(menu) = iv.context_menu.get() else {
+            return;
+        };
+        if let Some((_, previous)) = iv.menu_recovery.take() {
+            menu.removeItem(&previous);
+        }
+        if let Some(recovery) = self.current_recovery() {
+            let item = self.menu_item(recovery.title(), sel!(showContextRecovery:), "");
+            menu.insertItem_atIndex(&item, 1);
+            iv.menu_recovery.replace(Some((recovery, item)));
+        }
+    }
+
+    fn current_recovery(&self) -> Option<Recovery> {
+        Recovery::read(self, self.ivars().controller.try_borrow().ok()?.as_ref()?)
+    }
+
+    fn context_recovery_for(&self, sender: &NSMenuItem) -> Option<Recovery> {
+        let displayed = self.ivars().menu_recovery.borrow();
+        let (recovery, item) = displayed.as_ref()?;
+        (std::ptr::eq(sender, &**item)
+            && !item.isHidden()
+            && self.current_recovery() == Some(*recovery))
+        .then_some(*recovery)
+    }
+
+    pub(super) fn show_context_recovery(&self, sender: &NSMenuItem) {
+        let Some(recovery) = self.context_recovery_for(sender) else {
+            return;
+        };
+        if recovery.kind == RecoveryKind::SceneRule {
+            self.show_workbench_page(workbench::Page::Settings);
+            self.show_failed_app_rule(recovery.generation);
+        } else {
+            self.show_workbench_page(workbench::Page::Result);
+            if recovery.kind == RecoveryKind::Delivery
+                && self.current_recovery() == Some(recovery)
+                && let Some(page) = self.ivars().dictation_result.get()
+            {
+                page.open_details();
+                self.refresh();
+            }
+        }
     }
 
     pub(super) fn apply_overlay_menu(&self) {
@@ -220,6 +338,83 @@ impl Delegate {
             );
         }
     }
+}
+
+#[cfg(debug_assertions)]
+pub(super) fn isolated_recovery_regression(mtm: MainThreadMarker) {
+    use crate::{
+        controller::recent_dictations::fixture::SyntheticDictations,
+        delivery::model::Failure,
+        dictation_workflows::Workflows,
+        storage::{NAMESPACE, Storage},
+    };
+
+    let d = Delegate::new(mtm);
+    d.build_context_menu();
+    let mut rig = SyntheticDictations::new();
+    let (generation, target) = rig.begin(true, true);
+    target.borrow_mut().confirm = false;
+    rig.finish(generation, "Synthetic current result");
+    d.ivars().controller.replace(Some(rig.controller));
+    d.ivars().context_menu_visible.set(true);
+    d.prepare_context_menu();
+    assert!(d.ivars().menu_recovery.borrow().is_none()); // Still awaiting readback.
+    rig.controller = d.ivars().controller.take().unwrap();
+    target.borrow_mut().failure = Some(Failure::FocusElementChanged);
+    target.borrow_mut().confirm = true;
+    rig.poll();
+    d.ivars().controller.replace(Some(rig.controller));
+
+    let open = |kind: RecoveryKind, title: &str| {
+        d.prepare_context_menu();
+        let (recovery, item) = d.ivars().menu_recovery.borrow().as_ref().unwrap().clone();
+        assert_eq!(recovery.kind, kind);
+        assert_eq!(item.title().to_string(), title);
+        assert_eq!(item.action(), Some(sel!(showContextRecovery:)));
+        assert_eq!(d.context_recovery_for(&item), Some(recovery));
+        item
+    };
+    let stale = |item: &NSMenuItem| {
+        assert_eq!(d.context_recovery_for(item), None);
+        unsafe {
+            let _: () = msg_send![&*d, showContextRecovery: item];
+        }
+        assert!(d.ivars().window.get().is_none());
+    };
+    let receipt = open(RecoveryKind::Delivery, "查看投递回执…");
+    assert_eq!(target.borrow().writes, 1);
+    d.with_controller(|c| c.transcript.clear());
+    stale(&receipt); // Click before the menu refresh sees the cleared text.
+    d.with_controller(|c| {
+        d.refresh_menu_snapshot(c, false);
+    });
+    assert!(receipt.isHidden());
+    assert_eq!(target.borrow().writes, 1);
+
+    d.with_controller(SyntheticDictations::reject_missing_scene_model);
+    let rule = open(RecoveryKind::SceneRule, "检查此规则…");
+    d.with_controller(SyntheticDictations::reject_missing_scene_model);
+    stale(&rule); // Same action in a new session, before refresh or reopening.
+    let current = open(RecoveryKind::SceneRule, "检查此规则…");
+    stale(&rule);
+    d.with_controller(|c| c.workflows = Workflows::default());
+    stale(&current);
+
+    let folder = tempfile::tempdir().unwrap();
+    let storage = Storage::at(folder.path().canonicalize().unwrap().join(NAMESPACE));
+    d.with_controller(|c| SyntheticDictations::retain_interrupted(c, &storage));
+    let fragment = open(RecoveryKind::Fragment, "查看保留片段…");
+    d.with_controller(|c| {
+        assert!(c.gui_fragment_retained());
+        assert_eq!(c.state.phase, Phase::Failed);
+        c.cancel();
+        assert!(!c.gui_fragment_retained());
+    });
+    stale(&fragment);
+    d.prepare_context_menu();
+    assert!(d.ivars().menu_recovery.borrow().is_none());
+    assert_eq!(target.borrow().writes, 1);
+    println!("status menu recovery: three native items and stale selector rejection passed");
 }
 
 fn set_menu_title(item: &NSMenuItem, text: &str) {
