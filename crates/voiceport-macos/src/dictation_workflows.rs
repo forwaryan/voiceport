@@ -108,7 +108,10 @@ impl Preset {
         Ok((SessionSource::Local(model), assets))
     }
 
-    fn app_local_model(&self, catalog: &Catalog) -> Result<Model, (BlockReason, String)> {
+    pub(crate) fn app_local_model(
+        &self,
+        catalog: &Catalog,
+    ) -> Result<Model, (BlockReason, String)> {
         let source = catalog
             .snapshot(&self.source_id)
             .map_err(|message| self.app_source_error(BlockReason::SourceUnavailable, &message))?;
