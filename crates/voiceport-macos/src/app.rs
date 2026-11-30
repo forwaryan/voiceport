@@ -267,8 +267,10 @@ define_class!(
     unsafe impl NSObjectProtocol for Delegate {}
     unsafe impl NSWindowDelegate for Delegate {
         #[unsafe(method(windowWillClose:))]
-        fn workbench_will_close(&self, _notification: &NSNotification) {
-            self.clear_workbench_history();
+        fn window_will_close(&self, notification: &NSNotification) {
+            if !self.first_run_window_will_close(notification) {
+                self.clear_workbench_history();
+            }
         }
         #[unsafe(method(windowDidMiniaturize:))]
         fn workbench_did_miniaturize(&self, _notification: &NSNotification) {
@@ -343,6 +345,8 @@ define_class!(
         fn close_first_run_action(&self, _sender: Option<&AnyObject>) { self.close_first_run_checks(); }
         #[unsafe(method(runFirstRunCheck:))]
         fn run_first_run_action(&self, _sender: Option<&AnyObject>) { self.run_first_run_check(); }
+        #[unsafe(method(firstRunTrial:))]
+        fn first_run_trial_action(&self, sender: &NSButton) { self.run_first_run_trial(sender); }
         #[unsafe(method(firstRunMicrophone:))]
         fn first_run_microphone_action(&self, _sender: Option<&AnyObject>) {
             self.prepare_permission_check(first_run::PermissionCheck::Microphone);
