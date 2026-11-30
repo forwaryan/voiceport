@@ -6,8 +6,7 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 use voiceport_control::Response;
-
-const MAX_FILES: usize = 16;
+use voiceport_core::audio::MAXIMUM_LOCAL_FILES;
 
 pub(super) async fn execute(args: &[String]) -> Result<Response, Response> {
     let (mut model, mut language) = (None, None);
@@ -34,7 +33,7 @@ pub(super) async fn execute(args: &[String]) -> Result<Response, Response> {
                 .clone(),
         );
     }
-    if !(1..=MAX_FILES).contains(&paths.len())
+    if !(1..=MAXIMUM_LOCAL_FILES).contains(&paths.len())
         || paths.iter().any(|path| path.as_os_str().is_empty())
     {
         return Err(invalid());
