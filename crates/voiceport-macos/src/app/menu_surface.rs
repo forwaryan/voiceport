@@ -476,7 +476,7 @@ pub(super) fn isolated_recovery_regression(mtm: MainThreadMarker) {
     {
         use crate::{
             local_models::{PARAFORMER, RUNTIME_VERSION, SessionSource, local_entry},
-            local_runtime::{fixture_catalog, install_fixture_sherpa},
+            local_runtime::{fixture_catalog, install_fixture_sherpa, with_fixture_stage_input},
             model_library::{MODELS, Paths},
         };
         let root = tempfile::tempdir().unwrap();
@@ -531,6 +531,43 @@ pub(super) fn isolated_recovery_regression(mtm: MainThreadMarker) {
         refresh_tracking();
         assert_eq!(menu.numberOfItems(), baseline_items);
         println!("status menu recovery: same-path engine replacement revoked the original sender");
+
+        // Preflight sees the good A; the actual staging opens the incompatible B.
+        let incoming = root.path().join("incoming");
+        std::fs::create_dir(&incoming).unwrap();
+        let wrong_abi = incoming.join(sherpa.file_name().unwrap());
+        install_fixture_sherpa(root.path(), &ort, &wrong_abi, RUNTIME_VERSION, false);
+        let repair = root.path().join("repaired.dylib");
+        std::fs::copy(&sherpa, &repair).unwrap();
+        let runtime = sherpa.clone();
+        with_fixture_stage_input(
+            move || std::fs::rename(wrong_abi, runtime).unwrap(),
+            || {
+                d.with_controller(|c| {
+                    SyntheticDictations::reject_missing_scene_model(c, false);
+                    assert!(
+                        c.app_source_issue()
+                            .unwrap()
+                            .1
+                            .contains("Unsupported sherpa-onnx ABI")
+                    );
+                    generation = c.state.generation();
+                });
+            },
+        );
+        assert!(
+            d.current_recovery().is_some(),
+            "the engine actually staged and rejected must remain eligible for recovery"
+        );
+        let rejected = open("检查此规则…");
+        stale(&failed_engine);
+        assert!(d.context_recovery_for(&rejected).is_some());
+        std::fs::rename(repair, sherpa).unwrap();
+        d.with_controller(|c| assert_eq!(c.state.generation(), generation));
+        stale(&rejected);
+        refresh_tracking();
+        assert_eq!(menu.numberOfItems(), baseline_items);
+        println!("status menu recovery: attributed failure to the engine actually staged");
     }
 
     let storage = Storage::at(folder.path().canonicalize().unwrap().join(NAMESPACE));

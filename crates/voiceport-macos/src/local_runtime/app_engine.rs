@@ -1,6 +1,6 @@
 //! Private, per-recording snapshot of the app-rule model and its native engine.
 use super::{Native, runtime_staging_directory};
-use crate::local_models::{Model, model_file, runtime_libraries, runtime_version};
+use crate::local_models::{Model, model_file, read_runtime_version, runtime_libraries};
 use crate::model_library::MODELS;
 use std::{
     ffi::CString,
@@ -30,31 +30,41 @@ impl AppModelAssets {
     }
 }
 
-// Original inputs to a failed preparation; only file metadata is consulted again.
+// Identities of the opened files used for this private preparation.
+#[derive(Clone)]
 pub(crate) struct AppModelInputs(Vec<(PathBuf, Metadata)>);
 
 impl AppModelInputs {
-    pub(crate) fn capture(model: &Model) -> Option<Self> {
-        let package = model.runtime.join("package.json");
-        let original = model_file(&package).ok()?.metadata().ok()?;
-        let version = runtime_version(&model.runtime).ok()?;
-        let libraries = runtime_libraries(&version).ok()?;
-        let mut files = vec![(package, original)];
-        for path in weight_paths(model)
-            .cloned()
-            .chain(libraries.map(|name| model.runtime.join(name)))
-        {
-            let metadata = model_file(&path).ok()?.metadata().ok()?;
-            files.push((path, metadata));
-        }
-        Some(Self(files))
+    pub(crate) fn unchanged(&self) -> bool {
+        self.verify().is_ok()
     }
 
-    pub(crate) fn unchanged(&self) -> bool {
-        self.0
-            .iter()
-            .all(|(path, original)| verify_unchanged(path, original).is_ok())
+    fn verify(&self) -> Result<(), String> {
+        for (path, original) in &self.0 {
+            verify_unchanged(path, original).map_err(|error| asset_error(path, error))?;
+        }
+        Ok(())
     }
+}
+
+pub(crate) struct AppModelFailure {
+    pub(crate) message: String,
+    pub(crate) inputs: Option<AppModelInputs>,
+}
+
+impl From<String> for AppModelFailure {
+    fn from(message: String) -> Self {
+        Self {
+            message,
+            inputs: None,
+        }
+    }
+}
+
+fn open_input(path: PathBuf) -> Result<(PathBuf, File, Metadata), String> {
+    let file = model_file(&path).map_err(|error| asset_error(&path, error))?;
+    let metadata = file.metadata().map_err(|error| asset_error(&path, error))?;
+    Ok((path, file, metadata))
 }
 
 fn weight_paths(model: &Model) -> impl Iterator<Item = &PathBuf> {
@@ -64,60 +74,107 @@ fn weight_paths(model: &Model) -> impl Iterator<Item = &PathBuf> {
         .chain(model.joiner.iter())
 }
 
+#[cfg(all(debug_assertions, target_arch = "aarch64"))]
+thread_local! {
+    static BEFORE_FIXTURE_STAGE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const {
+        std::cell::RefCell::new(None)
+    };
+}
+
+#[cfg(all(debug_assertions, target_arch = "aarch64"))]
+pub(crate) fn with_fixture_stage_input(replace: impl FnOnce() + 'static, start: impl FnOnce()) {
+    assert!(
+        BEFORE_FIXTURE_STAGE
+            .replace(Some(Box::new(replace)))
+            .is_none()
+    );
+    start();
+    assert!(
+        BEFORE_FIXTURE_STAGE.take().is_none(),
+        "staging seam not reached"
+    );
+}
+
 pub(crate) fn stage_app_model(
     model: &Model,
     language: &str,
-) -> Result<(Model, AppModelAssets), String> {
+) -> Result<(Model, AppModelAssets), AppModelFailure> {
+    #[cfg(all(debug_assertions, target_arch = "aarch64"))]
+    if let Some(replace) = BEFORE_FIXTURE_STAGE.take() {
+        replace();
+    }
     let definition = model.managed.then(|| {
         MODELS
             .iter()
             .find(|definition| definition.kind == model.kind)
             .expect("managed models come from the install catalog")
     });
+    let (manifest, file, metadata) = open_input(model.runtime.join("package.json"))?;
+    let version = read_runtime_version(&file)?;
+    let snapshots = weight_paths(model)
+        .cloned()
+        .map(open_input)
+        .collect::<Result<Vec<_>, _>>()?;
+    let libraries = runtime_libraries(&version)?
+        .into_iter()
+        .map(|name| open_input(model.runtime.join(name)))
+        .collect::<Result<Vec<_>, _>>()?;
+    let inputs = AppModelInputs(
+        std::iter::once((manifest, metadata))
+            .chain(
+                snapshots
+                    .iter()
+                    .chain(&libraries)
+                    .map(|(path, _, metadata)| (path.clone(), metadata.clone())),
+            )
+            .collect(),
+    );
+    inputs.verify()?;
+    let attribute = |message| AppModelFailure {
+        message,
+        inputs: inputs.unchanged().then(|| inputs.clone()),
+    };
     if let Some(definition) = definition {
-        definition.validate_assets(&model.directory)?;
+        definition
+            .validate_assets_with(|name| {
+                snapshots
+                    .iter()
+                    .find(|(path, _, _)| *path == model.directory.join(name))
+                    .map(|(_, _, metadata)| metadata.clone())
+                    .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))
+            })
+            .map_err(attribute)?;
     }
-    let version = runtime_version(&model.runtime)?;
-    let libraries = runtime_libraries(&version)?;
     let stage = runtime_staging_directory()?;
     let weights = stage.path().join("model");
     fs::create_dir(&weights).map_err(|error| error.to_string())?;
-    let snapshots = weight_paths(model)
-        .map(|path| {
-            let file = model_file(path).map_err(|error| asset_error(path, error))?;
-            let original = file.metadata().map_err(|error| asset_error(path, error))?;
-            Ok((path, file, original))
-        })
-        .collect::<Result<Vec<_>, String>>()?;
     for (path, file, original) in &snapshots {
-        let name = path.file_name().ok_or("本机模型文件路径无效。")?;
+        let name = path
+            .file_name()
+            .ok_or_else(|| "本机模型文件路径无效。".to_owned())?;
         snapshot_weight(file, original.len(), &weights.join(name))
             .map_err(|error| asset_error(path, error))?;
     }
     if let Some(definition) = definition {
         definition.validate_assets(&weights)?;
     }
-    for name in libraries {
-        copy_library(&model.runtime.join(name), &stage.path().join(name))
-            .map_err(|error| format!("无法暂存识别引擎 {name}：{error}"))?;
-    }
-    if runtime_version(&model.runtime)? != version {
-        return Err("识别引擎版本在准备期间发生变化，请重试。".into());
+    for (path, file, original) in &libraries {
+        let name = path
+            .file_name()
+            .ok_or_else(|| "本机引擎文件路径无效。".to_owned())?;
+        copy_bytes(file, original.len(), &stage.path().join(name))
+            .map_err(|error| format!("无法暂存识别引擎 {}：{error}", name.to_string_lossy()))?;
     }
     fs::write(
         stage.path().join("package.json"),
         serde_json::json!({"version": version}).to_string(),
     )
     .map_err(|error| error.to_string())?;
-    let staged = Model::discover(weights, stage.path(), model.kind)?;
-    for (path, _, original) in &snapshots {
-        verify_unchanged(path, original).map_err(|error| asset_error(path, error))?;
-    }
+    inputs.verify()?;
+    let staged = Model::discover(weights, stage.path(), model.kind).map_err(attribute)?;
     // Use the same recognizer creation and compatibility checks as the worker.
-    drop(Native::open(&staged, language)?);
-    for (path, _, original) in snapshots {
-        verify_unchanged(path, &original).map_err(|error| asset_error(path, error))?;
-    }
+    drop(Native::open(&staged, language).map_err(attribute)?);
+    inputs.verify()?;
     let mut files = Vec::new();
     for directory in [stage.path(), staged.directory.as_path()] {
         for entry in fs::read_dir(directory).map_err(|error| asset_error(directory, error))? {
@@ -188,13 +245,6 @@ fn verify_unchanged(path: &Path, original: &Metadata) -> io::Result<()> {
         return Err(io::Error::other("文件在准备期间发生变化，请重试"));
     }
     Ok(())
-}
-
-fn copy_library(source: &Path, target: &Path) -> io::Result<()> {
-    let input = model_file(source)?;
-    let original = input.metadata()?;
-    copy_bytes(&input, original.len(), target)?;
-    verify_unchanged(source, &original)
 }
 
 #[cfg(all(debug_assertions, target_arch = "aarch64"))]

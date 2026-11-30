@@ -33,19 +33,26 @@ pub fn isolated_performance_baseline(args: &[String]) {
             let mtm = MainThreadMarker::new().unwrap();
             objc2::rc::autoreleasepool(|_| run(mtm, cli, runs, seconds, mode == "detached"));
         }
-        [mode, id, model, runtime, sample, language, runs] if mode == "model" => {
-            crate::local_runtime::performance_file(
+        #[cfg(target_arch = "aarch64")]
+        [mode, id, model, runtime] if mode == "model-live-check" => {
+            crate::local_runtime::verify_performance_model(
                 id,
                 Path::new(model),
                 Path::new(runtime),
-                Path::new(sample),
-                language,
-                runs.parse().unwrap(),
+            )
+            .unwrap_or_else(|error| panic!("{error}"));
+        }
+        [mode, id, model, runtime, sample, language, runs]
+            if matches!(mode.as_str(), "model" | "model-live") =>
+        {
+            crate::local_runtime::performance_model(
+                [id, model, runtime, sample, language, runs],
+                mode == "model-live",
                 || usage().ri_lifetime_max_phys_footprint,
             );
         }
         _ => panic!(
-            "expected headless|detached CLI RUNS SECONDS or model ID MODEL RUNTIME WAV LANGUAGE RUNS"
+            "expected headless|detached CLI RUNS SECONDS, model|model-live ID MODEL RUNTIME WAV LANGUAGE RUNS, or model-live-check ID MODEL RUNTIME"
         ),
     }
 }

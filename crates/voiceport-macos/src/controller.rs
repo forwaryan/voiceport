@@ -12,7 +12,7 @@ use crate::{
     lifecycle::{Lifecycle, Phase},
     local_audio::Incoming,
     local_models::{CHATGPT, Catalog, SessionSource},
-    local_runtime::{AppModelAssets, AppModelInputs},
+    local_runtime::AppModelAssets,
     plugin_process::{CLEANUP_WARNING, Custody, Failure},
     storage::Recording,
 };
@@ -1190,21 +1190,23 @@ impl Controller {
             }
         };
         let (source, source_id, language, app_assets) = if let Some(preset) = local_preset {
-            let model = preset.app_local_model(&self.catalog);
-            let inputs = model.as_ref().ok().and_then(AppModelInputs::capture);
-            match model
-                .as_ref()
-                .map_err(Clone::clone)
-                .and_then(|model| preset.stage_app_local_source(model))
-            {
+            let prepared = match preset.app_local_model(&self.catalog) {
+                Ok(model) => preset.stage_app_local_source(&model).map_err(|failure| {
+                    (
+                        BlockReason::SourceUnavailable,
+                        failure.message,
+                        FailedAppPreparation::Stage(model, failure.inputs),
+                    )
+                }),
+                Err((reason, error)) => Err((reason, error, FailedAppPreparation::Preflight)),
+            };
+            match prepared {
                 Ok((source, assets)) => (source, &preset.source_id, &preset.language, Some(assets)),
-                Err((reason, error)) => {
+                Err((reason, error, preparation)) => {
                     let failed = FailedAppModel {
                         source_id: preset.source_id.clone(),
                         language: preset.language.clone(),
-                        preparation: model.map_or(FailedAppPreparation::Preflight, |model| {
-                            FailedAppPreparation::Stage(model, inputs)
-                        }),
+                        preparation,
                     };
                     self.reject_app_local_start(
                         reason,
