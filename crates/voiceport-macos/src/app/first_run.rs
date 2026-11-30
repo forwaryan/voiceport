@@ -680,7 +680,7 @@ pub fn first_run_field_fixture() -> Result<(), &'static str> {
         let delegate = Delegate::new(mtm);
         trial_fixture(&delegate, Panel::new(&delegate), Phase::Transcribing);
         println!(
-            "first-run trial: readiness, PCM and stop, result, failure, close and stale reply passed"
+            "first-run trial: readiness, PCM and stop, same- and cross-poll failures, close and stale reply passed"
         );
     }
     Ok(())
@@ -821,18 +821,36 @@ fn trial_fixture(delegate: &Delegate, panel: Panel, close_phase: Phase) {
         render();
         assert_eq!(shown(), expected);
     }
-    let generation = start();
-    let (incoming, cancel) = asr.take_live_local(generation, false);
-    drop(incoming);
-    until(Phase::Stopping, &|_| cancel.is_cancelled());
-    asr.stale_reply(generation); // A late worker reply cannot publish after a capture failure.
-    settled(Phase::Failed, Some(""));
-    render();
-    assert_eq!(shown(), "本地转写线程已断开。 请重新试录。");
-
     use crate::{local_audio::TRIAL_RECEIVER_DISCONNECTED, local_runtime::TRANSCRIPTION_CANCELLED};
     let model_error = "合成识别器载入失败。";
     let overflow = "本地转写音频队列已满。";
+    let disconnect_receiver = || {
+        let generation = start();
+        let (incoming, cancel) = asr.take_live_local(generation, false);
+        drop(incoming);
+        until(Phase::Stopping, &|_| cancel.is_cancelled());
+        render();
+        assert_eq!(shown(), "本地转写线程已断开。 请重新试录。");
+        generation
+    };
+    for (outcome, expected) in [
+        (Ok("Late result"), TRIAL_RECEIVER_DISCONNECTED),
+        (Err(TRANSCRIPTION_CANCELLED), TRIAL_RECEIVER_DISCONNECTED),
+        (Err(model_error), model_error),
+    ] {
+        let generation = disconnect_receiver();
+        // The capture failure has already been polled, with no ASR completion queued.
+        asr.send_result(generation, outcome);
+        settled(Phase::Failed, Some(""));
+        render();
+        assert_eq!(shown(), format!("{expected} 请重新试录。"));
+    }
+    let generation = disconnect_receiver();
+    delegate.with_controller(Controller::close_first_run_trial);
+    asr.send_result(generation, Err(model_error));
+    settled(Phase::Idle, None);
+    delegate.with_controller(|c| assert_eq!(c.message, "听写已取消。"));
+
     for (audio_error, asr_error, expected) in [
         (TRIAL_RECEIVER_DISCONNECTED, model_error, model_error),
         (

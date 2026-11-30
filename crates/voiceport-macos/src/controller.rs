@@ -1378,8 +1378,7 @@ impl Controller {
         message
     }
 
-    fn settle_capture_failure(&mut self, message: String, fragment: Option<Arc<Recording>>) {
-        let mut message = self.trial_failure_message(message);
+    fn settle_capture_failure(&mut self, mut message: String, fragment: Option<Arc<Recording>>) {
         // A live local job must still settle before a separate explicit request
         // can use the finalized fragment; its old completion is not a result.
         self.started = None;
@@ -1406,7 +1405,7 @@ impl Controller {
             self.state.phase = Phase::Stopping;
         }
         self.state.retry_available = offered;
-        self.message = message;
+        self.message = self.trial_failure_message(message);
         self.report_gui_transcription(
             TranscriptionState::Failed,
             Some(if offered {
@@ -2104,7 +2103,7 @@ impl Controller {
         if let Some(error) = self.stop_failure.take() {
             self.state.phase = Phase::Failed;
             self.state.retry_available = self.interrupted_recording.is_some();
-            self.message = error;
+            self.message = self.trial_failure_message(error);
         } else {
             self.state.phase = Phase::Idle;
             self.message = "听写已取消。".into();
@@ -2203,7 +2202,6 @@ impl Controller {
         {
             self.update_dictation_partial(generation, text);
         }
-        let mut trial_receiver_disconnected = false;
         while let Ok((generation, event)) = self.events.try_recv() {
             if !self.state.accepts(generation) {
                 continue;
@@ -2275,8 +2273,6 @@ impl Controller {
                     if self.state.phase == Phase::Recording && self.recorded_source.is_local() =>
                 {
                     if self.first_run_trial().is_some() {
-                        trial_receiver_disconnected =
-                            message == crate::local_audio::TRIAL_RECEIVER_DISCONNECTED;
                         self.fail_capture(message);
                     } else {
                         self.stop();
@@ -2352,13 +2348,15 @@ impl Controller {
             }
             self.active = None;
             if self.state.phase == Phase::Stopping {
-                // A failed local recognizer drops the PCM receiver before its error arrives.
-                if trial_receiver_disconnected
+                // The receiver can disconnect in an earlier poll than the recognizer failure.
+                if self.first_run_trial().is_some()
                     && self.state.accepts(completion.generation)
+                    && self.stop_failure.as_deref()
+                        == Some(crate::local_audio::TRIAL_RECEIVER_DISCONNECTED)
                     && let Err(error) = completion.result
                     && error.message != crate::local_runtime::TRANSCRIPTION_CANCELLED
                 {
-                    self.stop_failure = Some(self.trial_failure_message(error.message));
+                    self.stop_failure = Some(error.message);
                 }
                 self.finish_stopping();
             } else if self.state.complete(
