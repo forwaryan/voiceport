@@ -171,9 +171,11 @@ impl Drop for Native {
         }
     }
 }
+pub(crate) const TRANSCRIPTION_CANCELLED: &str = "本地转写已取消。";
+
 fn check_cancel(cancel: &CancellationToken) -> Result<(), String> {
     if cancel.is_cancelled() {
-        Err("本地转写已取消。".into())
+        Err(TRANSCRIPTION_CANCELLED.into())
     } else {
         Ok(())
     }
@@ -378,7 +380,11 @@ fn receive_live(
     }
     session
         .finish(cancel, &mut partial)
-        .map_err(FileError::into_message)
+        .map_err(|error| match error {
+            FileError::NoSpeech if !incoming.retry_recording => "未检测到可转写的声音。".into(),
+            FileError::NoText if !incoming.retry_recording => "本地模型未识别出文字。".into(),
+            error => error.into_message(),
+        })
 }
 pub fn transcribe_file(
     model: &Model,
