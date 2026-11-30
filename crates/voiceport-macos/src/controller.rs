@@ -18,6 +18,7 @@ use crate::{
 };
 #[path = "controller/dictation_result.rs"]
 mod dictation_result;
+pub(crate) use dictation_result::FailedAppRule;
 use dictation_result::{FailedAppBinding, FailedAppModel, GuiResultContext, RetainedGuiResult};
 #[cfg(test)]
 #[path = "controller/dictation_workflow_tests.rs"]
@@ -686,41 +687,50 @@ impl Controller {
             "重试仍使用原模型和语言。若已有实时文字，请检查原输入位置。",
         ))
     }
-    pub(crate) fn failed_app_binding(&self) -> Option<(&str, &str)> {
+    pub(crate) fn failed_app_rule(&self) -> Option<FailedAppRule> {
         let receipt = self.gui_receipt.as_ref()?;
         if self.state.phase != Phase::Failed || !self.state.accepts(receipt.generation) {
             return None;
         }
-        let binding = self.gui_result_context.failed_app_binding.as_ref()?;
+        let context = &self.gui_result_context;
+        let binding = context.failed_app_binding.as_ref()?;
         let selection = self
             .workflows
             .app_rules
             .selection(Some(&binding.bundle), &self.workflows.presets);
-        let still_current = match (selection, &binding.model) {
-            (AppRuleSelection::MissingLocalScene(name), None) => name == binding.scene,
+        let issue = match (selection, &binding.model) {
+            (AppRuleSelection::MissingLocalScene(name), None) if name == binding.scene => {
+                context.app_source_issue.clone()?
+            }
             (
                 AppRuleSelection::Application {
                     preset,
                     local_source: true,
                 },
                 Some(failed),
-            ) => {
-                preset.name == binding.scene
-                    && preset.source_id == failed.source_id
-                    && preset.language == failed.language
-                    && match (
-                        &failed.preparation_model,
-                        preset.app_local_model(&self.catalog),
-                    ) {
-                        (None, Err(_)) => true,
-                        // A preflight pass is not proof that a recognizer can be initialized.
-                        (Some(previous), Ok(current)) => *previous == current,
-                        _ => false,
+            ) if preset.name == binding.scene
+                && preset.source_id == failed.source_id
+                && preset.language == failed.language =>
+            {
+                match (
+                    &failed.preparation_model,
+                    preset.app_local_model(&self.catalog),
+                ) {
+                    (None, Err((_, issue))) => issue,
+                    // A preflight pass is not proof that a recognizer can be initialized.
+                    (Some(previous), Ok(current)) if *previous == current => {
+                        context.app_source_issue.clone()?
                     }
+                    _ => return None,
+                }
             }
-            _ => false,
+            _ => return None,
         };
-        still_current.then_some((&binding.bundle, &binding.scene))
+        Some(FailedAppRule {
+            bundle_id: binding.bundle.clone(),
+            scene: binding.scene.clone(),
+            issue,
+        })
     }
     pub(crate) fn retained_gui_result(&self) -> Option<&RetainedGuiResult> {
         self.retained_gui_result.as_ref().filter(|result| {

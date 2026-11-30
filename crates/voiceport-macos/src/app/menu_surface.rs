@@ -1,20 +1,21 @@
 //! In-memory status for both menu-bar surfaces. Device discovery has its own
 //! read-only worker so an idle menu query does not reserve the recording lane.
 use super::*;
+use crate::controller::FailedAppRule;
 use std::{
     sync::mpsc::{self, Receiver, TryRecvError},
     time::{Duration, Instant},
 };
 use voiceport_control::{DeliveryState, TranscriptionState};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum RecoveryKind {
-    SceneRule,
+    SceneRule(FailedAppRule),
     Fragment,
     Delivery,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Recovery {
     generation: u64,
     kind: RecoveryKind,
@@ -37,10 +38,12 @@ impl Recovery {
         }
         let generation = c.state.generation();
         let kind = match c.state.phase {
-            Phase::Failed if c.failed_app_binding().is_some() => RecoveryKind::SceneRule,
-            Phase::Failed if interrupted_dictation::FragmentPlan::read_gui(c).is_some() => {
-                RecoveryKind::Fragment
-            }
+            Phase::Failed => c
+                .failed_app_rule()
+                .map(RecoveryKind::SceneRule)
+                .or_else(|| {
+                    interrupted_dictation::FragmentPlan::read_gui(c).map(|_| RecoveryKind::Fragment)
+                })?,
             Phase::Ready
                 if !c.transcript.trim().is_empty()
                     && matches!(c.visible_transcript, Some(crate::controller::VisibleTranscript::Final(id)) if id == generation)
@@ -58,9 +61,9 @@ impl Recovery {
         Some(Self { generation, kind })
     }
 
-    fn title(self) -> &'static str {
+    fn title(&self) -> &'static str {
         match self.kind {
-            RecoveryKind::SceneRule => "检查此规则…",
+            RecoveryKind::SceneRule(_) => "检查此规则…",
             RecoveryKind::Fragment => "查看保留片段…",
             RecoveryKind::Delivery => "查看投递回执…",
         }
@@ -198,8 +201,8 @@ impl Delegate {
             .menu_recovery
             .borrow()
             .as_ref()
-            .map(|(recovery, _)| *recovery)
-            == next
+            .map(|(recovery, _)| recovery)
+            == next.as_ref()
         {
             return;
         }
@@ -221,17 +224,19 @@ impl Delegate {
     fn context_recovery_for(&self, sender: &NSMenuItem) -> Option<Recovery> {
         let displayed = self.ivars().menu_recovery.borrow();
         let (recovery, item) = displayed.as_ref()?;
-        (std::ptr::eq(sender, &**item) && self.current_recovery() == Some(*recovery))
-            .then_some(*recovery)
+        if !std::ptr::eq(sender, &**item) {
+            return None;
+        }
+        self.current_recovery()
+            .filter(|current| current == recovery)
     }
 
     pub(super) fn show_context_recovery(&self, sender: &NSMenuItem) {
         let Some(recovery) = self.context_recovery_for(sender) else {
             return;
         };
-        if recovery.kind == RecoveryKind::SceneRule {
-            self.show_workbench_page(workbench::Page::Settings);
-            self.show_failed_app_rule(recovery.generation);
+        if let RecoveryKind::SceneRule(rule) = &recovery.kind {
+            self.show_failed_app_rule(recovery.generation, rule);
         } else {
             self.show_workbench_page(workbench::Page::Result);
             if recovery.kind == RecoveryKind::Delivery
@@ -378,9 +383,9 @@ pub(super) fn isolated_recovery_regression(mtm: MainThreadMarker) {
     refresh_tracking();
     assert_eq!(menu.numberOfItems(), baseline_items + 1);
     assert!(d.ivars().menu_recovery.borrow().is_some());
-    let check_item = |kind: RecoveryKind, title: &str| {
+    let check_item = |title: &str| {
         let (recovery, item) = d.ivars().menu_recovery.borrow().as_ref().unwrap().clone();
-        assert_eq!(recovery.kind, kind);
+        assert_eq!(recovery.title(), title);
         assert_eq!(menu.numberOfItems(), baseline_items + 1);
         assert_eq!(menu.indexOfItem(&item), 1);
         assert_eq!(item.title().to_string(), title);
@@ -395,16 +400,13 @@ pub(super) fn isolated_recovery_regression(mtm: MainThreadMarker) {
         }
         assert!(d.ivars().window.get().is_none());
     };
-    let open = |kind, title| {
+    let open = |title| {
         d.prepare_context_menu();
-        check_item(kind, title)
+        check_item(title)
     };
-    let receipt = check_item(RecoveryKind::Delivery, "查看投递回执…");
+    let receipt = check_item("查看投递回执…");
     refresh_tracking();
-    assert!(std::ptr::eq(
-        &*receipt,
-        &*check_item(RecoveryKind::Delivery, "查看投递回执…")
-    ));
+    assert!(std::ptr::eq(&*receipt, &*check_item("查看投递回执…")));
     assert_eq!(target.borrow().writes, 1);
     d.with_controller(|c| c.transcript.clear());
     stale(&receipt); // Click before the menu refresh sees the cleared text.
@@ -414,7 +416,7 @@ pub(super) fn isolated_recovery_regression(mtm: MainThreadMarker) {
     assert_eq!(target.borrow().writes, 1);
 
     d.with_controller(|c| SyntheticDictations::reject_missing_scene_model(c, true));
-    let rule = open(RecoveryKind::SceneRule, "检查此规则…");
+    let rule = open("检查此规则…");
     d.with_controller(|c| {
         c.workflows
             .presets
@@ -432,12 +434,18 @@ pub(super) fn isolated_recovery_regression(mtm: MainThreadMarker) {
 
     let folder = tempfile::tempdir().unwrap();
     d.with_controller(|c| SyntheticDictations::reject_missing_scene_model(c, false));
-    let old_model = open(RecoveryKind::SceneRule, "检查此规则…");
+    let old_model = open("检查此规则…");
     d.with_controller(|c| SyntheticDictations::reject_missing_scene_model(c, false));
     stale(&old_model); // Same action in a new session, before refresh or reopening.
     refresh_tracking();
-    let current = check_item(RecoveryKind::SceneRule, "检查此规则…");
+    let previous_issue = check_item("检查此规则…");
     stale(&old_model);
+    d.with_controller(|c| {
+        c.catalog = crate::local_models::Catalog::pending(crate::local_models::PARAFORMER);
+    });
+    stale(&previous_issue); // The same rule now has a different preflight issue.
+    refresh_tracking();
+    let current = check_item("检查此规则…");
     #[cfg(target_arch = "aarch64")]
     {
         // These headers pass catalog preflight but cannot initialize a recognizer.
@@ -466,7 +474,7 @@ pub(super) fn isolated_recovery_regression(mtm: MainThreadMarker) {
 
     let storage = Storage::at(folder.path().canonicalize().unwrap().join(NAMESPACE));
     d.with_controller(|c| SyntheticDictations::retain_interrupted(c, &storage));
-    let fragment = open(RecoveryKind::Fragment, "查看保留片段…");
+    let fragment = open("查看保留片段…");
     d.with_controller(|c| {
         assert!(c.gui_fragment_retained());
         assert_eq!(c.state.phase, Phase::Failed);

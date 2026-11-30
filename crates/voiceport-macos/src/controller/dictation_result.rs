@@ -15,6 +15,13 @@ pub(crate) struct GuiResultContext {
     pub(super) failed_app_binding: Option<FailedAppBinding>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct FailedAppRule {
+    pub(crate) bundle_id: String,
+    pub(crate) scene: String,
+    pub(crate) issue: String,
+}
+
 pub(super) struct FailedAppBinding {
     pub(super) bundle: String,
     pub(super) scene: String,

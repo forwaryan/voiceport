@@ -4,6 +4,7 @@ use std::io::Read;
 use std::path::Path;
 
 pub const MAXIMUM_AUDIO_BYTES: u64 = 20_000_000;
+pub const MAXIMUM_LOCAL_FILES: usize = 16;
 
 pub(crate) struct Audio {
     pub bytes: Vec<u8>,
