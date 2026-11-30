@@ -605,7 +605,12 @@ fn local_batch(app: &NSApplication, owner: &Delegate, folder: &Path) {
                 assert!(Instant::now() < deadline);
                 std::thread::sleep(Duration::from_millis(4));
             }
-            Ok(format!("row {sample}"))
+            use crate::local_runtime::FileError;
+            match sample {
+                0 => Err(service::local_batch_error(FileError::NoSpeech)),
+                4 => Err(service::local_batch_error(FileError::NoText)),
+                _ => Ok(format!("row {sample}")),
+            }
         });
         page.prepare_sources(c, None);
     });
@@ -630,15 +635,24 @@ fn local_batch(app: &NSApplication, owner: &Delegate, folder: &Path) {
     choose(&[&*urls[0]; MAXIMUM_LOCAL_FILES + 1]);
     assert!(page.batch.borrow().is_none());
     assert!(page.notice.stringValue().to_string().contains("16"));
-    choose(&[&urls[0], &urls[1], &urls[2]]);
-    assert!(page.start.isEnabled() && !page.source.isEnabled());
-    assert!(CALLS.lock().unwrap().is_empty());
     let write = |index: usize, value: u8| {
         let mut audio = crate::plugin_runtime::sample();
         *audio.last_mut().unwrap() = value;
         fs::write(&paths[index], audio).unwrap();
     };
     write(0, 1);
+    choose(&[&urls[0]]);
+    act(&page.start);
+    wait_for_state(owner, page, State::Ready);
+    assert_eq!(page.result.string().to_string(), "row 1");
+    CALLS.lock().unwrap().clear();
+    choose(&[&urls[0], &urls[1], &urls[2]]);
+    assert!(
+        page.batch.borrow().is_some(),
+        "local multiselect after single-file success"
+    );
+    assert!(page.start.isEnabled() && !page.source.isEnabled());
+    assert!(CALLS.lock().unwrap().is_empty());
     fs::write(&paths[1], b"corrupt").unwrap();
     write(2, 3);
     let settle = || {
@@ -662,9 +676,32 @@ fn local_batch(app: &NSApplication, owner: &Delegate, folder: &Path) {
             .to_string()
     };
     act(&page.start);
+    let first = page.export_operation().unwrap();
     owner.with_controller(|c| {
         c.language = "zh".into();
         c.source_id = "first".into();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        // Isolate the real tick gap after file polling and before the page starts the next row.
+        while c.file_jobs.status(&first).unwrap().state != State::Ready {
+            c.file_jobs.poll();
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(4));
+        }
+        assert!(!c.file_jobs.has_active() && c.busy());
+        let storage = crate::storage::Storage::at(folder.join(crate::storage::NAMESPACE));
+        let backend = crate::audio::devices::fixture::Backend::new(storage);
+        let _asr = c.install_audio_fixture(backend.clone());
+        let before = backend.counts();
+        c.start_from_shortcut(None);
+        assert_eq!(backend.counts(), before);
+        assert_eq!(c.state.generation(), 0);
+        let plan = Plan::resolve(&c.catalog, WHISPER, "en").unwrap();
+        let input = Input::open(&paths[0]).unwrap();
+        assert_eq!(
+            c.start_prepared_file(input, plan, true).unwrap_err().code,
+            "busy"
+        );
+        assert_eq!(*CALLS.lock().unwrap(), [1]);
     });
     settle();
     assert!(
@@ -689,12 +726,35 @@ fn local_batch(app: &NSApplication, owner: &Delegate, folder: &Path) {
     select(1);
     assert_eq!(page.result.string().to_string(), "row 2");
     assert_eq!(*CALLS.lock().unwrap(), [1, 3, 2]);
+    owner.with_controller(|c| assert!(!c.busy()));
+
+    write(1, 0);
+    write(2, 4);
+    choose(&[&urls[1], &urls[2]]);
+    act(&page.start);
+    settle();
+    for (index, code, message) in [
+        (0, "no_speech", "未检测到可转写的声音。"),
+        (1, "empty_transcript", "未识别到文字。"),
+    ] {
+        select(index);
+        assert_eq!(page.notice.stringValue().to_string(), message);
+        assert!(!page.save_text.isEnabled());
+        owner.with_controller(|c| {
+            let id = page.export_operation().unwrap();
+            let status = c.file_jobs.status(&id).unwrap();
+            assert_eq!(status.state, State::Failed);
+            assert_eq!(status.error.as_ref().unwrap().code, code);
+        });
+    }
+    assert_eq!(*CALLS.lock().unwrap(), [1, 3, 2, 0, 4]);
+    CALLS.lock().unwrap().clear();
 
     choose(&[&urls[0], &urls[1], &urls[2]]);
     BLOCK.store(true, Ordering::SeqCst);
     act(&page.start);
     let deadline = Instant::now() + Duration::from_secs(5);
-    while CALLS.lock().unwrap().len() < 4 {
+    while CALLS.lock().unwrap().is_empty() {
         assert!(Instant::now() < deadline);
         std::thread::sleep(Duration::from_millis(4));
     }
@@ -703,7 +763,7 @@ fn local_batch(app: &NSApplication, owner: &Delegate, folder: &Path) {
     BLOCK.store(false, Ordering::SeqCst);
     assert!((0..3).all(|index| title(index).starts_with("已取消")));
     assert!(!page.start.isEnabled() && !page.save_text.isEnabled());
-    assert_eq!(*CALLS.lock().unwrap(), [1, 3, 2, 1]);
+    assert_eq!(*CALLS.lock().unwrap(), [1]);
     for index in [1, 2] {
         select(index);
         assert!(
@@ -712,11 +772,12 @@ fn local_batch(app: &NSApplication, owner: &Delegate, folder: &Path) {
         );
     }
     owner.with_controller(|c| {
+        assert!(!c.busy());
         assert_eq!(c.state.generation(), 0);
         assert!(c.gui_dictation_receipt().is_none());
         assert_eq!(c.input_method(), None);
     });
     println!(
-        "PASS local file batch: input cap, ordered mixed results, frozen local plan, independent export, failed-only retry, cancellation, zero loopback/delivery"
+        "PASS local file batch: single-to-multi selection, input cap, ordered mixed results, frozen local plan, Busy between files, silence and empty-text diagnostics, independent export, failed-only retry, cancellation, zero loopback/delivery"
     );
 }

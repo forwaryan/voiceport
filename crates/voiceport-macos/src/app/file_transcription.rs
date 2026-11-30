@@ -578,7 +578,9 @@ impl Page {
             .is_some_and(|file| file.attempted);
         if attempted && (has_result || needs_new_file) {
             self.selection.borrow_mut().take();
-            self.plan.borrow_mut().take();
+            if !has_result || self.local_plan().is_none() {
+                self.plan.borrow_mut().take();
+            }
         }
         let selected = self.selection.borrow().is_some();
         let new_selection = selected && !attempted;

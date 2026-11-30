@@ -41,6 +41,9 @@ impl Row {
 
 impl Batch {
     pub(super) fn start(&mut self, controller: &mut Controller) {
+        if controller.busy() {
+            return;
+        }
         if self.started {
             for row in &mut self.rows {
                 if row.failed(&controller.file_jobs) {
@@ -53,7 +56,7 @@ impl Batch {
     }
 
     pub(super) fn advance(&mut self, controller: &mut Controller) {
-        if !self.started || controller.busy() {
+        if !self.started || controller.file_jobs.has_active() {
             return;
         }
         if let Some((index, row)) = self
@@ -71,6 +74,12 @@ impl Batch {
                 Ok(status) => RowState::Operation(status.operation),
                 Err(error) => RowState::Failed(error),
             };
+            // Reserve admission for queued rows even after polling settles the active job.
+            controller.file_jobs.set_batch_pending(
+                self.rows
+                    .iter()
+                    .any(|row| matches!(row.state, RowState::Queued)),
+            );
         }
     }
 
@@ -86,6 +95,7 @@ impl Batch {
                 let _ = jobs.cancel(&id);
             }
         }
+        jobs.set_batch_pending(false);
     }
 }
 

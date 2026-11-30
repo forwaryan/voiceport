@@ -663,6 +663,34 @@ fn run_source(
     }
 }
 
+fn run_local_batch_source(
+    plan: &Plan,
+    path: &Path,
+    cancel: &CancellationToken,
+    _: &Custody,
+) -> Result<String, Error> {
+    let SessionSource::Local(model) = &plan.source else {
+        return Err(UNAVAILABLE);
+    };
+    crate::local_runtime::transcribe_file_classified(
+        model,
+        &plan.target.language,
+        path,
+        cancel,
+        |_| {},
+    )
+    .map_err(local_batch_error)
+}
+
+pub(crate) fn local_batch_error(error: crate::local_runtime::FileError) -> Error {
+    use crate::local_runtime::FileError;
+    match error {
+        FileError::NoSpeech => Error::new("no_speech", "未检测到可转写的声音。"),
+        FileError::NoText => EMPTY_TRANSCRIPT,
+        FileError::Failed(_) => TRANSCRIPTION,
+    }
+}
+
 fn check_cancel(cancel: &CancellationToken) -> Result<(), Error> {
     if cancel.is_cancelled() {
         Err(CANCELLED)
@@ -689,6 +717,7 @@ struct Completed {
 pub(crate) struct Jobs {
     generation: u64,
     active: Option<Active>,
+    batch_pending: bool,
     completed: VecDeque<Completed>,
     page_operation: Option<String>,
     page_batch: [Option<Completed>; MAXIMUM_LOCAL_FILES],
@@ -698,7 +727,15 @@ pub(crate) struct Jobs {
 
 impl Jobs {
     pub(crate) fn busy(&self) -> bool {
+        self.has_active() || self.batch_pending
+    }
+
+    pub(crate) fn has_active(&self) -> bool {
         self.active.is_some()
+    }
+
+    pub(crate) fn set_batch_pending(&mut self, pending: bool) {
+        self.batch_pending = pending;
     }
 
     pub(crate) fn start(
@@ -726,7 +763,7 @@ impl Jobs {
         accept_upload: bool,
         batch_row: Option<usize>,
     ) -> Result<Status, Error> {
-        if self.busy() {
+        if self.has_active() || (self.batch_pending && batch_row.is_none()) {
             return Err(BUSY);
         }
         if plan.target.destination.requires_confirmation() && !accept_upload {
@@ -752,7 +789,11 @@ impl Jobs {
             cancel: cancel.clone(),
             custody: custody.clone(),
         };
-        let transcriber: Transcriber = run_source;
+        let transcriber: Transcriber = if batch_row.is_some() {
+            run_local_batch_source
+        } else {
+            run_source
+        };
         #[cfg(any(test, debug_assertions))]
         let transcriber = self.transcriber.unwrap_or(transcriber);
         std::thread::Builder::new()
@@ -894,6 +935,7 @@ impl Jobs {
     }
 
     pub(crate) fn cancel_for_shutdown(&mut self) {
+        self.batch_pending = false;
         if let Some(active) = &self.active {
             active.cancel.cancel();
             if active.completion.is_some() && active.custody.unresolved() {
