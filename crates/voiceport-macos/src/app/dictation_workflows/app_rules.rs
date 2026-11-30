@@ -434,7 +434,13 @@ pub(in crate::app) fn isolated_editor_regression(mtm: MainThreadMarker) {
     editor.preview();
     assert!(state.feedback.stringValue().to_string().contains("English"));
     state.list.selectItemAtIndex(1);
-    editor.select_row(&state.list);
+    assert!(unsafe {
+        NSApplication::sharedApplication(mtm).sendAction_to_from(
+            sel!(selectAppRule:),
+            Some(&*editor),
+            Some(&*state.list),
+        )
+    });
     unsafe { state.remove.get().unwrap().performClick(None) };
     assert_eq!(state.rows.borrow().len(), 1);
     if let Some(field_editor) = state.id.currentEditor() {
