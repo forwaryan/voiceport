@@ -4,6 +4,9 @@ use crate::controller::recent_dictations::MAX_ENTRIES;
 use objc2::{Message, rc::Weak};
 use voiceport_control::HistoryDelivery;
 
+const ALL_APPLICATIONS: &str = "所有应用";
+const UNKNOWN_APPLICATION: &str = "应用未知";
+
 const DELIVERY_FILTERS: [(Option<HistoryDelivery>, &str); 6] = [
     (None, "所有投递状态"),
     (Some(HistoryDelivery::Confirmed), "已确认"),
@@ -23,8 +26,10 @@ struct Controls {
     clear: Retained<NSButton>,
     search: Retained<NSSearchField>,
     delivery: Retained<NSPopUpButton>,
+    application: Retained<NSPopUpButton>,
     empty: Retained<NSTextField>,
     rows: [Retained<NSButton>; MAX_ENTRIES],
+    context: Retained<NSTextField>,
     detail: Retained<NSScrollView>,
     text: Retained<NSTextView>,
     copy: Retained<NSButton>,
@@ -86,8 +91,9 @@ define_class!(
             let controls = self.controls();
             let search: &NSControl = &controls.search;
             let delivery: &NSControl = &controls.delivery;
+            let application: &NSControl = &controls.application;
             if sender.isEnabled()
-                && (std::ptr::eq(search, sender) || std::ptr::eq(delivery, sender))
+                && [search, delivery, application].into_iter().any(|control| std::ptr::eq(control, sender))
                 && let Ok(slot) = owner.ivars().controller.try_borrow()
                 && let Some(c) = slot.as_ref()
             {
@@ -173,7 +179,7 @@ impl HistoryPage {
         clear.setAccessibilityLabel(Some(ns_string!("清空最近听写")));
         let search = NSSearchField::initWithFrame(
             NSSearchField::alloc(mtm),
-            rect(16., height - 123., width - 218., 26.),
+            rect(16., height - 123., width - 398., 26.),
         );
         search.setAutoresizingMask(top | wide);
         search.setPlaceholderString(Some(ns_string!("搜索听写正文")));
@@ -193,13 +199,27 @@ impl HistoryPage {
         for (_, label) in DELIVERY_FILTERS {
             delivery.addItemWithTitle(&NSString::from_str(label));
         }
+        let application = NSPopUpButton::initWithFrame_pullsDown(
+            NSPopUpButton::alloc(mtm),
+            rect(width - 374., height - 124., 172., 28.),
+            false,
+        );
+        application.setAutoresizingMask(top | NSAutoresizingMaskOptions::ViewMinXMargin);
+        application.setAccessibilityLabel(Some(ns_string!("筛选应用")));
+        application.setAccessibilityIdentifier(Some(ns_string!(
+            "voiceport.workbench.history.application"
+        )));
+        application.addItemWithTitle(&NSString::from_str(ALL_APPLICATIONS));
         unsafe {
             search.setTarget(Some(&*page));
             search.setAction(Some(sel!(filterWorkbenchDictations:)));
             delivery.setTarget(Some(&*page));
             delivery.setAction(Some(sel!(filterWorkbenchDictations:)));
+            application.setTarget(Some(&*page));
+            application.setAction(Some(sel!(filterWorkbenchDictations:)));
         }
         page.addSubview(&search);
+        page.addSubview(&application);
         page.addSubview(&delivery);
         let empty = owner.label(&page, "", rect(16., height - 162., width - 32., 24.), 13.);
         empty.setTextColor(Some(&NSColor::secondaryLabelColor()));
@@ -218,7 +238,10 @@ impl HistoryPage {
             row.setHidden(true);
             row
         });
-        let detail_height = height - 328.;
+        let context = owner.caption(&page, "", rect(16., height - 316., width - 32., 34.));
+        context.setAutoresizingMask(top | wide);
+        context.setHidden(true);
+        let detail_height = height - 366.;
         let detail = NSScrollView::initWithFrame(
             NSScrollView::alloc(mtm),
             rect(16., 48., width - 32., detail_height),
@@ -261,8 +284,10 @@ impl HistoryPage {
             clear,
             search,
             delivery,
+            application,
             empty,
             rows,
+            context,
             detail,
             text,
             copy,
@@ -278,6 +303,7 @@ impl HistoryPage {
             &controls.keep,
             &controls.clear,
             &controls.search,
+            &controls.application,
             &controls.delivery,
         ];
         views.extend(controls.rows.iter().map(|row| &****row));
@@ -355,7 +381,7 @@ impl HistoryPage {
         let has_history = c.has_recent_dictations();
         if !has_history {
             self.reset_filters();
-            if self.has_focus(&controls.delivery) {
+            if self.has_focus(&controls.application) || self.has_focus(&controls.delivery) {
                 self.focus(&controls.keep);
             }
         }
@@ -365,7 +391,18 @@ impl HistoryPage {
         let delivery = DELIVERY_FILTERS
             .get(controls.delivery.indexOfSelectedItem() as usize)
             .and_then(|(filter, _)| *filter);
-        let summaries = c.search_recent_dictations(MAX_ENTRIES, &query, delivery);
+        let history = c.list_recent_dictations(MAX_ENTRIES);
+        let application = self.refresh_applications(&history);
+        controls.application.setEnabled(has_history);
+        let mut summaries = c.search_recent_dictations(MAX_ENTRIES, &query, delivery);
+        summaries.retain(|entry| {
+            application == ALL_APPLICATIONS
+                || application
+                    == entry
+                        .application_bundle_id
+                        .as_deref()
+                        .unwrap_or(UNKNOWN_APPLICATION)
+        });
         let mut entries = self.ivars().entries.borrow_mut();
         if *entries != summaries {
             let focused_id = entries
@@ -452,9 +489,19 @@ impl HistoryPage {
         };
         // A receipt-only update leaves the visible text, selection and copy feedback intact.
         if controls.detail.isHidden() {
-            let text = c.read_recent_dictation(&entries[index].id);
+            let entry = &entries[index];
+            let application = entry.application_bundle_id.as_deref().map_or_else(
+                || UNKNOWN_APPLICATION.to_owned(),
+                |id| format!("应用：{id}"),
+            );
+            let source = entry.source.as_deref().unwrap_or("来源未知");
+            let context = NSString::from_str(&format!("{application}\n实际来源：{source}"));
+            controls.context.setStringValue(&context);
+            controls.context.setToolTip(Some(&context));
+            controls.context.setHidden(false);
+            let text = c.read_recent_dictation(&entry.id);
             controls.text.setString(&NSString::from_str(
-                text.unwrap_or("这条听写的文字超过保留上限，仅显示时间和投递状态。"),
+                text.unwrap_or("这条听写的文字超过保留上限，仅保留条目信息。"),
             ));
             controls.detail.setHidden(false);
             controls.copy.setHidden(text.is_none());
@@ -464,6 +511,38 @@ impl HistoryPage {
             self.focus(&controls.text);
         }
         controls.copy.setEnabled(can_copy);
+    }
+
+    fn refresh_applications(&self, history: &[RecentDictationMetadata]) -> String {
+        let popup = &self.controls().application;
+        let mut titles = vec![ALL_APPLICATIONS];
+        for entry in history {
+            let title = entry
+                .application_bundle_id
+                .as_deref()
+                .unwrap_or(UNKNOWN_APPLICATION);
+            if !titles.contains(&title) {
+                titles.push(title);
+            }
+        }
+        let selected = popup.titleOfSelectedItem().map(|title| title.to_string());
+        let current = popup.itemTitles();
+        let filter = selected
+            .filter(|title| titles.contains(&title.as_str()))
+            .unwrap_or_else(|| ALL_APPLICATIONS.to_owned());
+        if current.len() != titles.len()
+            || !current
+                .iter()
+                .zip(&titles)
+                .all(|(item, title)| item.to_string() == *title)
+        {
+            popup.removeAllItems();
+            for title in &titles {
+                popup.addItemWithTitle(&NSString::from_str(title));
+            }
+            popup.selectItemWithTitle(&NSString::from_str(&filter));
+        }
+        filter
     }
 
     fn reset_filters(&self) {
@@ -478,6 +557,7 @@ impl HistoryPage {
         if controls.delivery.indexOfSelectedItem() != 0 {
             controls.delivery.selectItemAtIndex(0);
         }
+        self.refresh_applications(&[]);
     }
 
     pub(in crate::app) fn clear_display(&self) {
@@ -499,6 +579,9 @@ impl HistoryPage {
             return;
         }
         controls.text.setString(ns_string!(""));
+        controls.context.setStringValue(ns_string!(""));
+        controls.context.setToolTip(None);
+        controls.context.setHidden(true);
         controls.detail.setHidden(true);
         controls.copy.setHidden(true);
         controls.feedback.setStringValue(ns_string!(""));

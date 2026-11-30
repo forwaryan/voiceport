@@ -23,6 +23,10 @@ pub(crate) struct RecentDictationMetadata {
     pub delivery: DeliveryReceipt,
     pub method: Option<String>,
     pub failure_stage: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub application_bundle_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
 }
 
 impl RecentDictationMetadata {
@@ -66,10 +70,15 @@ struct Entry {
     repasted: bool,
 }
 
+struct Candidate {
+    generation: u64,
+    application_bundle_id: Option<String>,
+}
+
 #[derive(Default)]
 pub(super) struct RecentDictations {
     enabled: bool,
-    candidate: Option<u64>,
+    candidate: Option<Candidate>,
     latest_candidate: Option<u64>,
     latest_visible: Option<u64>,
     repasted_visible: Option<u64>,
@@ -86,22 +95,21 @@ impl RecentDictations {
         removed
     }
 
-    fn begin(&mut self, generation: u64, focus_safe: bool) {
-        self.latest_candidate = focus_safe.then_some(generation);
-        self.candidate = self.latest_candidate.filter(|_| self.enabled);
-    }
-
     fn record(
         &mut self,
         generation: u64,
         text: &str,
         receipt: &super::GuiDictationReceipt,
         possible_duplicate: bool,
+        source: Option<&str>,
     ) {
-        if self.candidate != Some(generation) {
+        let Some(candidate) = self
+            .candidate
+            .take()
+            .filter(|entry| entry.generation == generation)
+        else {
             return;
-        }
-        self.candidate = None;
+        };
         if text.trim().is_empty() {
             return;
         }
@@ -120,6 +128,8 @@ impl RecentDictations {
                 delivery: receipt.delivery,
                 method: receipt.method.clone(),
                 failure_stage: receipt.failure_stage.clone(),
+                application_bundle_id: candidate.application_bundle_id,
+                source: source.map(str::to_owned),
             },
             text,
             possible_duplicate,
@@ -222,7 +232,7 @@ impl Controller {
         if let Some(focus_safe) = self.recent_dictations.fixture_focus_safe {
             return focus_safe;
         }
-        crate::delivery::Delivery::history_focus_safe()
+        crate::delivery::Delivery::history_focus(None).is_some()
     }
 
     fn history_secure_input_active(&self) -> bool {
@@ -233,18 +243,32 @@ impl Controller {
         crate::delivery::Delivery::secure_input()
     }
 
-    pub(super) fn begin_recent_dictation(&mut self, generation: u64) {
-        let safe = self.history_focus_safe();
-        self.recent_dictations.begin(generation, safe);
+    pub(super) fn begin_recent_dictation(
+        &mut self,
+        generation: u64,
+        focus: Option<crate::delivery::HistoryFocus>,
+    ) {
+        let history = &mut self.recent_dictations;
+        history.latest_candidate = focus.as_ref().map(|_| generation);
+        history.candidate = focus.filter(|_| history.enabled).map(|focus| Candidate {
+            generation,
+            application_bundle_id: focus.bundle_id(),
+        });
     }
 
     pub(super) fn retry_recent_dictation(&mut self, previous: u64, generation: u64) {
-        if self.recent_dictations.latest_candidate == Some(previous) {
-            let history_candidate = self.recent_dictations.candidate == Some(previous);
-            self.begin_recent_dictation(generation);
-            if !history_candidate {
-                self.recent_dictations.candidate = None;
-            }
+        if self.recent_dictations.latest_candidate != Some(previous) {
+            return;
+        }
+        if !self.history_focus_safe() {
+            self.discard_recent_dictation_candidate();
+            return;
+        }
+        let history = &mut self.recent_dictations;
+        history.latest_candidate = Some(generation);
+        if let Some(candidate) = &mut history.candidate {
+            debug_assert_eq!(candidate.generation, previous);
+            candidate.generation = generation;
         }
     }
 
@@ -315,7 +339,13 @@ impl Controller {
             let history = &mut self.recent_dictations;
             history.latest_candidate = None;
             history.latest_visible = Some(generation);
-            history.record(generation, &self.transcript, &receipt, possible_duplicate);
+            history.record(
+                generation,
+                &self.transcript,
+                &receipt,
+                possible_duplicate,
+                self.gui_result_context.source.as_deref(),
+            );
         } else {
             self.discard_recent_dictation_candidate();
         }

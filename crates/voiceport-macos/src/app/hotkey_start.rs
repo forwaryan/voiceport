@@ -229,7 +229,7 @@ impl Delegate {
                 if let Some(trace) = self.ivars().last_start_trace.borrow_mut().as_mut() {
                     trace["outcome"] = "panel_only".into();
                 }
-                let target = captured.filter(|_| c.workflows.app_rules.enabled && issue.is_none());
+                let target = captured.filter(|_| issue.is_none());
                 self.start_from_press(c, event.stroke, held_mode, |c| {
                     c.start_from_shortcut(target)
                 })

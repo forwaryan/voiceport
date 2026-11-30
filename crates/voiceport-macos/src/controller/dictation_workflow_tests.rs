@@ -597,7 +597,7 @@ pub(super) fn verify_app_local_delivery_and_retry() {
             .prepare_gui_start(
                 GuiStartOrigin::Frontmost,
                 Some(&original),
-                |delivery, expected| {
+                |delivery, expected, _| {
                     assert_eq!(expected, Some(&original));
                     delivery.begin_fixture_in_application(
                         expected,
@@ -605,6 +605,7 @@ pub(super) fn verify_app_local_delivery_and_retry() {
                         Box::new(SyntheticTarget(receiver.clone())),
                     )
                 },
+                |_| unreachable!("automatic start must not sample a second focus"),
             )
             .unwrap();
         assert_eq!(c.active_app_rule(), Some("场景「编辑」"));
