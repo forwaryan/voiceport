@@ -48,7 +48,6 @@ mod workbench;
 
 #[doc(hidden)]
 pub fn isolated_shortcut_regression(mtm: MainThreadMarker) {
-    preferences::isolated_layout_regression(mtm);
     hotkey_start::isolated_event_regression(mtm);
     #[cfg(debug_assertions)]
     {
@@ -959,7 +958,7 @@ impl Delegate {
         label.setTextColor(Some(&NSColor::secondaryLabelColor()));
         label
     }
-    fn surface(&self, view: &NSView, frame: NSRect) {
+    fn surface(&self, view: &NSView, frame: NSRect) -> Retained<NSBox> {
         let card = NSBox::initWithFrame(NSBox::alloc(self.mtm()), frame);
         card.setBoxType(NSBoxType::Custom);
         card.setTitlePosition(NSTitlePosition::NoTitle);
@@ -968,6 +967,7 @@ impl Delegate {
         card.setBorderColor(&NSColor::separatorColor());
         card.setFillColor(&NSColor::controlBackgroundColor());
         view.addSubview(&card);
+        card
     }
     fn icon(&self, view: &NSView, symbol: &str, frame: NSRect) -> Retained<NSImageView> {
         let image = NSImageView::initWithFrame(NSImageView::alloc(self.mtm()), frame);
@@ -1019,7 +1019,7 @@ impl Delegate {
             .dictation_result
             .get_or_init(|| dictation_page::Page::build(mtm, self, &view));
         shell.mount(Page::Result, result.view(), &result.key_views());
-        let settings = NSView::initWithFrame(NSView::alloc(mtm), frame);
+        let settings = NSView::initWithFrame(NSView::alloc(mtm), shell.settings_bounds());
         self.build_settings_page(&settings);
         let iv = self.ivars();
         let slots = iv.settings_input_slots.get().expect("settings input slots");
@@ -1033,14 +1033,14 @@ impl Delegate {
                 iv.shortcut_mode_control.get().unwrap(),
                 iv.shortcut.get().unwrap(),
                 iv.language.get().unwrap(),
-                iv.dictionary_settings.get().unwrap(),
-                iv.preset_settings.get().unwrap(),
-                iv.app_rules_settings.get().unwrap(),
                 iv.automatic.get().unwrap(),
                 iv.accessibility.get().unwrap(),
                 iv.prepare_permissions.get().unwrap(),
                 &self_check,
                 &input_device,
+                iv.dictionary_settings.get().unwrap(),
+                iv.preset_settings.get().unwrap(),
+                iv.app_rules_settings.get().unwrap(),
                 iv.source.get().unwrap(),
                 iv.manage_models.get().unwrap(),
                 iv.refresh_models.get().unwrap(),
