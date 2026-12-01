@@ -320,6 +320,7 @@ fn option_takes_value(option: &str) -> bool {
             | "--query"
             | "--delivery"
             | "--output"
+            | "--output-dir"
             | "--format"
     )
 }

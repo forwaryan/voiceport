@@ -1,5 +1,8 @@
 use serde_json::Value;
-use std::{path::Path, process::Command};
+use std::{
+    path::Path,
+    process::{Command, Output},
+};
 
 const MODEL: &str = "orca:whisper-tiny";
 
@@ -14,9 +17,22 @@ fn invoke_with_models(
     args: &[&str],
     expect: i32,
 ) -> Value {
+    let args = std::iter::once("--json").chain(args.iter().copied());
+    let output = invoke_raw(binary, root, models, args, expect);
+    let response: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(response["schema_version"], 1);
+    response
+}
+
+fn invoke_raw<'a>(
+    binary: &str,
+    root: &Path,
+    models: &Path,
+    args: impl IntoIterator<Item = &'a str>,
+    expect: i32,
+) -> Output {
     let output = Command::new(binary)
         .current_dir(root)
-        .args(["--json"])
         .args(args)
         .env("HOME", root.join("absent-home"))
         .env("CODEX_HOME", root.join("absent-auth"))
@@ -25,11 +41,9 @@ fn invoke_with_models(
         .output()
         .unwrap();
     assert_eq!(output.status.code(), Some(expect), "{output:?}");
-    let response: Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(response["schema_version"], 1);
     assert!(!root.join("absent-home").exists());
     assert!(!root.join("absent-auth").exists());
-    response
+    output
 }
 
 #[test]
@@ -297,6 +311,62 @@ fn local_batch_export_options_at_normal_entry_point() {
         }
     }
     assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 0);
+}
+
+#[test]
+fn local_export_requires_the_path_before_a_global_json_flag() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let directory = root.to_str().unwrap();
+    let models = root.join("models");
+    let (exit, code) = if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        (1, "source_unavailable")
+    } else {
+        (7, "unsupported")
+    };
+    for binary in [
+        env!("CARGO_BIN_EXE_voiceport"),
+        env!("CARGO_BIN_EXE_voiceport-rs"),
+    ] {
+        let prefix = ["transcribe-local", "--model", MODEL, "--output-dir"];
+        let output = invoke_raw(
+            binary,
+            root,
+            &models,
+            prefix.into_iter().chain(["--json", directory, "first.wav"]),
+            2,
+        );
+        assert!(output.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("invalid_arguments"));
+
+        let output = invoke_raw(
+            binary,
+            root,
+            &models,
+            prefix
+                .into_iter()
+                .chain([directory, "--json", "--", "first.wav", "--json"]),
+            exit,
+        );
+        let response: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(response["error"]["code"], code);
+
+        // --json after -- counts as an input, so this must exceed the 16-file cap.
+        let output = invoke_raw(
+            binary,
+            root,
+            &models,
+            prefix
+                .into_iter()
+                .chain([directory, "--"])
+                .chain(std::iter::repeat_n("first.wav", 16))
+                .chain(["--json"]),
+            2,
+        );
+        assert!(output.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("invalid_arguments"));
+    }
+    assert_eq!(std::fs::read_dir(root).unwrap().count(), 0);
 }
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
