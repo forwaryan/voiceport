@@ -73,6 +73,25 @@
 
 源码、registry 和已构建 release 为共享只读输入，测试修改保留在各自临时目录。并行收益取决于 CPU/I/O 竞争，应以集成版本的 hosted runner 结果判断；未执行的新版本结果不写成已达成的一分钟目标。
 
+## 第三轮（Item 173）：macOS CI 的 Rust 调试信息
+
+2026-12-02 固定诊断树为 `c29ad7c18a633edc47c221700fa68bea25c28a30`（tree `91b2c6f01c1cc72359ca8d9ddba95664ac2ddfbb`）。以下五条是 `main` 的五个不同提交，各自首次运行且成功。runner 均为 `macos-15`，实际镜像 `macos-15-arm64 20261123.0558.1`，Rust `1.95.0`（`59807616e`），Node `22.23.5`。耗时由 GitHub run 和 job 时间戳计算，单位为秒。
+
+| Main push | 作业 ID | 实际 checkout | 排队 | 创建至作业完成 | 作业 | Rust 缓存恢复 | Release 构建 | 离线检查 |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| [46688914760](https://github.com/forwaryan/voiceport/actions/runs/46688914760/attempts/1) | 142790547873 | `c29ad7c` | 4 | 241 | 237 | 25 | 44 | 137 |
+| [46682406399](https://github.com/forwaryan/voiceport/actions/runs/46682406399/attempts/1) | 142767078883 | `1601ae5` | 6 | 291 | 285 | 32 | 57 | 161 |
+| [46677540609](https://github.com/forwaryan/voiceport/actions/runs/46677540609/attempts/1) | 142749469754 | `6980291` | 4 | 241 | 237 | 18 | 44 | 145 |
+| [46656538051](https://github.com/forwaryan/voiceport/actions/runs/46656538051/attempts/1) | 142674428647 | `05fe8cb` | 4 | 236 | 232 | 23 | 46 | 129 |
+| [46574614424](https://github.com/forwaryan/voiceport/actions/runs/46574614424/attempts/1) | 142393868937 | `4885181` | 3 | 247 | 244 | 18 | 48 | 148 |
+| 中位数（范围） | | | 4 (3–6) | 241 (236–291) | 237 (232–285) | 23 (18–32) | 46 (44–57) | 145 (129–161) |
+
+- 最新三份离线归档（15510988958、15507156230、15505205823）均以 3 个 worker 运行。Rust 组耗时 136.49 / 160.83 / 144.46 秒，测试编译 81 / 101 / 96 秒，47 个测试 harness 报告的执行时长合计 23.95 / 27.67 / 20.11 秒，Clippy 18.87 / 16.41 / 16.52 秒。编译日志列出五个 workspace crate，依赖已复用，未出现 Cargo 文件锁等待。Streaming 19 个测试各次均不到 0.1 秒。真实 bundle 分片分别耗时 110.03 / 140.45 / 116.16 秒，是下一条最长路径。
+- 五条均精确命中原 Rust 缓存，压缩体积 742,028,677 字节。以 46688914760 为例，下载进度从 0 到 100% 用时约 13 秒，`gtar`/`unzstd` 解压到恢复完成约 9.3 秒。热缓存免去了 Cargo 外部 crate 的重新编译，当前 checkout 的 workspace crate 每次仍重新编译。
+- [45965476012 首次失败](https://github.com/forwaryan/voiceport/actions/runs/45965476012/attempts/1) 是 CI 调度器 teardown 测试 `test_timeout_cleans_owned_group_and_does_not_kill_other_group` 的 `os.killpg(group, 0)` 返回 `EPERM`，离线步骤以 1 退出。[同 SHA 第二次](https://github.com/forwaryan/voiceport/actions/runs/45965476012/attempts/2) 通过。两条结果独立保留。
+
+选择先验证 macOS CI 的 `dev`/`test` profile 使用 `line-tables-only`。这减少 Rust 编译产生的变量和类型调试信息，保留文件/行号、默认调试断言与测试配置。正式 release profile 产物仍供应两组真实打包检查。对照用相同产品树上的全量 PR 运行，并按实际 cache 命中类型和 runner image 解释用时。
+
 ## 后续是否仍可能变慢
 
 仍有可能。工具链/依赖变化会正常触发冷缓存；GitHub runner 的 CPU、磁盘和排队存在波动；测试和打包资源增长也会增加执行时间。缓存下载、解压、保存的成本如果超过省下的编译时间，缓存方案本身就需要重新评估。
