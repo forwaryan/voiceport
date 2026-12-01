@@ -29,6 +29,10 @@ enum ReleaseAction {
 }
 
 impl HoldSession {
+    pub(super) fn new(stroke: Stroke, generation: u64) -> Self {
+        Self { stroke, generation }
+    }
+
     fn release(self, stroke: Stroke, generation: u64, phase: Phase) -> ReleaseAction {
         if self.stroke != stroke || self.generation != generation {
             return ReleaseAction::Ignore;
@@ -94,13 +98,16 @@ impl Delegate {
             return true;
         }
         self.ivars().hold_session.set(None);
+        self.first_run_practice_released_early(generation);
         false
     }
 
     pub(super) fn poll_dictation(&self, controller: &mut Controller) {
+        self.sync_first_run_practice(controller);
         controller.poll_with_start_gate(|generation| {
             self.hold_start_allowed(generation, || self.active_shortcut_stroke())
         });
+        self.sync_first_run_practice(controller);
     }
 
     fn poll_held_events(&self, active: Option<Stroke>) {
@@ -122,7 +129,10 @@ impl Delegate {
                     self.handle_press(press, true);
                 }
                 Some(HotKeyEvent::Release(stroke)) => self.handle_release(stroke),
-                Some(HotKeyEvent::Press(_)) => {} // Already released before this tick.
+                Some(HotKeyEvent::Press(press)) => {
+                    // Ordinary hold mode ignores strokes already up before this tick.
+                    self.first_run_practice_press(&press, true, false);
+                }
                 None => break,
             }
         }
@@ -169,6 +179,9 @@ impl Delegate {
     }
 
     fn handle_press(&self, event: KeyPress, held_mode: bool) {
+        if self.first_run_practice_press(&event, held_mode, true) {
+            return;
+        }
         if self.ivars().quitting.get()
             || self.settings_locked()
             || self.ivars().permission_rx.borrow().is_some()
@@ -260,7 +273,10 @@ impl Delegate {
             self.ivars().hold_session.set(None);
             self.with_controller(|c| {
                 match session.release(stroke, c.state.generation(), c.state.phase) {
-                    ReleaseAction::CancelPreparation => c.cancel_released_shortcut(),
+                    ReleaseAction::CancelPreparation => {
+                        self.first_run_practice_released_early(session.generation);
+                        c.cancel_released_shortcut();
+                    }
                     ReleaseAction::StopRecording => c.stop(),
                     ReleaseAction::Ignore => {}
                 }
@@ -297,7 +313,7 @@ impl Delegate {
         if held_mode && generation != before && c.state.phase == Phase::Permissions {
             self.ivars()
                 .hold_session
-                .set(Some(HoldSession { stroke, generation }));
+                .set(Some(HoldSession::new(stroke, generation)));
         }
     }
 

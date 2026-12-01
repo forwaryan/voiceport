@@ -1,0 +1,411 @@
+//! A mounted, offscreen AppKit window with synthetic focus, strokes and audio.
+use super::*;
+use crate::{
+    audio::devices::fixture::Backend,
+    controller::AudioFixtureAsr,
+    hotkey::{HotKeyEvent, Stroke},
+};
+
+pub(in crate::app::first_run) fn run(
+    delegate: &Delegate,
+    backend: &Backend,
+    asr: &AudioFixtureAsr,
+) {
+    let iv = delegate.ivars();
+    let panel = iv.first_run.get().unwrap();
+    let practice = &panel.practice;
+    let app = NSApplication::sharedApplication(delegate.mtm());
+    iv.shortcut_binding.set(Shortcut::ALTERNATIVE);
+    let (tx, rx) = std::sync::mpsc::channel();
+    iv.hotkey_rx.replace(Some(rx));
+    let sequence = Cell::new(0);
+    let press = || {
+        sequence.set(sequence.get() + 1);
+        KeyPress {
+            stroke: Stroke::fixture_stroke(sequence.get()),
+            at: Instant::now(),
+            application: Some(NSRunningApplication::currentApplication()),
+            target: None,
+        }
+    };
+    let poll = |active| {
+        iv.audio_fixture_stroke.set(Some(active));
+        delegate.poll_shortcut();
+        delegate.poll_toggle_shortcut();
+    };
+    let down = || {
+        let event = press();
+        let stroke = event.stroke;
+        tx.send(HotKeyEvent::Press(event)).unwrap();
+        poll(Some(stroke));
+        stroke
+    };
+    let up = |stroke| {
+        tx.send(HotKeyEvent::Release(stroke)).unwrap();
+        poll(None);
+    };
+    let render = || {
+        delegate.with_controller(|c| {
+            let microphone = c.capture_permission_status().0;
+            panel.render(
+                readiness::Readiness {
+                    instance: readiness::Instance::Matched,
+                    microphone: if microphone == "authorized" {
+                        Permission::Granted
+                    } else {
+                        Permission::Denied
+                    },
+                    speech: Permission::NotDetermined,
+                    accessibility: Permission::Denied,
+                    hotkey: if panel.practice_registered(delegate) {
+                        Hotkey::Registered
+                    } else {
+                        Hotkey::Unknown
+                    },
+                    next_steps: Vec::new(),
+                },
+                c.automatic,
+                false,
+                &iv.shortcut_binding.get().label(),
+                !c.busy(),
+            );
+            panel.render_trial(c, microphone, true);
+            panel.render_practice(delegate, c);
+        });
+    };
+    let click = || {
+        unsafe { practice.button.performClick(None) };
+        render();
+    };
+    let status = || practice.status.stringValue().to_string();
+    let result = || panel.trial_text.string().to_string();
+    let wait = |phase, predicate: &dyn Fn(&Controller) -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let mut ready = false;
+            delegate.with_controller(|c| {
+                delegate.poll_dictation(c);
+                ready = c.state.phase == phase && predicate(c);
+                assert!(
+                    ready || Instant::now() < deadline,
+                    "{phase:?}: {:?}, {}",
+                    c.state.phase,
+                    c.message
+                );
+            });
+            if ready {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        render();
+    };
+    let recording = || {
+        wait(Phase::Recording, &|c| c.capture_level().is_some());
+        practice.exercise.get().unwrap().generation.unwrap()
+    };
+    let idle = || wait(Phase::Idle, &|c| !c.audio_input_busy());
+
+    render();
+    assert!(!practice.button.isEnabled());
+    assert!(status().contains("请先注册听写快捷键"));
+    delegate.toggle_first_run_practice(&practice.button);
+    assert!(!practice.is_armed());
+    practice.fixture_focused.set(Some(true));
+
+    backend.set_authorized(false);
+    render();
+    assert!(!practice.button.isEnabled() && panel.trial.isEnabled());
+    assert!(status().contains("请先授权麦克风"));
+    delegate.toggle_first_run_practice(&practice.button);
+    assert!(!practice.is_armed());
+    backend.set_authorized(true);
+    let mut source = String::new();
+    delegate.with_controller(|c| source = std::mem::replace(&mut c.source_id, "missing".into()));
+    render();
+    assert!(!practice.button.isEnabled() && panel.trial.isEnabled());
+    assert!(status().contains("来源不可用"));
+    delegate.with_controller(|c| {
+        c.source_id = source;
+        c.language = "ja".into();
+    });
+    render();
+    assert!(!practice.button.isEnabled() && panel.trial.isEnabled());
+    assert!(status().contains("不支持所选语言"));
+    delegate.with_controller(|c| c.language = "zh".into());
+    render();
+    assert!(practice.button.isEnabled());
+
+    let old = press();
+    click();
+    assert!(practice.is_armed() && !panel.trial.isEnabled());
+    assert!(status().contains(&Shortcut::ALTERNATIVE.label()));
+    assert!(status().contains("等待按下快捷键"));
+    capture_layout(panel, unsafe { NSAppearanceNameAqua }, "light");
+    let before = backend.counts();
+    tx.send(HotKeyEvent::Press(old)).unwrap();
+    poll(None);
+    delegate.with_controller(|c| assert!(c.first_run_trial().is_none()));
+    backend.set_authorized(false);
+    down();
+    render();
+    assert!(!practice.is_armed() && !practice.button.isEnabled());
+    assert_eq!(backend.counts(), before);
+    asr.assert_no_job();
+    backend.set_authorized(true);
+    render();
+
+    for mode in [ShortcutMode::Toggle, ShortcutMode::Hold] {
+        iv.shortcut_mode.set(mode);
+        click();
+        if mode == ShortcutMode::Hold {
+            let before = backend.counts();
+            let tap = press();
+            let stroke = tap.stroke;
+            tx.send(HotKeyEvent::Press(tap)).unwrap();
+            tx.send(HotKeyEvent::Release(stroke)).unwrap();
+            poll(None);
+            render();
+            assert!(status().contains(RELEASED_EARLY));
+
+            let stroke = down();
+            delegate.with_controller(|c| assert_eq!(c.state.phase, Phase::Permissions));
+            up(stroke);
+            idle();
+            assert!(status().contains(RELEASED_EARLY));
+
+            down();
+            iv.audio_fixture_stroke.set(Some(None));
+            idle();
+            assert!(status().contains(RELEASED_EARLY));
+            assert_eq!(backend.counts(), before);
+            asr.assert_no_job();
+        }
+        let stroke = down();
+        if mode == ShortcutMode::Toggle {
+            up(stroke);
+        }
+        let generation = recording();
+        assert!(status().contains("正在录音"));
+        if mode == ShortcutMode::Hold {
+            capture_layout(panel, unsafe { NSAppearanceNameDarkAqua }, "dark");
+            up(stroke);
+        } else {
+            assert!(status().contains("再按一次"));
+            let second = down();
+            up(second);
+        }
+        wait(Phase::Transcribing, &|c| !c.finalizing_capture());
+        assert!(status().contains("正在本机转写"));
+        asr.take_live_local(generation, true);
+        asr.send_result(generation, Ok("Synthetic shortcut result"));
+        wait(Phase::Ready, &|c| !c.audio_input_busy());
+        assert!(!practice.is_armed() && panel.trial.isEnabled());
+        assert!(status().contains("快捷键练习完成"));
+        assert_eq!(result(), "Synthetic shortcut result");
+        if mode == ShortcutMode::Hold {
+            capture_layout(panel, unsafe { NSAppearanceNameDarkAqua }, "completed");
+        }
+        delegate.with_controller(|c| {
+            assert_eq!(c.transcript, "Previous dictation");
+            assert!(c.automatic && !c.has_recent_dictations());
+            assert!(c.gui_dictation_receipt().is_none() && !c.has_retained_recording());
+        });
+        assert!(iv.last_start_trace.borrow().is_none());
+        assert_eq!(backend.counts().2, backend.counts().3);
+    }
+
+    // Fresh strokes after practice use the normal route. Change only the
+    // fixture controller's in-memory delivery flag to avoid target capture.
+    delegate.with_controller(|c| c.automatic = false);
+    for mode in [ShortcutMode::Hold, ShortcutMode::Toggle] {
+        iv.shortcut_mode.set(mode);
+        let stroke = down();
+        delegate.with_controller(|c| {
+            assert_eq!(c.state.phase, Phase::Permissions);
+            assert!(c.first_run_trial().is_none());
+        });
+        assert_eq!(
+            iv.last_start_trace.borrow().as_ref().unwrap()["outcome"],
+            "panel_only"
+        );
+        if mode == ShortcutMode::Hold {
+            up(stroke);
+        } else {
+            delegate.with_controller(Controller::cancel);
+        }
+        idle();
+    }
+    delegate.with_controller(|c| c.automatic = true);
+    render();
+
+    // Cancellation during capture drops late press and ASR callbacks.
+    click();
+    down();
+    let generation = recording();
+    let (incoming, token) = asr.take_live_local(generation, false);
+    let queued = press();
+    click();
+    assert!(token.is_cancelled());
+    drop(incoming);
+    asr.stale_reply(generation);
+    idle();
+    tx.send(HotKeyEvent::Press(queued)).unwrap();
+    poll(None);
+    delegate.with_controller(|c| assert_eq!(c.state.phase, Phase::Idle));
+    assert!(status().contains("已取消快捷键练习"));
+
+    click();
+    let window_delegate: &ProtocolObject<dyn NSWindowDelegate> = ProtocolObject::from_ref(delegate);
+    let unrelated = NSView::initWithFrame(NSView::alloc(delegate.mtm()), NSRect::ZERO);
+    let resign = |object: &AnyObject| unsafe {
+        NSNotification::notificationWithName_object(NSWindowDidResignKeyNotification, Some(object))
+    };
+    window_delegate.windowDidResignKey(&resign(&unrelated));
+    assert!(practice.is_armed());
+    window_delegate.windowDidResignKey(&resign(&panel.window));
+    render();
+    assert!(!practice.is_armed() && status().contains(LOST_FOCUS));
+
+    click();
+    down();
+    let generation = recording();
+    let (incoming, token) = asr.take_live_local(generation, false);
+    practice.fixture_focused.set(Some(false));
+    drop(incoming);
+    asr.stale_reply(generation);
+    idle();
+    assert!(token.is_cancelled() && !practice.is_armed());
+    assert!(status().contains(LOST_FOCUS));
+
+    practice.fixture_focused.set(Some(true));
+    click();
+    down();
+    let generation = recording();
+    let (incoming, token) = asr.take_live_local(generation, false);
+    panel.window.close();
+    assert!(token.is_cancelled() && !practice.is_armed());
+    assert!(result().is_empty());
+    drop(incoming);
+    asr.stale_reply(generation);
+    practice.fixture_focused.set(None);
+    idle();
+    delegate.toggle_first_run_practice(&practice.button);
+    assert!(!practice.is_armed());
+    practice.fixture_focused.set(Some(true)); // Synthetic re-entry, without ordering front.
+    render();
+    click();
+    down();
+    delegate.with_controller(|c| assert_eq!(c.state.phase, Phase::Permissions));
+    let app_delegate: &ProtocolObject<dyn NSApplicationDelegate> =
+        ProtocolObject::from_ref(delegate);
+    assert_eq!(
+        app_delegate.applicationShouldTerminate(&app),
+        NSApplicationTerminateReply::TerminateNow
+    );
+    assert!(!practice.is_armed() && !app.isActive() && !panel.window.isKeyWindow());
+    asr.assert_no_job();
+    assert_eq!(backend.counts().2, backend.counts().3);
+    println!(
+        "shortcut practice: toggle, hold, early release, readiness, cancellation, key-window loss, close, synthetic re-entry, quit and normal route passed"
+    );
+}
+
+fn capture_layout(panel: &Panel, name: &NSAppearanceName, evidence: &str) {
+    let window = &panel.window;
+    let content = window.contentView().unwrap();
+    let app = NSApplication::sharedApplication(window.mtm());
+    let practice = &panel.practice;
+    let button: &NSView = &practice.button;
+    assert!(!app.isActive() && !window.isKeyWindow() && !window.isVisible());
+    assert_eq!(content.bounds().size.width, 560.);
+    assert_eq!(button.window().as_deref(), Some(window.as_ref()));
+    assert_eq!(
+        NSAccessibility::accessibilityRole(&*practice.button).as_deref(),
+        Some(unsafe { NSAccessibilityButtonRole })
+    );
+    assert_eq!(
+        NSAccessibility::accessibilityTitle(&*practice.button),
+        Some(practice.button.title())
+    );
+    assert_eq!(
+        NSAccessibility::accessibilityIdentifier(&*practice.status)
+            .unwrap()
+            .to_string(),
+        "voiceport.first-run.practice-status"
+    );
+    assert_eq!(
+        NSAccessibility::accessibilityLabel(&*panel.trial_text)
+            .unwrap()
+            .to_string(),
+        "仅转写试用结果"
+    );
+    assert_eq!(
+        unsafe { panel.trial.nextKeyView() }.as_deref(),
+        Some(button)
+    );
+    let result_view: &NSView = &panel.trial_text;
+    assert_eq!(
+        unsafe { button.nextKeyView() }.as_deref(),
+        Some(result_view)
+    );
+    if app.isFullKeyboardAccessEnabled() {
+        assert!(window.makeFirstResponder(Some(&panel.trial_text)));
+        window.selectPreviousKeyView(None);
+        let button_responder: &NSResponder = button;
+        assert_eq!(window.firstResponder().as_deref(), Some(button_responder));
+    }
+    window.setAppearance(NSAppearance::appearanceNamed(name).as_deref());
+    let bounds = content.bounds();
+    // The view capture does not include the window server's background.
+    let background = NSBox::initWithFrame(NSBox::alloc(window.mtm()), bounds);
+    background.setBoxType(NSBoxType::Custom);
+    background.setTitlePosition(NSTitlePosition::NoTitle);
+    background.setBorderWidth(0.);
+    background.setFillColor(&NSColor::windowBackgroundColor());
+    background.setAccessibilityElement(false);
+    content.addSubview_positioned_relativeTo(&background, NSWindowOrderingMode::Below, None);
+    content.layoutSubtreeIfNeeded();
+    content.display();
+    let bitmap = content
+        .bitmapImageRepForCachingDisplayInRect(bounds)
+        .unwrap();
+    content.cacheDisplayInRect_toBitmapImageRep(bounds, &bitmap);
+    background.removeFromSuperview();
+    let corner = bitmap.colorAtX_y(0, 0);
+    assert!(
+        corner
+            .as_ref()
+            .is_some_and(|color| color.alphaComponent() == 1.)
+    );
+    assert!((0..bitmap.pixelsHigh()).step_by(8).any(|y| {
+        (0..bitmap.pixelsWide())
+            .step_by(8)
+            .any(|x| bitmap.colorAtX_y(x, y) != corner)
+    }));
+    assert!(!app.isActive() && !window.isKeyWindow() && !window.isVisible());
+    if let Some(directory) = std::env::var_os("VOICEPORT_FIRST_RUN_EVIDENCE") {
+        use std::io::Write;
+        let path = Path::new(&directory).join(format!("{evidence}.png"));
+        let png = unsafe {
+            bitmap.representationUsingType_properties(
+                NSBitmapImageFileType::PNG,
+                &objc2_foundation::NSDictionary::new(),
+            )
+        }
+        .unwrap();
+        std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(path)
+            .unwrap()
+            .write_all(&png.to_vec())
+            .unwrap();
+    }
+    println!(
+        "first-run {evidence}: {}×{} offscreen bitmap, mounted AX controls, keyboard loop, full keyboard access={}",
+        bitmap.pixelsWide(),
+        bitmap.pixelsHigh(),
+        app.isFullKeyboardAccessEnabled()
+    );
+}

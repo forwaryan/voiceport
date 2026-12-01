@@ -1,0 +1,385 @@
+//! One local shortcut exercise owned by the focused first-run window.
+use super::*;
+use crate::{
+    hotkey::KeyPress,
+    input_target::START_DEADLINE,
+    shortcut::{Shortcut, ShortcutMode},
+};
+use std::ops::Range;
+
+#[cfg(all(debug_assertions, target_arch = "aarch64"))]
+mod fixture;
+#[cfg(all(debug_assertions, target_arch = "aarch64"))]
+pub(super) use fixture::run as fixture;
+
+const LOST_FOCUS: &str = "已离开自检窗口，快捷键练习已结束。";
+const RELEASED_EARLY: &str = "已松开快捷键，未开始录音。请按住快捷键重试。";
+const UNAVAILABLE: &str = "练习当前不可用，请检查下方就绪状态和所选本机模型。";
+
+#[derive(Clone, Copy)]
+struct Exercise {
+    armed_at: Instant,
+    mode: ShortcutMode,
+    shortcut: Shortcut,
+    generation: Option<u64>,
+}
+
+pub(super) struct Practice {
+    pub(super) button: Retained<NSButton>,
+    status: Retained<NSTextField>,
+    exercise: Cell<Option<Exercise>>,
+    ended: RefCell<Vec<Range<Instant>>>,
+    cancel_generation: Cell<Option<u64>>,
+    pub(super) notice: Cell<Option<&'static str>>,
+    #[cfg(debug_assertions)]
+    fixture_focused: Cell<Option<bool>>,
+}
+
+impl Practice {
+    pub(super) fn new(delegate: &Delegate, view: &NSView) -> Self {
+        let status = delegate.label(view, "", rect(24., 491., 338., 49.), 13.);
+        status.setAccessibilityIdentifier(Some(ns_string!("voiceport.first-run.practice-status")));
+        let button = delegate.button(
+            view,
+            "练习快捷键",
+            sel!(firstRunPractice:),
+            369.,
+            500.,
+            167.,
+        );
+        button.setAccessibilityRole(Some(unsafe { NSAccessibilityButtonRole }));
+        button.setEnabled(false);
+        Self {
+            button,
+            status,
+            exercise: Cell::new(None),
+            ended: RefCell::new(Vec::new()),
+            cancel_generation: Cell::new(None),
+            notice: Cell::new(None),
+            #[cfg(debug_assertions)]
+            fixture_focused: Cell::new(None),
+        }
+    }
+
+    pub(super) fn is_armed(&self) -> bool {
+        self.exercise.get().is_some()
+    }
+
+    fn finish(&self, notice: &'static str, cancel: bool) {
+        let Some(exercise) = self.exercise.take() else {
+            return;
+        };
+        let now = Instant::now();
+        let mut ended = self.ended.borrow_mut();
+        // Carbon timestamps are mapped to at most 60 seconds in the past.
+        // Retire queued practice presses with their scope, even after a re-arm.
+        ended.retain(|interval| now.duration_since(interval.end) <= Duration::from_secs(60));
+        ended.push(exercise.armed_at..now);
+        self.notice.set((!notice.is_empty()).then_some(notice));
+        if cancel {
+            self.cancel_generation.set(exercise.generation);
+        }
+    }
+
+    fn apply_cancellation(&self, c: &mut Controller) {
+        if self.cancel_generation.take() == Some(c.state.generation()) {
+            c.close_first_run_trial();
+        }
+    }
+}
+
+impl Panel {
+    pub(super) fn is_own_window(&self, notification: &NSNotification) -> bool {
+        notification
+            .object()
+            .is_some_and(|object| std::ptr::eq(&*object, self.window.as_ref()))
+    }
+
+    fn practice_focused(&self, delegate: &Delegate) -> bool {
+        #[cfg(debug_assertions)]
+        if let Some(focused) = self.practice.fixture_focused.get() {
+            return focused;
+        }
+        self.window.isVisible()
+            && self.window.isKeyWindow()
+            && NSApplication::sharedApplication(delegate.mtm()).isActive()
+    }
+
+    fn practice_registered(&self, delegate: &Delegate) -> bool {
+        #[cfg(debug_assertions)]
+        if self.practice.fixture_focused.get().is_some() {
+            return true;
+        }
+        delegate.hotkey_registration() == Hotkey::Registered
+    }
+
+    pub(super) fn render_practice(&self, delegate: &Delegate, c: &Controller) {
+        let practice = &self.practice;
+        let exercise = practice.exercise.get();
+        let shortcut = delegate.ivars().shortcut_binding.get().label();
+        let mode = delegate.ivars().shortcut_mode.get();
+        let instruction = match mode {
+            ShortcutMode::Toggle => "按一次开始，再按一次结束",
+            ShortcutMode::Hold => "按住说话，松开结束",
+        };
+        let (title, enabled, status) = if let Some(exercise) = exercise {
+            let status = match (exercise.generation, c.state.phase, exercise.mode) {
+                (None, _, _) => practice.notice.get().unwrap_or("等待按下快捷键。"),
+                (_, Phase::Permissions, _) => "正在打开麦克风…",
+                (_, Phase::Recording, ShortcutMode::Toggle) => "正在录音，再按一次快捷键结束。",
+                (_, Phase::Recording, ShortcutMode::Hold) => "正在录音，松开快捷键结束。",
+                (_, Phase::Stopping, _) => "正在释放录音…",
+                _ => "正在本机转写…",
+            };
+            let text = if exercise.generation.is_none() {
+                format!("{shortcut} · {instruction}\n{status}")
+            } else {
+                status.into()
+            };
+            self.trial.setEnabled(false);
+            self.set_trial_text("本机转写结果会显示在这里。");
+            ("取消快捷键练习", true, text)
+        } else {
+            let registered = self.practice_registered(delegate);
+            let action = self.trial_action.get();
+            let reason = if !registered {
+                "请先注册听写快捷键。"
+            } else {
+                match action {
+                    TrialAction::Start => "结果只保留在此窗口。",
+                    TrialAction::Microphone => "请先授权麦克风。",
+                    TrialAction::Wait("") | TrialAction::Stop => "请先结束当前试录。",
+                    TrialAction::Wait(reason) | TrialAction::Models(reason) => reason,
+                }
+            };
+            let text = format!(
+                "{shortcut} · {instruction}\n{}",
+                practice.notice.get().unwrap_or(reason)
+            );
+            (
+                "练习快捷键",
+                registered && action == TrialAction::Start,
+                text,
+            )
+        };
+        set_label(&practice.status, &status);
+        if practice.button.title().to_string() != title {
+            practice.button.setTitle(&NSString::from_str(title));
+        }
+        practice.button.setEnabled(enabled);
+    }
+}
+
+impl Delegate {
+    pub(in crate::app) fn toggle_first_run_practice(&self, sender: &NSButton) {
+        let Some(panel) = self.ivars().first_run.get().filter(|panel| {
+            std::ptr::eq(&*panel.practice.button, sender) && panel.practice_focused(self)
+        }) else {
+            return;
+        };
+        if panel.practice.is_armed() {
+            self.cancel_first_run_practice("已取消快捷键练习。");
+        } else {
+            self.with_controller(|c| {
+                let unlocked =
+                    self.can_prepare_permissions() && !self.ivars().control.borrow().preparing();
+                if panel.practice_registered(self)
+                    && trial_action(c, c.capture_permission_status().0, unlocked)
+                        == TrialAction::Start
+                {
+                    c.close_first_run_trial();
+                    panel.practice.notice.set(None);
+                    panel.practice.exercise.set(Some(Exercise {
+                        armed_at: Instant::now(),
+                        mode: self.ivars().shortcut_mode.get(),
+                        shortcut: self.ivars().shortcut_binding.get(),
+                        generation: None,
+                    }));
+                }
+            });
+        }
+        panel.updated.set(None);
+        self.refresh();
+    }
+
+    pub(in crate::app) fn first_run_window_did_resign_key(&self, notification: &NSNotification) {
+        if self
+            .ivars()
+            .first_run
+            .get()
+            .is_some_and(|panel| panel.is_own_window(notification))
+        {
+            self.cancel_first_run_practice(LOST_FOCUS);
+        }
+    }
+
+    pub(in crate::app) fn first_run_app_did_resign_active(&self) {
+        self.cancel_first_run_practice(LOST_FOCUS);
+    }
+
+    pub(in crate::app) fn cancel_first_run_practice(&self, notice: &'static str) {
+        if let Some(panel) = self
+            .ivars()
+            .first_run
+            .get()
+            .filter(|panel| panel.practice.is_armed())
+        {
+            panel.practice.finish(notice, true);
+            self.with_controller(|c| panel.practice.apply_cancellation(c));
+            panel.updated.set(None);
+        }
+    }
+
+    pub(in crate::app) fn sync_first_run_practice(&self, c: &mut Controller) {
+        let Some(panel) = self.ivars().first_run.get() else {
+            return;
+        };
+        let practice = &panel.practice;
+        practice.apply_cancellation(c);
+        let Some(exercise) = practice.exercise.get() else {
+            return;
+        };
+        let (notice, cancel) = if !panel.practice_focused(self) {
+            (LOST_FOCUS, true)
+        } else if !self.can_prepare_permissions()
+            || !panel.practice_registered(self)
+            || exercise.mode != self.ivars().shortcut_mode.get()
+            || exercise.shortcut != self.ivars().shortcut_binding.get()
+        {
+            (UNAVAILABLE, true)
+        } else if let Some(generation) = exercise.generation {
+            if c.state.generation() != generation || c.first_run_trial().is_none() {
+                ("快捷键练习已结束。", false)
+            } else if c.state.can_start() {
+                (
+                    match c.state.phase {
+                        Phase::Ready
+                            if c.first_run_trial()
+                                .is_some_and(|text| !text.trim().is_empty()) =>
+                        {
+                            "快捷键练习完成。"
+                        }
+                        Phase::Ready => "练习结束，未识别到语音。",
+                        _ => "练习失败，请查看下方原因。",
+                    },
+                    false,
+                )
+            } else {
+                return;
+            }
+        } else {
+            return;
+        };
+        practice.finish(notice, cancel);
+        practice.apply_cancellation(c);
+        panel.updated.set(None);
+    }
+
+    pub(in crate::app) fn first_run_practice_press(
+        &self,
+        event: &KeyPress,
+        held: bool,
+        still_down: bool,
+    ) -> bool {
+        let Some(panel) = self.ivars().first_run.get() else {
+            return false;
+        };
+        let practice = &panel.practice;
+        if practice.is_armed() {
+            self.with_controller(|c| self.sync_first_run_practice(c));
+        }
+        if practice
+            .ended
+            .borrow()
+            .iter()
+            .any(|interval| interval.contains(&event.at))
+        {
+            return true;
+        }
+        let Some(mut exercise) = practice.exercise.get() else {
+            return false;
+        };
+        // A queued pre-arm or foreign-window press cannot be a practice stroke.
+        if event.at < exercise.armed_at
+            || event
+                .application
+                .as_ref()
+                .is_none_or(|app| app.processIdentifier() as u32 != std::process::id())
+        {
+            return true;
+        }
+        panel.updated.set(None);
+        if held && !still_down {
+            if exercise.generation.is_none() {
+                practice.notice.set(Some(RELEASED_EARLY));
+            }
+            return true;
+        }
+        if event.at.elapsed() >= START_DEADLINE {
+            if exercise.generation.is_none() {
+                practice
+                    .notice
+                    .set(Some("按键等待过久，请重新按下快捷键。"));
+            }
+            return true;
+        }
+        self.with_controller(|c| {
+            if exercise.generation.is_some() {
+                if !held && c.first_run_trial().is_some() {
+                    if c.state.phase == Phase::Permissions {
+                        practice.finish("已在录音开始前结束练习。", true);
+                        practice.apply_cancellation(c);
+                    } else if c.state.phase == Phase::Recording {
+                        c.stop();
+                    }
+                }
+                return;
+            }
+            let unlocked = !self.ivars().control.borrow().preparing();
+            if trial_action(c, c.capture_permission_status().0, unlocked) != TrialAction::Start {
+                // An earlier short stroke may still be releasing audio.
+                if !c.busy() && !c.audio_input_busy() {
+                    practice.finish(UNAVAILABLE, false);
+                }
+                return;
+            }
+            let Ok(SessionSource::Local(model)) = c.catalog.snapshot(&c.source_id) else {
+                return;
+            };
+            if model.validate().is_err() {
+                practice.finish("本机模型不可用，请检查已安装的模型与引擎。", false);
+                return;
+            }
+            c.start_first_run_trial(SessionSource::Local(model));
+            if c.first_run_trial().is_some() {
+                let generation = c.state.generation();
+                exercise.generation = Some(generation);
+                practice.exercise.set(Some(exercise));
+                practice.notice.set(None);
+                if held {
+                    self.ivars()
+                        .hold_session
+                        .set(Some(hotkey_start::HoldSession::new(
+                            event.stroke,
+                            generation,
+                        )));
+                }
+            } else {
+                practice.finish(UNAVAILABLE, false);
+            }
+        });
+        true
+    }
+
+    pub(in crate::app) fn first_run_practice_released_early(&self, generation: u64) {
+        if let Some(panel) = self.ivars().first_run.get()
+            && let Some(mut exercise) = panel.practice.exercise.get()
+            && exercise.generation == Some(generation)
+        {
+            exercise.generation = None;
+            panel.practice.exercise.set(Some(exercise));
+            panel.practice.notice.set(Some(RELEASED_EARLY));
+            panel.updated.set(None);
+        }
+    }
+}
