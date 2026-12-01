@@ -7,7 +7,7 @@ use objc2::{
 use objc2_app_kit::*;
 use objc2_foundation::{
     MainThreadMarker, NSIndexSet, NSLocale, NSNotification, NSObject, NSObjectProtocol, NSRect,
-    NSString, ns_string,
+    NSSize, NSString, ns_string,
 };
 use std::{
     cell::{Cell, OnceCell, RefCell},
@@ -17,6 +17,11 @@ use std::{
 const SIDEBAR_WIDTH: f64 = 196.;
 const WIDTH: f64 = 816.;
 const HEIGHT: f64 = 520.;
+const PAGE_WIDTH: f64 = 572.;
+const PAGE_HEIGHT: f64 = 408.;
+const MIN_WIDTH: f64 = SIDEBAR_WIDTH + PAGE_WIDTH + 20.;
+const MIN_HEIGHT: f64 = PAGE_HEIGHT + 32.;
+const ROW_HEIGHT: f64 = 30.;
 
 #[derive(Clone, Copy, Debug, Default, Eq, Ord, PartialEq, PartialOrd)]
 pub(super) enum Page {
@@ -126,6 +131,34 @@ fn row_at(index: isize) -> Option<Row> {
     ROWS.get(usize::try_from(index).ok()?).copied()
 }
 
+define_class!(
+    #[unsafe(super = NSTableRowView)]
+    #[thread_kind = MainThreadOnly]
+    struct SidebarRow;
+
+    impl SidebarRow {
+        #[unsafe(method(interiorBackgroundStyle))]
+        fn interior_background_style(&self) -> NSBackgroundStyle {
+            NSBackgroundStyle::Normal
+        }
+
+        #[unsafe(method(drawSelectionInRect:))]
+        fn draw_selection(&self, _dirty_rect: NSRect) {
+            let bounds = self.bounds();
+            let shape = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
+                rect(9., 1.5, SIDEBAR_WIDTH - 18., bounds.size.height - 3.),
+                7.,
+                7.,
+            );
+            NSColor::unemphasizedSelectedContentBackgroundColor().setFill();
+            shape.fill();
+            NSColor::separatorColor().setStroke();
+            shape.setLineWidth(0.5);
+            shape.stroke();
+        }
+    }
+);
+
 struct MountedPage {
     view: Retained<NSView>,
     key_views: Vec<Retained<NSView>>,
@@ -168,6 +201,17 @@ define_class!(
                 .is_some_and(|page| self.ivars().pages.borrow().contains_key(&page))
         }
 
+        #[unsafe(method_id(tableView:rowViewForRow:))]
+        fn row_for_index(
+            &self,
+            _sidebar: &NSTableView,
+            _index: isize,
+        ) -> Option<Retained<NSTableRowView>> {
+            let row: Retained<SidebarRow> =
+                unsafe { msg_send![SidebarRow::alloc(self.mtm()), initWithFrame: NSRect::ZERO] };
+            Some(row.into_super())
+        }
+
         #[unsafe(method_id(tableView:viewForTableColumn:row:))]
         fn view_for_row(
             &self,
@@ -199,7 +243,8 @@ impl Workbench {
                 rect(0., 0., WIDTH, HEIGHT),
                 NSWindowStyleMask::Titled
                     | NSWindowStyleMask::Closable
-                    | NSWindowStyleMask::Miniaturizable,
+                    | NSWindowStyleMask::Miniaturizable
+                    | NSWindowStyleMask::Resizable,
                 NSBackingStoreType::Buffered,
                 true,
             )
@@ -211,19 +256,29 @@ impl Workbench {
             language.text("工作台", "Workbench"),
         )));
         window.setBackgroundColor(Some(&NSColor::windowBackgroundColor()));
+        window.setContentMinSize(NSSize::new(MIN_WIDTH, MIN_HEIGHT));
         window.setAutorecalculatesKeyViewLoop(false);
         let root = window.contentView().expect("native workbench content view");
 
-        let host = NSView::initWithFrame(NSView::alloc(mtm), rect(220., 56., 572., 408.));
+        let host = NSView::initWithFrame(
+            NSView::alloc(mtm),
+            rect(SIDEBAR_WIDTH + 1., 0., WIDTH - SIDEBAR_WIDTH - 1., HEIGHT),
+        );
+        host.setAutoresizingMask(
+            NSAutoresizingMaskOptions::ViewWidthSizable
+                | NSAutoresizingMaskOptions::ViewHeightSizable,
+        );
         root.addSubview(&host);
 
         let sidebar = NSTableView::initWithFrame(
             NSTableView::alloc(mtm),
-            rect(0., 0., SIDEBAR_WIDTH, HEIGHT - 32.),
+            rect(0., 0., SIDEBAR_WIDTH, HEIGHT - 8.),
         );
-        sidebar.setStyle(NSTableViewStyle::SourceList);
+        sidebar.setStyle(NSTableViewStyle::Plain);
+        sidebar.setRowSizeStyle(NSTableViewRowSizeStyle::Custom);
+        sidebar.setRowHeight(ROW_HEIGHT);
         sidebar.setHeaderView(None);
-        sidebar.setRowHeight(32.);
+        sidebar.setBackgroundColor(&NSColor::clearColor());
         sidebar.setFloatsGroupRows(false);
         sidebar.setAllowsMultipleSelection(false);
         sidebar.setAllowsEmptySelection(false);
@@ -237,14 +292,24 @@ impl Workbench {
         sidebar.addTableColumn(&column);
         let scroll = NSScrollView::initWithFrame(
             NSScrollView::alloc(mtm),
-            rect(0., 16., SIDEBAR_WIDTH, HEIGHT - 32.),
+            rect(0., 0., SIDEBAR_WIDTH, HEIGHT - 8.),
         );
+        let sidebar_background =
+            NSBox::initWithFrame(NSBox::alloc(mtm), rect(0., 0., SIDEBAR_WIDTH, HEIGHT));
+        sidebar_background.setBoxType(NSBoxType::Custom);
+        sidebar_background.setTitlePosition(NSTitlePosition::NoTitle);
+        sidebar_background.setBorderWidth(0.);
+        sidebar_background.setFillColor(&NSColor::underPageBackgroundColor());
+        sidebar_background.setAutoresizingMask(NSAutoresizingMaskOptions::ViewHeightSizable);
+        root.addSubview(&sidebar_background);
         scroll.setDrawsBackground(false);
         scroll.setDocumentView(Some(&sidebar));
+        scroll.setAutoresizingMask(NSAutoresizingMaskOptions::ViewHeightSizable);
         root.addSubview(&scroll);
         let separator =
             NSBox::initWithFrame(NSBox::alloc(mtm), rect(SIDEBAR_WIDTH, 0., 1., HEIGHT));
         separator.setBoxType(NSBoxType::Separator);
+        separator.setAutoresizingMask(NSAutoresizingMaskOptions::ViewHeightSizable);
         root.addSubview(&separator);
 
         let workbench = Self::alloc(mtm).set_ivars(Ivars {
@@ -265,7 +330,12 @@ impl Workbench {
     }
 
     pub(super) fn page_bounds(&self) -> NSRect {
-        self.host().bounds()
+        rect(0., 0., PAGE_WIDTH, PAGE_HEIGHT)
+    }
+
+    pub(super) fn settings_bounds(&self) -> NSRect {
+        let size = self.host().bounds().size;
+        rect(20., 12., size.width - 40., size.height - 24.)
     }
 
     /// Mount one native view in page coordinates. Supply focusable descendants
@@ -287,7 +357,27 @@ impl Workbench {
                 .all(|key| !std::ptr::eq(*key, view) && key.isDescendantOf(view)),
             "key views must belong to the page"
         );
-        view.setFrame(self.page_bounds());
+        if page == Page::Settings {
+            view.setFrame(self.settings_bounds());
+            view.setAutoresizingMask(
+                NSAutoresizingMaskOptions::ViewWidthSizable
+                    | NSAutoresizingMaskOptions::ViewHeightSizable,
+            );
+        } else {
+            let host = self.host().bounds().size;
+            view.setFrame(rect(
+                (host.width - PAGE_WIDTH) / 2.,
+                (host.height - PAGE_HEIGHT) / 2.,
+                PAGE_WIDTH,
+                PAGE_HEIGHT,
+            ));
+            view.setAutoresizingMask(
+                NSAutoresizingMaskOptions::ViewMinXMargin
+                    | NSAutoresizingMaskOptions::ViewMaxXMargin
+                    | NSAutoresizingMaskOptions::ViewMinYMargin
+                    | NSAutoresizingMaskOptions::ViewMaxYMargin,
+            );
+        }
         view.setHidden(true);
         view.setAccessibilityElement(true);
         view.setAccessibilityRole(Some(unsafe { NSAccessibilityGroupRole }));
@@ -356,14 +446,15 @@ impl Workbench {
         let language = self.ivars().language;
         let cell = NSTableCellView::initWithFrame(
             NSTableCellView::alloc(mtm),
-            rect(0., 0., SIDEBAR_WIDTH, 32.),
+            rect(0., 0., SIDEBAR_WIDTH, ROW_HEIGHT),
         );
         let (title, x) = match row {
-            Row::Group(chinese, english) => (language.text(chinese, english), 7.),
+            Row::Group(chinese, english) => (language.text(chinese, english), 16.),
             Row::Page(page) => {
                 let icon =
-                    NSImageView::initWithFrame(NSImageView::alloc(mtm), rect(6., 8., 16., 16.));
+                    NSImageView::initWithFrame(NSImageView::alloc(mtm), rect(18., 7., 16., 16.));
                 icon.setImage(symbol_image(page.symbol(), 16.).as_deref());
+                icon.setContentTintColor(Some(&NSColor::secondaryLabelColor()));
                 icon.setAccessibilityElement(false);
                 cell.addSubview(&icon);
                 unsafe { cell.setImageView(Some(&icon)) };
@@ -371,7 +462,7 @@ impl Workbench {
                     "voiceport.workbench.nav.{}",
                     page.identifier()
                 ))));
-                (page.title(language), 29.)
+                (page.title(language), 44.)
             }
         };
         let label = NSTextField::labelWithString(&NSString::from_str(title), mtm);

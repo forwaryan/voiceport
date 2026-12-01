@@ -178,6 +178,24 @@ pub(in crate::app) fn isolated_regression(mtm: MainThreadMarker) {
     }
     owner.select_page(true);
     assert_eq!(shell.ivars().selected.get(), Some(Page::Settings));
+    {
+        let pages = shell.ivars().pages.borrow();
+        let settings = &pages[&Page::Settings];
+        let result = &pages[&Page::Result];
+        let original_settings = settings.view.frame();
+        assert_eq!(original_settings, shell.settings_bounds());
+        for size in [
+            NSSize::new(MIN_WIDTH, MIN_HEIGHT),
+            NSSize::new(WIDTH + 100., HEIGHT + 200.),
+        ] {
+            window.setContentSize(size);
+            assert_eq!(settings.view.frame(), shell.settings_bounds());
+            assert_eq!(settings.view.frame().size.height, size.height - 24.);
+            assert_eq!(result.view.bounds(), shell.page_bounds());
+        }
+        window.setContentSize(NSSize::new(WIDTH, HEIGHT));
+        assert_eq!(settings.view.frame(), original_settings);
+    }
     owner.select_page(false);
     assert_eq!(shell.ivars().selected.get(), Some(Page::Result));
     assert!(std::ptr::eq(
