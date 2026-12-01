@@ -299,6 +299,8 @@ impl Page {
             12.,
             140.,
         );
+        save_batch.setAccessibilityElement(true);
+        save_batch.setAccessibilityRole(Some(unsafe { NSAccessibilityButtonRole }));
         save_batch.setAccessibilityIdentifier(Some(ns_string!("voiceport.file.export-successes")));
         save_batch.setAccessibilityLabel(Some(ns_string!("导出成功项")));
         save_batch.setHidden(true);

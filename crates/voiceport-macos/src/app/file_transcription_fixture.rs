@@ -593,11 +593,18 @@ fn batch_export_layout(app: &NSApplication, page: &Page, output: &Path) {
     workbench.select(workbench::Page::Files);
     window.setContentSize(window.contentMinSize());
     let root = window.contentView().unwrap();
+    let background = NSBox::initWithFrame(NSBox::alloc(app.mtm()), root.bounds());
+    background.setBoxType(NSBoxType::Custom);
+    background.setTitlePosition(NSTitlePosition::NoTitle);
+    background.setBorderWidth(0.);
+    background.setFillColor(&NSColor::windowBackgroundColor().colorWithAlphaComponent(1.));
+    root.addSubview_positioned_relativeTo(&background, NSWindowOrderingMode::Below, None);
     for (name, appearance) in [
         ("light", unsafe { NSAppearanceNameAqua }),
         ("dark", unsafe { NSAppearanceNameDarkAqua }),
     ] {
-        window.setAppearance(NSAppearance::appearanceNamed(appearance).as_deref());
+        let expected_appearance = NSAppearance::appearanceNamed(appearance).unwrap();
+        window.setAppearance(Some(&expected_appearance));
         root.layoutSubtreeIfNeeded();
         let button = &*page.save_batch;
         assert_eq!(&*button.effectiveAppearance().name(), appearance);
@@ -621,9 +628,18 @@ fn batch_export_layout(app: &NSApplication, page: &Page, output: &Path) {
         assert!(page.save_markdown.frame().max().x < button.frame().origin.x);
         assert!(page.save_text.frame().max().x < page.save_markdown.frame().origin.x);
         assert!(button.window().is_some_and(|owner| owner == window) && !window.isVisible());
-        root.display();
+        let batch_button: &NSView = button;
+        assert_eq!(
+            unsafe { page.save_markdown.nextKeyView() }.as_deref(),
+            Some(batch_button)
+        );
         let bitmap = root.bitmapImageRepForCachingDisplayInRect(bounds).unwrap();
-        root.cacheDisplayInRect_toBitmapImageRep(bounds, &bitmap);
+        expected_appearance.performAsCurrentDrawingAppearance(&RcBlock::new(|| {
+            background.setFillColor(&NSColor::windowBackgroundColor().colorWithAlphaComponent(1.));
+            root.setNeedsDisplay(true);
+            root.display();
+            root.cacheDisplayInRect_toBitmapImageRep(bounds, &bitmap);
+        }));
         let png = unsafe {
             bitmap.representationUsingType_properties(
                 NSBitmapImageFileType::PNG,

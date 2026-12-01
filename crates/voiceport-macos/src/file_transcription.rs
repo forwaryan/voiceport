@@ -364,7 +364,9 @@ pub(crate) fn sources(catalog: &Catalog, language: &str) -> Vec<Target> {
         .collect()
 }
 
-pub(crate) use crate::file_export::ExportFormat;
+#[path = "file_export.rs"]
+pub mod export;
+pub(crate) use export::ExportFormat;
 
 pub(crate) struct Work {
     plan: Plan,
@@ -939,7 +941,7 @@ impl Jobs {
     ) -> Result<(), Error> {
         let (_, text) = self.result(operation)?;
         let text = text.ok_or(Error::new("invalid_state", "转写结果尚不可导出。"))?;
-        crate::file_export::save(path, format, text).map_err(|_| EXPORT)
+        export::save(path, format, text).map_err(|_| EXPORT)
     }
 
     #[cfg(any(test, debug_assertions))]
