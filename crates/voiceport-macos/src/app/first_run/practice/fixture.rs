@@ -33,10 +33,15 @@ pub(in crate::app::first_run) fn run(
         delegate.poll_shortcut();
         delegate.poll_toggle_shortcut();
     };
+    let enqueue = |press, native_at| {
+        if let Some(event) = delegate.classify_first_run_press(press, native_at) {
+            tx.send(event).unwrap();
+        }
+    };
     let down = || {
         let event = press();
         let stroke = event.stroke;
-        tx.send(HotKeyEvent::Press(event)).unwrap();
+        enqueue(event, event_time());
         poll(Some(stroke));
         stroke
     };
@@ -137,13 +142,14 @@ pub(in crate::app::first_run) fn run(
     assert!(practice.button.isEnabled());
 
     let old = press();
+    let old_at = event_time();
     click();
     assert!(practice.is_armed() && !panel.trial.isEnabled());
     assert!(status().contains(&Shortcut::ALTERNATIVE.label()));
     assert!(status().contains("等待按下快捷键"));
     capture_layout(panel, unsafe { NSAppearanceNameAqua }, "light");
     let before = backend.counts();
-    tx.send(HotKeyEvent::Press(old)).unwrap();
+    enqueue(old, old_at);
     poll(None);
     delegate.with_controller(|c| assert!(c.first_run_trial().is_none()));
     backend.set_authorized(false);
@@ -162,7 +168,7 @@ pub(in crate::app::first_run) fn run(
             let before = backend.counts();
             let tap = press();
             let stroke = tap.stroke;
-            tx.send(HotKeyEvent::Press(tap)).unwrap();
+            enqueue(tap, event_time());
             tx.send(HotKeyEvent::Release(stroke)).unwrap();
             poll(None);
             render();
@@ -236,6 +242,116 @@ pub(in crate::app::first_run) fn run(
         }
         idle();
     }
+    // The ordinary menu/toolbar action can start without resigning this window.
+    click();
+    assert!(practice.is_armed());
+    let queued = delegate
+        .classify_first_run_press(press(), event_time())
+        .unwrap();
+    assert!(matches!(queued, HotKeyEvent::PracticePress(..)));
+    assert!(unsafe { app.sendAction_to_from(sel!(toggle:), Some(delegate), None) });
+    assert!(
+        practice.is_armed(),
+        "the next poll has not retired the scope"
+    );
+    assert!(matches!(
+        delegate.classify_first_run_press(press(), event_time()),
+        Some(HotKeyEvent::Press(_))
+    ));
+    wait(Phase::Recording, &|c| c.capture_level().is_some());
+    assert!(!practice.is_armed());
+    tx.send(queued).unwrap();
+    poll(None);
+    let mut ordinary_generation = 0;
+    delegate.with_controller(|c| {
+        assert_eq!(c.state.phase, Phase::Recording);
+        assert!(c.first_run_trial().is_none());
+        ordinary_generation = c.state.generation();
+    });
+    down();
+    wait(Phase::Transcribing, &|c| !c.finalizing_capture());
+    asr.take_local_with_retry(ordinary_generation, true, true);
+    asr.send_result(ordinary_generation, Ok(""));
+    wait(Phase::Ready, &|c| !c.audio_input_busy());
+    println!(
+        "shortcut practice repair: a fresh Toggle stopped ordinary menu recording; the queued practice press did not stop it"
+    );
+
+    // Carbon delivered this down more than 60 seconds after the exercise ended.
+    // The ordinary Instant is clamped newer than the scope; the raw time is within it.
+    let now = event_time();
+    practice.ended.borrow_mut().push((now - 63.1)..(now - 61.1));
+    let before = backend.counts();
+    let mapped_now = Instant::now();
+    let delayed = KeyPress {
+        at: mapped_now
+            .checked_sub(Duration::from_secs(60))
+            .unwrap_or(mapped_now),
+        application: None,
+        ..press()
+    };
+    assert!(
+        delegate
+            .classify_first_run_press(delayed, now - 62.1)
+            .is_none()
+    );
+    poll(None);
+    delegate.with_controller(|c| assert_eq!(c.state.phase, Phase::Ready));
+    assert_eq!(backend.counts(), before);
+    asr.assert_no_job();
+    println!(
+        "shortcut practice repair: the >60-second-old Carbon press did not start ordinary recording"
+    );
+
+    for foreign_app in [false, true] {
+        click();
+        let old = delegate
+            .classify_first_run_press(press(), event_time())
+            .unwrap();
+        assert!(matches!(old, HotKeyEvent::PracticePress(..)));
+        practice.fixture_focused.set(Some(false));
+        let mut new = press();
+        if foreign_app {
+            new.application = None;
+            new.target = Some(crate::input_target::ApplicationTarget {
+                pid: 12345,
+                bundle: "voiceport.fixture.foreign".into(),
+            });
+        }
+        let new_at = event_time();
+        let new = delegate.classify_first_run_press(new, new_at).unwrap();
+        assert!(matches!(new, HotKeyEvent::Press(_)));
+        assert!(
+            practice.is_armed(),
+            "AppKit has not notified the delegate yet"
+        );
+        let mut generation = 0;
+        delegate.with_controller(|c| generation = c.state.generation());
+        tx.send(old).unwrap();
+        tx.send(new).unwrap();
+        poll(None);
+        assert!(!practice.is_armed());
+        assert!(
+            practice
+                .ended
+                .borrow()
+                .iter()
+                .any(|interval| interval.contains(&new_at))
+        );
+        delegate.with_controller(|c| assert_eq!(c.state.generation(), generation));
+        poll(None);
+        delegate.with_controller(|c| {
+            assert_eq!(c.state.phase, Phase::Permissions);
+            assert!(c.state.generation() > generation && c.first_run_trial().is_none());
+            c.cancel();
+        });
+        idle();
+        practice.fixture_focused.set(Some(true));
+        render();
+    }
+    println!(
+        "shortcut practice repair: queued old practice presses were discarded; fresh other-window and external presses used ordinary routing before the loss callback"
+    );
     delegate.with_controller(|c| c.automatic = true);
     render();
 
@@ -244,13 +360,16 @@ pub(in crate::app::first_run) fn run(
     down();
     let generation = recording();
     let (incoming, token) = asr.take_live_local(generation, false);
-    let queued = press();
+    let queued = delegate
+        .classify_first_run_press(press(), event_time())
+        .unwrap();
+    assert!(matches!(queued, HotKeyEvent::PracticePress(..)));
     click();
     assert!(token.is_cancelled());
     drop(incoming);
     asr.stale_reply(generation);
     idle();
-    tx.send(HotKeyEvent::Press(queued)).unwrap();
+    tx.send(queued).unwrap();
     poll(None);
     delegate.with_controller(|c| assert_eq!(c.state.phase, Phase::Idle));
     assert!(status().contains("已取消快捷键练习"));

@@ -82,7 +82,10 @@ unsafe extern "C" {
 }
 
 enum Listener {
-    Events(Sender<HotKeyEvent>),
+    Events {
+        sender: Sender<HotKeyEvent>,
+        classify_press: Box<dyn Fn(KeyPress, f64) -> Option<HotKeyEvent>>,
+    },
     Press(Box<dyn Fn(KeyPress)>),
 }
 
@@ -160,7 +163,13 @@ impl Edges {
 
 pub(crate) enum HotKeyEvent {
     Press(KeyPress),
+    PracticePress(KeyPress, f64),
     Release(Stroke),
+}
+
+/// Carbon event clock, shared by hotkey timestamps and practice boundaries.
+pub(crate) fn event_time() -> f64 {
+    unsafe { GetCurrentEventTime() }
 }
 
 pub(crate) struct KeyPress {
@@ -255,7 +264,17 @@ pub struct GlobalHotKey {
 
 impl GlobalHotKey {
     pub fn new(sender: Sender<HotKeyEvent>) -> Self {
-        Self::with_listener(Listener::Events(sender))
+        Self::classify_presses(sender, |press, _| Some(HotKeyEvent::Press(press)))
+    }
+
+    pub(crate) fn classify_presses(
+        sender: Sender<HotKeyEvent>,
+        classify: impl Fn(KeyPress, f64) -> Option<HotKeyEvent> + 'static,
+    ) -> Self {
+        Self::with_listener(Listener::Events {
+            sender,
+            classify_press: Box::new(classify),
+        })
     }
 
     pub(crate) fn on_press(action: impl Fn(KeyPress) + 'static) -> Self {
@@ -347,7 +366,7 @@ impl GlobalHotKey {
             let down = unsafe { CGEventSourceKeyState(1, shortcut.key_code() as u16) };
             let at = unsafe { GetCurrentEventTime() };
             if let Some(Edge::Release(stroke)) = edges.reconcile(self.context.id, down, at)
-                && let Listener::Events(sender) = &self.context.listener
+                && let Listener::Events { sender, .. } = &self.context.listener
             {
                 let _ = sender.send(HotKeyEvent::Release(stroke));
             }
@@ -396,11 +415,20 @@ unsafe extern "C" fn handle_edge(_: NativeRef, event: NativeRef, context: *mut c
         // Bind the application here, before the AppKit timer may process a
         // later activation. A release never recaptures the application.
         match (&context.listener, edge) {
-            (Listener::Events(sender), edge) => {
-                let _ = sender.send(match edge {
-                    Edge::Press(stroke) => HotKeyEvent::Press(KeyPress::capture(stroke, at)),
-                    Edge::Release(stroke) => HotKeyEvent::Release(stroke),
-                });
+            (
+                Listener::Events {
+                    sender,
+                    classify_press,
+                },
+                edge,
+            ) => {
+                let queued = match edge {
+                    Edge::Press(stroke) => classify_press(KeyPress::capture(stroke, at), at),
+                    Edge::Release(stroke) => Some(HotKeyEvent::Release(stroke)),
+                };
+                if let Some(queued) = queued {
+                    let _ = sender.send(queued);
+                }
             }
             (Listener::Press(action), Edge::Press(stroke)) => action(KeyPress::capture(stroke, at)),
             (Listener::Press(_), Edge::Release(_)) => {}

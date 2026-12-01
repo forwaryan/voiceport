@@ -129,10 +129,15 @@ impl Delegate {
                     self.handle_press(press, true);
                 }
                 Some(HotKeyEvent::Release(stroke)) => self.handle_release(stroke),
-                Some(HotKeyEvent::Press(press)) => {
-                    // Ordinary hold mode ignores strokes already up before this tick.
-                    self.first_run_practice_press(&press, true, false);
+                Some(HotKeyEvent::PracticePress(press, armed_at)) => {
+                    self.first_run_practice_press(
+                        &press,
+                        armed_at,
+                        true,
+                        active == Some(press.stroke),
+                    );
                 }
+                Some(HotKeyEvent::Press(_)) => {} // Already released before this tick.
                 None => break,
             }
         }
@@ -172,6 +177,10 @@ impl Delegate {
                     self.handle_press(press, false);
                     break;
                 }
+                Some(HotKeyEvent::PracticePress(press, armed_at)) => {
+                    self.first_run_practice_press(&press, armed_at, false, true);
+                    break;
+                }
                 Some(HotKeyEvent::Release(_)) => {} // Toggle has no key-up action.
                 None => break,
             }
@@ -179,9 +188,7 @@ impl Delegate {
     }
 
     fn handle_press(&self, event: KeyPress, held_mode: bool) {
-        if self.first_run_practice_press(&event, held_mode, true) {
-            return;
-        }
+        self.with_controller(|c| self.sync_first_run_practice(c));
         if self.ivars().quitting.get()
             || self.settings_locked()
             || self.ivars().permission_rx.borrow().is_some()

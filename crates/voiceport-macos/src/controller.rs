@@ -388,12 +388,22 @@ impl AudioFixtureAsr {
         generation: u64,
         finalized: bool,
     ) -> (Incoming, CancellationToken) {
+        self.take_local_with_retry(generation, finalized, false)
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    pub fn take_local_with_retry(
+        &self,
+        generation: u64,
+        finalized: bool,
+        retry_recording: bool,
+    ) -> (Incoming, CancellationToken) {
         let job = self.jobs.try_recv().unwrap();
         assert_eq!((job.generation, job.language.as_str()), (generation, "zh"));
         assert!(job.source.is_local() && job.proxy.is_none());
         assert!(!job.sample && !job.incomplete);
         let incoming = job.incoming.unwrap();
-        assert!(!incoming.retry_recording);
+        assert_eq!(incoming.retry_recording, retry_recording);
         let pcm = incoming
             .receiver
             .recv_timeout(Duration::from_secs(1))

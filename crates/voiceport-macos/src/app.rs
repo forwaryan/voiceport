@@ -915,7 +915,10 @@ impl Delegate {
             return Ok(());
         }
         let (tx, rx) = std::sync::mpsc::channel();
-        let mut hotkey = crate::hotkey::GlobalHotKey::new(tx);
+        let owner = objc2::rc::Weak::new(self);
+        let mut hotkey = crate::hotkey::GlobalHotKey::classify_presses(tx, move |press, at| {
+            owner.load()?.classify_first_run_press(press, at)
+        });
         hotkey.register(shortcut).map_err(|error| {
             self.ivars()
                 .hotkey_registration_failure

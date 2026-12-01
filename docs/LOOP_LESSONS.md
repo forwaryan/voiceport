@@ -161,3 +161,11 @@
 - PR #91 的 `4a907c3` 通过 release 构建，`packaging-bundle` 在 `RealBundleTests.setUpClass` 报 `source license manifest differs from locked native graph/reviewed selections/cached source materials`。离线重算和校验确认本次只需更新两个 Cargo 输入的摘要，162 个依赖记录及 971 份许可证材料内容一致。[PR #91 macOS 作业](https://github.com/forwaryan/voiceport/actions/runs/46148573821/job/140989904484)
 
 独立观察：1 次（2026-11-28）。
+
+## 快捷键作用域须在事件入队时确定（2026-12-02）
+
+- **规则：** 测试有限作用域时，将旧按键和新焦点中的正常按键交叉排队，再推进失焦处理。复用系统事件时钟判断延迟事件，并补测独立入口启动常规操作后同一快捷键的停止行为。
+- **原因：** 把消费时刻当作作用域截止会吞掉新窗口的按键。对首次到达的旧 Carbon 事件使用封顶年龄判断归属，会误判其时间。待练习状态如未识别普通录音已接管，也会吞掉该录音的停止键。
+- **证据：** PR #112 初始 `65a8c1b` 双平台 CI 及离屏原生矩阵均通过，独评仍发现三种时序反例。返修夹具检查普通录音实际停止、原始时间戳落在旧作用域但映射时间超出范围，以及旧练习键与新普通键交叉排队。覆盖范围以合成队列、音频替身和进程内 AppKit 为限。[初始作用域实现](https://github.com/forwaryan/voiceport/blob/65a8c1bea62db440bbaae2d3a419e5126682bfce/crates/voiceport-macos/src/app/first_run/practice.rs)
+
+独立观察：1 次（2026-12-02）。

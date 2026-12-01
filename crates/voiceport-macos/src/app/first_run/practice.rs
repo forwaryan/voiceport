@@ -1,7 +1,7 @@
 //! One local shortcut exercise owned by the focused first-run window.
 use super::*;
 use crate::{
-    hotkey::KeyPress,
+    hotkey::{HotKeyEvent, KeyPress, event_time},
     input_target::START_DEADLINE,
     shortcut::{Shortcut, ShortcutMode},
 };
@@ -18,17 +18,21 @@ const UNAVAILABLE: &str = "练习当前不可用，请检查下方就绪状态�
 
 #[derive(Clone, Copy)]
 struct Exercise {
-    armed_at: Instant,
+    armed_at: f64,
     mode: ShortcutMode,
     shortcut: Shortcut,
     generation: Option<u64>,
+}
+
+fn ordinary_recording(c: &Controller) -> bool {
+    matches!(c.state.phase, Phase::Permissions | Phase::Recording) && c.first_run_trial().is_none()
 }
 
 pub(super) struct Practice {
     pub(super) button: Retained<NSButton>,
     status: Retained<NSTextField>,
     exercise: Cell<Option<Exercise>>,
-    ended: RefCell<Vec<Range<Instant>>>,
+    ended: RefCell<Vec<Range<f64>>>,
     cancel_generation: Cell<Option<u64>>,
     pub(super) notice: Cell<Option<&'static str>>,
     #[cfg(debug_assertions)]
@@ -69,12 +73,9 @@ impl Practice {
         let Some(exercise) = self.exercise.take() else {
             return;
         };
-        let now = Instant::now();
-        let mut ended = self.ended.borrow_mut();
-        // Carbon timestamps are mapped to at most 60 seconds in the past.
-        // Retire queued practice presses with their scope, even after a re-arm.
-        ended.retain(|interval| now.duration_since(interval.end) <= Duration::from_secs(60));
-        ended.push(exercise.armed_at..now);
+        self.ended
+            .borrow_mut()
+            .push(exercise.armed_at..event_time());
         self.notice.set((!notice.is_empty()).then_some(notice));
         if cancel {
             self.cancel_generation.set(exercise.generation);
@@ -100,9 +101,13 @@ impl Panel {
         if let Some(focused) = self.practice.fixture_focused.get() {
             return focused;
         }
+        let app = NSApplication::sharedApplication(delegate.mtm());
         self.window.isVisible()
-            && self.window.isKeyWindow()
-            && NSApplication::sharedApplication(delegate.mtm()).isActive()
+            && app.isActive()
+            && app
+                .keyWindow()
+                .as_deref()
+                .is_some_and(|window| std::ptr::eq(window, &*self.window))
     }
 
     fn practice_registered(&self, delegate: &Delegate) -> bool {
@@ -190,7 +195,7 @@ impl Delegate {
                     c.close_first_run_trial();
                     panel.practice.notice.set(None);
                     panel.practice.exercise.set(Some(Exercise {
-                        armed_at: Instant::now(),
+                        armed_at: event_time(),
                         mode: self.ivars().shortcut_mode.get(),
                         shortcut: self.ivars().shortcut_binding.get(),
                         generation: None,
@@ -267,6 +272,8 @@ impl Delegate {
             } else {
                 return;
             }
+        } else if ordinary_recording(c) {
+            ("已开始普通听写，快捷键练习已结束。", false)
         } else {
             return;
         };
@@ -275,55 +282,87 @@ impl Delegate {
         panel.updated.set(None);
     }
 
+    /// Stamp ownership at Carbon ingress, before any later window notification
+    /// or timer can change which session is allowed to handle the press.
+    pub(in crate::app) fn classify_first_run_press(
+        &self,
+        event: KeyPress,
+        native_at: f64,
+    ) -> Option<HotKeyEvent> {
+        let Some(panel) = self.ivars().first_run.get() else {
+            return Some(HotKeyEvent::Press(event));
+        };
+        let practice = &panel.practice;
+        let expired = event_time() - native_at >= START_DEADLINE.as_secs_f64();
+        let retired = {
+            let mut ended = practice.ended.borrow_mut();
+            let retired = ended.iter().any(|interval| interval.contains(&native_at));
+            // Accepted Carbon source timestamps increase within a registration.
+            // A newly installed registration starts at the current Carbon time.
+            ended.retain(|interval| interval.end > native_at);
+            retired
+        };
+        if let Some(exercise) = practice.exercise.get() {
+            let own_window = panel.practice_focused(self)
+                && event
+                    .application
+                    .as_ref()
+                    .is_none_or(|app| app.processIdentifier() as u32 == std::process::id());
+            if own_window
+                && !self
+                    .ivars()
+                    .controller
+                    .try_borrow()
+                    .is_ok_and(|slot| slot.as_ref().is_some_and(ordinary_recording))
+            {
+                return (native_at >= exercise.armed_at)
+                    .then_some(HotKeyEvent::PracticePress(event, exercise.armed_at));
+            }
+            // A delayed Carbon callback can observe a new foreground app.
+            if expired && native_at >= exercise.armed_at {
+                return None;
+            }
+        }
+        // A fresh press observed in another app or window is ordinary even
+        // if AppKit has not delivered the focus-loss callback yet.
+        if expired && retired {
+            return None;
+        }
+        Some(HotKeyEvent::Press(event))
+    }
+
     pub(in crate::app) fn first_run_practice_press(
         &self,
         event: &KeyPress,
+        armed_at: f64,
         held: bool,
         still_down: bool,
-    ) -> bool {
+    ) {
         let Some(panel) = self.ivars().first_run.get() else {
-            return false;
+            return;
         };
         let practice = &panel.practice;
-        if practice.is_armed() {
-            self.with_controller(|c| self.sync_first_run_practice(c));
-        }
-        if practice
-            .ended
-            .borrow()
-            .iter()
-            .any(|interval| interval.contains(&event.at))
-        {
-            return true;
-        }
-        let Some(mut exercise) = practice.exercise.get() else {
-            return false;
-        };
-        // A queued pre-arm or foreign-window press cannot be a practice stroke.
-        if event.at < exercise.armed_at
-            || event
-                .application
-                .as_ref()
-                .is_none_or(|app| app.processIdentifier() as u32 != std::process::id())
-        {
-            return true;
-        }
-        panel.updated.set(None);
-        if held && !still_down {
-            if exercise.generation.is_none() {
-                practice.notice.set(Some(RELEASED_EARLY));
-            }
-            return true;
-        }
-        if event.at.elapsed() >= START_DEADLINE {
-            if exercise.generation.is_none() {
-                practice
-                    .notice
-                    .set(Some("按键等待过久，请重新按下快捷键。"));
-            }
-            return true;
-        }
         self.with_controller(|c| {
+            self.sync_first_run_practice(c);
+            let Some(mut exercise) = practice.exercise.get().filter(|e| e.armed_at == armed_at)
+            else {
+                return;
+            };
+            panel.updated.set(None);
+            if held && !still_down {
+                if exercise.generation.is_none() {
+                    practice.notice.set(Some(RELEASED_EARLY));
+                }
+                return;
+            }
+            if event.at.elapsed() >= START_DEADLINE {
+                if exercise.generation.is_none() {
+                    practice
+                        .notice
+                        .set(Some("按键等待过久，请重新按下快捷键。"));
+                }
+                return;
+            }
             if exercise.generation.is_some() {
                 if !held && c.first_run_trial().is_some() {
                     if c.state.phase == Phase::Permissions {
@@ -368,7 +407,6 @@ impl Delegate {
                 practice.finish(UNAVAILABLE, false);
             }
         });
-        true
     }
 
     pub(in crate::app) fn first_run_practice_released_early(&self, generation: u64) {
