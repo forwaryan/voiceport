@@ -359,7 +359,7 @@ impl Worker {
         let check = || self.check(deadline);
         check()?;
         let timer = super::StageTimer::start(Instant::now);
-        let (route, input) = objc2::rc::autoreleasepool(|_| {
+        let input = objc2::rc::autoreleasepool(|_| {
             Recorder::prepare_input(start.preferred_uid.as_deref(), &check)
         })?;
         let commit = || {
@@ -378,7 +378,6 @@ impl Worker {
         let preview = objc2::rc::autoreleasepool(|_| {
             recorder.start_prepared(
                 super::PreparedCapture {
-                    route,
                     input,
                     started: timer,
                 },

@@ -25,7 +25,7 @@ use std::{
     ptr::{self, NonNull},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU8, Ordering},
+        atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -38,6 +38,10 @@ pub(crate) struct Device {
 }
 
 impl Device {
+    fn same_input(&self, other: &Self) -> bool {
+        self.id == other.id && self.uid == other.uid
+    }
+
     pub fn label(&self) -> String {
         let digest = ring::digest::digest(&ring::digest::SHA256, self.uid.as_bytes());
         let id = digest.as_ref();
@@ -90,12 +94,26 @@ trait Inventory {
             .ok_or_else(|| "macOS 当前没有可用的系统输入。".into())
     }
     fn default_candidate(&self) -> Result<Option<Device>, String>;
+    fn default_id(&self) -> Result<u32, String>;
+    fn observe_default(
+        &self,
+        admission: &Arc<DefaultAdmission>,
+    ) -> Result<Option<DefaultListener>, String>;
+}
+
+fn with_inventory<T>(f: impl FnOnce(&dyn Inventory) -> T) -> T {
+    #[cfg(debug_assertions)]
+    if let Some(fixture) = fixture::current() {
+        return f(&fixture);
+    }
+    f(&Hal)
 }
 
 #[derive(Debug)]
 pub(super) enum OpenError {
     Unavailable(String),
     Unverified(String),
+    Reconfigured,
     AdmissionClosed,
 }
 
@@ -121,6 +139,7 @@ impl OpenError {
     pub fn message(self) -> String {
         match self {
             Self::Unavailable(message) | Self::Unverified(message) => message,
+            Self::Reconfigured => "打开麦克风时系统音频已重新配置，请重新开始。".into(),
             Self::AdmissionClosed => "音频操作已停止或取消。".into(),
         }
     }
@@ -128,12 +147,12 @@ impl OpenError {
 
 // No speculative "actual" route: only a successful, verified open can publish it.
 fn open_route<T>(
-    inventory: &impl Inventory,
+    inventory: &dyn Inventory,
     preferred_uid: Option<&str>,
     recovered: bool,
     check: &impl Fn() -> Result<(), String>,
-    mut open: impl FnMut(&Device) -> Result<T, OpenError>,
-) -> Result<(Route, T), OpenError> {
+    mut open: impl FnMut(&Device, Option<&DefaultWatch>) -> Result<T, OpenError>,
+) -> Result<(Route, T, Option<DefaultWatch>), OpenError> {
     check()?;
     let mut rejected = None;
     let mut fallback = None;
@@ -143,7 +162,7 @@ fn open_route<T>(
         check()?;
         match devices {
             Ok(devices) => match devices.into_iter().find(|d| d.uid == uid) {
-                Some(device) => match open(&device) {
+                Some(device) => match open(&device, None) {
                     Ok(input) => {
                         return Ok((
                             Route {
@@ -153,11 +172,13 @@ fn open_route<T>(
                                 follows_default: false,
                             },
                             input,
+                            None,
                         ));
                     }
                     Err(error) => {
-                        uncertain = matches!(error, OpenError::Unverified(_));
-                        rejected = Some((device.id, device.uid, error));
+                        uncertain =
+                            matches!(error, OpenError::Unverified(_) | OpenError::Reconfigured);
+                        rejected = Some((device, error));
                         fallback = Some(Fallback::OpenFailed);
                     }
                 },
@@ -177,25 +198,33 @@ fn open_route<T>(
         }
     };
     check()?;
+    // Start observing before the HAL captures the ID for the combined lookup.
+    let admission = Arc::new(DefaultAdmission::default());
+    let listener = inventory.observe_default(&admission)?;
+    check()?;
     let device = inventory.default_candidate()?.ok_or_else(|| {
         failed(OpenError::Unavailable(
             "macOS 当前没有可用的系统输入。".into(),
         ))
     })?;
     check()?;
-    if let Some((id, uid, error)) = rejected
-        && device.id == id
-        && device.uid == uid
+    if let Some((preferred, error)) = rejected
+        && device.same_input(&preferred)
     {
         return Err(error);
     }
-    let input = match open(&device).map_err(failed) {
+    let watch = DefaultWatch {
+        id: device.id,
+        admission,
+        _listener: listener,
+    };
+    let input = match open(&device, Some(&watch)).map_err(failed) {
         Err(error @ OpenError::Unavailable(_)) if recovered => {
             let still_default = inventory
                 .default_candidate()?
-                .is_some_and(|current| current.id == device.id && current.uid == device.uid);
+                .is_some_and(|current| device.same_input(&current));
             check()?;
-            return Err(if still_default {
+            return Err(if still_default && watch.verify(inventory, check).is_ok() {
                 error
             } else {
                 OpenError::Unverified(INPUT_CHANGED.into())
@@ -214,6 +243,7 @@ fn open_route<T>(
             follows_default: true,
         },
         input,
+        Some(watch),
     ))
 }
 
@@ -356,6 +386,17 @@ impl Inventory for Hal {
     fn default_candidate(&self) -> Result<Option<Device>, String> {
         input_device(Hal::default_input_id()?)
     }
+
+    fn default_id(&self) -> Result<u32, String> {
+        Self::default_input_id()
+    }
+
+    fn observe_default(
+        &self,
+        admission: &Arc<DefaultAdmission>,
+    ) -> Result<Option<DefaultListener>, String> {
+        DefaultListener::new(admission).map(Some)
+    }
 }
 
 impl Hal {
@@ -454,38 +495,18 @@ impl TapGate {
     }
 }
 
-// The HAL notification and the tap admission race on this one-shot state.
-// A later notification does not revoke an already working, pinned input.
+// Sticky across both engines in one opening. A notification after attachment
+// is ignored by the pinned tap and its health checks.
 #[derive(Default)]
-struct DefaultAdmission(AtomicU8);
+struct DefaultAdmission(AtomicBool);
 
 impl DefaultAdmission {
-    const PENDING: u8 = 0;
-    const INVALIDATED: u8 = 1;
-    const ADMITTED: u8 = 2;
-
     fn pending(&self) -> bool {
-        self.0.load(Ordering::Acquire) == Self::PENDING
+        !self.0.load(Ordering::Acquire)
     }
 
     fn invalidate(&self) {
-        let _ = self.0.compare_exchange(
-            Self::PENDING,
-            Self::INVALIDATED,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        );
-    }
-
-    fn admit(&self) -> bool {
-        self.0
-            .compare_exchange(
-                Self::PENDING,
-                Self::ADMITTED,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            )
-            .is_ok()
+        self.0.store(true, Ordering::Release);
     }
 }
 
@@ -539,6 +560,109 @@ struct DefaultWatch {
     _listener: Option<DefaultListener>,
 }
 
+impl DefaultWatch {
+    fn verify(
+        &self,
+        inventory: &dyn Inventory,
+        check: &impl Fn() -> Result<(), String>,
+    ) -> Result<(), OpenError> {
+        check()?;
+        let current = inventory.default_id();
+        check()?;
+        if current != Ok(self.id) || !self.admission.pending() {
+            return Err(INPUT_CHANGED.into());
+        }
+        Ok(())
+    }
+}
+
+fn verify_reopen(
+    inventory: &dyn Inventory,
+    device: &Device,
+    watch: Option<&DefaultWatch>,
+    check: &impl Fn() -> Result<(), String>,
+) -> Result<(), OpenError> {
+    check()?;
+    let unchanged = if let Some(watch) = watch {
+        if !watch.admission.pending() {
+            return Err(INPUT_CHANGED.into());
+        }
+        inventory
+            .default_candidate()?
+            .is_some_and(|current| device.same_input(&current))
+    } else {
+        inventory
+            .inputs()?
+            .iter()
+            .any(|current| device.same_input(current))
+    };
+    check()?;
+    if !unchanged {
+        return Err(INPUT_CHANGED.into());
+    }
+    Ok(())
+}
+
+// One restart budget belongs to the whole initial opening, through tap admission.
+#[derive(Default)]
+pub(super) struct ReopenBudget(bool);
+
+impl ReopenBudget {
+    fn retry(&mut self, error: &OpenError) -> bool {
+        matches!(error, OpenError::Reconfigured) && !std::mem::replace(&mut self.0, true)
+    }
+}
+
+pub(super) struct InitialInput {
+    route: Route,
+    input: OpenInput,
+    budget: ReopenBudget,
+}
+
+impl InitialInput {
+    pub fn format(&self) -> Retained<AVAudioFormat> {
+        self.input.format.clone()
+    }
+
+    pub fn admit<T>(
+        self,
+        check: &impl Fn() -> Result<(), String>,
+        mut attach: impl FnMut(&OpenInput) -> Result<T, OpenError>,
+    ) -> Result<(Route, OpenInput, T), OpenError> {
+        let Self {
+            route,
+            mut input,
+            mut budget,
+        } = self;
+        loop {
+            let admitted = input
+                .verify_start(&route, check)
+                .and_then(|()| attach(&input));
+            match admitted {
+                Ok(output) => return Ok((route, input, output)),
+                Err(error) if budget.retry(&error) => {
+                    let watch = input.default_watch.take();
+                    drop(input);
+                    input = with_inventory(|inventory| {
+                        verify_reopen(inventory, &route.device, watch.as_ref(), check)?;
+                        let (mut input, ()) = OpenInput::open_checked(
+                            inventory,
+                            &route.device,
+                            watch.as_ref(),
+                            false,
+                            check,
+                            &validate_initial,
+                        )?;
+                        input.default_watch = watch;
+                        Ok::<_, OpenError>(input)
+                    })?;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+}
+
 struct NativeInput {
     engine: Retained<AVAudioEngine>,
     node: Retained<AVAudioInputNode>,
@@ -559,36 +683,82 @@ enum InputEngine {
     Synthetic(fixture::Input),
 }
 
+fn validate_initial(format: &AVAudioFormat) -> Result<(), String> {
+    super::validate_format(format).map_err(str::to_owned)
+}
+
 impl OpenInput {
     pub fn select(
         preferred: Option<&str>,
         check: &impl Fn() -> Result<(), String>,
-        validate: impl Fn(&AVAudioFormat) -> Result<(), String>,
-    ) -> Result<(Route, Self), String> {
-        Self::open_prepared(preferred, false, check, validate)
-            .map(|(route, (input, ()))| (route, input))
-            .map_err(OpenError::message)
+    ) -> Result<InitialInput, String> {
+        let mut budget = ReopenBudget::default();
+        let (route, (input, ())) =
+            Self::open_prepared(preferred, Some(&mut budget), check, validate_initial)?;
+        Ok(InitialInput {
+            route,
+            input,
+            budget,
+        })
     }
 
     pub fn open_prepared<T>(
         preferred: Option<&str>,
-        recovered: bool,
+        mut budget: Option<&mut ReopenBudget>,
         check: &impl Fn() -> Result<(), String>,
         prepare: impl Fn(&AVAudioFormat) -> Result<T, String>,
     ) -> Result<(Route, (Self, T)), OpenError> {
+        let recovered = budget.is_none();
+        with_inventory(|inventory| {
+            let (route, (mut input, prepared), watch) =
+                open_route(inventory, preferred, recovered, check, |device, watch| {
+                    let attempt =
+                        || Self::open_checked(inventory, device, watch, recovered, check, &prepare);
+                    match attempt() {
+                        Err(error)
+                            if budget
+                                .as_deref_mut()
+                                .is_some_and(|budget| budget.retry(&error)) =>
+                        {
+                            verify_reopen(inventory, device, watch, check)?;
+                            attempt()
+                        }
+                        result => result,
+                    }
+                })?;
+            input.default_watch = watch;
+            Ok((route, (input, prepared)))
+        })
+    }
+
+    fn open_checked<T>(
+        inventory: &dyn Inventory,
+        device: &Device,
+        watch: Option<&DefaultWatch>,
+        recovered: bool,
+        check: &impl Fn() -> Result<(), String>,
+        prepare: &impl Fn(&AVAudioFormat) -> Result<T, String>,
+    ) -> Result<(Self, T), OpenError> {
+        let verify = || {
+            check()?;
+            super::Recorder::check_microphone()?;
+            check()
+        };
+        if let Some(watch) = watch {
+            watch.verify(inventory, &verify)?;
+        } else {
+            verify()?;
+        }
         #[cfg(debug_assertions)]
         if let Some(fixture) = fixture::current() {
-            return open_route(&fixture, preferred, recovered, check, |device| {
-                fixture.open(device, check, &prepare)
-            });
+            return fixture.open(device, check, prepare);
         }
-        open_route(&Hal, preferred, recovered, check, |device| {
-            Self::open(device, check, &prepare)
-        })
+        Self::open(device, recovered, check, prepare)
     }
 
     fn open<T>(
         device: &Device,
+        recovered: bool,
         check: &impl Fn() -> Result<(), String>,
         prepare: &impl Fn(&AVAudioFormat) -> Result<T, String>,
     ) -> Result<(Self, T), OpenError> {
@@ -629,14 +799,6 @@ impl OpenInput {
                 autoreleasepool(|_| sink.consume(unsafe { buffer.as_ref() }));
             },
         );
-        unsafe {
-            node.installTapOnBus_bufferSize_format_block(
-                0,
-                1024,
-                None,
-                block2::RcBlock::as_ptr(&tap),
-            );
-        }
         let observed = gate.clone();
         let notification =
             block2::RcBlock::new(move |_: NonNull<NSNotification>| observed.invalidate());
@@ -648,6 +810,14 @@ impl OpenInput {
                 &notification,
             )
         };
+        unsafe {
+            node.installTapOnBus_bufferSize_format_block(
+                0,
+                1024,
+                None,
+                block2::RcBlock::as_ptr(&tap),
+            );
+        }
         let native = NativeInput {
             engine,
             node,
@@ -661,67 +831,69 @@ impl OpenInput {
             default_watch: None,
             next_check: Instant::now(),
         };
-        {
-            let native = match &input.native {
-                InputEngine::Native(native) => native,
-                #[cfg(debug_assertions)]
-                InputEngine::Synthetic(_) => unreachable!(),
-            };
-            check()?;
-            unsafe { native.engine.prepare() };
-            check()?;
-            unsafe {
-                native
-                    .engine
-                    .startAndReturnError()
-                    .map_err(|error| OpenError::Unavailable(super::native_error(error)))?;
-            }
-        }
+        let native = match &input.native {
+            InputEngine::Native(native) => native,
+            #[cfg(debug_assertions)]
+            InputEngine::Synthetic(_) => unreachable!(),
+        };
         check()?;
-        if !input.matches(device) || input.gate.1.load(Ordering::Acquire) {
+        unsafe { native.engine.prepare() };
+        check()?;
+        let started = unsafe { native.engine.startAndReturnError() }
+            .map_err(|error| OpenError::Unavailable(super::native_error(error)));
+        let started = match started {
+            // Preserve the availability result for interrupted-fragment handling.
+            Err(error) if recovered => return Err(error),
+            result => result,
+        };
+        input.verify_opened(device, check, started)?;
+        Ok((input, prepared))
+    }
+
+    fn verify_opened(
+        &self,
+        device: &Device,
+        check: &impl Fn() -> Result<(), String>,
+        started: Result<(), OpenError>,
+    ) -> Result<(), OpenError> {
+        check()?;
+        let matches = started.map(|()| self.matches(device));
+        check()?;
+        if self.gate.1.load(Ordering::Acquire) {
+            return Err(OpenError::Reconfigured);
+        }
+        if !matches? {
             return Err(OpenError::Unverified(
                 "无法确认所选麦克风已使用预期格式打开。".into(),
             ));
         }
-        check()?;
-        Ok((input, prepared))
+        Ok(())
     }
 
     pub fn verify_start(
-        &mut self,
+        &self,
         route: &Route,
         check: &impl Fn() -> Result<(), String>,
-    ) -> Result<(), String> {
+    ) -> Result<(), OpenError> {
         check()?;
-        if route.follows_default {
-            let admission = Arc::new(DefaultAdmission::default());
-            let listener = match &self.native {
-                InputEngine::Native(_) => Some(DefaultListener::new(&admission)?),
-                #[cfg(debug_assertions)]
-                InputEngine::Synthetic(input) => {
-                    input.backend.watch_default(&admission);
-                    None
-                }
-            };
-            self.default_watch = Some(DefaultWatch {
-                id: route.device.id,
-                admission,
-                _listener: listener,
-            });
-            check()?;
-        }
         let same_input = self.matches(&route.device);
         check()?;
-        let same_default = !route.follows_default || self.default_still_matches(&route.device);
-        check()?;
-        if !same_input
-            || !same_default
-            || self.gate.1.load(Ordering::Acquire)
-            || self
+        if route.follows_default {
+            let watch = self
                 .default_watch
                 .as_ref()
-                .is_some_and(|watch| !watch.admission.pending())
-        {
+                .expect("default route owns its listener");
+            let same_default = with_inventory(|inventory| inventory.system_input())
+                .is_ok_and(|current| route.device.same_input(&current));
+            check()?;
+            if !same_default || !watch.admission.pending() {
+                return Err(INPUT_CHANGED.into());
+            }
+        }
+        if self.gate.1.load(Ordering::Acquire) {
+            return Err(OpenError::Reconfigured);
+        }
+        if !same_input {
             return Err(INPUT_CHANGED.into());
         }
         Ok(())
@@ -737,26 +909,20 @@ impl OpenInput {
         if let Some(watch) = &self.default_watch {
             // Details/UID and Speech setup can block. Read only the default ID
             // here, outside the tap lock, with no further route lookup.
-            let current_id = match &self.native {
-                InputEngine::Native(_) => Hal::default_input_id(),
-                #[cfg(debug_assertions)]
-                InputEngine::Synthetic(input) => Ok(input.backend.final_default_input_id()),
-            };
-            check()?;
-            if current_id != Ok(watch.id) {
-                return Err(INPUT_CHANGED.into());
-            }
+            with_inventory(|inventory| watch.verify(inventory, check))?;
         }
         let mut slot = self.gate.0.lock().expect("newly opened tap gate");
-        // Resolve default-route invalidation before distinguishing a closed
-        // capture from an unverified route. The lock keeps callbacks out.
+        // Both invalidation flags are sticky. If both reads succeed, neither
+        // had invalidated the route when we made the first read under the lock.
         if self
             .default_watch
             .as_ref()
-            .is_some_and(|watch| !watch.admission.admit())
-            || self.gate.1.load(Ordering::Acquire)
+            .is_some_and(|watch| !watch.admission.pending())
         {
             return Err(INPUT_CHANGED.into());
+        }
+        if self.gate.1.load(Ordering::Acquire) {
+            return Err(OpenError::Reconfigured);
         }
         if !accepting() {
             return Err(OpenError::AdmissionClosed);
@@ -771,15 +937,6 @@ impl OpenInput {
             input.attached();
         }
         Ok(())
-    }
-
-    fn default_still_matches(&self, device: &Device) -> bool {
-        let selected = match &self.native {
-            InputEngine::Native(_) => Hal.system_input(),
-            #[cfg(debug_assertions)]
-            InputEngine::Synthetic(input) => input.backend.system_input(),
-        };
-        selected.is_ok_and(|selected| selected.id == device.id && selected.uid == device.uid)
     }
 
     fn matches(&self, device: &Device) -> bool {
@@ -894,6 +1051,18 @@ mod tests {
         fn default_candidate(&self) -> Result<Option<Device>, String> {
             self.default.clone().map(Some)
         }
+        fn default_id(&self) -> Result<u32, String> {
+            self.default
+                .as_ref()
+                .map(|device| device.id)
+                .map_err(Clone::clone)
+        }
+        fn observe_default(
+            &self,
+            _: &Arc<DefaultAdmission>,
+        ) -> Result<Option<DefaultListener>, String> {
+            Ok(None)
+        }
     }
     fn device(id: u32, uid: &str) -> Device {
         Device {
@@ -909,13 +1078,14 @@ mod tests {
             devices: Ok(vec![device(1, "other"), device(2, "saved")]),
             default: Ok(device(1, "other")),
         };
-        let (route, id) =
-            open_route(&mock, Some("saved"), false, &|| Ok(()), |d| Ok(d.id)).unwrap();
+        let (route, id, _) =
+            open_route(&mock, Some("saved"), false, &|| Ok(()), |d, _| Ok(d.id)).unwrap();
         assert_eq!(id, 2);
         assert_eq!(route.fallback, None);
         mock.devices = Ok(vec![device(2, "other"), device(7, "saved")]);
         mock.default = Ok(device(2, "other"));
-        let (route, id) = open_route(&mock, Some("saved"), true, &|| Ok(()), |d| Ok(d.id)).unwrap();
+        let (route, id, _) =
+            open_route(&mock, Some("saved"), true, &|| Ok(()), |d, _| Ok(d.id)).unwrap();
         assert_eq!(id, 7);
         assert!(route.recovered);
     }
@@ -927,13 +1097,17 @@ mod tests {
             default: Ok(device(3, "external")),
         };
         assert!(
-            open_route(&mock, Some("built-in"), true, &|| Ok(()), |_| Err::<(), _>(
-                "default would not open".into()
-            ))
+            open_route(
+                &mock,
+                Some("built-in"),
+                true,
+                &|| Ok(()),
+                |_, _| Err::<(), _>("default would not open".into())
+            )
             .is_err()
         );
-        let (route, ()) =
-            open_route(&mock, Some("built-in"), true, &|| Ok(()), |_| Ok(())).unwrap();
+        let (route, (), _) =
+            open_route(&mock, Some("built-in"), true, &|| Ok(()), |_, _| Ok(())).unwrap();
         assert_eq!(route.device.uid, "external");
         assert_eq!(route.fallback, Some(Fallback::Missing));
         assert!(route.summary().contains("已恢复录音"));
@@ -945,14 +1119,39 @@ mod tests {
             devices: Err("enumeration failed".into()),
             default: Ok(device(6, "external")),
         };
-        let (route, opened) =
-            open_route(&mock, Some("built-in"), false, &|| Ok(()), |d| Ok(d.id)).unwrap();
+        let (route, opened, _) =
+            open_route(&mock, Some("built-in"), false, &|| Ok(()), |d, _| Ok(d.id)).unwrap();
         assert_eq!(opened, 6);
         assert_eq!(route.fallback, Some(Fallback::InventoryFailed));
-        let (route, _) = open_route(&mock, None, false, &|| Ok(()), |d| Ok(d.id)).unwrap();
+        let (route, _, _) = open_route(&mock, None, false, &|| Ok(()), |d, _| Ok(d.id)).unwrap();
         assert_eq!(route.fallback, None);
         mock.default = Err("none".into());
-        assert!(open_route(&mock, Some("built-in"), false, &|| Ok(()), |_| Ok(())).is_err());
+        assert!(open_route(&mock, Some("built-in"), false, &|| Ok(()), |_, _| Ok(())).is_err());
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn startup_reconfiguration_reopens_the_explicit_input_before_default_fallback() {
+        autoreleasepool(|_| {
+            let folder = tempfile::tempdir().unwrap();
+            let backend =
+                fixture::Backend::new(crate::storage::Storage::at(folder.path().join("capture")));
+            backend.set_default(2);
+            backend.reconfigure_next_start(24_000);
+            fixture::set_current(Some(backend.clone()));
+            let initial = OpenInput::select(Some("fixture-1"), &|| Ok(())).unwrap();
+            assert_eq!(initial.route.device.id, 1);
+            assert!(!initial.route.follows_default);
+            assert_eq!(initial.route.fallback, None);
+            assert_eq!(backend.counts(), (2, 2, 0, 1));
+            backend.reconfigure_open_input(16_000);
+            assert!(matches!(
+                initial.admit::<()>(&|| Ok(()), |_| panic!("invalid tap admitted")),
+                Err(OpenError::Reconfigured)
+            ));
+            assert_eq!(backend.counts(), (2, 2, 0, 2));
+            fixture::set_current(None);
+        });
     }
 
     #[test]
@@ -962,7 +1161,7 @@ mod tests {
             default: Ok(device(2, "default")),
         };
         let mut attempted = Vec::new();
-        let (route, ()) = open_route(&mock, Some("saved"), true, &|| Ok(()), |d| {
+        let (route, (), _) = open_route(&mock, Some("saved"), true, &|| Ok(()), |d, _| {
             attempted.push(d.id);
             if d.id == 1 {
                 Err("gone".into())
@@ -976,7 +1175,7 @@ mod tests {
         mock.default = Ok(device(1, "saved"));
         let mut calls = 0;
         assert!(
-            open_route(&mock, Some("saved"), false, &|| Ok(()), |_| {
+            open_route(&mock, Some("saved"), false, &|| Ok(()), |_, _| {
                 calls += 1;
                 Err::<(), _>("gone".into())
             })

@@ -33,7 +33,7 @@ pub(crate) mod diagnostics;
 use diagnostics::{CaptureDiagnostics, CaptureObservation, InputSignal, StageTimer};
 #[path = "audio_devices.rs"]
 pub(crate) mod devices;
-use devices::{OpenInput, Route};
+use devices::{InitialInput, OpenError, OpenInput, Route};
 #[path = "audio_level.rs"]
 pub(crate) mod level;
 #[path = "audio_recovery_pcm.rs"]
@@ -69,8 +69,7 @@ enum Recovery {
 }
 
 struct PreparedCapture {
-    route: Route,
-    input: OpenInput,
+    input: InitialInput,
     started: StageTimer,
 }
 
@@ -221,11 +220,9 @@ impl Recorder {
     fn prepare_input(
         preferred_uid: Option<&str>,
         check: &impl Fn() -> Result<(), String>,
-    ) -> Result<(Route, OpenInput), String> {
+    ) -> Result<InitialInput, String> {
         Self::check_microphone()?;
-        OpenInput::select(preferred_uid, check, |format| {
-            validate_format(format).map_err(str::to_owned)
-        })
+        OpenInput::select(preferred_uid, check)
     }
 
     fn start_prepared(
@@ -238,8 +235,7 @@ impl Recorder {
         create_recording: impl FnOnce() -> Result<Arc<Recording>, String>,
     ) -> Result<bool, String> {
         let PreparedCapture {
-            route,
-            mut input,
+            input,
             started: capture_started,
         } = prepared;
         let worker::Start {
@@ -261,7 +257,7 @@ impl Recorder {
         self.events = Some(events.clone());
         self.activity = Some(activity.clone());
         let result = (|| {
-            let format = input.format.clone();
+            let format = input.format();
             let recording = create_recording()?;
             self.recording = Some(recording.clone());
             check()?;
@@ -295,6 +291,7 @@ impl Recorder {
                     maximum_frames: (unsafe { format.sampleRate() } * MAXIMUM_SECONDS as f64)
                         .floor() as u64,
                     frames: 0,
+                    // Nothing can reach this sink until the verified tap is bound.
                     accepting: true,
                     valid: true,
                     diagnostics: CaptureObservation::new(capture_started),
@@ -307,23 +304,27 @@ impl Recorder {
                 speech_active: speech_active.clone(),
             });
             commit()?;
-            input.verify_start(&route, check)?;
-            Self::check_microphone()?;
-            check()?;
+            let verify = || {
+                check()?;
+                Self::check_microphone()?;
+                check()
+            };
             self.sink = Some(sink.clone());
             self.speech = speech;
+            verify()?;
+            // Starting Speech can block. Do it once, before binding any tap to
+            // the ready sink, so a notification during startup can still retry.
             if let Some(speech) = self.speech.as_mut() {
                 speech.start(events.clone(), speech_active);
             }
-            input.attach(
-                &|| {
-                    check()?;
-                    Self::check_microphone()?;
-                    check()
-                },
-                move || activity.accepting(),
-                move |buffer| sink.consume(buffer),
-            )?;
+            // Keep the same commit, private file and speech request. A replacement
+            // input is converted to the writer's existing format before use.
+            let (route, input, ()) = input.admit(check, |input| {
+                verify()?;
+                let bridge = recovery_pcm::FormatBridge::new(&input.format, &format)?;
+                let activity = activity.clone();
+                sink.attach(input, &verify, move || activity.accepting(), bridge)
+            })?;
             self.input = Some(input);
             self.route = Some(route);
             self.recovered_input = false;
@@ -399,8 +400,8 @@ impl Recorder {
             Self::check_microphone()?;
             check()
         };
-        let (route, (mut input, bridge)) =
-            match OpenInput::open_prepared(preferred_uid, true, &verify_recovery, |new_format| {
+        let (route, (input, bridge)) =
+            match OpenInput::open_prepared(preferred_uid, None, &verify_recovery, |new_format| {
                 recovery_pcm::FormatBridge::new(new_format, &format)
             }) {
                 Ok(prepared) => prepared,
@@ -422,31 +423,12 @@ impl Recorder {
             .activity
             .clone()
             .expect("recording owns its tap admission");
-        let attached = if let Some(bridge) = bridge {
-            let bridge = Mutex::new(bridge);
-            input.attach(
-                &verify_recovery,
-                move || activity.accepting(),
-                move |buffer| {
-                    let result = bridge
-                        .lock()
-                        .map_err(|_| "备用麦克风转换锁失效。".to_owned())
-                        .and_then(|mut bridge| {
-                            sink.observe_replacement(buffer);
-                            bridge.convert(buffer, |output| sink.consume_pcm(output, false))
-                        });
-                    if let Err(error) = result {
-                        sink.fail_route_conversion(error);
-                    }
-                },
-            )
-        } else {
-            input.attach(
-                &verify_recovery,
-                move || activity.accepting(),
-                move |buffer| sink.consume(buffer),
-            )
-        };
+        let attached = sink.attach(
+            &input,
+            &verify_recovery,
+            move || activity.accepting(),
+            bridge,
+        );
         if matches!(attached, Err(devices::OpenError::AdmissionClosed)) && stopping() {
             return stop_during_loss();
         }
@@ -804,6 +786,35 @@ struct SinkState {
 unsafe impl Send for SinkState {}
 
 impl Sink {
+    fn attach(
+        self: &Arc<Self>,
+        input: &OpenInput,
+        check: &impl Fn() -> Result<(), String>,
+        accepting: impl Fn() -> bool + Send + Sync + 'static,
+        bridge: Option<recovery_pcm::FormatBridge>,
+    ) -> Result<(), OpenError> {
+        let sink = self.clone();
+        if let Some(bridge) = bridge {
+            let bridge = Mutex::new(bridge);
+            input.attach(check, accepting, move |buffer| {
+                if !sink.observe_replacement(buffer) {
+                    return;
+                }
+                let result = bridge
+                    .lock()
+                    .map_err(|_| "备用麦克风转换锁失效。".to_owned())
+                    .and_then(|mut bridge| {
+                        bridge.convert(buffer, |output| sink.consume_pcm(output, false))
+                    });
+                if let Err(error) = result {
+                    sink.fail_route_conversion(error);
+                }
+            })
+        } else {
+            input.attach(check, accepting, move |buffer| sink.consume(buffer))
+        }
+    }
+
     fn fail_route_conversion(&self, error: String) {
         if let Ok(mut state) = self.state.lock() {
             if !state.accepting {
@@ -817,7 +828,7 @@ impl Sink {
             "备用麦克风不可用，请重新录音：{error}"
         )));
     }
-    fn observe_replacement(&self, buffer: &AVAudioPCMBuffer) {
+    fn observe_replacement(&self, buffer: &AVAudioPCMBuffer) -> bool {
         if let Ok(mut state) = self.state.lock()
             && state.accepting
         {
@@ -830,7 +841,9 @@ impl Sink {
                 buffer,
                 (unsafe { buffer.frameLength() } as usize).min(raw_limit),
             );
+            return true;
         }
+        false
     }
     fn consume(&self, buffer: &AVAudioPCMBuffer) {
         self.consume_pcm(buffer, true);
