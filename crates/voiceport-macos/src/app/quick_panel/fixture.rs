@@ -7,6 +7,7 @@ mod visual;
 pub(super) use visual::result_scene;
 
 mod refresh;
+mod update;
 
 pub(super) fn check_viewport(panel: &QuickPanel, view: &NSView) {
     let frame = view.convertRect_toView(view.bounds(), Some(&panel.document));
@@ -46,6 +47,7 @@ pub(in crate::app) fn run(mtm: MainThreadMarker, output: &Path, cli: Option<&Pat
     let d = Delegate::new(mtm);
     let panel = d.build_quick_panel();
     panel.refresh_update(&d, true, first_frame);
+    assert!(panel.update.isHidden());
     let window = unsafe {
         NSWindow::initWithContentRect_styleMask_backing_defer(
             NSWindow::alloc(mtm),
@@ -84,6 +86,7 @@ pub(in crate::app) fn run(mtm: MainThreadMarker, output: &Path, cli: Option<&Pat
         rendered_at.duration_since(first_frame).as_micros()
     );
     println!("light: short name, persistent status and shortcut, add and full window");
+    update::run(&panel, &d, &window, output);
 
     let long = "长标题 · A very long synthetic source with a distinct destination · ".repeat(4);
     c.catalog.entries[0].title = long.clone();
@@ -171,10 +174,9 @@ pub(in crate::app) fn run(mtm: MainThreadMarker, output: &Path, cli: Option<&Pat
         );
         assert_eq!(
             unsafe { panel.open.nextKeyView() }.as_deref(),
-            Some(&***panel.update)
+            Some(&***panel.toggle)
         );
-        assert_eq!(panel.update.action(), Some(sel!(updateVoicePort:)));
-        assert!(panel.update.isEnabled());
+        assert!(panel.update.isHidden());
         assert!(
             window.makeFirstResponder(Some(&rows[39].button)),
             "last source accepts native keyboard focus"

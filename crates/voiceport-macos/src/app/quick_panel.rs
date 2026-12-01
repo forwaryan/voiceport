@@ -20,7 +20,7 @@ pub(super) use performance::{
 const WIDTH: f64 = 320.;
 const ROW_HEIGHT: f64 = 46.;
 const VISIBLE_ROWS: usize = 4;
-const HEADER_HEIGHT: f64 = 168.;
+const HEADER_HEIGHT: f64 = 146.;
 const UPDATE_REFRESH_INTERVAL: Duration = Duration::from_millis(250);
 const GUIDANCE_HEIGHT: f64 = 74.;
 const TOOLBAR_HEIGHT: f64 = 76.;
@@ -255,10 +255,11 @@ impl QuickPanel {
     }
 
     fn relink_key_views(&self) {
-        let mut controls: Vec<Retained<NSView>> = [&self.open, &self.update]
-            .into_iter()
-            .map(|button| button.clone().into_super().into_super())
-            .collect();
+        let mut controls = Vec::new();
+        if !self.update.isHidden() {
+            controls.push(self.update.clone().into_super().into_super());
+        }
+        controls.push(self.open.clone().into_super().into_super());
         self.append_recovery_key_views(&mut controls);
         self.history.append_key_views(&mut controls);
         if !self.guidance.isHidden() {
@@ -285,7 +286,7 @@ impl QuickPanel {
         // hidden/disabled controls without changing the user's system setting.
         if let Some(window) = self.document.window() {
             window.setAutorecalculatesKeyViewLoop(false);
-            window.setInitialFirstResponder(Some(&self.open));
+            window.setInitialFirstResponder(controls.first().map(|view| &**view));
         }
     }
 
@@ -546,59 +547,61 @@ impl Delegate {
         guidance.setHidden(true);
         sources.setHidden(true);
 
-        let icon = self.icon(&header, "waveform.circle.fill", rect(16., 133., 21., 21.));
+        let icon = self.icon(&header, "waveform.circle.fill", rect(16., 111., 21., 21.));
         icon.setContentTintColor(Some(&NSColor::controlAccentColor()));
+        let brand_width = if test_build::active() { 135. } else { 74. };
         let brand = self.label(
             &header,
-            voiceport_core::test_build::application_name(),
-            rect(45., 134., 135., 21.),
+            test_build::application_name(),
+            rect(45., 112., brand_width, 21.),
             14.,
         );
         brand.setFont(Some(&NSFont::boldSystemFontOfSize(14.)));
-        let open = panel_button(
-            self,
-            &header,
-            "打开完整界面",
-            sel!(showWindow:),
-            rect(WIDTH - 134., 130., 118., 29.),
-        );
-        open.setAccessibilityLabel(Some(ns_string!("打开 VoicePort 完整界面")));
-        open.setAccessibilityIdentifier(Some(ns_string!("voiceport.quick.open")));
-
-        let separator = NSBox::initWithFrame(NSBox::alloc(mtm), rect(16., 125., WIDTH - 32., 1.));
-        separator.setBoxType(NSBoxType::Separator);
-        header.addSubview(&separator);
-        let current_caption = self.caption(&header, "当前来源", rect(16., 108., 72., 17.));
-        let language = self.caption(&header, "", rect(94., 108., WIDTH - 110., 17.));
-        language.setAlignment(NSTextAlignment::Right);
-        single_line(&language);
-        let checkmark = self.icon(&header, "checkmark.circle.fill", rect(16., 85., 17., 17.));
-        checkmark.setContentTintColor(Some(&NSColor::controlAccentColor()));
-        checkmark.setAccessibilityElement(false);
-        let current = self.label(&header, "", rect(40., 82., WIDTH - 56., 24.), 15.);
-        single_line(&current);
-        current.setFont(Some(&NSFont::boldSystemFontOfSize(15.)));
-        current.setAccessibilityIdentifier(Some(ns_string!("voiceport.quick.current")));
-        let status = self.label(&header, "", rect(16., 62., WIDTH - 32., 19.), 13.);
-        single_line(&status);
-        status.setAccessibilityIdentifier(Some(ns_string!("voiceport.quick.state")));
-        let shortcut = self.caption(&header, "", rect(16., 42., WIDTH - 32., 17.));
-        single_line(&shortcut);
-        shortcut.setAccessibilityIdentifier(Some(ns_string!("voiceport.quick.shortcut")));
-        let device = self.caption(&header, "", rect(16., 24., WIDTH - 32., 17.));
-        single_line(&device);
-        device.setAccessibilityIdentifier(Some(ns_string!("voiceport.quick.device")));
         let update = panel_button(
             self,
             &header,
             "",
             sel!(updateVoicePort:),
-            rect(16., 0., WIDTH - 32., 24.),
+            rect(121., 112., 62., 21.),
         );
-        update.setAlignment(NSTextAlignment::Left);
-        update.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
+        update.setBezelStyle(NSBezelStyle::AccessoryBarAction);
+        update.setFont(Some(&NSFont::systemFontOfSize(10.)));
+        update.setHidden(true);
         update.setAccessibilityHelp(Some(ns_string!("打开工作台的软件更新页面")));
         update.setAccessibilityIdentifier(Some(ns_string!("voiceport.quick.update")));
+        let open = panel_button(
+            self,
+            &header,
+            "打开完整界面",
+            sel!(showWindow:),
+            rect(WIDTH - 134., 108., 118., 29.),
+        );
+        open.setAccessibilityLabel(Some(ns_string!("打开 VoicePort 完整界面")));
+        open.setAccessibilityIdentifier(Some(ns_string!("voiceport.quick.open")));
+
+        let separator = NSBox::initWithFrame(NSBox::alloc(mtm), rect(16., 103., WIDTH - 32., 1.));
+        separator.setBoxType(NSBoxType::Separator);
+        header.addSubview(&separator);
+        let current_caption = self.caption(&header, "当前来源", rect(16., 86., 72., 17.));
+        let language = self.caption(&header, "", rect(94., 86., WIDTH - 110., 17.));
+        language.setAlignment(NSTextAlignment::Right);
+        single_line(&language);
+        let checkmark = self.icon(&header, "checkmark.circle.fill", rect(16., 63., 17., 17.));
+        checkmark.setContentTintColor(Some(&NSColor::controlAccentColor()));
+        checkmark.setAccessibilityElement(false);
+        let current = self.label(&header, "", rect(40., 60., WIDTH - 56., 24.), 15.);
+        single_line(&current);
+        current.setFont(Some(&NSFont::boldSystemFontOfSize(15.)));
+        current.setAccessibilityIdentifier(Some(ns_string!("voiceport.quick.current")));
+        let status = self.label(&header, "", rect(16., 40., WIDTH - 32., 19.), 13.);
+        single_line(&status);
+        status.setAccessibilityIdentifier(Some(ns_string!("voiceport.quick.state")));
+        let shortcut = self.caption(&header, "", rect(16., 20., WIDTH - 32., 17.));
+        single_line(&shortcut);
+        shortcut.setAccessibilityIdentifier(Some(ns_string!("voiceport.quick.shortcut")));
+        let device = self.caption(&header, "", rect(16., 2., WIDTH - 32., 17.));
+        single_line(&device);
+        device.setAccessibilityIdentifier(Some(ns_string!("voiceport.quick.device")));
 
         let guidance_reason = self.label(&guidance, "", rect(16., 33., WIDTH - 32., 36.), 12.);
         guidance_reason.setMaximumNumberOfLines(2);
@@ -745,11 +748,25 @@ impl QuickPanel {
         }
         self.next_update_refresh
             .set(Some(now + UPDATE_REFRESH_INTERVAL));
-        let title = delegate.compact_update_title();
-        let title = NSString::from_str(&format!("软件更新：{title}"));
-        if self.update.title() != title {
-            self.update.setTitle(&title);
-            self.update.setToolTip(Some(&title));
+        let title = delegate.quick_update_badge_title();
+        if let Some(title) = title
+            && !self.update.title().isEqualToString(title)
+        {
+            self.update.setTitle(title);
+            let label = NSString::from_str(&format!("软件更新：{title}"));
+            self.update.setAccessibilityLabel(Some(&label));
+            self.update.setToolTip(Some(&label));
+        }
+        let hidden = title.is_none();
+        if self.update.isHidden() != hidden {
+            if hidden
+                && let Some(window) = self.document.window()
+                && window.firstResponder().as_deref() == Some(&****self.update)
+            {
+                window.makeFirstResponder(Some(&self.open));
+            }
+            self.update.setHidden(hidden);
+            self.relink_key_views();
         }
     }
 
