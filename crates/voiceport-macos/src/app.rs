@@ -48,7 +48,6 @@ mod workbench;
 
 #[doc(hidden)]
 pub fn isolated_shortcut_regression(mtm: MainThreadMarker) {
-    preferences::isolated_layout_regression(mtm);
     hotkey_start::isolated_event_regression(mtm);
     #[cfg(debug_assertions)]
     {

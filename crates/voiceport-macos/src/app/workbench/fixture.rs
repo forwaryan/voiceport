@@ -179,22 +179,70 @@ pub(in crate::app) fn isolated_regression(mtm: MainThreadMarker) {
     owner.select_page(true);
     assert_eq!(shell.ivars().selected.get(), Some(Page::Settings));
     {
+        use crate::app::preferences;
+        use objc2_foundation::NSPoint;
         let pages = shell.ivars().pages.borrow();
-        let settings = &pages[&Page::Settings];
-        let result = &pages[&Page::Result];
-        let original_settings = settings.view.frame();
+        let settings = &pages[&Page::Settings].view;
+        let result = &pages[&Page::Result].view;
+        let original_settings = settings.frame();
         assert_eq!(original_settings, shell.settings_bounds());
+        let scroll = preferences::assert_layout(&owner, settings);
+        let doc = scroll.documentView().unwrap();
+        let clip = scroll.contentView();
+        let controls = owner.ivars();
+        let assert_visible = |view: &NSView| {
+            let frame = doc.convertRect_fromView(view.bounds(), Some(view));
+            let viewport = scroll.documentVisibleRect();
+            assert!(frame.origin.y >= viewport.origin.y && frame.max().y <= viewport.max().y);
+        };
+        assert_eq!(
+            scroll.documentVisibleRect().origin.y,
+            0.,
+            "first opening scroll offset"
+        );
+        assert_visible(controls.recent_dictations_switch.get().unwrap());
+        assert_visible(controls.automatic.get().unwrap());
+
+        let scroll_to_bottom = || {
+            let bottom = (doc.bounds().size.height - clip.bounds().size.height).max(0.);
+            clip.scrollToPoint(NSPoint::new(0., bottom));
+            scroll.reflectScrolledClipView(&clip);
+            assert_eq!(scroll.documentVisibleRect().origin.y, bottom);
+            assert_visible(controls.test_source.get().unwrap());
+            assert!(scroll.documentVisibleRect().max().y >= doc.bounds().max().y);
+        };
+        scroll_to_bottom();
+        let previous_offset = scroll.documentVisibleRect().origin.y;
+        owner.select_page(false);
+        owner.select_page(true);
+        assert_eq!(scroll.documentVisibleRect().origin.y, previous_offset);
+
         for size in [
-            NSSize::new(MIN_WIDTH, MIN_HEIGHT),
-            NSSize::new(WIDTH + 100., HEIGHT + 200.),
+            window.contentMinSize(),
+            NSSize::new(WIDTH + 100., HEIGHT + 250.),
         ] {
             window.setContentSize(size);
-            assert_eq!(settings.view.frame(), shell.settings_bounds());
-            assert_eq!(settings.view.frame().size.height, size.height - 24.);
-            assert_eq!(result.view.bounds(), shell.page_bounds());
+            preferences::assert_layout(&owner, settings);
+            assert_eq!(settings.frame(), shell.settings_bounds());
+            assert_eq!(settings.frame().size.height, size.height - 24.);
+            assert_eq!(result.bounds(), shell.page_bounds());
+            scroll_to_bottom();
+        }
+        window.setContentSize(window.contentMinSize());
+        clip.scrollToPoint(NSPoint::ZERO);
+        if NSApplication::sharedApplication(mtm).isFullKeyboardAccessEnabled() {
+            let button = controls.dictionary_settings.get().unwrap();
+            let frame = doc.convertRect_fromView(button.bounds(), Some(button));
+            assert!(frame.origin.y > scroll.documentVisibleRect().max().y);
+            assert!(window.makeFirstResponder(Some(button)));
+            assert_visible(button);
+            println!("preferences_layout: focusing an offscreen row revealed it at minimum size");
         }
         window.setContentSize(NSSize::new(WIDTH, HEIGHT));
-        assert_eq!(settings.view.frame(), original_settings);
+        assert_eq!(settings.frame(), original_settings);
+        println!(
+            "preferences_layout: initial position, control sizes and spacing, retained scroll position and last row verified in mounted window"
+        );
     }
     owner.select_page(false);
     assert_eq!(shell.ivars().selected.get(), Some(Page::Result));

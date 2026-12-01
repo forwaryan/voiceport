@@ -159,6 +159,24 @@ define_class!(
     }
 );
 
+define_class!(
+    #[unsafe(super = NSWindow)]
+    #[thread_kind = MainThreadOnly]
+    struct WorkbenchWindow;
+
+    impl WorkbenchWindow {
+        #[unsafe(method(makeFirstResponder:))]
+        fn make_first_responder(&self, responder: Option<&NSResponder>) -> bool {
+            let accepted: bool = unsafe { msg_send![super(self), makeFirstResponder: responder] };
+            // AppKit can tab into a control that is outside the settings clip.
+            if accepted && let Some(view) = responder.and_then(|r| r.downcast_ref::<NSView>()) {
+                super::preferences::reveal_focused_control(view);
+            }
+            accepted
+        }
+    }
+);
+
 struct MountedPage {
     view: Retained<NSView>,
     key_views: Vec<Retained<NSView>>,
@@ -237,18 +255,14 @@ impl Workbench {
         mtm: MainThreadMarker,
         language: Language,
     ) -> (Retained<NSWindow>, Retained<Self>) {
-        let window = unsafe {
-            NSWindow::initWithContentRect_styleMask_backing_defer(
-                NSWindow::alloc(mtm),
-                rect(0., 0., WIDTH, HEIGHT),
-                NSWindowStyleMask::Titled
-                    | NSWindowStyleMask::Closable
-                    | NSWindowStyleMask::Miniaturizable
-                    | NSWindowStyleMask::Resizable,
-                NSBackingStoreType::Buffered,
-                true,
-            )
+        let style = NSWindowStyleMask::Titled
+            | NSWindowStyleMask::Closable
+            | NSWindowStyleMask::Miniaturizable
+            | NSWindowStyleMask::Resizable;
+        let window: Retained<WorkbenchWindow> = unsafe {
+            msg_send![WorkbenchWindow::alloc(mtm), initWithContentRect: rect(0., 0., WIDTH, HEIGHT), styleMask: style, backing: NSBackingStoreType::Buffered, defer: true]
         };
+        let window = window.into_super();
         unsafe { window.setReleasedWhenClosed(false) };
         window.setTitle(&NSString::from_str(&format!(
             "{} {}",

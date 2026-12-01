@@ -20,6 +20,16 @@ define_class!(
     }
 );
 
+pub(super) fn reveal_focused_control(view: &NSView) {
+    if view
+        .enclosingScrollView()
+        .and_then(|scroll| scroll.documentView())
+        .is_some_and(|doc| doc.downcast::<SettingsDocument>().is_ok())
+    {
+        view.scrollRectToVisible(view.bounds());
+    }
+}
+
 fn pin_right(view: &NSView) {
     view.setAutoresizingMask(Resize::ViewMinXMargin);
 }
@@ -407,9 +417,9 @@ impl Delegate {
     }
 }
 
-/// Run on the main thread with an offscreen view. No controller, application
-/// delegate, preferences, registration, or system I/O is initialized here.
-pub(super) fn isolated_layout_regression(mtm: MainThreadMarker) {
+/// Check the production settings view at its current size without changing the scroll position.
+#[cfg(debug_assertions)]
+pub(super) fn assert_layout(delegate: &Delegate, page: &NSView) -> Retained<NSScrollView> {
     use std::collections::BTreeSet;
     fn contains(outer: NSRect, inner: NSRect) -> bool {
         outer.origin.x <= inner.origin.x
@@ -417,143 +427,142 @@ pub(super) fn isolated_layout_regression(mtm: MainThreadMarker) {
             && outer.max().x >= inner.max().x
             && outer.max().y >= inner.max().y
     }
+    fn assert_button_title_fits(button: &NSButton) {
+        let title = button.title();
+        let needed = button.cell().unwrap().cellSize().width;
+        assert!(
+            button.frame().size.width >= needed,
+            "{title} button is narrower than its native cell ({needed} points)"
+        );
+    }
+    fn assert_row_spacing(views: &[&NSView]) {
+        for pair in views.windows(2) {
+            assert!(pair[1].frame().origin.x - pair[0].frame().max().x >= 4.);
+        }
+    }
     fn identifier(view: &NSView) -> String {
         NSAccessibility::accessibilityIdentifier(view)
             .unwrap()
             .to_string()
     }
-    let delegate = Delegate::new(mtm);
-    let page = NSView::initWithFrame(NSView::alloc(mtm), rect(0., 0., 579., 496.));
-    delegate.build_settings_page(&page);
-    for size in [
-        NSSize::new(579., 496.),
-        NSSize::new(551., 416.),
-        NSSize::new(680., 760.),
-    ] {
-        page.setFrameSize(size);
-        let scroll = page
-            .subviews()
-            .lastObject()
-            .unwrap()
-            .downcast::<NSScrollView>()
-            .unwrap();
-        let doc = scroll.documentView().unwrap();
-        let sections = doc.subviews();
-        assert_eq!(sections.len(), 4);
-        let clip = scroll.contentView();
-        clip.scrollToPoint(NSPoint::ZERO);
-        assert!(scroll.hasVerticalScroller() && !scroll.hasHorizontalScroller());
-        assert_eq!(
-            scroll.frame(),
-            rect(0., 0., size.width, size.height - HEADER_HEIGHT)
-        );
-        assert_eq!(clip.bounds().size.width - doc.frame().size.width, 6.);
-        assert_eq!(scroll.documentVisibleRect().origin.y, 0.);
-        let automatic = delegate.ivars().automatic.get().unwrap();
-        let switch = doc.convertRect_fromView(automatic.bounds(), Some(automatic));
-        assert!(contains(scroll.documentVisibleRect(), switch));
-        let mut ids = BTreeSet::new();
-        for section in sections.iter() {
-            let local_bounds = section.bounds();
-            assert!(contains(doc.bounds(), section.frame()));
-            ids.insert(identifier(&section));
-            for child in section.subviews().iter() {
-                assert!(
-                    contains(local_bounds, child.frame()),
-                    "child {:?} outside {:?}",
-                    child.frame(),
-                    local_bounds
-                );
+    let size = page.bounds().size;
+    let scroll = page
+        .subviews()
+        .lastObject()
+        .unwrap()
+        .downcast::<NSScrollView>()
+        .unwrap();
+    let doc = scroll.documentView().unwrap();
+    let sections = doc.subviews();
+    assert_eq!(sections.len(), 4);
+    let clip = scroll.contentView();
+    assert!(scroll.hasVerticalScroller() && !scroll.hasHorizontalScroller());
+    assert_eq!(
+        scroll.frame(),
+        rect(0., 0., size.width, size.height - HEADER_HEIGHT)
+    );
+    assert_eq!(clip.bounds().size.width - doc.frame().size.width, 6.);
+    let mut ids = BTreeSet::new();
+    for section in sections.iter() {
+        let local_bounds = section.bounds();
+        assert!(contains(doc.bounds(), section.frame()));
+        ids.insert(identifier(&section));
+        for child in section.subviews().iter() {
+            assert!(
+                contains(local_bounds, child.frame()),
+                "child {:?} outside {:?}",
+                child.frame(),
+                local_bounds
+            );
+            if let Some(button) = child.downcast_ref::<NSButton>() {
+                assert_button_title_fits(button);
             }
         }
-        assert_eq!(
-            ids,
-            [
-                "voiceport.settings.dictation",
-                "voiceport.settings.input",
-                "voiceport.settings.output",
-                "voiceport.settings.sources"
-            ]
-            .map(str::to_string)
-            .into_iter()
-            .collect()
-        );
-        for index in 1..sections.len() {
-            let previous = sections.objectAtIndex(index - 1).frame();
-            let current = sections.objectAtIndex(index).frame();
-            assert_eq!(current.origin.y - previous.max().y, SECTION_GAP);
-        }
-        let iv = delegate.ivars();
-        let mode = iv.shortcut_mode_control.get().unwrap();
-        for popup in [iv.shortcut.get().unwrap(), iv.language.get().unwrap()] {
-            assert_eq!(popup.frame().origin.x, mode.frame().origin.x);
-            assert_eq!(popup.frame().size.width, mode.frame().size.width);
-        }
-        assert_eq!(
-            iv.source.get().unwrap().frame().max().x,
-            mode.frame().max().x
-        );
-        let tail = iv.test_source.get().unwrap();
-        tail.scrollRectToVisible(tail.bounds());
-        assert!(contains(
-            scroll.documentVisibleRect(),
-            doc.convertRect_fromView(tail.bounds(), Some(tail))
-        ));
-        let bottom = (doc.bounds().size.height - clip.bounds().size.height).max(0.);
-        clip.scrollToPoint(NSPoint::new(0., bottom));
-        assert!(contains(
-            scroll.documentVisibleRect(),
-            sections.lastObject().unwrap().frame()
-        ));
-        let slots = delegate.ivars().settings_input_slots.get().unwrap();
-        assert!(slots.self_check.frame().max().x < slots.input_device.frame().origin.x);
-        assert_eq!(
-            identifier(&slots.self_check),
-            "voiceport.settings.input.selfCheckSlot"
-        );
-        assert_eq!(
-            identifier(&slots.input_device),
-            "voiceport.settings.input.deviceSlot"
-        );
-        for (slot, title, id, action) in [
-            (
-                &slots.self_check,
-                "首次使用与自检…",
-                "voiceport.settings.input.selfCheck",
-                sel!(showFirstRunChecks:),
-            ),
-            (
-                &slots.input_device,
-                "麦克风设置…",
-                "voiceport.microphone.open",
-                sel!(microphoneSettings:),
-            ),
-        ] {
-            assert_eq!(slot.subviews().len(), 1);
-            let button = slot
-                .subviews()
-                .objectAtIndex(0)
-                .downcast::<NSButton>()
-                .unwrap();
-            assert_eq!(button.title().to_string(), title);
-            assert_eq!(identifier(&button), id);
-            assert_eq!(button.frame(), slot.bounds());
-            assert_eq!(button.action(), Some(action));
-            assert!(delegate.respondsToSelector(action));
-            assert!(
-                button
-                    .target()
-                    .as_deref()
-                    .is_some_and(|target| std::ptr::eq(target, &***delegate))
-            );
-        }
-        assert!(delegate.ivars().dictionary_settings.get().is_some());
-        assert!(delegate.ivars().preset_settings.get().is_some());
-        assert!(delegate.ivars().app_rules_settings.get().is_some());
-        assert!(delegate.ivars().manage_sources.get().is_some());
-        assert!(delegate.ivars().test_source.get().is_some());
     }
-    println!(
-        "preferences_layout: native groups, control alignment and first/last row visibility passed at default, minimum and expanded sizes"
+    assert_eq!(
+        ids,
+        [
+            "voiceport.settings.dictation",
+            "voiceport.settings.input",
+            "voiceport.settings.output",
+            "voiceport.settings.sources"
+        ]
+        .map(str::to_string)
+        .into_iter()
+        .collect()
     );
+    for index in 1..sections.len() {
+        let previous = sections.objectAtIndex(index - 1).frame();
+        let current = sections.objectAtIndex(index).frame();
+        assert_eq!(current.origin.y - previous.max().y, SECTION_GAP);
+    }
+    let iv = delegate.ivars();
+    let mode = iv.shortcut_mode_control.get().unwrap();
+    for popup in [iv.shortcut.get().unwrap(), iv.language.get().unwrap()] {
+        assert_eq!(popup.frame().origin.x, mode.frame().origin.x);
+        assert_eq!(popup.frame().size.width, mode.frame().size.width);
+    }
+    assert_eq!(
+        iv.source.get().unwrap().frame().max().x,
+        mode.frame().max().x
+    );
+    let slots = iv.settings_input_slots.get().unwrap();
+    assert_row_spacing(&[
+        iv.prepare_permissions.get().unwrap(),
+        &slots.self_check,
+        &slots.input_device,
+    ]);
+    assert_row_spacing(&[
+        iv.manage_models.get().unwrap(),
+        iv.refresh_models.get().unwrap(),
+        iv.manage_sources.get().unwrap(),
+        iv.test_source.get().unwrap(),
+    ]);
+    assert_eq!(
+        identifier(&slots.self_check),
+        "voiceport.settings.input.selfCheckSlot"
+    );
+    assert_eq!(
+        identifier(&slots.input_device),
+        "voiceport.settings.input.deviceSlot"
+    );
+    for (slot, title, id, action) in [
+        (
+            &slots.self_check,
+            "首次使用与自检…",
+            "voiceport.settings.input.selfCheck",
+            sel!(showFirstRunChecks:),
+        ),
+        (
+            &slots.input_device,
+            "麦克风设置…",
+            "voiceport.microphone.open",
+            sel!(microphoneSettings:),
+        ),
+    ] {
+        assert_eq!(slot.subviews().len(), 1);
+        let button = slot
+            .subviews()
+            .objectAtIndex(0)
+            .downcast::<NSButton>()
+            .unwrap();
+        assert_eq!(button.title().to_string(), title);
+        assert_button_title_fits(&button);
+        assert_eq!(identifier(&button), id);
+        assert_eq!(button.frame(), slot.bounds());
+        assert_eq!(button.action(), Some(action));
+        assert!(delegate.respondsToSelector(action));
+        assert!(
+            button
+                .target()
+                .as_deref()
+                .is_some_and(|target| std::ptr::eq(target, &***delegate))
+        );
+    }
+    assert!(delegate.ivars().dictionary_settings.get().is_some());
+    assert!(delegate.ivars().preset_settings.get().is_some());
+    assert!(delegate.ivars().app_rules_settings.get().is_some());
+    assert!(delegate.ivars().manage_sources.get().is_some());
+    assert!(delegate.ivars().test_source.get().is_some());
+    scroll
 }
