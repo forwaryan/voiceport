@@ -1379,11 +1379,40 @@ fn pcm_samples(
     }
 }
 
-/// Used only by worker-owned local retries and explicit public-fixture tests.
-/// Reads at most one small native buffer at a time, under the caller's lease.
 pub(crate) fn read_pcm(
     path: &Path,
     mut consume: impl FnMut(crate::local_audio::Packet) -> Result<(), String>,
+) -> Result<(), String> {
+    read_pcm_buffers(path, |buffer| consume(copy_pcm(buffer)?))
+}
+
+/// Fully decode and validate a file without copying samples out of each buffer.
+pub(crate) fn validate_file_pcm(
+    path: &Path,
+    mut after_buffer: impl FnMut() -> Result<(), String>,
+) -> Result<(), String> {
+    read_pcm_buffers(path, |buffer| {
+        let PcmSamples {
+            channels,
+            frames,
+            sample,
+        } = pcm_samples(buffer, crate::local_audio::MAX_PACKET_FRAMES)?;
+        // Float64 samples must still be finite after conversion to Float32.
+        for channel in 0..channels {
+            for frame in 0..frames {
+                if !(sample(frame, channel) as f32).is_finite() {
+                    return Err("本地 PCM 缓冲区包含无效采样。".into());
+                }
+            }
+        }
+        after_buffer()
+    })
+}
+
+/// Reads at most one small native buffer at a time, under the caller's lease.
+fn read_pcm_buffers(
+    path: &Path,
+    mut consume: impl FnMut(&AVAudioPCMBuffer) -> Result<(), String>,
 ) -> Result<(), String> {
     autoreleasepool(|_| unsafe {
         let url = file_url(path)?;
@@ -1418,7 +1447,7 @@ pub(crate) fn read_pcm(
             if read > length {
                 return Err("本地录音长度发生变化。".into());
             }
-            consume(copy_pcm(&buffer)?)?;
+            consume(&buffer)?;
         }
         if read != length {
             return Err("本地录音未能完整读取。".into());
