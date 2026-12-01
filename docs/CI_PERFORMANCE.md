@@ -73,6 +73,49 @@
 
 源码、registry 和已构建 release 为共享只读输入，测试修改保留在各自临时目录。并行收益取决于 CPU/I/O 竞争，应以集成版本的 hosted runner 结果判断；未执行的新版本结果不写成已达成的一分钟目标。
 
+## 第三轮（Item 173）：macOS CI 的 Rust 调试信息
+
+2026-12-02 固定诊断树为 `c29ad7c18a633edc47c221700fa68bea25c28a30`（tree `91b2c6f01c1cc72359ca8d9ddba95664ac2ddfbb`）。以下五条是 `main` 的五个不同提交，各自首次运行且成功。runner 均为 `macos-15`，实际镜像 `macos-15-arm64 20261123.0558.1`，Rust `1.95.0`（`59807616e`），Node `22.23.5`。耗时由 GitHub run 和 job 时间戳计算，单位为秒。
+
+| Main push | 作业 ID | 实际 checkout | 排队 | 创建至作业完成 | 作业 | Rust 缓存恢复 | Release 构建 | 离线检查 |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| [46688914760](https://github.com/forwaryan/voiceport/actions/runs/46688914760/attempts/1) | 142790547873 | `c29ad7c` | 4 | 241 | 237 | 25 | 44 | 137 |
+| [46682406399](https://github.com/forwaryan/voiceport/actions/runs/46682406399/attempts/1) | 142767078883 | `1601ae5` | 6 | 291 | 285 | 32 | 57 | 161 |
+| [46677540609](https://github.com/forwaryan/voiceport/actions/runs/46677540609/attempts/1) | 142749469754 | `6980291` | 4 | 241 | 237 | 18 | 44 | 145 |
+| [46656538051](https://github.com/forwaryan/voiceport/actions/runs/46656538051/attempts/1) | 142674428647 | `05fe8cb` | 4 | 236 | 232 | 23 | 46 | 129 |
+| [46574614424](https://github.com/forwaryan/voiceport/actions/runs/46574614424/attempts/1) | 142393868937 | `4885181` | 3 | 247 | 244 | 18 | 48 | 148 |
+| 中位数（范围） | | | 4 (3–6) | 241 (236–291) | 237 (232–285) | 23 (18–32) | 46 (44–57) | 145 (129–161) |
+
+- 最新三份离线归档（15510988958、15507156230、15505205823）均以 3 个 worker 运行。Rust 组耗时 136.49 / 160.83 / 144.46 秒，测试编译 81 / 101 / 96 秒，47 条 Rust 测试 harness 汇总（含嵌套进程）报告的执行时长合计 23.95 / 27.67 / 20.11 秒，Clippy 18.87 / 16.41 / 16.52 秒。编译日志列出五个 workspace crate，依赖已复用，未出现 Cargo 文件锁等待。Streaming 19 个测试各次均不到 0.1 秒。真实 bundle 分片分别耗时 110.03 / 140.45 / 116.16 秒，是下一条最长路径。
+- 五条均精确命中原 Rust 缓存，压缩体积 742,028,677 字节。以 46688914760 为例，下载进度从 0 到 100% 用时约 13 秒，`gtar`/`unzstd` 解压到恢复完成约 9.3 秒。热缓存免去了 Cargo 外部 crate 的重新编译，当前 checkout 的 workspace crate 每次仍重新编译。
+- [45965476012 首次失败](https://github.com/forwaryan/voiceport/actions/runs/45965476012/attempts/1) 是 CI 调度器 teardown 测试 `test_timeout_cleans_owned_group_and_does_not_kill_other_group` 的 `os.killpg(group, 0)` 返回 `EPERM`，离线步骤以 1 退出。[同 SHA 第二次](https://github.com/forwaryan/voiceport/actions/runs/45965476012/attempts/2) 通过。两条结果独立保留。
+
+选择先验证 macOS CI 的 `dev`/`test` profile 使用 `line-tables-only`。这减少 Rust 编译产生的变量和类型调试信息，保留文件/行号、默认调试断言与测试配置。正式 release profile 产物仍供应两组真实打包检查。对照用相同产品树上的全量 PR 运行，并按实际 cache 命中类型和 runner image 解释用时。
+
+### 同一产品树的 PR 对照
+
+[PR #110](https://github.com/forwaryan/voiceport/pull/110) 的对照和候选均以 `c29ad7c18a633edc47c221700fa68bea25c28a30` 为 base，实际 merge checkout 的第二个父提交为表中 head。两棵 checkout 树仅有 `.github/workflows/ci.yml` 的 job 环境差异。runner image 和 Rust、Node 版本与上述固定诊断运行相同。排队为 `job.started_at - attempt.created_at`，作业为 `job.completed_at - job.started_at`。使用 `/attempts/N` 的独立创建时间计算每次的等待。
+
+| PR 阶段 | Run / attempt | 作业 ID | head | 实际 checkout | 缓存 |
+| --- | --- | --- | --- | --- | --- |
+| 对照 | [46698151741 / 1](https://github.com/forwaryan/voiceport/actions/runs/46698151741/attempts/1) | 142823830250 | `57bad9a9b911a1d1cdacdc7c2c55f0c5bbeb6184` | `f3e72dbb443e92aaff868014b17f399401ce9c9c` | 精确命中，742,028,677 B |
+| 候选首轮 | [46699112346 / 1](https://github.com/forwaryan/voiceport/actions/runs/46699112346/attempts/1) | 142827311588 | `51411868a702c231c9043783ba006c1313d06fc6` | `4d98a4e8bf52a0c29fea45745953824b88018dd1` | 未命中，新存 440,707,890 B |
+| 候选热缓存 | [46699112346 / 2](https://github.com/forwaryan/voiceport/actions/runs/46699112346/attempts/2) | 142831350924 | `51411868a702c231c9043783ba006c1313d06fc6` | `4d98a4e8bf52a0c29fea45745953824b88018dd1` | 精确命中，440,707,890 B |
+
+| PR 阶段 | 排队 | 创建至作业完成 | 作业 | 缓存步骤 / 保存步骤 | Release 构建 | 离线检查 | Rust 测试编译 | Clippy | Rust 组 | 真实 bundle / 边界 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 对照 | 9 | 207 | 198 | 14 / 0 | 37 | 120 | 72 | 14.24 | 119.43 | 91.50 / 46.24 |
+| 候选首轮 | 8 | 284 | 276 | 1 / 13 | 83 | 154 | 91 | 37.27 | 153.29 | 64.08 / 34.74 |
+| 候选热缓存 | 5 | 191 | 186 | 12 / 0 | 39 | 111 | 62 | 17.73 | 110.38 | 87.35 / 49.05 |
+
+热缓存初测中，作业缩短 12 秒（6.1%，3.30 → 3.10 runner 分钟），创建至完成缩短 16 秒，Rust 测试编译缩短 10 秒，Clippy 增加约 3.5 秒。每种缓存状态各一个样本，中位数和范围均为表中单次读数。历史主线样本用于说明波动幅度，合入后的 main 尚无候选实测。主线前移后，用一次已通过运行的同 checkout 复跑取得热缓存样本。
+
+候选新建包含调试信息设置的缓存键。首轮冷缓存 release 编译了 149 个外部 crate 条目，Rust 组的 test/Clippy 编译了 151 个。两个热缓存运行在这两个阶段均为 0。热缓存压缩档案缩小 301,320,787 字节（40.6%），`gtar` 解压阶段约从 7.6 秒降为 4.3 秒，下载约 5.5 和 5.7 秒。首轮冷缓存相对热对照的作业增加 78 秒。这个新档案属于 PR scope，合入后的 main 需另观察新键的首次建立和后续命中。
+
+三次 PR 运行的 release 构建、完整离线检查与证据上传均成功。逐项核对归档中的测试名称和结果，Rust 有 42 个 Cargo 测试目标，输出汇总含 562 项通过、7 项维持 ignored（含嵌套用例的输出），两组打包分别为 10 和 68 个相同用例，QQ Node 83 个，Python 的 scope、streaming、loop、hooks、QQ、CI runner 分别为 18、19、45、202、47、28 个。两组打包的 `selected_ids` 和 `executed_ids` 均吻合，八个离线检查均以 0 退出并确认进程清理。Rust 仍执行 `cargo test --workspace --all-targets --locked`、`cargo fmt --all -- --check` 和 `cargo clippy --workspace --all-targets --locked -- -D warnings`。三个 PR scope 步骤开启全量检查，随后 Cargo 和打包以离线模式执行。对照与候选的调度脚本、错误处理和真实 bundle 验证入口字节相同。
+
+原始归档 ID 为 `15513249765`、`15515171877`、`15517301801`。复核时使用 GitHub API 的 `repos/forwaryan/voiceport/actions/runs/{run}/attempts/{attempt}`，其 `/jobs` 与 `/logs` 子路径，以及 `repos/forwaryan/voiceport/actions/artifacts/{id}/zip`。从该次 checkout 日志提取 merge SHA，再查询 `repos/forwaryan/voiceport/git/commits/{sha}` 核对 tree 与父提交。归档保留 `report.json`、两组打包报告、每组完整标准输出与错误输出。
+
 ## 后续是否仍可能变慢
 
 仍有可能。工具链/依赖变化会正常触发冷缓存；GitHub runner 的 CPU、磁盘和排队存在波动；测试和打包资源增长也会增加执行时间。缓存下载、解压、保存的成本如果超过省下的编译时间，缓存方案本身就需要重新评估。
