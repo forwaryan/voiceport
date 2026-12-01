@@ -446,6 +446,8 @@ define_class!(
         fn export_file_markdown_action(&self, _sender: Option<&AnyObject>) {
             self.export_file_transcription(crate::file_transcription::ExportFormat::Markdown);
         }
+        #[unsafe(method(exportFileBatch:))]
+        fn export_file_batch_action(&self, _sender: Option<&AnyObject>) { self.export_file_batch(); }
         #[unsafe(method(showPreferences:))]
         fn preferences_action(&self, _sender: Option<&AnyObject>) {
             self.show_workbench_page(workbench::Page::Settings);

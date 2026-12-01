@@ -1,6 +1,9 @@
 //! File selection and result controls. The drop pasteboard is read only during a drop.
 use super::*;
-use crate::file_transcription::{self as service, ExportFormat, Input, Plan, State};
+use crate::{
+    file_export,
+    file_transcription::{self as service, ExportFormat, Input, Plan, State},
+};
 use block2::RcBlock;
 use objc2::{Message, rc::Weak};
 use objc2_foundation::{NSArray, NSURL};
@@ -44,6 +47,7 @@ pub(super) struct Page {
     result_caption: Retained<NSTextField>,
     save_text: Retained<NSButton>,
     save_markdown: Retained<NSButton>,
+    save_batch: Retained<NSButton>,
     panel: RefCell<Option<Retained<NSSavePanel>>>,
     selection: RefCell<Option<Selection>>,
     batch: RefCell<Option<Batch>>,
@@ -287,6 +291,20 @@ impl Page {
             12.,
             166.,
         );
+        let save_batch = owner.button(
+            &area,
+            "导出成功项…",
+            sel!(exportFileBatch:),
+            332.,
+            12.,
+            140.,
+        );
+        save_batch.setAccessibilityElement(true);
+        save_batch.setAccessibilityRole(Some(unsafe { NSAccessibilityButtonRole }));
+        save_batch.setAccessibilityIdentifier(Some(ns_string!("voiceport.file.export-successes")));
+        save_batch.setAccessibilityLabel(Some(ns_string!("导出成功项")));
+        save_batch.setHidden(true);
+        save_batch.setEnabled(false);
         let fixed_width: [&NSView; 5] = [&choose, &source_label, &start, &cancel, &result_heading];
         for view in fixed_width {
             view.setAutoresizingMask(NSAutoresizingMaskOptions::ViewMinYMargin);
@@ -331,6 +349,7 @@ impl Page {
             result_caption,
             save_text,
             save_markdown,
+            save_batch,
             panel: RefCell::new(None),
             selection: RefCell::new(None),
             batch: RefCell::new(None),
@@ -348,7 +367,7 @@ impl Page {
         self.view.clone().into_super()
     }
 
-    pub(super) fn key_views(&self) -> [&NSView; 8] {
+    pub(super) fn key_views(&self) -> [&NSView; 9] {
         [
             &self.choose,
             &self.batch_files,
@@ -358,6 +377,7 @@ impl Page {
             &self.result,
             &self.save_text,
             &self.save_markdown,
+            &self.save_batch,
         ]
     }
 
@@ -538,10 +558,12 @@ impl Page {
         let batch = self.batch.borrow();
         self.batch_files.setHidden(batch.is_none());
         self.file_label.setHidden(batch.is_some());
+        self.save_batch.setHidden(batch.is_none());
         if let Some(batch) = batch.as_ref() {
             self.refresh_batch(batch, controller);
             return;
         }
+        self.save_batch.setEnabled(false);
         if self.selection.borrow().is_none() && self.panel.borrow().is_none() {
             if controller.discovering() && self.source.numberOfItems() != 0 {
                 self.source.removeAllItems();
@@ -834,7 +856,8 @@ impl Delegate {
         panel.setCanCreateDirectories(true);
         let extension = NSString::from_str(format.extension());
         panel.setNameFieldStringValue(&NSString::from_str(&format!(
-            "转写结果.{}",
+            "{}.{}",
+            file_export::DEFAULT_NAME,
             format.extension()
         )));
         panel.setMessage(Some(ns_string!("请使用新文件名。")));
@@ -852,6 +875,71 @@ impl Delegate {
                 if response == NSModalResponseOK && !owner.ivars().quitting.get() {
                     page.finish_export(&owner, &operation, selected_panel.URL().as_deref(), format);
                 }
+                owner.with_controller(|controller| page.refresh(controller));
+            }),
+        );
+    }
+
+    pub(super) fn export_file_batch(&self) {
+        let page = self.file_page();
+        if self.ivars().quitting.get() || !page.save_batch.isEnabled() {
+            return;
+        }
+        #[cfg(debug_assertions)]
+        if let Some(fixture) = page.fixture.borrow_mut().as_mut() {
+            if let Some((directory, format)) = fixture.batch_save.take() {
+                page.finish_batch_export(self, Some(&directory), format);
+            }
+            return;
+        }
+        let Some(window) = page.view.window() else {
+            return;
+        };
+        let mtm = self.mtm();
+        let accessory = NSView::initWithFrame(NSView::alloc(mtm), rect(0., 0., 238., 38.));
+        self.label(&accessory, "格式", rect(14., 8., 54., 22.), 13.);
+        let formats = NSPopUpButton::initWithFrame_pullsDown(
+            NSPopUpButton::alloc(mtm),
+            rect(70., 5., 152., 28.),
+            false,
+        );
+        formats.addItemWithTitle(ns_string!("TXT"));
+        formats.addItemWithTitle(ns_string!("Markdown"));
+        formats.setAccessibilityLabel(Some(ns_string!("导出格式")));
+        accessory.addSubview(&formats);
+
+        let panel = NSOpenPanel::openPanel(mtm);
+        panel.setCanChooseFiles(false);
+        panel.setCanChooseDirectories(true);
+        panel.setCanCreateDirectories(true);
+        panel.setAllowsMultipleSelection(false);
+        panel.setResolvesAliases(false);
+        panel.setTreatsFilePackagesAsDirectories(false);
+        panel.setPrompt(Some(ns_string!("导出")));
+        panel.setMessage(Some(ns_string!("请选择保存目录和导出格式。")));
+        #[allow(deprecated)]
+        panel.setAllowedFileTypes(None);
+        panel.setAccessoryView(Some(&accessory));
+        panel.setAccessoryViewDisclosed(true);
+        *page.panel.borrow_mut() = Some(panel.clone().into_super());
+        self.refresh_file_page();
+        let owner = self.retain();
+        let selected_panel = panel.clone();
+        panel.beginSheetModalForWindow_completionHandler(
+            &window,
+            &RcBlock::new(move |response| {
+                let page = owner.file_page();
+                page.panel.borrow_mut().take();
+                if response == NSModalResponseOK && !owner.ivars().quitting.get() {
+                    let format = if formats.indexOfSelectedItem() == 1 {
+                        ExportFormat::Markdown
+                    } else {
+                        ExportFormat::Text
+                    };
+                    page.finish_batch_export(&owner, selected_panel.URL().as_deref(), format);
+                }
+                selected_panel.setAccessoryView(None);
+                selected_panel.setPrompt(None);
                 owner.with_controller(|controller| page.refresh(controller));
             }),
         );
@@ -887,6 +975,7 @@ impl Delegate {
 struct FixtureChoices {
     open: Option<Retained<NSArray<NSURL>>>,
     save: Option<Retained<NSURL>>,
+    batch_save: Option<(Retained<NSURL>, ExportFormat)>,
 }
 
 #[cfg(debug_assertions)]

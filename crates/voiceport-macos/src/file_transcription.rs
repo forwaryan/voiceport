@@ -364,20 +364,9 @@ pub(crate) fn sources(catalog: &Catalog, language: &str) -> Vec<Target> {
         .collect()
 }
 
-#[derive(Clone, Copy)]
-pub(crate) enum ExportFormat {
-    Text,
-    Markdown,
-}
-
-impl ExportFormat {
-    pub(crate) fn extension(self) -> &'static str {
-        match self {
-            Self::Text => "txt",
-            Self::Markdown => "md",
-        }
-    }
-}
+#[path = "file_export.rs"]
+pub mod export;
+pub(crate) use export::ExportFormat;
 
 pub(crate) struct Work {
     plan: Plan,
@@ -952,28 +941,7 @@ impl Jobs {
     ) -> Result<(), Error> {
         let (_, text) = self.result(operation)?;
         let text = text.ok_or(Error::new("invalid_state", "转写结果尚不可导出。"))?;
-        if !path.is_absolute()
-            || path.extension().and_then(|value| value.to_str()) != Some(format.extension())
-        {
-            return Err(EXPORT);
-        }
-        let mut temporary =
-            tempfile::NamedTempFile::new_in(path.parent().ok_or(EXPORT)?).map_err(|_| EXPORT)?;
-        // Markdown preserves the transcript as plain text blocks, so source text
-        // cannot introduce links or executable markup into the exported document.
-        let file = temporary.as_file_mut();
-        match format {
-            ExportFormat::Text => file.write_all(text.as_bytes()),
-            ExportFormat::Markdown => {
-                writeln!(file, "# 转写结果\n").map_err(|_| EXPORT)?;
-                text.lines()
-                    .try_for_each(|line| writeln!(file, "    {line}"))
-            }
-        }
-        .and_then(|_| file.sync_all())
-        .map_err(|_| EXPORT)?;
-        temporary.persist_noclobber(path).map_err(|_| EXPORT)?;
-        Ok(())
+        export::save(path, format, text).map_err(|_| EXPORT)
     }
 
     #[cfg(any(test, debug_assertions))]
