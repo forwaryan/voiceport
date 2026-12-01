@@ -23,6 +23,7 @@ jobs:
       WINDOWS_TARGET: x86_64-pc-windows-msvc
       CARGO_TERM_COLOR: always
       CARGO_NET_OFFLINE: 'true'
+      CARGO_INCREMENTAL: '0'
     steps:
       - name: Check out source
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
@@ -36,8 +37,22 @@ jobs:
       - name: Install pinned Rust toolchain
         run: rustup toolchain install $env:RUSTUP_TOOLCHAIN --profile minimal
 
-      - name: Record the Rust toolchain
-        run: rustc --version --verbose
+      - name: Record the Rust toolchain and runner image
+        id: runner-environment
+        run: |
+          rustc --version --verbose
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "image=$env:ImageOS-$env:ImageVersion" >> $env:GITHUB_OUTPUT
+
+      - name: Cache Rust dependencies
+        id: rust-dependencies
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            target
+          key: windows-msvc-deps-${{ runner.arch }}-${{ steps.runner-environment.outputs.image }}-${{ env.RUSTUP_TOOLCHAIN }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/*/Cargo.toml', '.cargo/config*', '.github/workflows/windows-ci.yml') }}
 
       - name: Fetch locked dependencies
         env:
@@ -60,3 +75,7 @@ jobs:
       - name: Run default-feature Windows tests offline
         # Keep the native device and NTFS integration tests marked ignored.
         run: cargo test --locked --offline --target $env:WINDOWS_TARGET -p voiceport-windows --no-fail-fast -- --show-output
+
+      - name: Remove workspace artifacts before saving the dependency cache
+        if: steps.rust-dependencies.outputs.cache-hit != 'true'
+        run: cargo clean --locked --offline --target $env:WINDOWS_TARGET -p voiceport-windows -p voiceport-core
