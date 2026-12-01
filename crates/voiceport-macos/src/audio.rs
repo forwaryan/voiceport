@@ -291,7 +291,8 @@ impl Recorder {
                     maximum_frames: (unsafe { format.sampleRate() } * MAXIMUM_SECONDS as f64)
                         .floor() as u64,
                     frames: 0,
-                    accepting: false,
+                    // Nothing can reach this sink until the verified tap is bound.
+                    accepting: true,
                     valid: true,
                     diagnostics: CaptureObservation::new(capture_started),
                     writer: Some(writer),
@@ -309,6 +310,13 @@ impl Recorder {
                 check()
             };
             self.sink = Some(sink.clone());
+            self.speech = speech;
+            verify()?;
+            // Starting Speech can block. Do it once, before binding any tap to
+            // the ready sink, so a notification during startup can still retry.
+            if let Some(speech) = self.speech.as_mut() {
+                speech.start(events.clone(), speech_active);
+            }
             // Keep the same commit, private file and speech request. A replacement
             // input is converted to the writer's existing format before use.
             let (route, input, ()) = input.admit(check, |input| {
@@ -319,13 +327,6 @@ impl Recorder {
             })?;
             self.input = Some(input);
             self.route = Some(route);
-            self.speech = speech;
-            verify()?;
-            if let Some(speech) = self.speech.as_mut() {
-                speech.start(events.clone(), speech_active);
-            }
-            verify()?;
-            sink.state.lock().map_err(|_| "录音写入锁失效。")?.accepting = true;
             self.recovered_input = false;
             self.fragment_ownership_verified = true;
             Ok(live)

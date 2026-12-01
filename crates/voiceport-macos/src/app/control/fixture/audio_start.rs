@@ -1318,6 +1318,26 @@ pub fn isolated_audio_start_regression(
     println!("audio-start level test: two opens, one measured input, no cache or ASR");
 
     prepare();
+    backend.set_samples(0, 0.);
+    let first = backend.counts();
+    let operation = cli_start(&fixture);
+    phase(&fixture, Phase::Recording);
+    fixture.call(&["dictation", "stop", &operation], 0);
+    phase(&fixture, Phase::Failed);
+    released(&fixture);
+    assert_eq!(
+        backend.counts(),
+        (first.0 + 1, first.1 + 1, first.2 + 1, first.3 + 1)
+    );
+    let result = fixture.call(&["dictation", "result", &operation], 1);
+    assert_eq!(result["data"]["retry_available"], false);
+    assert_eq!(result["data"]["fragment_available"], false);
+    assert_eq!(cache_count(), 1);
+    asr.assert_no_job();
+    backend.set_samples(1024, 0.125);
+    println!("audio-start immediate stop: admitted input with zero frames did not submit ASR");
+
+    prepare();
     let first = backend.counts();
     let _keep_init_blocked_until_process_exit = backend.block_next_open();
     cli_start(&fixture);
