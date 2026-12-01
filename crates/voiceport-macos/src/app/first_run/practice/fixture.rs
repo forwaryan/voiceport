@@ -242,39 +242,109 @@ pub(in crate::app::first_run) fn run(
         }
         idle();
     }
-    // The ordinary menu/toolbar action can start without resigning this window.
+    // The real menu action can start without resigning the first-run window.
+    let menu_toggle = || {
+        assert!(unsafe { app.sendAction_to_from(sel!(toggle:), Some(delegate), None) });
+    };
     click();
-    assert!(practice.is_armed());
-    let queued = delegate
-        .classify_first_run_press(press(), event_time())
-        .unwrap();
-    assert!(matches!(queued, HotKeyEvent::PracticePress(..)));
-    assert!(unsafe { app.sendAction_to_from(sel!(toggle:), Some(delegate), None) });
-    assert!(
-        practice.is_armed(),
-        "the next poll has not retired the scope"
-    );
+    let armed_at = practice.exercise.get().unwrap().armed_at;
+    let mut before = None;
+    delegate.with_controller(|c| {
+        before = Some((
+            c.state.generation(),
+            std::mem::replace(&mut c.source_id, "missing".into()),
+        ));
+    });
+    let (generation, source) = before.unwrap();
+    menu_toggle();
+    delegate.with_controller(|c| {
+        // A rejected GUI start can still allocate a session for its receipt.
+        assert_ne!(c.state.generation(), generation);
+        assert_eq!(c.state.phase, Phase::Failed);
+        assert!(!c.busy() && c.first_run_trial().is_none());
+        c.source_id.clone_from(&source);
+    });
     assert!(matches!(
         delegate.classify_first_run_press(press(), event_time()),
-        Some(HotKeyEvent::Press(_))
+        Some(HotKeyEvent::PracticePress(_, owner)) if owner == armed_at
     ));
-    wait(Phase::Recording, &|c| c.capture_level().is_some());
-    assert!(!practice.is_armed());
-    tx.send(queued).unwrap();
-    poll(None);
-    let mut ordinary_generation = 0;
-    delegate.with_controller(|c| {
-        assert_eq!(c.state.phase, Phase::Recording);
-        assert!(c.first_run_trial().is_none());
-        ordinary_generation = c.state.generation();
-    });
-    down();
-    wait(Phase::Transcribing, &|c| !c.finalizing_capture());
-    asr.take_local_with_retry(ordinary_generation, true, true);
-    asr.send_result(ordinary_generation, Ok(""));
-    wait(Phase::Ready, &|c| !c.audio_input_busy());
+    click();
+
+    let mut outcomes = Vec::new();
+    for phase in [Phase::Permissions, Phase::Recording] {
+        click();
+        let queued = delegate
+            .classify_first_run_press(press(), event_time())
+            .unwrap();
+        assert!(matches!(queued, HotKeyEvent::PracticePress(..)));
+        let delayed = press();
+        let delayed_at = event_time();
+        let resume = (phase == Phase::Permissions).then(|| backend.block_next_open());
+        menu_toggle();
+        let mut ordinary_generation = 0;
+        delegate.with_controller(|c| {
+            assert_eq!(c.state.phase, Phase::Permissions);
+            assert!(c.first_run_trial().is_none());
+            assert_eq!(c.source_id, source);
+            assert_eq!(c.language, "zh");
+            assert!(!c.automatic);
+            ordinary_generation = c.state.generation();
+        });
+        {
+            let trace = iv.last_start_trace.borrow();
+            let trace = trace.as_ref().unwrap();
+            assert_eq!(trace["origin"], "window_or_menu");
+            assert_eq!(trace["session"], ordinary_generation);
+        }
+        wait(phase, &|c| match phase {
+            Phase::Permissions => c.opening_microphone(),
+            _ => c.capture_level().is_some(),
+        });
+        assert!(!practice.is_armed());
+        assert!(status().contains("已开始普通听写"));
+        tx.send(queued).unwrap();
+        poll(None);
+        delegate.with_controller(|c| assert_eq!(c.state.phase, phase));
+
+        assert!(event_time() - delayed_at < START_DEADLINE.as_secs_f64());
+        let routed = delegate.classify_first_run_press(delayed, delayed_at);
+        let normal_route = matches!(routed, Some(HotKeyEvent::Press(_)));
+        let rejected = routed.is_none();
+        if let Some(event) = routed {
+            tx.send(event).unwrap();
+        }
+        poll(None);
+        let mut unchanged = false;
+        delegate.with_controller(|c| {
+            unchanged = c.state.phase == phase && c.state.generation() == ordinary_generation;
+            println!(
+                "menu takeover probe: {phase:?}, normal_route={normal_route}, after={:?}",
+                c.state.phase
+            );
+        });
+        outcomes.push(rejected && unchanged);
+        if unchanged {
+            // A synthetic press whose source time follows the real menu action.
+            down();
+        }
+        if let Some(resume) = resume {
+            resume.send(true).unwrap();
+            idle();
+            asr.assert_no_job();
+        } else {
+            wait(Phase::Transcribing, &|c| !c.finalizing_capture());
+            asr.take_local_with_retry(ordinary_generation, true, true);
+            asr.send_result(ordinary_generation, Ok(""));
+            wait(Phase::Ready, &|c| !c.audio_input_busy());
+        }
+    }
+    assert_eq!(
+        outcomes,
+        [true, true],
+        "menu takeover let late practice presses stop ordinary capture"
+    );
     println!(
-        "shortcut practice repair: a fresh Toggle stopped ordinary menu recording; the queued practice press did not stop it"
+        "shortcut practice repair: a fresh Toggle stopped ordinary menu recording; queued and first-callback old presses did not stop preparation or recording"
     );
 
     // The press occurred inside the armed window but Carbon first delivered it

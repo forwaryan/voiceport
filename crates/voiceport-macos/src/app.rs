@@ -389,7 +389,7 @@ define_class!(
                             "origin":"window_or_menu", "outcome":"ui_start",
                             "dispatch_pid":null,
                         }));
-                        self.start_with_trace(c, Controller::toggle);
+                        self.start_toggle_with_practice_handoff(c);
                     } else {
                         c.toggle();
                     }

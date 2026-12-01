@@ -29,6 +29,7 @@ enum End {
     Finish,
     Cancel,
     CancelByButton,
+    MenuTakeover(f64),
     ContextLost,
 }
 
@@ -86,9 +87,12 @@ impl Practice {
         let Some(exercise) = self.exercise.take() else {
             return;
         };
-        let observed_end = event_time();
+        let observed_end = match end {
+            End::MenuTakeover(boundary) => boundary,
+            _ => event_time(),
+        };
         let reject_before = match end {
-            End::CancelByButton => observed_end,
+            End::CancelByButton | End::MenuTakeover(_) => observed_end,
             // AppKit tells us that focus was lost, not when input changed
             // ownership. The last focused observation is a lower bound.
             End::ContextLost => exercise.focused_through,
@@ -99,7 +103,7 @@ impl Practice {
             reject_before,
         });
         self.notice.set((!notice.is_empty()).then_some(notice));
-        if !matches!(end, End::Finish) {
+        if !matches!(end, End::Finish | End::MenuTakeover(_)) {
             self.cancel_generation.set(exercise.generation);
         }
     }
@@ -258,6 +262,34 @@ impl Delegate {
         {
             panel.practice.finish(notice, End::ContextLost);
             self.with_controller(|c| panel.practice.apply_cancellation(c));
+            panel.updated.set(None);
+        }
+    }
+
+    pub(in crate::app) fn start_toggle_with_practice_handoff(&self, c: &mut Controller) {
+        // Unlike a focus-loss notification, this action controls the handoff.
+        // Sample before starting ordinary capture, while practice still owns focus.
+        let handoff = self.ivars().first_run.get().and_then(|panel| {
+            let exercise = panel.practice.exercise.get()?;
+            panel
+                .practice_focused(self)
+                .then(|| (panel, exercise.armed_at, event_time()))
+        });
+        let generation = c.state.generation();
+        self.start_with_trace(c, Controller::toggle);
+        if c.state.generation() != generation
+            && ordinary_recording(c)
+            && let Some((panel, armed_at, boundary)) = handoff
+            && panel
+                .practice
+                .exercise
+                .get()
+                .is_some_and(|e| e.armed_at == armed_at)
+        {
+            panel.practice.finish(
+                "已开始普通听写，快捷键练习已结束。",
+                End::MenuTakeover(boundary),
+            );
             panel.updated.set(None);
         }
     }
