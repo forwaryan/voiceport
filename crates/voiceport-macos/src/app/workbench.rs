@@ -169,8 +169,10 @@ define_class!(
         fn make_first_responder(&self, responder: Option<&NSResponder>) -> bool {
             let accepted: bool = unsafe { msg_send![super(self), makeFirstResponder: responder] };
             // AppKit can tab into a control that is outside the settings clip.
-            if accepted && let Some(view) = responder.and_then(|r| r.downcast_ref::<NSView>()) {
-                super::preferences::reveal_focused_control(view);
+            if accepted
+                && let Some(view) = self.firstResponder().and_then(|r| r.downcast::<NSView>().ok())
+            {
+                super::preferences::reveal_focused_control(&view);
             }
             accepted
         }

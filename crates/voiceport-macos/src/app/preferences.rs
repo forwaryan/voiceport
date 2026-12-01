@@ -387,33 +387,36 @@ impl Delegate {
         detail.setAutoresizingMask(Resize::ViewWidthSizable);
         let _ = self.ivars().source_detail.set(detail);
 
-        let models = self.button(section, "语音模型…", sel!(manageModels:), 16., 8., 96.);
-        models.setAccessibilityIdentifier(Some(ns_string!("voiceport.models.open")));
-        let _ = self.ivars().manage_models.set(models);
-        let _ = self.ivars().refresh_models.set(self.button(
-            section,
-            "刷新",
-            sel!(refreshModels:),
-            118.,
-            8.,
-            58.,
-        ));
-        let _ = self.ivars().manage_sources.set(self.button(
-            section,
-            "管理来源…",
-            sel!(manageSources:),
-            182.,
-            8.,
-            104.,
-        ));
-        let _ = self.ivars().test_source.set(self.button(
-            section,
-            "测试各来源连通性与耗时…",
-            sel!(testSource:),
-            292.,
-            8.,
-            210.,
-        ));
+        let iv = self.ivars();
+        let mut x = 16.;
+        for (title, action, min_width, slot) in [
+            ("语音模型…", sel!(manageModels:), 96., &iv.manage_models),
+            ("刷新", sel!(refreshModels:), 58., &iv.refresh_models),
+            ("管理来源…", sel!(manageSources:), 104., &iv.manage_sources),
+            (
+                "测试各来源连通性与耗时…",
+                sel!(testSource:),
+                210.,
+                &iv.test_source,
+            ),
+        ] {
+            let button = self.button(section, title, action, x, 8., min_width);
+            // Native bezel and title metrics vary between macOS versions.
+            let width = button
+                .cell()
+                .unwrap()
+                .cellSize()
+                .width
+                .ceil()
+                .max(min_width);
+            button.setFrameSize(NSSize::new(width, button.frame().size.height));
+            x += width + 6.;
+            let _ = slot.set(button);
+        }
+        iv.manage_models
+            .get()
+            .unwrap()
+            .setAccessibilityIdentifier(Some(ns_string!("voiceport.models.open")));
     }
 }
 

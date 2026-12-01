@@ -235,6 +235,8 @@ pub(in crate::app) fn isolated_regression(mtm: MainThreadMarker) {
             let frame = doc.convertRect_fromView(button.bounds(), Some(button));
             assert!(frame.origin.y > scroll.documentVisibleRect().max().y);
             assert!(window.makeFirstResponder(Some(button)));
+            let responder: &NSResponder = button;
+            assert_eq!(window.firstResponder().as_deref(), Some(responder));
             assert_visible(button);
             println!("preferences_layout: focusing an offscreen row revealed it at minimum size");
         }
