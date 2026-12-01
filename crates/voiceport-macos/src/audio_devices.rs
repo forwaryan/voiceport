@@ -38,6 +38,10 @@ pub(crate) struct Device {
 }
 
 impl Device {
+    fn same_input(&self, other: &Self) -> bool {
+        self.id == other.id && self.uid == other.uid
+    }
+
     pub fn label(&self) -> String {
         let digest = ring::digest::digest(&ring::digest::SHA256, self.uid.as_bytes());
         let id = digest.as_ref();
@@ -96,6 +100,7 @@ trait Inventory {
 pub(super) enum OpenError {
     Unavailable(String),
     Unverified(String),
+    Reconfigured,
     AdmissionClosed,
 }
 
@@ -121,6 +126,7 @@ impl OpenError {
     pub fn message(self) -> String {
         match self {
             Self::Unavailable(message) | Self::Unverified(message) => message,
+            Self::Reconfigured => "打开麦克风时系统音频已重新配置，请重新开始。".into(),
             Self::AdmissionClosed => "音频操作已停止或取消。".into(),
         }
     }
@@ -135,6 +141,31 @@ fn open_route<T>(
     mut open: impl FnMut(&Device) -> Result<T, OpenError>,
 ) -> Result<(Route, T), OpenError> {
     check()?;
+    // One fresh engine in the original opening budget, after a positive
+    // configuration notification. In-session recovery already has its own budget.
+    let mut may_reopen = !recovered;
+    let mut open_selected = |device: &Device, follows_default: bool| {
+        let result = open(device);
+        if !matches!(result, Err(OpenError::Reconfigured)) || !std::mem::take(&mut may_reopen) {
+            return result;
+        }
+        check()?;
+        let unchanged = if follows_default {
+            inventory
+                .default_candidate()?
+                .is_some_and(|current| device.same_input(&current))
+        } else {
+            inventory
+                .inputs()?
+                .iter()
+                .any(|current| device.same_input(current))
+        };
+        check()?;
+        if !unchanged {
+            return Err(INPUT_CHANGED.into());
+        }
+        open(device)
+    };
     let mut rejected = None;
     let mut fallback = None;
     let mut uncertain = false;
@@ -143,7 +174,7 @@ fn open_route<T>(
         check()?;
         match devices {
             Ok(devices) => match devices.into_iter().find(|d| d.uid == uid) {
-                Some(device) => match open(&device) {
+                Some(device) => match open_selected(&device, false) {
                     Ok(input) => {
                         return Ok((
                             Route {
@@ -156,8 +187,9 @@ fn open_route<T>(
                         ));
                     }
                     Err(error) => {
-                        uncertain = matches!(error, OpenError::Unverified(_));
-                        rejected = Some((device.id, device.uid, error));
+                        uncertain =
+                            matches!(error, OpenError::Unverified(_) | OpenError::Reconfigured);
+                        rejected = Some((device, error));
                         fallback = Some(Fallback::OpenFailed);
                     }
                 },
@@ -183,17 +215,16 @@ fn open_route<T>(
         ))
     })?;
     check()?;
-    if let Some((id, uid, error)) = rejected
-        && device.id == id
-        && device.uid == uid
+    if let Some((preferred, error)) = rejected
+        && device.same_input(&preferred)
     {
         return Err(error);
     }
-    let input = match open(&device).map_err(failed) {
+    let input = match open_selected(&device, true).map_err(failed) {
         Err(error @ OpenError::Unavailable(_)) if recovered => {
             let still_default = inventory
                 .default_candidate()?
-                .is_some_and(|current| current.id == device.id && current.uid == device.uid);
+                .is_some_and(|current| device.same_input(&current));
             check()?;
             return Err(if still_default {
                 error
@@ -576,19 +607,26 @@ impl OpenInput {
         check: &impl Fn() -> Result<(), String>,
         prepare: impl Fn(&AVAudioFormat) -> Result<T, String>,
     ) -> Result<(Route, (Self, T)), OpenError> {
+        let before_open = || {
+            check()?;
+            super::Recorder::check_microphone()
+        };
         #[cfg(debug_assertions)]
         if let Some(fixture) = fixture::current() {
             return open_route(&fixture, preferred, recovered, check, |device| {
+                before_open()?;
                 fixture.open(device, check, &prepare)
             });
         }
         open_route(&Hal, preferred, recovered, check, |device| {
-            Self::open(device, check, &prepare)
+            before_open()?;
+            Self::open(device, recovered, check, &prepare)
         })
     }
 
     fn open<T>(
         device: &Device,
+        recovered: bool,
         check: &impl Fn() -> Result<(), String>,
         prepare: &impl Fn(&AVAudioFormat) -> Result<T, String>,
     ) -> Result<(Self, T), OpenError> {
@@ -629,14 +667,6 @@ impl OpenInput {
                 autoreleasepool(|_| sink.consume(unsafe { buffer.as_ref() }));
             },
         );
-        unsafe {
-            node.installTapOnBus_bufferSize_format_block(
-                0,
-                1024,
-                None,
-                block2::RcBlock::as_ptr(&tap),
-            );
-        }
         let observed = gate.clone();
         let notification =
             block2::RcBlock::new(move |_: NonNull<NSNotification>| observed.invalidate());
@@ -648,6 +678,14 @@ impl OpenInput {
                 &notification,
             )
         };
+        unsafe {
+            node.installTapOnBus_bufferSize_format_block(
+                0,
+                1024,
+                None,
+                block2::RcBlock::as_ptr(&tap),
+            );
+        }
         let native = NativeInput {
             engine,
             node,
@@ -661,30 +699,43 @@ impl OpenInput {
             default_watch: None,
             next_check: Instant::now(),
         };
-        {
-            let native = match &input.native {
-                InputEngine::Native(native) => native,
-                #[cfg(debug_assertions)]
-                InputEngine::Synthetic(_) => unreachable!(),
-            };
-            check()?;
-            unsafe { native.engine.prepare() };
-            check()?;
-            unsafe {
-                native
-                    .engine
-                    .startAndReturnError()
-                    .map_err(|error| OpenError::Unavailable(super::native_error(error)))?;
-            }
-        }
+        let native = match &input.native {
+            InputEngine::Native(native) => native,
+            #[cfg(debug_assertions)]
+            InputEngine::Synthetic(_) => unreachable!(),
+        };
         check()?;
-        if !input.matches(device) || input.gate.1.load(Ordering::Acquire) {
+        unsafe { native.engine.prepare() };
+        check()?;
+        let started = unsafe { native.engine.startAndReturnError() }
+            .map_err(|error| OpenError::Unavailable(super::native_error(error)));
+        let started = match started {
+            // Preserve the availability result for interrupted-fragment handling.
+            Err(error) if recovered => return Err(error),
+            result => result,
+        };
+        input.verify_opened(device, check, started)?;
+        Ok((input, prepared))
+    }
+
+    fn verify_opened(
+        &self,
+        device: &Device,
+        check: &impl Fn() -> Result<(), String>,
+        started: Result<(), OpenError>,
+    ) -> Result<(), OpenError> {
+        check()?;
+        let matches = started.map(|()| self.matches(device));
+        check()?;
+        if self.gate.1.load(Ordering::Acquire) {
+            return Err(OpenError::Reconfigured);
+        }
+        if !matches? {
             return Err(OpenError::Unverified(
                 "无法确认所选麦克风已使用预期格式打开。".into(),
             ));
         }
-        check()?;
-        Ok((input, prepared))
+        Ok(())
     }
 
     pub fn verify_start(
@@ -953,6 +1004,27 @@ mod tests {
         assert_eq!(route.fallback, None);
         mock.default = Err("none".into());
         assert!(open_route(&mock, Some("built-in"), false, &|| Ok(()), |_| Ok(())).is_err());
+    }
+
+    #[test]
+    fn startup_reconfiguration_reopens_the_explicit_input_before_default_fallback() {
+        let mock = Fake {
+            devices: Ok(vec![device(1, "saved"), device(2, "other")]),
+            default: Ok(device(2, "other")),
+        };
+        let mut attempted = Vec::new();
+        let (route, ()) = open_route(&mock, Some("saved"), false, &|| Ok(()), |device| {
+            attempted.push(device.id);
+            if attempted.len() == 1 {
+                Err(OpenError::Reconfigured)
+            } else {
+                Ok(())
+            }
+        })
+        .unwrap();
+        assert_eq!(attempted, [1, 1]);
+        assert!(!route.follows_default);
+        assert_eq!(route.fallback, None);
     }
 
     #[test]

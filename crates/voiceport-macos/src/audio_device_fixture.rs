@@ -33,6 +33,8 @@ struct State {
     attached: AtomicU32,
     released: AtomicU32,
     open_gates: Mutex<VecDeque<mpsc::Receiver<bool>>>,
+    next_start_rates: Mutex<VecDeque<u32>>,
+    first_input_rate: AtomicU32,
     release_gate: Mutex<Option<(mpsc::Receiver<bool>, mpsc::Sender<()>)>>,
     default_gate: QueryGate,
     final_id_gate: QueryGate,
@@ -70,6 +72,8 @@ impl Backend {
             attached: AtomicU32::new(0),
             released: AtomicU32::new(0),
             open_gates: Mutex::default(),
+            next_start_rates: Mutex::default(),
+            first_input_rate: AtomicU32::new(48_000),
             release_gate: Mutex::default(),
             default_gate: Mutex::default(),
             final_id_gate: Mutex::default(),
@@ -81,6 +85,14 @@ impl Backend {
         let (tx, rx) = mpsc::sync_channel(1);
         self.0.open_gates.lock().unwrap().push_back(rx);
         tx
+    }
+
+    pub(crate) fn reconfigure_next_start(&self, sample_rate: u32) {
+        self.0
+            .next_start_rates
+            .lock()
+            .unwrap()
+            .push_back(sample_rate);
     }
 
     pub(crate) fn block_next_release(&self) -> (mpsc::SyncSender<bool>, mpsc::Receiver<()>) {
@@ -183,7 +195,11 @@ impl Backend {
             ));
         }
         check()?;
-        let sample_rate = if device.id == 1 { 48_000.0 } else { 16_000.0 };
+        let sample_rate = if device.id == 1 {
+            self.0.first_input_rate.load(Ordering::Acquire) as f64
+        } else {
+            16_000.0
+        };
         let (format, pcm) = unsafe {
             let format = AVAudioFormat::initStandardFormatWithSampleRate_channels(
                 AVAudioFormat::alloc(),
@@ -207,20 +223,29 @@ impl Backend {
         let prepared = prepare(&format)?;
         check()?;
         self.0.starts.fetch_add(1, Ordering::Release);
-        Ok((
-            OpenInput {
-                native: InputEngine::Synthetic(Input {
-                    backend: self.clone(),
-                    id: device.id,
-                    pcm,
-                }),
-                format,
-                gate: Arc::default(),
-                default_watch: None,
-                next_check: Instant::now(),
-            },
-            prepared,
-        ))
+        let input = OpenInput {
+            native: InputEngine::Synthetic(Input {
+                backend: self.clone(),
+                id: device.id,
+                pcm,
+            }),
+            format,
+            gate: Arc::default(),
+            default_watch: None,
+            next_check: Instant::now(),
+        };
+        // Model a configuration notification after the engine has read its
+        // initial format, without starting CoreAudio or querying permissions.
+        if device.id == 1
+            && let Some(sample_rate) = self.0.next_start_rates.lock().unwrap().pop_front()
+        {
+            self.0
+                .first_input_rate
+                .store(sample_rate, Ordering::Release);
+            input.gate.invalidate();
+            input.verify_opened(device, check, Ok(()))?;
+        }
+        Ok((input, prepared))
     }
 }
 

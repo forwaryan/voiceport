@@ -1032,7 +1032,82 @@ pub fn isolated_audio_start_regression(
     );
 
     prepare();
+    let first = backend.counts();
+    backend.reconfigure_next_start(24_000);
+    let operation = cli_start(&fixture);
+    let mut generation = 0;
+    until(|| {
+        let mut recording = false;
+        owner.with_controller(|c| {
+            assert_ne!(
+                c.state.phase,
+                Phase::Failed,
+                "startup reconfiguration: {}",
+                c.message
+            );
+            recording = c.state.phase == Phase::Recording;
+            generation = c.state.generation();
+        });
+        recording
+    });
+    assert_eq!(
+        backend.counts(),
+        (first.0 + 2, first.1 + 2, first.2 + 1, first.3 + 1)
+    );
+    assert!(
+        fixture.call(&["microphone", "status"], 0)["data"]["active_route"]
+            .as_str()
+            .is_some_and(|route| route.contains("Synthetic input 1"))
+    );
+    sampled(&fixture);
+    fixture.call(&["dictation", "stop", &operation], 0);
+    released(&fixture);
+    until(|| asr.complete(generation));
+    phase(&fixture, Phase::Ready);
+    assert_eq!(
+        fixture.call(&["dictation", "result", &operation], 0)["data"]["text"],
+        "Synthetic capture result"
+    );
+    asr.assert_no_job();
+    assert_eq!(cache_count(), 1);
+    println!(
+        "audio-start reconfiguration: 48 to 24 kHz, same input opened twice, one admitted tap and one finalized AAC job"
+    );
 
+    for (failure, expected_opens) in [
+        ("default changed", 1),
+        ("permission revoked", 1),
+        ("repeat", 2),
+    ] {
+        prepare();
+        let before = backend.counts();
+        let resume = backend.block_next_open();
+        backend.reconfigure_next_start(32_000);
+        let operation = cli_start(&fixture);
+        until(|| backend.counts().0 == before.0 + 1);
+        match failure {
+            "default changed" => backend.set_default(2),
+            "permission revoked" => backend.set_authorized(false),
+            _ => backend.reconfigure_next_start(48_000),
+        }
+        resume.send(true).unwrap();
+        phase(&fixture, Phase::Failed);
+        released(&fixture);
+        assert_eq!(backend.counts().0, before.0 + expected_opens, "{failure}");
+        assert_eq!(backend.counts().2, before.2, "{failure}");
+        assert_eq!(backend.counts().3, before.3 + expected_opens, "{failure}");
+        assert_eq!(
+            fixture.call(&["dictation", "result", &operation], 1)["data"]["retry_available"],
+            false
+        );
+        assert_eq!(cache_count(), 1);
+        asr.assert_no_job();
+        println!(
+            "audio-start reconfiguration guard: {failure}, {expected_opens} opens and no admission or ASR"
+        );
+    }
+
+    prepare();
     let first = backend.counts();
     let _keep_init_blocked_until_process_exit = backend.block_next_open();
     cli_start(&fixture);
