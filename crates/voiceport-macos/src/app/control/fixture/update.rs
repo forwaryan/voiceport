@@ -1,4 +1,5 @@
 use super::*;
+use crate::app::update_ui::fixture_release as release;
 use std::sync::mpsc::{self, TryRecvError};
 
 const CHECK: &[&str] = &["app", "update", "check"];
@@ -24,27 +25,6 @@ fn wait_for(fixture: &Fixture<'_>, expected: &str) -> Value {
         assert_eq!(result["state"], "checking", "{result}");
         assert!(Instant::now() < deadline, "{result}");
     }
-}
-
-fn release(version: &str, with_asset: bool) -> Vec<u8> {
-    let assets = if with_asset {
-        json!([{
-            "id": 23,
-            "name": "VoicePort-macos-arm64.zip",
-            "digest": format!("sha256:{}", "ab".repeat(32)),
-            "size": 1234,
-            "state": "uploaded",
-        }])
-    } else {
-        json!([])
-    };
-    serde_json::to_vec(&json!({
-        "tag_name": format!("v{version}"),
-        "draft": false,
-        "prerelease": false,
-        "assets": assets,
-    }))
-    .unwrap()
 }
 
 pub(super) fn verify(fixture: &Fixture<'_>, folder: &Path) {

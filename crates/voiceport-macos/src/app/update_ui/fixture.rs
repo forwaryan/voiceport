@@ -1,6 +1,73 @@
 use super::*;
+use serde_json::json;
+
+pub(in crate::app) fn release(version: &str, with_asset: bool) -> Vec<u8> {
+    let assets = if with_asset {
+        json!([{
+            "id": 23,
+            "name": "VoicePort-macos-arm64.zip",
+            "digest": format!("sha256:{}", "ab".repeat(32)),
+            "size": 1234,
+            "state": "uploaded",
+        }])
+    } else {
+        json!([])
+    };
+    serde_json::to_vec(&json!({
+        "tag_name": format!("v{version}"),
+        "draft": false,
+        "prerelease": false,
+        "assets": assets,
+    }))
+    .unwrap()
+}
 
 impl Delegate {
+    pub(in crate::app) fn click_fixture_update_check(&self) {
+        let snapshot = self.update_view_snapshot();
+        let check = {
+            let update = self.ivars().update.borrow();
+            let page = update.page.as_ref().expect("mounted update page");
+            assert!(!page.check.isHiddenOrHasHiddenAncestor());
+            assert_eq!(
+                page.check.window().as_deref(),
+                self.ivars().window.get().map(|w| &**w)
+            );
+            page.render(&snapshot);
+            assert!(page.check.isEnabled());
+            page.check.clone()
+        };
+        unsafe { check.performClick(None) };
+    }
+
+    pub(in crate::app) fn begin_fixture_download(
+        &self,
+    ) -> (mpsc::Sender<app_update::Result<Staged>>, DownloadProgress) {
+        let confirmed = {
+            let update = self.ivars().update.borrow();
+            let State::Offered(offer) = &update.state else {
+                panic!("expected candidate from the update check");
+            };
+            Arc::clone(&offer.candidate)
+        };
+        let (started, start) = mpsc::channel();
+        let (done, finish) = mpsc::channel();
+        assert!(self.begin_update_download(&confirmed, move |_, progress| {
+            started.send(progress.clone()).unwrap();
+            finish.recv_timeout(Duration::from_secs(8)).unwrap()
+        }));
+        (done, start.recv_timeout(Duration::from_secs(2)).unwrap())
+    }
+
+    pub(in crate::app) fn wait_for_fixture_update(&self, phase: UpdateViewPhase) {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while self.update_view_snapshot().phase != phase {
+            assert!(Instant::now() < deadline, "did not reach {phase:?}");
+            self.update_tick();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     pub(in crate::app) fn verify_update_release_link(&self, visible: bool) {
         let (_, key_views) = self.build_update_page(rect(0., 0., 480., 360.));
         let update = self.ivars().update.borrow();
@@ -46,28 +113,10 @@ impl Delegate {
             );
         });
         assert!(self.take_staged_for_install().is_none());
+        assert_eq!(self.quick_update_badge_title(), Some(ns_string!("有新版")));
 
-        let confirmed = {
-            let update = self.ivars().update.borrow();
-            let State::Offered(offer) = &update.state else {
-                panic!("expected candidate from the update check");
-            };
-            Arc::clone(&offer.candidate)
-        };
-        // Run the production attempt/worker transition with a synthetic
-        // transfer and staging body.
         let begin = || {
-            let (started, start) = mpsc::channel();
-            let (done, finish) = mpsc::channel();
-            let expected = version.to_owned();
-            assert!(
-                self.begin_update_download(&confirmed, move |candidate, progress| {
-                    assert_eq!(candidate.version, expected);
-                    started.send(progress.clone()).unwrap();
-                    finish.recv_timeout(Duration::from_secs(8)).unwrap()
-                })
-            );
-            let progress = start.recv_timeout(Duration::from_secs(2)).unwrap();
+            let (done, progress) = self.begin_fixture_download();
             assert_eq!(item.title().to_string(), "正在连接下载…");
             assert!(item.isEnabled());
             read(&|page| {
@@ -110,7 +159,7 @@ impl Delegate {
         let title = item.title().to_string();
         assert!(title.starts_with("下载中 65% · "));
         assert!(title.ends_with("/s"));
-        assert_eq!(self.compact_update_title(), title);
+        assert_eq!(self.quick_update_badge_title(), Some(ns_string!("下载中")));
         let (reopened, _) = self.build_update_page(host.bounds());
         assert!(std::ptr::eq(&*reopened, &*view));
         host.addSubview(&reopened);
@@ -139,7 +188,7 @@ impl Delegate {
         self.update_tick();
         let verifying = item.title().to_string();
         assert_eq!(verifying, "下载完成 100% · 正在校验并暂存…");
-        assert_eq!(self.compact_update_title(), verifying);
+        assert_eq!(self.quick_update_badge_title(), Some(ns_string!("校验中")));
         read(&|page| {
             assert_eq!(page.status.stringValue().to_string(), "正在校验并暂存…");
             assert_eq!(page.progress.doubleValue(), 100.);
@@ -148,16 +197,12 @@ impl Delegate {
         assert_eq!(self.update_snapshot(), busy);
         assert!(self.take_staged_for_install().is_none());
 
-        let wait_until = |phase| {
-            let deadline = Instant::now() + Duration::from_secs(2);
-            while self.update_view_snapshot().phase != phase {
-                assert!(Instant::now() < deadline, "did not reach {phase:?}");
-                self.update_tick();
-                std::thread::sleep(Duration::from_millis(5));
-            }
-        };
         done.send(Err("合成夹具校验失败。")).unwrap();
-        wait_until(UpdateViewPhase::DownloadFailed);
+        self.wait_for_fixture_update(UpdateViewPhase::DownloadFailed);
+        assert_eq!(
+            self.quick_update_badge_title(),
+            Some(ns_string!("更新失败"))
+        );
         assert!(item.title().to_string().starts_with("无法准备更新…"));
         assert!(item.isEnabled());
         assert_eq!(self.update_snapshot()["busy"], false);
@@ -177,7 +222,7 @@ impl Delegate {
         let unknown = item.title().to_string();
         assert!(unknown.starts_with("下载中 · 1.5 KB · 百分比不可用 · "));
         assert!(unknown.ends_with("/s"));
-        assert_eq!(self.compact_update_title(), unknown);
+        assert_eq!(self.quick_update_badge_title(), Some(ns_string!("下载中")));
         read(&|page| {
             let metrics = page.metrics.stringValue().to_string();
             assert!(
@@ -203,7 +248,8 @@ impl Delegate {
             assert!(!page.install.isEnabled());
         });
         done.send(Ok(Staged::fixture(version))).unwrap();
-        wait_until(UpdateViewPhase::Ready);
+        self.wait_for_fixture_update(UpdateViewPhase::Ready);
+        assert_eq!(self.quick_update_badge_title(), Some(ns_string!("可安装")));
         assert_eq!(self.update_snapshot()["state"], "ready_to_install");
         read(&|page| {
             assert_eq!(

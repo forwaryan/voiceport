@@ -1096,6 +1096,13 @@ impl Delegate {
         }
         self.close_quick_panel();
         let window = self.prepare_workbench(page);
+        // The offscreen fixture can exercise native actions through page selection.
+        #[cfg(debug_assertions)]
+        if NSApplication::sharedApplication(self.mtm()).activationPolicy()
+            == NSApplicationActivationPolicy::Prohibited
+        {
+            return;
+        }
         window.makeKeyAndOrderFront(None);
         self.refresh();
         #[allow(deprecated)]

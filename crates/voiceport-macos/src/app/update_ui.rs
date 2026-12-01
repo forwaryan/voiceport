@@ -9,6 +9,8 @@ use voiceport_control::Response;
 
 #[cfg(debug_assertions)]
 mod fixture;
+#[cfg(debug_assertions)]
+pub(super) use fixture::release as fixture_release;
 mod page;
 mod presentation;
 
@@ -456,27 +458,19 @@ impl Delegate {
         self.render_update_menu(true);
     }
 
-    /// Read-only compact caption shared with the native update menu.
-    pub(super) fn compact_update_title(&self) -> String {
-        if test_build::active() {
-            return "软件更新已停用".into();
-        }
-        let snapshot = self.update_view_snapshot();
-        if let Some(transfer) = snapshot.transfer
-            && matches!(
-                snapshot.phase,
-                UpdateViewPhase::Connecting
-                    | UpdateViewPhase::Downloading
-                    | UpdateViewPhase::Verifying
-            )
-        {
-            return download_title(transfer, snapshot.phase == UpdateViewPhase::Verifying);
-        }
-        let update = self.ivars().update.borrow();
-        match &update.state {
-            State::Idle => format!("当前版本 {}", snapshot.current_version),
-            state => state.menu_title(&snapshot.current_version),
-        }
+    pub(super) fn quick_update_badge_title(&self) -> Option<&'static NSString> {
+        use UpdateViewPhase::*;
+        Some(match self.update_view_snapshot().phase {
+            Checking => ns_string!("检查中"),
+            Available => ns_string!("有新版"),
+            Connecting | Downloading => ns_string!("下载中"),
+            Verifying => ns_string!("校验中"),
+            Ready => ns_string!("可安装"),
+            Installing => ns_string!("安装中"),
+            CheckFailed => ns_string!("检查失败"),
+            DownloadFailed => ns_string!("更新失败"),
+            Idle | Disabled | Current | LocalNewer | Incompatible | Quitting => return None,
+        })
     }
 
     fn render_update_menu(&self, opening: bool) {
