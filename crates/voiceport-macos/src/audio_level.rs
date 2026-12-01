@@ -3,7 +3,7 @@
 use super::{
     MAXIMUM_TAP_FRAMES, Recorder,
     devices::{OpenInput, Route},
-    pcm_samples, validate_format,
+    pcm_samples,
     worker::{Lane, WAIT},
 };
 use objc2_avf_audio::AVAudioPCMBuffer;
@@ -70,24 +70,24 @@ impl LevelTest {
         if Recorder::check_microphone().is_err() {
             return Err("请先使用设置中的「检查麦克风与语音权限」，再测试输入电平。".into());
         }
-        let (route, mut input) = OpenInput::select(preferred, check, |format| {
-            validate_format(format).map_err(str::to_owned)
-        })?;
-        input.verify_start(&route, check)?;
+        let initial = OpenInput::select(preferred, check)?;
         let level = Arc::new(Mutex::new(Level::default()));
-        let output = level.clone();
-        input.attach(
-            &|| {
-                Recorder::check_microphone()?;
-                check()
-            },
-            move || !cancelled.load(Ordering::Acquire),
-            move |buffer| {
-                if let Ok(mut level) = output.try_lock() {
-                    level.observe(buffer, Instant::now());
-                }
-            },
-        )?;
+        let (route, input, ()) = initial.admit(check, |input| {
+            let output = level.clone();
+            let cancelled = cancelled.clone();
+            input.attach(
+                &|| {
+                    Recorder::check_microphone()?;
+                    check()
+                },
+                move || !cancelled.load(Ordering::Acquire),
+                move |buffer| {
+                    if let Ok(mut level) = output.try_lock() {
+                        level.observe(buffer, Instant::now());
+                    }
+                },
+            )
+        })?;
         Ok(Self {
             input,
             route,

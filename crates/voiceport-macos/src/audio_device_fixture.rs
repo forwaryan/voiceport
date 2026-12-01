@@ -39,6 +39,7 @@ struct State {
     default_gate: QueryGate,
     final_id_gate: QueryGate,
     default_admission: Mutex<Weak<DefaultAdmission>>,
+    current_tap: Mutex<Weak<TapGate>>,
 }
 
 type QueryGate = Mutex<Option<(mpsc::Receiver<()>, mpsc::Sender<()>)>>;
@@ -78,6 +79,7 @@ impl Backend {
             default_gate: Mutex::default(),
             final_id_gate: Mutex::default(),
             default_admission: Mutex::default(),
+            current_tap: Mutex::default(),
         }))
     }
 
@@ -93,6 +95,17 @@ impl Backend {
             .lock()
             .unwrap()
             .push_back(sample_rate);
+    }
+
+    pub(crate) fn reconfigure_open_input(&self, rate: u32) {
+        self.0.first_input_rate.store(rate, Ordering::Release);
+        self.0
+            .current_tap
+            .lock()
+            .unwrap()
+            .upgrade()
+            .unwrap()
+            .invalidate();
     }
 
     pub(crate) fn block_next_release(&self) -> (mpsc::SyncSender<bool>, mpsc::Receiver<()>) {
@@ -234,6 +247,7 @@ impl Backend {
             default_watch: None,
             next_check: Instant::now(),
         };
+        *self.0.current_tap.lock().unwrap() = Arc::downgrade(&input.gate);
         // Model a configuration notification after the engine has read its
         // initial format, without starting CoreAudio or querying permissions.
         if device.id == 1
@@ -262,6 +276,18 @@ impl Inventory for Backend {
         let id = self.0.default.load(Ordering::Acquire);
         pause_query(&self.0.default_gate);
         Ok(self.device(id))
+    }
+
+    fn default_id(&self) -> Result<u32, String> {
+        Ok(self.final_default_input_id())
+    }
+
+    fn observe_default(
+        &self,
+        admission: &Arc<DefaultAdmission>,
+    ) -> Result<Option<DefaultListener>, String> {
+        self.watch_default(admission);
+        Ok(None)
     }
 }
 
