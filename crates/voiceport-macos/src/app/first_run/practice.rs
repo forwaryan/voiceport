@@ -24,6 +24,17 @@ struct Exercise {
     generation: Option<u64>,
 }
 
+enum End {
+    Finish,
+    Cancel,
+    CancelByButton,
+}
+
+struct RetiredExercise {
+    interval: Range<f64>,
+    cancelled_by_button: bool,
+}
+
 fn ordinary_recording(c: &Controller) -> bool {
     matches!(c.state.phase, Phase::Permissions | Phase::Recording) && c.first_run_trial().is_none()
 }
@@ -32,7 +43,7 @@ pub(super) struct Practice {
     pub(super) button: Retained<NSButton>,
     status: Retained<NSTextField>,
     exercise: Cell<Option<Exercise>>,
-    ended: RefCell<Vec<Range<f64>>>,
+    ended: RefCell<Vec<RetiredExercise>>,
     cancel_generation: Cell<Option<u64>>,
     pub(super) notice: Cell<Option<&'static str>>,
     #[cfg(debug_assertions)]
@@ -69,15 +80,16 @@ impl Practice {
         self.exercise.get().is_some()
     }
 
-    fn finish(&self, notice: &'static str, cancel: bool) {
+    fn finish(&self, notice: &'static str, end: End) {
         let Some(exercise) = self.exercise.take() else {
             return;
         };
-        self.ended
-            .borrow_mut()
-            .push(exercise.armed_at..event_time());
+        self.ended.borrow_mut().push(RetiredExercise {
+            interval: exercise.armed_at..event_time(),
+            cancelled_by_button: matches!(end, End::CancelByButton),
+        });
         self.notice.set((!notice.is_empty()).then_some(notice));
-        if cancel {
+        if !matches!(end, End::Finish) {
             self.cancel_generation.set(exercise.generation);
         }
     }
@@ -183,7 +195,10 @@ impl Delegate {
             return;
         };
         if panel.practice.is_armed() {
-            self.cancel_first_run_practice("已取消快捷键练习。");
+            panel
+                .practice
+                .finish("已取消快捷键练习。", End::CancelByButton);
+            self.with_controller(|c| panel.practice.apply_cancellation(c));
         } else {
             self.with_controller(|c| {
                 let unlocked =
@@ -229,7 +244,7 @@ impl Delegate {
             .get()
             .filter(|panel| panel.practice.is_armed())
         {
-            panel.practice.finish(notice, true);
+            panel.practice.finish(notice, End::Cancel);
             self.with_controller(|c| panel.practice.apply_cancellation(c));
             panel.updated.set(None);
         }
@@ -244,17 +259,17 @@ impl Delegate {
         let Some(exercise) = practice.exercise.get() else {
             return;
         };
-        let (notice, cancel) = if !panel.practice_focused(self) {
-            (LOST_FOCUS, true)
+        let (notice, end) = if !panel.practice_focused(self) {
+            (LOST_FOCUS, End::Cancel)
         } else if !self.can_prepare_permissions()
             || !panel.practice_registered(self)
             || exercise.mode != self.ivars().shortcut_mode.get()
             || exercise.shortcut != self.ivars().shortcut_binding.get()
         {
-            (UNAVAILABLE, true)
+            (UNAVAILABLE, End::Cancel)
         } else if let Some(generation) = exercise.generation {
             if c.state.generation() != generation || c.first_run_trial().is_none() {
-                ("快捷键练习已结束。", false)
+                ("快捷键练习已结束。", End::Finish)
             } else if c.state.can_start() {
                 (
                     match c.state.phase {
@@ -267,17 +282,17 @@ impl Delegate {
                         Phase::Ready => "练习结束，未识别到语音。",
                         _ => "练习失败，请查看下方原因。",
                     },
-                    false,
+                    End::Finish,
                 )
             } else {
                 return;
             }
         } else if ordinary_recording(c) {
-            ("已开始普通听写，快捷键练习已结束。", false)
+            ("已开始普通听写，快捷键练习已结束。", End::Finish)
         } else {
             return;
         };
-        practice.finish(notice, cancel);
+        practice.finish(notice, end);
         practice.apply_cancellation(c);
         panel.updated.set(None);
     }
@@ -294,14 +309,22 @@ impl Delegate {
         };
         let practice = &panel.practice;
         let expired = event_time() - native_at >= START_DEADLINE.as_secs_f64();
-        let retired = {
+        let retired_press = {
             let mut ended = practice.ended.borrow_mut();
-            let retired = ended.iter().any(|interval| interval.contains(&native_at));
+            // The button runs in the focused practice window. Its cutoff is
+            // authoritative even for a press whose first callback is still fresh.
+            // Other endings can be observed after focus or recording ownership changed.
+            let retired_press = ended.iter().any(|scope| {
+                scope.interval.contains(&native_at) && (scope.cancelled_by_button || expired)
+            });
             // Accepted Carbon source timestamps increase within a registration.
             // A newly installed registration starts at the current Carbon time.
-            ended.retain(|interval| interval.end > native_at);
-            retired
+            ended.retain(|scope| scope.interval.end > native_at);
+            retired_press
         };
+        if retired_press {
+            return None;
+        }
         if let Some(exercise) = practice.exercise.get() {
             let own_window = panel.practice_focused(self)
                 && event
@@ -325,9 +348,6 @@ impl Delegate {
         }
         // A fresh press observed in another app or window is ordinary even
         // if AppKit has not delivered the focus-loss callback yet.
-        if expired && retired {
-            return None;
-        }
         Some(HotKeyEvent::Press(event))
     }
 
@@ -366,7 +386,7 @@ impl Delegate {
             if exercise.generation.is_some() {
                 if !held && c.first_run_trial().is_some() {
                     if c.state.phase == Phase::Permissions {
-                        practice.finish("已在录音开始前结束练习。", true);
+                        practice.finish("已在录音开始前结束练习。", End::Cancel);
                         practice.apply_cancellation(c);
                     } else if c.state.phase == Phase::Recording {
                         c.stop();
@@ -378,7 +398,7 @@ impl Delegate {
             if trial_action(c, c.capture_permission_status().0, unlocked) != TrialAction::Start {
                 // An earlier short stroke may still be releasing audio.
                 if !c.busy() && !c.audio_input_busy() {
-                    practice.finish(UNAVAILABLE, false);
+                    practice.finish(UNAVAILABLE, End::Finish);
                 }
                 return;
             }
@@ -386,7 +406,7 @@ impl Delegate {
                 return;
             };
             if model.validate().is_err() {
-                practice.finish("本机模型不可用，请检查已安装的模型与引擎。", false);
+                practice.finish("本机模型不可用，请检查已安装的模型与引擎。", End::Finish);
                 return;
             }
             c.start_first_run_trial(SessionSource::Local(model));
@@ -404,7 +424,7 @@ impl Delegate {
                         )));
                 }
             } else {
-                practice.finish(UNAVAILABLE, false);
+                practice.finish(UNAVAILABLE, End::Finish);
             }
         });
     }

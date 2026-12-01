@@ -277,10 +277,52 @@ pub(in crate::app::first_run) fn run(
         "shortcut practice repair: a fresh Toggle stopped ordinary menu recording; the queued practice press did not stop it"
     );
 
+    // The press occurred inside the armed window but Carbon first delivered it
+    // after the explicit cancellation. The window is still focused.
+    click();
+    let armed_at = practice.exercise.get().unwrap().armed_at;
+    let delayed_at = event_time();
+    let delayed = press();
+    click();
+    assert!(!practice.is_armed() && status().contains("已取消快捷键练习"));
+    assert!(delayed_at >= armed_at && delayed_at < event_time());
+    assert!(event_time() - delayed_at < START_DEADLINE.as_secs_f64());
+    let before = backend.counts();
+    delegate.with_controller(|c| assert_eq!(c.state.phase, Phase::Ready));
+    let routed = delegate.classify_first_run_press(delayed, delayed_at);
+    let normal_route = matches!(routed, Some(HotKeyEvent::Press(_)));
+    let rejected = routed.is_none();
+    if let Some(event) = routed {
+        tx.send(event).unwrap();
+    }
+    poll(None);
+    delegate.with_controller(|c| {
+        assert!(
+            rejected && c.state.phase == Phase::Ready,
+            "first Carbon callback after explicit cancel: normal_route={normal_route}, phase={:?}",
+            c.state.phase
+        );
+    });
+    assert_eq!(backend.counts(), before);
+    asr.assert_no_job();
+    down();
+    delegate.with_controller(|c| {
+        assert_eq!(c.state.phase, Phase::Permissions);
+        assert!(c.first_run_trial().is_none());
+        c.cancel();
+    });
+    idle();
+    println!(
+        "shortcut practice repair: explicit cancel rejected a short-delayed practice press; a new press still reached ordinary permission preparation"
+    );
+
     // Carbon delivered this down more than 60 seconds after the exercise ended.
     // The ordinary Instant is clamped newer than the scope; the raw time is within it.
     let now = event_time();
-    practice.ended.borrow_mut().push((now - 63.1)..(now - 61.1));
+    practice.ended.borrow_mut().push(RetiredExercise {
+        interval: (now - 63.1)..(now - 61.1),
+        cancelled_by_button: false,
+    });
     let before = backend.counts();
     let mapped_now = Instant::now();
     let delayed = KeyPress {
@@ -296,7 +338,7 @@ pub(in crate::app::first_run) fn run(
             .is_none()
     );
     poll(None);
-    delegate.with_controller(|c| assert_eq!(c.state.phase, Phase::Ready));
+    delegate.with_controller(|c| assert_eq!(c.state.phase, Phase::Idle));
     assert_eq!(backend.counts(), before);
     asr.assert_no_job();
     println!(
@@ -319,6 +361,12 @@ pub(in crate::app::first_run) fn run(
             });
         }
         let new_at = event_time();
+        let late_callback = KeyPress {
+            application: new.application.clone(),
+            target: new.target.clone(),
+            ..press()
+        };
+        let late_at = event_time();
         let new = delegate.classify_first_run_press(new, new_at).unwrap();
         assert!(matches!(new, HotKeyEvent::Press(_)));
         assert!(
@@ -336,8 +384,12 @@ pub(in crate::app::first_run) fn run(
                 .ended
                 .borrow()
                 .iter()
-                .any(|interval| interval.contains(&new_at))
+                .any(|scope| scope.interval.contains(&new_at) && scope.interval.contains(&late_at))
         );
+        assert!(matches!(
+            delegate.classify_first_run_press(late_callback, late_at),
+            Some(HotKeyEvent::Press(_))
+        ));
         delegate.with_controller(|c| assert_eq!(c.state.generation(), generation));
         poll(None);
         delegate.with_controller(|c| {
