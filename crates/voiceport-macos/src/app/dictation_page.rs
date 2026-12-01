@@ -39,9 +39,68 @@ pub(super) struct ResultDetails<'a> {
     pub(super) target: Option<&'a str>,
 }
 
+impl ResultDetails<'_> {
+    fn matching_diagnostics(&self) -> Option<&GuiDictationDiagnostics> {
+        self.diagnostics.filter(|d| {
+            (d.session, d.generation) == (self.receipt.session, self.receipt.generation)
+        })
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Recovery {
+    observation: &'static str,
+    destination: RecoveryDestination,
+}
+
+#[derive(Clone, Copy)]
+enum RecoveryDestination {
+    Microphone,
+    Recognition,
+}
+
+impl Recovery {
+    fn from_result(result: ResultDetails<'_>) -> Option<Self> {
+        let failure = match result.receipt.transcription {
+            TranscriptionState::Failed => "本轮采集到音频信号，但转写失败。",
+            TranscriptionState::Empty => "本轮采集到音频信号，但没有识别到文字。",
+            _ => return None,
+        };
+        let signal = result.matching_diagnostics()?.capture?.signal;
+        let observation = match signal {
+            CaptureSignal::NoCallbacks => "本轮没有收到麦克风采样回调。",
+            CaptureSignal::NoFrames => "本轮没有收到有效音频帧。",
+            CaptureSignal::DigitalSilence => "本轮采集到的音频为数字静音。",
+            CaptureSignal::LowEnergy => "本轮采集到的音频信号很弱。",
+            CaptureSignal::Signal if result.receipt.block_reason == Some(Reason::CaptureFailed) => {
+                return None;
+            }
+            CaptureSignal::Signal => failure,
+            CaptureSignal::Unknown => return None,
+        };
+        let destination = if signal == CaptureSignal::Signal {
+            RecoveryDestination::Recognition
+        } else {
+            RecoveryDestination::Microphone
+        };
+        Some(Self {
+            observation,
+            destination,
+        })
+    }
+
+    fn button(self) -> (&'static str, Sel) {
+        match self.destination {
+            RecoveryDestination::Microphone => ("查看麦克风测试…", sel!(microphoneSettings:)),
+            RecoveryDestination::Recognition => ("检查来源和语言…", sel!(showPreferences:)),
+        }
+    }
+}
+
 pub(super) struct Snapshot<'a> {
     pub(super) attempt: Option<ResultDetails<'a>>,
     pub(super) retained: Option<ResultDetails<'a>>,
+    pub(super) active_generation: u64,
     pub(super) origin: Option<TranscriptOrigin>,
     pub(super) original: &'a str,
     pub(super) raw_available: bool,
@@ -161,7 +220,25 @@ fn next_step(receipt: Option<&GuiDictationReceipt>) -> &'static str {
     ""
 }
 
-fn details(shown: ResultDetails<'_>, newer: Option<ResultDetails<'_>>) -> String {
+fn append_reason(text: &mut String, receipt: &GuiDictationReceipt, recovery: Option<Recovery>) {
+    use std::fmt::Write;
+    if let Some(hint) = recovery {
+        let (action, _) = hint.button();
+        let _ = write!(text, "\n恢复提示：{} 选择「{action}」。", hint.observation);
+    } else if let Some(reason) = receipt.block_reason {
+        let reason = match reason {
+            Reason::EmptyTranscript => "本轮没有识别到文字。",
+            _ => reason_text(reason),
+        };
+        let _ = write!(text, "\n原因：{reason}");
+    }
+}
+
+fn details(
+    shown: ResultDetails<'_>,
+    newer: Option<ResultDetails<'_>>,
+    recovery: Option<Recovery>,
+) -> String {
     let r = shown.receipt;
     let automatic = if r.automatic { "是" } else { "否" };
     let stopped = if r.delivery.stopped { "是" } else { "否" };
@@ -199,13 +276,8 @@ fn details(shown: ResultDetails<'_>, newer: Option<ResultDetails<'_>>) -> String
     if is_retry {
         text.push_str("\n上方写入与读回记录属于原尝试。重试转写仅在工作台保留正文。");
     }
-    if let Some(reason) = r.block_reason {
-        text.push_str(&format!("\n原因：{}", reason_text(reason)));
-    }
-    if let Some(d) = shown
-        .diagnostics
-        .filter(|d| (d.session, d.generation) == (r.session, r.generation))
-    {
+    append_reason(&mut text, r, recovery.filter(|_| newer.is_none()));
+    if let Some(d) = shown.matching_diagnostics() {
         if let Some(c) = d.capture {
             let signal = match c.signal {
                 CaptureSignal::NoCallbacks => "无回调",
@@ -240,9 +312,7 @@ fn details(shown: ResultDetails<'_>, newer: Option<ResultDetails<'_>>) -> String
             "\n\n最近一次尝试：{}",
             receipt_text(newer.receipt)
         ));
-        if let Some(reason) = newer.receipt.block_reason {
-            text.push_str(&format!("\n{}", reason_text(reason)));
-        }
+        append_reason(&mut text, newer.receipt, recovery);
     }
     text
 }
@@ -273,7 +343,7 @@ define_class!(
 pub(super) struct Page {
     area: Retained<NSView>,
     headline: Retained<NSTextField>,
-    guidance: Retained<NSTextField>,
+    pub(super) guidance: Retained<NSTextField>,
     result_label: Retained<NSTextField>,
     empty: Retained<NSTextField>,
     shortcut: Retained<NSTextField>,
@@ -286,6 +356,7 @@ pub(super) struct Page {
     pub(super) edit: Retained<NSButton>,
     pub(super) copy: Retained<NSButton>,
     pub(super) raw_original: Retained<NSButton>,
+    pub(super) recovery: Retained<NSButton>,
     toggle: Retained<NSButton>,
     pub(super) open_file: Retained<NSButton>,
     cancel: Retained<NSButton>,
@@ -421,6 +492,16 @@ impl Page {
         );
         disclosure.setAccessibilityExpanded(false);
         let headline = label(mtm, area, "就绪", rect(2., top(344.), width - 4., 25.), 16.);
+        let recovery = make(
+            "查看麦克风测试…",
+            sel!(microphoneSettings:),
+            "voiceport.dictation.recovery-settings",
+            trailing(422.),
+            top(340.),
+            150.,
+        );
+        recovery.setHidden(true);
+        recovery.setEnabled(false);
         let guidance = label(mtm, area, "", rect(2., top(305.), width - 4., 35.), 12.);
         let result_label = label(
             mtm,
@@ -520,6 +601,7 @@ impl Page {
             edit,
             copy,
             raw_original,
+            recovery,
             toggle,
             open_file,
             cancel,
@@ -536,10 +618,11 @@ impl Page {
 
     // Link document views themselves, not the NSScrollView wrappers. Native
     // AppKit still decides which disabled/hidden views are valid key targets.
-    pub(super) fn key_views(&self) -> [&NSView; 10] {
+    pub(super) fn key_views(&self) -> [&NSView; 11] {
         [
             &self.disclosure,
             &self.open_file,
+            &self.recovery,
             &self.raw_original,
             &self.edit,
             &self.copy,
@@ -590,7 +673,29 @@ impl Page {
         } else {
             next_step(displayed_receipt)
         };
-        set_label(&self.guidance, guidance);
+        let recovery = s
+            .attempt
+            .filter(|attempt| attempt.receipt.generation == s.active_generation)
+            .filter(|_| {
+                s.activity.title.is_none() && !s.activity.can_transcribe_fragment && !incomplete
+            })
+            .and_then(Recovery::from_result);
+        self.update_recovery_button(recovery);
+        if let Some(recovery) = recovery {
+            if (has_text && !current_round)
+                || source_issue.is_some()
+                || displayed_receipt.is_some_and(needs_inspection)
+            {
+                set_label(
+                    &self.guidance,
+                    &format!("{}\n{guidance}", recovery.observation),
+                );
+            } else {
+                set_label(&self.guidance, recovery.observation);
+            }
+        } else {
+            set_label(&self.guidance, guidance);
+        }
         let tooltip = source_issue.map(NSString::from_str);
         if self.guidance.toolTip() != tooltip {
             self.guidance.setToolTip(tooltip.as_deref());
@@ -718,9 +823,9 @@ impl Page {
                 let newer = s
                     .attempt
                     .filter(|attempt| attempt.receipt.generation != shown.receipt.generation);
-                details(shown, newer)
+                details(shown, newer, recovery)
             } else if let Some(attempt) = s.attempt {
-                let description = details(attempt, None);
+                let description = details(attempt, None, recovery);
                 if has_text {
                     format!("当前正文没有对应的 GUI 回执。\n\n最近一次 GUI 尝试\n{description}")
                 } else {
@@ -733,6 +838,35 @@ impl Page {
             if *self.diagnostic.string() != *detail {
                 self.diagnostic.setString(&detail);
             }
+        }
+    }
+
+    fn update_recovery_button(&self, recovery: Option<Recovery>) {
+        let visible = recovery.is_some();
+        if let Some(recovery) = recovery {
+            let (title, action) = recovery.button();
+            set_title(&self.recovery, title);
+            if self.recovery.action() != Some(action) {
+                unsafe { self.recovery.setAction(Some(action)) };
+            }
+        }
+        if self.recovery.isHidden() == visible {
+            if !visible
+                && let Some(window) = self.recovery.window()
+                && window.firstResponder().as_deref() == Some(&****self.recovery)
+            {
+                window.makeFirstResponder(Some(&self.open_file));
+            }
+            self.recovery.setEnabled(visible);
+            self.recovery.setHidden(!visible);
+            self.headline.setFrameSize(NSSize::new(
+                if visible {
+                    self.recovery.frame().origin.x - 10.
+                } else {
+                    self.area.bounds().size.width - 4.
+                },
+                self.headline.frame().size.height,
+            ));
         }
     }
 

@@ -1,5 +1,7 @@
-//! Offscreen AppKit checks. The fixture installs no app delegate and creates no controller or device.
+//! Offscreen AppKit checks with unshown workbench windows and synthetic state.
 use super::*;
+
+mod result_recovery;
 
 pub(in crate::app) fn isolated_regression(mtm: MainThreadMarker) {
     let _application = NSApplication::sharedApplication(mtm);
@@ -268,4 +270,5 @@ pub(in crate::app) fn isolated_regression(mtm: MainThreadMarker) {
     println!(
         "workbench_native: native groups, bilingual names, selection, key loop, appearance and production window reuse passed offscreen"
     );
+    result_recovery::run(mtm);
 }

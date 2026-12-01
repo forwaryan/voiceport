@@ -129,6 +129,7 @@ pub(in crate::app::quick_panel) fn run(
             target: None,
         }),
         retained: None,
+        active_generation: second,
         origin: Some(dictation_page::TranscriptOrigin {
             generation: second,
             final_text: true,
