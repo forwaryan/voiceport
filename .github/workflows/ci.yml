@@ -24,6 +24,9 @@ jobs:
         shell: bash
     env:
       RUSTUP_TOOLCHAIN: 1.95.0
+      # Keep file and line numbers in test backtraces with less debug info.
+      # The test profile inherits dev, and rust-cache keys on this environment.
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
       CARGO_TERM_COLOR: always
       PYTHONDONTWRITEBYTECODE: '1'
     steps:
