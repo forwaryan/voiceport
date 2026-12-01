@@ -107,6 +107,41 @@ fn standalone_file_fixture_rejects_missing_and_malformed_audio_before_recognitio
 
 #[cfg(target_arch = "aarch64")]
 #[test]
+fn standalone_file_validates_the_second_channel_in_the_last_pcm_buffer() {
+    let folder = tempfile::tempdir().unwrap();
+    let selected = folder.path().join("float.wav");
+    let frames = 4097_u32;
+    let rate = 16_000_u32;
+    let data_bytes = frames * 2 * 4;
+    let mut bytes = b"RIFF\0\0\0\0WAVEfmt \x12\0\0\0\x03\0\x02\0".to_vec();
+    bytes.extend(rate.to_le_bytes());
+    bytes.extend((rate * 8).to_le_bytes());
+    bytes.extend(b"\x08\0\x20\0\0\0fact\x04\0\0\0");
+    bytes.extend(frames.to_le_bytes());
+    bytes.extend(b"data");
+    bytes.extend(data_bytes.to_le_bytes());
+    let size = bytes.len() as u32 + data_bytes;
+    bytes[4..8].copy_from_slice(&(size - 8).to_le_bytes());
+    bytes.resize(size as usize, 0);
+    fs::write(&selected, &bytes).unwrap();
+    let cancel = CancellationToken::new();
+    assert_eq!(
+        transcribe_local_input(&selected, &cancel, |_| Ok("fixture".into())),
+        Ok("fixture".into())
+    );
+
+    bytes[size as usize - 4..].copy_from_slice(&f32::NAN.to_le_bytes());
+    fs::write(&selected, bytes).unwrap();
+    assert_eq!(
+        transcribe_local_input(&selected, &cancel, |_| panic!(
+            "non-finite audio reached recognition"
+        )),
+        Err(INVALID_AUDIO)
+    );
+}
+
+#[cfg(target_arch = "aarch64")]
+#[test]
 fn standalone_batch_keeps_order_and_continues_after_a_bad_file() {
     let folder = tempfile::tempdir().unwrap();
     let first = wav(folder.path());

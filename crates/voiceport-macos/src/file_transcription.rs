@@ -411,7 +411,7 @@ impl Work {
 }
 
 fn validate_audio(path: &Path, cancel: &CancellationToken) -> Result<(), Error> {
-    crate::audio::read_pcm(path, |_| check_cancel(cancel).map_err(|e| e.message.into()))
+    crate::audio::validate_file_pcm(path, || check_cancel(cancel).map_err(|e| e.message.into()))
         .map_err(|_| INVALID_AUDIO)
 }
 
