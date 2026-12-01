@@ -6,9 +6,12 @@ VoicePort 是一个插件化的语音能力转接器。为已有 App 接好适�
 
 [下载 macOS 开发预览版 v0.3.20](https://github.com/forwaryan/voiceport/releases/tag/v0.3.20) · [快速开始](#快速开始) · [插件接入](#通过插件接入-app) · [命令行与集成](#命令行与集成)
 
-<a href="docs/images/voiceport-quick-panel-6980291.png"><img src="docs/images/voiceport-quick-panel-6980291.png" alt="VoicePort 菜单栏快捷面板显示未配置来源。面板提供添加转写方式、打开完整界面和转写音频文件入口。" width="320"></a>
+| 菜单栏快捷面板 | 偏好设置 |
+| :---: | :---: |
+| <a href="docs/images/voiceport-quick-panel-6980291.png"><img src="docs/images/voiceport-quick-panel-6980291.png" alt="VoicePort 菜单栏快捷面板显示未配置来源。面板提供添加转写方式、打开完整界面和转写音频文件入口。" width="340"></a> | <a href="docs/images/voiceport-preferences-05fe8cb.png"><img src="docs/images/voiceport-preferences-05fe8cb.png" alt="VoicePort 工作台的偏好设置。左侧按工作、配置和系统分组，右侧显示历史保留、快捷键、识别语言和输入权限。" width="468"></a> |
+| 选择或添加转写方式、打开完整界面，或转写音频文件。 | 设置快捷键、识别语言、输入权限和历史保留。 |
 
-*macOS 快捷面板，基于 `main` 的 `6980291`，使用原生 AppKit 离屏渲染的合成场景。此时尚未配置转写来源。[早期快捷面板](docs/images/voiceport-quick-panel-20261116.webp)*
+<sub>点击图片可查看原图。快捷面板是基于 <code>6980291</code> 的原生 AppKit 离屏合成场景，尚未配置转写来源。偏好设置来自与 <code>05fe8cb</code> 同源码树的 VoicePort Test 隔离实窗（PR #102），使用独立测试配置。<a href="docs/images/voiceport-quick-panel-20261116.webp">早期快捷面板</a> · <a href="docs/images/voiceport-preferences-20261116.webp">早期偏好设置</a></sub>
 
 ## 快速开始
 
@@ -46,10 +49,6 @@ VoicePort 是一个插件化的语音能力转接器。为已有 App 接好适�
 每轮固定使用选定的来源，调用失败时可查看原因。HTTP 与 JSONL 来源使用各自的配置和凭据。本机模型、HTTP 与 JSONL 来源均无需 Codex 登录。微信可作为文字输入目标，微信语音识别来源尚未接入。
 
 ## 工作台与配置
-
-<a href="docs/images/voiceport-preferences-05fe8cb.png"><img src="docs/images/voiceport-preferences-05fe8cb.png" alt="VoicePort 工作台的偏好设置。左侧按工作、配置和系统分组，右侧显示历史保留、快捷键、识别语言和输入权限。" width="816"></a>
-
-*工作台「偏好设置」隔离实窗，来自与 `main` `05fe8cb` 同源码树的 VoicePort Test（PR #102）。画面使用独立测试配置。点击可查看原图。[早期偏好设置](docs/images/voiceport-preferences-20261116.webp)*
 
 - **听写与快捷键。** 可切换按一下开始和结束，或按住说话、松开结束。可自定义组合键，单次听写最长 3 分钟。输入与权限中可选择麦克风，使用仅转写模式，或为自动输入准备权限。[日常操作](docs/USAGE.md#快捷键与一次听写)
 - **词典、场景与应用输出规则。** 可替换专有词，保存常用听写场景，并按目标应用绑定文字处理规则。指定应用还可在匹配时使用场景里的本机模型和语言。[配置与匹配规则](docs/DICTATION_WORKFLOWS.md#应用输出规则)
