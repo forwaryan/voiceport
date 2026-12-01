@@ -222,10 +222,17 @@ pub(super) fn run(mtm: MainThreadMarker) {
     let guidance = page.guidance.stringValue().to_string();
     assert!(guidance.contains("转写失败") && guidance.contains("先检查原输入框"));
 
+    // Direct first-responder assignment can succeed even when AppKit skips
+    // buttons in the keyboard loop under the current macOS navigation setting.
+    let keyboard_navigation = app.isFullKeyboardAccessEnabled();
     let recovery_responder: &NSResponder = recovery;
     let can_focus = window.makeFirstResponder(Some(recovery))
         && window.firstResponder().as_deref() == Some(recovery_responder);
-    if can_focus {
+    println!(
+        "result_recovery_native: keyboard_navigation={keyboard_navigation} direct_focus={can_focus}"
+    );
+    if keyboard_navigation {
+        assert!(can_focus);
         window.selectPreviousKeyView(None);
         assert_eq!(
             window.firstResponder().as_deref(),
@@ -241,6 +248,10 @@ pub(super) fn run(mtm: MainThreadMarker) {
         "成功的合成正文",
     );
     assert!(recovery.isHidden() && !recovery.isEnabled());
+    assert_ne!(
+        unsafe { page.open_file.nextValidKeyView() }.as_deref(),
+        Some(recovery_view)
+    );
     assert!(!page.diagnostic.string().to_string().contains("恢复提示"));
     assert!(page.copy.isEnabled() && page.edit.isEnabled());
     if can_focus {
