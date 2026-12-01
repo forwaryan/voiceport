@@ -321,7 +321,7 @@ pub(in crate::app::first_run) fn run(
     let now = event_time();
     practice.ended.borrow_mut().push(RetiredExercise {
         interval: (now - 63.1)..(now - 61.1),
-        cancelled_by_button: false,
+        reject_before: now - 63.1,
     });
     let before = backend.counts();
     let mapped_now = Instant::now();
@@ -404,6 +404,88 @@ pub(in crate::app::first_run) fn run(
     println!(
         "shortcut practice repair: queued old practice presses were discarded; fresh other-window and external presses used ordinary routing before the loss callback"
     );
+    let window_delegate: &ProtocolObject<dyn NSWindowDelegate> = ProtocolObject::from_ref(delegate);
+    let app_delegate: &ProtocolObject<dyn NSApplicationDelegate> =
+        ProtocolObject::from_ref(delegate);
+    for foreign_app in [false, true] {
+        click();
+        let old_at = event_time();
+        // Observe this exact practice window still focused after the old down.
+        // The down has not reached Carbon classification yet.
+        delegate.with_controller(|c| delegate.sync_first_run_practice(c));
+        practice.fixture_focused.set(Some(false));
+        let after_focus_loss = || {
+            let mut event = press();
+            if foreign_app {
+                event.application = None;
+                event.target = Some(crate::input_target::ApplicationTarget {
+                    pid: 12345,
+                    bundle: "voiceport.fixture.foreign".into(),
+                });
+            }
+            event
+        };
+        let new_at = event_time();
+        if foreign_app {
+            let notification = unsafe {
+                NSNotification::notificationWithName_object(
+                    NSApplicationDidResignActiveNotification,
+                    Some(&app),
+                )
+            };
+            app_delegate.applicationDidResignActive(&notification);
+        } else {
+            let notification = unsafe {
+                NSNotification::notificationWithName_object(
+                    NSWindowDidResignKeyNotification,
+                    Some(&panel.window),
+                )
+            };
+            window_delegate.windowDidResignKey(&notification);
+        }
+        assert!(!practice.is_armed());
+        assert!(event_time() - old_at < START_DEADLINE.as_secs_f64());
+        let before = backend.counts();
+        let old = delegate.classify_first_run_press(after_focus_loss(), old_at);
+        let normal_route = matches!(old, Some(HotKeyEvent::Press(_)));
+        let rejected = old.is_none();
+        if let Some(event) = old {
+            tx.send(event).unwrap();
+        }
+        poll(None);
+        delegate.with_controller(|c| {
+            let phase = c.state.phase;
+            if phase == Phase::Permissions {
+                c.cancel(); // Keep even the negative control before audio admission.
+            }
+            assert!(
+                rejected && phase == Phase::Idle,
+                "first callback after observed focus loss: normal_route={normal_route}, phase={phase:?}"
+            );
+        });
+        assert_eq!(backend.counts(), before);
+        asr.assert_no_job();
+
+        // Both callbacks observe the same destination. The new press happened
+        // after the synthetic focus switch but before the loss notification.
+        let new = delegate
+            .classify_first_run_press(after_focus_loss(), new_at)
+            .unwrap();
+        assert!(matches!(new, HotKeyEvent::Press(_)));
+        tx.send(new).unwrap();
+        poll(None);
+        delegate.with_controller(|c| {
+            assert_eq!(c.state.phase, Phase::Permissions);
+            assert!(c.first_run_trial().is_none());
+            c.cancel();
+        });
+        idle();
+        practice.fixture_focused.set(Some(true));
+        render();
+    }
+    println!(
+        "shortcut practice repair: late old keys rejected after window and app resignation, new keys before the notification still reached ordinary preparation"
+    );
     delegate.with_controller(|c| c.automatic = true);
     render();
 
@@ -427,7 +509,6 @@ pub(in crate::app::first_run) fn run(
     assert!(status().contains("已取消快捷键练习"));
 
     click();
-    let window_delegate: &ProtocolObject<dyn NSWindowDelegate> = ProtocolObject::from_ref(delegate);
     let unrelated = NSView::initWithFrame(NSView::alloc(delegate.mtm()), NSRect::ZERO);
     let resign = |object: &AnyObject| unsafe {
         NSNotification::notificationWithName_object(NSWindowDidResignKeyNotification, Some(object))
@@ -454,8 +535,12 @@ pub(in crate::app::first_run) fn run(
     down();
     let generation = recording();
     let (incoming, token) = asr.take_live_local(generation, false);
+    let old_at = event_time();
+    let old = press();
+    delegate.with_controller(|c| delegate.sync_first_run_practice(c));
     panel.window.close();
     assert!(token.is_cancelled() && !practice.is_armed());
+    assert!(delegate.classify_first_run_press(old, old_at).is_none());
     assert!(result().is_empty());
     drop(incoming);
     asr.stale_reply(generation);

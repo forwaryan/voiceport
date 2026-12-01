@@ -19,6 +19,7 @@ const UNAVAILABLE: &str = "练习当前不可用，请检查下方就绪状态�
 #[derive(Clone, Copy)]
 struct Exercise {
     armed_at: f64,
+    focused_through: f64,
     mode: ShortcutMode,
     shortcut: Shortcut,
     generation: Option<u64>,
@@ -28,11 +29,12 @@ enum End {
     Finish,
     Cancel,
     CancelByButton,
+    ContextLost,
 }
 
 struct RetiredExercise {
     interval: Range<f64>,
-    cancelled_by_button: bool,
+    reject_before: f64,
 }
 
 fn ordinary_recording(c: &Controller) -> bool {
@@ -84,9 +86,17 @@ impl Practice {
         let Some(exercise) = self.exercise.take() else {
             return;
         };
+        let observed_end = event_time();
+        let reject_before = match end {
+            End::CancelByButton => observed_end,
+            // AppKit tells us that focus was lost, not when input changed
+            // ownership. The last focused observation is a lower bound.
+            End::ContextLost => exercise.focused_through,
+            End::Cancel | End::Finish => exercise.armed_at,
+        };
         self.ended.borrow_mut().push(RetiredExercise {
-            interval: exercise.armed_at..event_time(),
-            cancelled_by_button: matches!(end, End::CancelByButton),
+            interval: exercise.armed_at..observed_end,
+            reject_before,
         });
         self.notice.set((!notice.is_empty()).then_some(notice));
         if !matches!(end, End::Finish) {
@@ -209,8 +219,10 @@ impl Delegate {
                 {
                     c.close_first_run_trial();
                     panel.practice.notice.set(None);
+                    let armed_at = event_time();
                     panel.practice.exercise.set(Some(Exercise {
-                        armed_at: event_time(),
+                        armed_at,
+                        focused_through: armed_at,
                         mode: self.ivars().shortcut_mode.get(),
                         shortcut: self.ivars().shortcut_binding.get(),
                         generation: None,
@@ -244,7 +256,7 @@ impl Delegate {
             .get()
             .filter(|panel| panel.practice.is_armed())
         {
-            panel.practice.finish(notice, End::Cancel);
+            panel.practice.finish(notice, End::ContextLost);
             self.with_controller(|c| panel.practice.apply_cancellation(c));
             panel.updated.set(None);
         }
@@ -256,11 +268,12 @@ impl Delegate {
         };
         let practice = &panel.practice;
         practice.apply_cancellation(c);
-        let Some(exercise) = practice.exercise.get() else {
+        let Some(mut exercise) = practice.exercise.get() else {
             return;
         };
+        let observed_at = event_time();
         let (notice, end) = if !panel.practice_focused(self) {
-            (LOST_FOCUS, End::Cancel)
+            (LOST_FOCUS, End::ContextLost)
         } else if !self.can_prepare_permissions()
             || !panel.practice_registered(self)
             || exercise.mode != self.ivars().shortcut_mode.get()
@@ -285,11 +298,15 @@ impl Delegate {
                     End::Finish,
                 )
             } else {
+                exercise.focused_through = observed_at;
+                practice.exercise.set(Some(exercise));
                 return;
             }
         } else if ordinary_recording(c) {
             ("已开始普通听写，快捷键练习已结束。", End::Finish)
         } else {
+            exercise.focused_through = observed_at;
+            practice.exercise.set(Some(exercise));
             return;
         };
         practice.finish(notice, end);
@@ -311,11 +328,8 @@ impl Delegate {
         let expired = event_time() - native_at >= START_DEADLINE.as_secs_f64();
         let retired_press = {
             let mut ended = practice.ended.borrow_mut();
-            // The button runs in the focused practice window. Its cutoff is
-            // authoritative even for a press whose first callback is still fresh.
-            // Other endings can be observed after focus or recording ownership changed.
             let retired_press = ended.iter().any(|scope| {
-                scope.interval.contains(&native_at) && (scope.cancelled_by_button || expired)
+                scope.interval.contains(&native_at) && (native_at < scope.reject_before || expired)
             });
             // Accepted Carbon source timestamps increase within a registration.
             // A newly installed registration starts at the current Carbon time.
@@ -342,7 +356,9 @@ impl Delegate {
                     .then_some(HotKeyEvent::PracticePress(event, exercise.armed_at));
             }
             // A delayed Carbon callback can observe a new foreground app.
-            if expired && native_at >= exercise.armed_at {
+            if native_at >= exercise.armed_at
+                && (expired || (!own_window && native_at < exercise.focused_through))
+            {
                 return None;
             }
         }
