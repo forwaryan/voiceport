@@ -40,6 +40,16 @@ impl Row {
 }
 
 impl Batch {
+    fn successful_results<'a>(
+        &'a self,
+        jobs: &'a service::Jobs,
+    ) -> impl Iterator<Item = (&'a std::path::Path, &'a str)> {
+        self.rows.iter().filter_map(move |row| {
+            let (_, text) = jobs.result(row.operation()?).ok()?;
+            Some((row.path.as_path(), text?))
+        })
+    }
+
     pub(super) fn start(&mut self, controller: &mut Controller) {
         if controller.busy() {
             return;
@@ -160,6 +170,35 @@ impl Page {
         self.operation.borrow().as_ref().map(|job| job.id.clone())
     }
 
+    pub(super) fn finish_batch_export(
+        &self,
+        owner: &Delegate,
+        url: Option<&NSURL>,
+        format: ExportFormat,
+    ) {
+        let Some(directory) = url.and_then(path_from_url) else {
+            set_label(&self.notice, "请选择本地保存目录。");
+            return;
+        };
+        owner.with_controller(|controller| {
+            let batch = self.batch.borrow();
+            let Some(batch) = batch.as_ref() else { return };
+            let outcomes = file_export::save_batch(
+                &directory,
+                format,
+                batch.successful_results(&controller.file_jobs),
+            );
+            let written = outcomes.iter().filter(|outcome| outcome.is_ok()).count();
+            let failed = outcomes.len() - written;
+            let message = if failed == 0 {
+                format!("已导出 {written} 项。")
+            } else {
+                format!("已导出 {written} 项，{failed} 项保存失败。请检查所选目录。")
+            };
+            set_label(&self.notice, &message);
+        });
+    }
+
     pub(super) fn refresh_batch(&self, batch: &Batch, controller: &Controller) {
         let jobs = &controller.file_jobs;
         let mut pending = false;
@@ -241,6 +280,9 @@ impl Page {
         self.save_text.setEnabled(can_choose && result.is_some());
         self.save_markdown
             .setEnabled(can_choose && result.is_some());
+        self.save_batch.setEnabled(
+            can_choose && batch.started && batch.successful_results(jobs).next().is_some(),
+        );
         self.show_result(result);
         set_label(
             &self.activity,

@@ -345,9 +345,12 @@ pub fn isolated_file_transcription_regression(mtm: MainThreadMarker) {
         result,
         text,
         markdown,
+        batch_export,
     ] = page.key_views();
     assert!(choose.isDescendantOf(&view) && source.isDescendantOf(&view));
     assert!(files.isDescendantOf(&view) && files.isHidden());
+    assert!(batch_export.isDescendantOf(&view) && batch_export.isHidden());
+    assert!(!page.save_batch.isEnabled());
     assert!(start_control.isDescendantOf(&view) && cancel.isDescendantOf(&view));
     assert!(
         result.isDescendantOf(&view)
@@ -573,6 +576,76 @@ pub fn isolated_file_transcription_regression(mtm: MainThreadMarker) {
     source_selection(&app, &input);
 }
 
+fn batch_export_layout(app: &NSApplication, page: &Page, output: &Path) {
+    use objc2_foundation::NSDictionary;
+    let policy = NSApplicationActivationPolicy::Prohibited;
+    app.setActivationPolicy(policy);
+    let assert_offscreen = || {
+        assert_eq!(app.activationPolicy(), policy);
+        assert!(!app.isActive() && app.keyWindow().is_none() && app.mainWindow().is_none());
+    };
+    assert_offscreen();
+    let view = page.content_view();
+    let original = view.frame();
+    assert!(unsafe { view.superview() }.is_none());
+    let (window, workbench) = workbench::Workbench::build(app.mtm(), workbench::Language::Chinese);
+    workbench.mount(workbench::Page::Files, &view, &page.key_views());
+    workbench.select(workbench::Page::Files);
+    window.setContentSize(window.contentMinSize());
+    let root = window.contentView().unwrap();
+    for (name, appearance) in [
+        ("light", unsafe { NSAppearanceNameAqua }),
+        ("dark", unsafe { NSAppearanceNameDarkAqua }),
+    ] {
+        window.setAppearance(NSAppearance::appearanceNamed(appearance).as_deref());
+        root.layoutSubtreeIfNeeded();
+        let button = &*page.save_batch;
+        assert_eq!(&*button.effectiveAppearance().name(), appearance);
+        assert!(!button.isHiddenOrHasHiddenAncestor() && button.isAccessibilityEnabled());
+        assert_eq!(
+            button.accessibilityRole().as_deref(),
+            Some(unsafe { NSAccessibilityButtonRole })
+        );
+        assert_eq!(
+            NSAccessibility::accessibilityLabel(button).as_deref(),
+            Some(ns_string!("导出成功项"))
+        );
+        assert_eq!(
+            NSAccessibility::accessibilityIdentifier(button).as_deref(),
+            Some(ns_string!("voiceport.file.export-successes"))
+        );
+        let frame = root.convertRect_fromView(button.bounds(), Some(button));
+        let bounds = root.bounds();
+        assert!(frame.origin.x >= 0. && frame.origin.y >= 0.);
+        assert!(frame.max().x <= bounds.max().x && frame.max().y <= bounds.max().y);
+        assert!(page.save_markdown.frame().max().x < button.frame().origin.x);
+        assert!(page.save_text.frame().max().x < page.save_markdown.frame().origin.x);
+        assert!(button.window().is_some_and(|owner| owner == window) && !window.isVisible());
+        root.display();
+        let bitmap = root.bitmapImageRepForCachingDisplayInRect(bounds).unwrap();
+        root.cacheDisplayInRect_toBitmapImageRep(bounds, &bitmap);
+        let png = unsafe {
+            bitmap.representationUsingType_properties(
+                NSBitmapImageFileType::PNG,
+                &NSDictionary::new(),
+            )
+        }
+        .unwrap();
+        fs::File::create_new(output.join(format!("files-batch-export-{name}.png")))
+            .unwrap()
+            .write_all(&png.to_vec())
+            .unwrap();
+        assert_offscreen();
+        println!(
+            "PASS {name} minimum workbench {}x{}: export AXButton labeled 导出成功项, enabled, visible, no overlap",
+            bounds.size.width, bounds.size.height
+        );
+    }
+    view.removeFromSuperview();
+    view.setFrame(original);
+    window.close();
+}
+
 fn local_batch(app: &NSApplication, owner: &Delegate, folder: &Path) {
     use crate::{
         lifecycle::Phase,
@@ -627,8 +700,13 @@ fn local_batch(app: &NSApplication, owner: &Delegate, folder: &Path) {
             .indexOfItemWithTitle(ns_string!("Synthetic local model")),
     );
     act(&page.source);
-    let paths =
-        ["batch-first.wav", "batch-bad.wav", "batch-last.wav"].map(|name| folder.join(name));
+    fs::create_dir(folder.join("second-source")).unwrap();
+    let paths = [
+        "batch-same.wav",
+        "batch-bad.wav",
+        "second-source/batch-same.wav",
+    ]
+    .map(|name| folder.join(name));
     let url = |path: &Path| NSURL::fileURLWithPath(&NSString::from_str(path.to_str().unwrap()));
     let urls = paths.each_ref().map(|path| url(path));
     let choose = |urls: &[&NSURL]| {
@@ -655,6 +733,7 @@ fn local_batch(app: &NSApplication, owner: &Delegate, folder: &Path) {
         "local multiselect after single-file success"
     );
     assert!(page.start.isEnabled() && !page.source.isEnabled());
+    assert!(!page.save_batch.isHidden() && !page.save_batch.isEnabled());
     assert!(CALLS.lock().unwrap().is_empty());
     fs::write(&paths[1], b"corrupt").unwrap();
     write(2, 3);
@@ -695,6 +774,7 @@ fn local_batch(app: &NSApplication, owner: &Delegate, folder: &Path) {
     assert!(page.start.isEnabled());
     act(&page.start);
     let first = page.export_operation().unwrap();
+    assert!(!page.save_batch.isEnabled());
     owner.with_controller(|c| {
         c.language = "zh".into();
         c.source_id = "first".into();
@@ -729,21 +809,94 @@ fn local_batch(app: &NSApplication, owner: &Delegate, folder: &Path) {
     );
     select(1);
     assert!(page.notice.stringValue().to_string().contains("完整解码"));
-    assert!(!page.save_text.isEnabled());
+    assert!(!page.save_text.isEnabled() && page.save_batch.isEnabled());
     assert_eq!(*CALLS.lock().unwrap(), [1, 3]);
-    for (index, value) in [(0, 1), (2, 3)] {
+    let exports = folder.join("batch-exports");
+    fs::create_dir(&exports).unwrap();
+    let previous = exports.join("batch-same.txt");
+    fs::write(&previous, b"existing result").unwrap();
+    act(&page.save_batch); // Cancelled picker.
+    assert_eq!(fs::read_dir(&exports).unwrap().count(), 1);
+    assert!(page.notice.stringValue().to_string().contains("完整解码"));
+    let export = |folder: &Path, format| {
+        page.fixture.borrow_mut().as_mut().unwrap().batch_save = Some((url(folder), format));
+        act(&page.save_batch);
+    };
+    let original_audio = paths.each_ref().map(|path| fs::read(path).unwrap());
+    export(&exports, ExportFormat::Text);
+    assert_eq!(page.notice.stringValue().to_string(), "已导出 2 项。");
+    assert_eq!(fs::read_dir(&exports).unwrap().count(), 3);
+    assert_eq!(fs::read(&previous).unwrap(), b"existing result");
+    let alias = exports.join("batch-same.md");
+    std::os::unix::fs::symlink(&paths[0], &alias).unwrap();
+    export(&exports, ExportFormat::Markdown);
+    assert_eq!(page.notice.stringValue().to_string(), "已导出 2 项。");
+    assert_eq!(fs::read_dir(&exports).unwrap().count(), 6);
+    assert_eq!(fs::read_link(&alias).unwrap(), paths[0]);
+    for (index, value, suffix) in [(0, 1, 2), (2, 3, 3)] {
         select(index);
         let output = folder.join(format!("row-{value}.txt"));
         page.fixture.borrow_mut().as_mut().unwrap().save = Some(url(&output));
         act(&page.save_text);
-        assert_eq!(fs::read_to_string(output).unwrap(), format!("row {value}"));
+        let single = fs::read(output).unwrap();
+        assert_eq!(single, format!("row {value}").as_bytes());
+        assert_eq!(
+            fs::read(exports.join(format!("batch-same-{suffix}.txt"))).unwrap(),
+            single
+        );
+        let output = folder.join(format!("row-{value}.md"));
+        page.fixture.borrow_mut().as_mut().unwrap().save = Some(url(&output));
+        act(&page.save_markdown);
+        assert_eq!(
+            fs::read(exports.join(format!("batch-same-{suffix}.md"))).unwrap(),
+            fs::read(output).unwrap(),
+        );
     }
+    assert_eq!(
+        paths.each_ref().map(|path| fs::read(path).unwrap()),
+        original_audio
+    );
     write(1, 2);
     act(&page.start);
     settle();
     select(1);
     assert_eq!(page.result.string().to_string(), "row 2");
     assert_eq!(*CALLS.lock().unwrap(), [1, 3, 2]);
+    let blocked = folder.join("blocked-exports");
+    fs::create_dir(&blocked).unwrap();
+    for number in 1..=file_export::MAX_NAMES {
+        let name = if number == 1 {
+            "batch-same.txt".into()
+        } else {
+            format!("batch-same-{number}.txt")
+        };
+        fs::write(blocked.join(name), b"previous export").unwrap();
+    }
+    export(&blocked, ExportFormat::Text);
+    assert!(
+        page.notice
+            .stringValue()
+            .to_string()
+            .contains("已导出 1 项，2 项保存失败")
+    );
+    assert_eq!(
+        fs::read_dir(&blocked).unwrap().count(),
+        file_export::MAX_NAMES + 1
+    );
+    assert_eq!(fs::read(blocked.join("batch-bad.txt")).unwrap(), b"row 2");
+    assert_eq!(
+        fs::read(blocked.join("batch-same.txt")).unwrap(),
+        b"previous export"
+    );
+    select(2);
+    assert_eq!(page.result.string().to_string(), "row 3");
+    assert!(page.save_text.isEnabled() && page.save_batch.isEnabled());
+    println!(
+        "PASS batch export: explicit action, cancelled picker, input-order TXT and Markdown bytes, regular and symlink collisions, partial failure and original results"
+    );
+    if let Some(directory) = std::env::var_os("VOICEPORT_FILE_FIXTURE_SCREENSHOTS") {
+        batch_export_layout(app, page, Path::new(&directory));
+    }
     let mut generation_after_trial = 0;
     owner.with_controller(|c| {
         assert!(!c.busy());
@@ -775,6 +928,16 @@ fn local_batch(app: &NSApplication, owner: &Delegate, folder: &Path) {
             assert_eq!(status.error.as_ref().unwrap().code, code);
         });
     }
+    assert!(!page.save_batch.isEnabled());
+    let before = fs::read_dir(&exports).unwrap().count();
+    export(&exports, ExportFormat::Text);
+    assert_eq!(before, fs::read_dir(&exports).unwrap().count());
+    page.fixture
+        .borrow_mut()
+        .as_mut()
+        .unwrap()
+        .batch_save
+        .take();
     assert_eq!(*CALLS.lock().unwrap(), [1, 3, 2, 0, 4]);
     CALLS.lock().unwrap().clear();
 

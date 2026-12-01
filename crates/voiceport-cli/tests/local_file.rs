@@ -229,6 +229,76 @@ fn local_batch_checks_arguments_and_shared_setup_before_any_file() {
     assert!(!root.join("models").exists());
 }
 
+#[test]
+fn local_batch_export_options_at_normal_entry_point() {
+    let temp = tempfile::tempdir().unwrap();
+    let directory = temp.path().to_str().unwrap();
+    let native = cfg!(all(target_os = "macos", target_arch = "aarch64"));
+    for binary in [
+        env!("CARGO_BIN_EXE_voiceport"),
+        env!("CARGO_BIN_EXE_voiceport-rs"),
+    ] {
+        let help = invoke(binary, temp.path(), &["transcribe-local", "--help"], 0);
+        assert!(
+            help["data"]["text"]
+                .as_str()
+                .unwrap()
+                .contains("--output-dir")
+        );
+        for options in [
+            vec!["--format", "text"],
+            vec!["--output-dir"],
+            vec!["--output-dir", "relative"],
+            vec!["--output-dir", directory, "--output-dir", directory],
+            vec!["--output-dir", directory, "--format", "srt"],
+            vec![
+                "--output-dir",
+                directory,
+                "--format",
+                "text",
+                "--format",
+                "markdown",
+            ],
+        ] {
+            let mut args = vec![
+                "transcribe-local",
+                "first.wav",
+                "second.wav",
+                "--model",
+                MODEL,
+            ];
+            args.extend(options);
+            let response = invoke(binary, temp.path(), &args, 2);
+            assert_eq!(response["error"]["code"], "invalid_arguments");
+            assert!(response["data"].is_null());
+        }
+        let (exit, code) = if native {
+            (1, "source_unavailable")
+        } else {
+            (7, "unsupported")
+        };
+        for format in [
+            vec![],
+            vec!["--format", "text"],
+            vec!["--format", "markdown"],
+        ] {
+            let mut args = vec![
+                "transcribe-local",
+                "--model",
+                MODEL,
+                "--output-dir",
+                directory,
+            ];
+            args.extend(format);
+            args.extend(["--", "first.wav", "--second.wav"]);
+            let response = invoke(binary, temp.path(), &args, exit);
+            assert_eq!(response["error"]["code"], code);
+            assert!(response["data"].is_null());
+        }
+    }
+    assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 0);
+}
+
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 #[test]
 fn local_batch_preflights_engine_integrity_without_changing_single_file_precedence() {

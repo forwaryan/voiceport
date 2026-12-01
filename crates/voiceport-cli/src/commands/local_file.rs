@@ -5,17 +5,20 @@ use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
 };
-use voiceport_control::Response;
+use voiceport_control::{FileFormat, Response};
 use voiceport_core::audio::MAXIMUM_LOCAL_FILES;
 
 pub(super) async fn execute(args: &[String]) -> Result<Response, Response> {
     let (mut model, mut language) = (None, None);
+    let (mut output_dir, mut format) = (None, None);
     let mut paths = Vec::new();
     let mut args = args.iter();
     while let Some(arg) = args.next() {
         let option = match arg.as_str() {
             "--model" if model.is_none() => &mut model,
             "--language" if language.is_none() => &mut language,
+            "--output-dir" if output_dir.is_none() => &mut output_dir,
+            "--format" if format.is_none() => &mut format,
             "--" => {
                 paths.extend(args.map(PathBuf::from));
                 break;
@@ -39,36 +42,51 @@ pub(super) async fn execute(args: &[String]) -> Result<Response, Response> {
         return Err(invalid());
     }
     let model = model.ok_or_else(invalid)?;
+    let output_dir = output_dir.map(PathBuf::from);
+    let output = match (output_dir.as_deref(), format.as_deref()) {
+        (None, None) => None,
+        (Some(dir), None | Some("text")) if dir.is_absolute() => Some((dir, FileFormat::Text)),
+        (Some(dir), Some("markdown")) if dir.is_absolute() => Some((dir, FileFormat::Markdown)),
+        _ => return Err(invalid()),
+    };
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     {
         let language = language.unwrap_or_else(|| "auto".into());
-        run_cancellable(move |cancel, interrupted| {
-            let mut data = serde_json::json!({
-                "source": model,
-                "language": language,
-                "destination": {"kind": "on_device"},
-                "delivery": "none",
-            });
-            if let [path] = paths.as_slice() {
+        let mut data = serde_json::json!({
+            "source": model,
+            "language": language,
+            "destination": {"kind": "on_device"},
+            "delivery": "none",
+        });
+        let (paths, mut results) = run_cancellable(move |cancel, interrupted| {
+            let results = if let [path] = paths.as_slice() {
                 let text =
                     voiceport_macos::transcribe_local_file(path, &model, &language, &cancel)?;
-                data["text"] = text.into();
-                return Ok(Response::ok(data));
-            }
-            let results = voiceport_macos::transcribe_local_batch(
-                &paths,
-                &model,
-                &language,
-                &cancel,
-                interrupted,
-            )?;
-            batch_response(data, &paths, results)
+                vec![Ok(text)]
+            } else {
+                voiceport_macos::transcribe_local_batch(
+                    &paths,
+                    &model,
+                    &language,
+                    &cancel,
+                    interrupted,
+                )?
+            };
+            Ok((paths, results))
         })
-        .await
+        .await?;
+        if paths.len() == 1 && output.is_none() {
+            let text = results
+                .remove(0)
+                .expect("single-file recognition reports errors directly");
+            data["text"] = text.into();
+            return Ok(Response::ok(data));
+        }
+        batch_response(data, &paths, results, output)
     }
     #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
     {
-        let _ = (model, language);
+        let _ = (model, language, output);
         Err(Response::error(
             "unsupported",
             "Local file transcription requires an Apple Silicon macOS CLI.",
@@ -85,8 +103,41 @@ fn batch_response(
     mut data: serde_json::Value,
     paths: &[PathBuf],
     results: Vec<Result<String, voiceport_control::Failure>>,
+    output: Option<(&std::path::Path, FileFormat)>,
 ) -> Result<Response, Response> {
     let failed = results.iter().any(Result::is_err);
+    let mut export_failed = false;
+    if let Some((directory, format)) = output {
+        use serde_json::json;
+        use voiceport_macos::file_export::{ExportFormat, save_batch};
+        let format = match format {
+            FileFormat::Text => ExportFormat::Text,
+            FileFormat::Markdown => ExportFormat::Markdown,
+        };
+        let successes: Vec<_> = paths
+            .iter()
+            .zip(&results)
+            .filter_map(|(path, result)| Some((path.as_path(), result.as_deref().ok()?)))
+            .collect();
+        let outcomes = save_batch(directory, format, successes.iter().copied());
+        let written_count = outcomes.iter().filter(|result| result.is_ok()).count();
+        let failed_count = outcomes.len() - written_count;
+        export_failed = failed_count != 0;
+        let receipts: Vec<_> = successes
+            .into_iter()
+            .zip(outcomes)
+            .map(|((path, _), result)| match result {
+                Ok(output) => json!({"path": path, "output": output}),
+                Err(_) => json!({"path": path, "error": {
+                    "code": "export_error", "message": "无法将结果保存到所选目录。"
+                }}),
+            })
+            .collect();
+        data["export"] = json!({
+            "format": format.extension(), "written": written_count, "failed": failed_count,
+            "results": receipts,
+        });
+    }
     data["results"] = paths
         .iter()
         .zip(results)
@@ -95,13 +146,15 @@ fn batch_response(
             Err(error) => serde_json::json!({"path": path, "error": error}),
         })
         .collect();
-    if failed {
-        let mut response = Response::error("batch_failed", "一个或多个文件未能完成转写。");
-        response.data = data;
-        Err(response)
+    let mut response = if failed {
+        Response::error("batch_failed", "一个或多个文件未能完成转写。")
+    } else if export_failed {
+        Response::error("export_error", "一个或多个转写结果未能保存。")
     } else {
-        Ok(Response::ok(data))
-    }
+        return Ok(Response::ok(data));
+    };
+    response.data = data;
+    Err(response)
 }
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -115,11 +168,11 @@ impl Drop for InterruptRegistration {
 }
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-async fn run_cancellable(
-    operation: impl FnOnce(voiceport_core::CancellationToken, &AtomicBool) -> Result<Response, Response>
+async fn run_cancellable<T: Send + 'static>(
+    operation: impl FnOnce(voiceport_core::CancellationToken, &AtomicBool) -> Result<T, Response>
     + Send
     + 'static,
-) -> Result<Response, Response> {
+) -> Result<T, Response> {
     use tokio::signal::unix::{SignalKind, signal};
     let kind = SignalKind::interrupt();
     let setup_error =
@@ -180,6 +233,7 @@ mod tests {
                 }),
                 Ok("one".into()),
             ],
+            None,
         )
         .unwrap_err();
         assert_eq!(mixed.exit_code(), 1);
@@ -192,12 +246,91 @@ mod tests {
                 {"path": "first.wav", "text": "one"},
             ]})
         );
-        let success = batch_response(base, &paths, vec![Ok("ok".into()); paths.len()]).unwrap();
+        let success =
+            batch_response(base, &paths, vec![Ok("ok".into()); paths.len()], None).unwrap();
         assert_eq!(success.exit_code(), 0);
         assert_eq!(
             success.data["results"].as_array().unwrap().len(),
             paths.len()
         );
+    }
+
+    #[test]
+    fn explicit_export_reports_written_paths_and_save_failures() {
+        use std::fs;
+        let temp = tempfile::tempdir().unwrap();
+        let directory = temp.path();
+        fs::write(directory.join("episode.md"), b"existing").unwrap();
+        let paths = ["one/episode.wav", "failed.wav", "two/episode.mp3"].map(PathBuf::from);
+        let invalid_audio = || voiceport_control::Failure {
+            code: "invalid_audio".into(),
+            message: "bad fixture".into(),
+        };
+        let mixed = batch_response(
+            json!({}),
+            &paths,
+            vec![
+                Ok("[link](local)".into()),
+                Err(invalid_audio()),
+                Ok("last".into()),
+            ],
+            Some((directory, FileFormat::Markdown)),
+        )
+        .unwrap_err();
+        assert_eq!(mixed.error.unwrap().code, "batch_failed");
+        assert_eq!(mixed.data["results"][1]["error"]["code"], "invalid_audio");
+        assert_eq!(
+            mixed.data["export"],
+            json!({
+                "format": "md", "written": 2, "failed": 0,
+                "results": [
+                    {"path": paths[0], "output": directory.join("episode-2.md")},
+                    {"path": paths[2], "output": directory.join("episode-3.md")},
+                ],
+            })
+        );
+        assert_eq!(fs::read(directory.join("episode.md")).unwrap(), b"existing");
+        assert_eq!(
+            fs::read_to_string(directory.join("episode-2.md")).unwrap(),
+            "# 转写结果\n\n    [link](local)\n"
+        );
+        assert_eq!(
+            fs::read_to_string(directory.join("episode-3.md")).unwrap(),
+            "# 转写结果\n\n    last\n"
+        );
+        assert_eq!(fs::read_dir(directory).unwrap().count(), 3);
+
+        let partial = batch_response(
+            json!({}),
+            &[PathBuf::from("invalid\0stem.wav"), paths[2].clone()],
+            vec![Ok("cannot save".into()), Ok("saved".into())],
+            Some((directory, FileFormat::Text)),
+        )
+        .unwrap_err();
+        assert_eq!(partial.error.unwrap().code, "export_error");
+        assert_eq!(partial.data["results"][0]["text"], "cannot save");
+        assert_eq!(partial.data["export"]["written"], 1);
+        assert_eq!(partial.data["export"]["failed"], 1);
+        assert_eq!(
+            partial.data["export"]["results"][0]["error"]["code"],
+            "export_error"
+        );
+        assert_eq!(fs::read(directory.join("episode.txt")).unwrap(), b"saved");
+        assert_eq!(fs::read_dir(directory).unwrap().count(), 4);
+
+        let empty = batch_response(
+            json!({}),
+            &paths,
+            vec![Err(invalid_audio()); paths.len()],
+            Some((directory, FileFormat::Text)),
+        )
+        .unwrap_err();
+        assert_eq!(empty.error.unwrap().code, "batch_failed");
+        assert_eq!(
+            empty.data["export"],
+            json!({"format": "txt", "written": 0, "failed": 0, "results": []})
+        );
+        assert_eq!(fs::read_dir(directory).unwrap().count(), 4);
     }
 
     #[tokio::test]
