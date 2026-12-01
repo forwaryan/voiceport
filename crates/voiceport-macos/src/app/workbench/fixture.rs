@@ -190,6 +190,15 @@ pub(in crate::app) fn isolated_regression(mtm: MainThreadMarker) {
         let doc = scroll.documentView().unwrap();
         let clip = scroll.contentView();
         let controls = owner.ivars();
+        let shortcut = controls.shortcut.get().unwrap();
+        assert_eq!(
+            NSAccessibility::accessibilityIdentifier(&**shortcut).as_deref(),
+            Some(ns_string!("voiceport.settings.shortcut"))
+        );
+        assert_eq!(shortcut.indexOfSelectedItem(), 0);
+        assert_eq!(shortcut.action(), Some(objc2::sel!(cycleShortcut:)));
+        let custom = shortcut.itemAtIndex(2).unwrap();
+        assert_eq!(custom.title().to_string(), "自定义…");
         let assert_visible = |view: &NSView| {
             let frame = doc.convertRect_fromView(view.bounds(), Some(view));
             let viewport = scroll.documentVisibleRect();

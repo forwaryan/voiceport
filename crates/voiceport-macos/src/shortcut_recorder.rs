@@ -63,6 +63,9 @@ impl Recorder {
         recorder.setAccessibilityLabel(Some(ns_string!("快捷键录入区域")));
         let label =
             NSTextField::wrappingLabelWithString(ns_string!("请在键盘上按下新的组合键…"), mtm);
+        label.setAccessibilityElement(true);
+        label.setAccessibilityRole(Some(unsafe { NSAccessibilityStaticTextRole }));
+        label.setAccessibilityIdentifier(Some(ns_string!("voiceport.shortcut.recorder.feedback")));
         label.setFrame(NSRect::new(NSPoint::new(10., 8.), NSSize::new(320., 58.)));
         label.setAlignment(NSTextAlignment::Center);
         label.setFont(Some(&NSFont::systemFontOfSize(14.)));
@@ -75,11 +78,8 @@ impl Recorder {
     }
 
     fn capture(&self, event: &NSEvent) -> bool {
-        if event.r#type() != NSEventType::KeyDown || matches!(event.keyCode(), 36 | 48 | 53 | 76) {
+        if event.r#type() != NSEventType::KeyDown {
             return false;
-        }
-        if event.isARepeat() {
-            return true;
         }
         let flags = event.modifierFlags();
         let mut modifiers = 0;
@@ -92,6 +92,16 @@ impl Recorder {
             if flags.contains(flag) {
                 modifiers |= bit;
             }
+        }
+        // Leave dialog navigation (including Shift–Tab) to AppKit. Validate
+        // modified chords even with a reserved key, so Save can't keep a stale candidate.
+        if modifiers & (CONTROL | OPTION | COMMAND) == 0
+            && matches!(event.keyCode(), 36 | 48 | 53 | 76)
+        {
+            return false;
+        }
+        if event.isARepeat() {
+            return true;
         }
         let (candidate, message) = match Shortcut::new(event.keyCode(), modifiers) {
             Ok(shortcut) => match self.ivars().check.get().expect("recorder initialized")(shortcut)
@@ -120,6 +130,16 @@ pub(crate) fn record(
     current: Shortcut,
     check: impl Fn(Shortcut) -> Result<(), String> + 'static,
 ) -> Option<Shortcut> {
+    let (alert, recorder) = build_alert(mtm, current, check);
+    let response = alert.runModal();
+    accepted_candidate(response, recorder.ivars().candidate.get())
+}
+
+fn build_alert(
+    mtm: MainThreadMarker,
+    current: Shortcut,
+    check: impl Fn(Shortcut) -> Result<(), String> + 'static,
+) -> (Retained<NSAlert>, Retained<Recorder>) {
     let alert = NSAlert::new(mtm);
     alert.setMessageText(ns_string!("编辑听写快捷键"));
     alert.setInformativeText(&NSString::from_str(&format!(
@@ -134,8 +154,7 @@ pub(crate) fn record(
     let window = alert.window();
     window.setInitialFirstResponder(Some(&recorder));
     window.makeFirstResponder(Some(&recorder));
-    let response = alert.runModal();
-    accepted_candidate(response, recorder.ivars().candidate.get())
+    (alert, recorder)
 }
 
 fn accepted_candidate(response: NSModalResponse, candidate: Option<Shortcut>) -> Option<Shortcut> {
@@ -147,29 +166,46 @@ fn accepted_candidate(response: NSModalResponse, candidate: Option<Shortcut>) ->
 #[cfg(test)]
 #[allow(dead_code)]
 pub(crate) fn regression(mtm: MainThreadMarker) {
-    use objc2_foundation::NSPoint;
     let _app = NSApplication::sharedApplication(mtm);
-    let alert = NSAlert::new(mtm);
-    let save = alert.addButtonWithTitle(ns_string!("保存"));
     let occupied = Shortcut::new(38, CONTROL | OPTION).unwrap();
-    let recorder = Recorder::new(mtm, save.clone(), move |shortcut| {
+    let (alert, recorder) = build_alert(mtm, Shortcut::DEFAULT, move |shortcut| {
         if shortcut == occupied {
             Err("全局快捷键已被占用。".into())
         } else {
             Ok(())
         }
     });
-    alert.setAccessoryView(Some(&recorder));
-    // AppKit attaches the accessory during layout; establish focus afterwards.
-    alert.layout();
+    let buttons = alert.buttons();
+    let save = buttons.objectAtIndex(0);
+    let cancel = buttons.objectAtIndex(1);
+    let label = recorder.ivars().label.get().unwrap();
     let window = alert.window();
-    assert!(window.makeFirstResponder(Some(&recorder)));
+    assert!(!window.isVisible() && !window.isKeyWindow());
+    let capture_view: &NSResponder = &recorder;
+    assert_eq!(window.firstResponder().as_deref(), Some(capture_view));
+    assert_eq!(cancel.keyEquivalent().to_string(), "\u{1b}");
+    assert_eq!(save.keyEquivalent().to_string(), "\r");
     let event = |code, flags, repeat| {
+        let chars = match code {
+            36 => ns_string!("\r"),
+            48 => ns_string!("\t"),
+            53 => ns_string!("\u{1b}"),
+            76 => ns_string!("\u{03}"),
+            _ => ns_string!("k"),
+        };
         NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
-            NSEventType::KeyDown, NSPoint::new(0., 0.), flags, 0., window.windowNumber(), None,
-            ns_string!("k"), ns_string!("k"), repeat, code,
+            NSEventType::KeyDown, NSPoint::ZERO, flags, 0., window.windowNumber(), None,
+            chars, chars, repeat, code,
         ).expect("synthetic local key event")
     };
+    assert_eq!(
+        NSAccessibility::accessibilityIdentifier(&**label).as_deref(),
+        Some(ns_string!("voiceport.shortcut.recorder.feedback"))
+    );
+    assert_eq!(
+        NSAccessibility::accessibilityRole(&**label).as_deref(),
+        Some(unsafe { NSAccessibilityStaticTextRole })
+    );
     assert!(!save.isEnabled());
     let flags = NSEventModifierFlags::Control | NSEventModifierFlags::Option;
     assert!(recorder.capture(&event(40, flags, false)));
@@ -215,7 +251,57 @@ pub(crate) fn regression(mtm: MainThreadMarker) {
         assert!(!save.isEnabled());
     }
     for code in [36, 48, 53, 76] {
+        assert!(recorder.capture(&event(40, flags, false)));
         assert!(!recorder.capture(&event(code, NSEventModifierFlags::empty(), false)));
+        if code == 48 {
+            assert!(!recorder.capture(&event(code, NSEventModifierFlags::Shift, false)));
+        }
+        assert!(save.isEnabled(), "navigation must preserve the candidate");
+        // Send the modified key through the actual responder methods.
+        match code {
+            53 => assert!(recorder.performKeyEquivalent(&event(
+                code,
+                NSEventModifierFlags::Command,
+                false,
+            ))),
+            48 => recorder.keyDown(&event(code, NSEventModifierFlags::Option, false)),
+            _ => recorder.keyDown(&event(code, NSEventModifierFlags::Control, false)),
+        }
+        assert!(
+            recorder.ivars().candidate.get().is_none(),
+            "reserved key {code} left a stale candidate"
+        );
+        assert!(!save.isEnabled());
+        assert_eq!(
+            accepted_candidate(NSAlertFirstButtonReturn, recorder.ivars().candidate.get()),
+            None
+        );
+        let reason = label.stringValue().to_string();
+        assert!(reason.contains("保留用于操作窗口") && reason.contains("请选择"));
+    }
+    // The alert is not resizable. Check the actual wrapping cell in the
+    // production alert at its native compact width in both appearances.
+    for name in unsafe { [NSAppearanceNameAqua, NSAppearanceNameDarkAqua] } {
+        window.setAppearance(NSAppearance::appearanceNamed(name).as_deref());
+        window.contentView().unwrap().layoutSubtreeIfNeeded();
+        assert_eq!(&*label.effectiveAppearance().name(), name);
+        let ax_value = NSAccessibility::accessibilityValue(&**label)
+            .unwrap()
+            .downcast::<NSString>()
+            .unwrap();
+        assert_eq!(&*ax_value, &*label.stringValue());
+        let frame = label.frame();
+        let needed = label.cell().unwrap().cellSizeForBounds(NSRect::new(
+            NSPoint::ZERO,
+            NSSize::new(frame.size.width, 1000.),
+        ));
+        assert!(
+            needed.height <= frame.size.height,
+            "{name}: {needed:?} > {frame:?}"
+        );
+        assert!(frame.max().x <= recorder.bounds().max().x);
+        assert!(frame.max().y <= recorder.bounds().max().y);
+        assert_eq!(window.firstResponder().as_deref(), Some(capture_view));
     }
     // Command events take the native key-equivalent path while focused.
     assert!(recorder.performKeyEquivalent(&event(40, NSEventModifierFlags::Command, false)));
@@ -228,9 +314,15 @@ pub(crate) fn regression(mtm: MainThreadMarker) {
         recorder.ivars().candidate.get(),
         Some(Shortcut::new(40, COMMAND).unwrap())
     );
+    assert!(save.isEnabled());
+    assert_eq!(
+        accepted_candidate(NSAlertFirstButtonReturn, recorder.ivars().candidate.get()),
+        Some(Shortcut::new(40, COMMAND).unwrap())
+    );
     assert!(window.makeFirstResponder(Some(&*save)));
     assert!(!recorder.performKeyEquivalent(&event(40, NSEventModifierFlags::Command, false)));
+    assert!(!window.isVisible() && !window.isKeyWindow());
     println!(
-        "shortcut_recorder: native focus, Command routing, test press, conflict, cancellation and repeat passed; no window shown or key posted"
+        "shortcut_recorder: native focus, reserved-key rejection, retry/save, navigation, AX and compact Aqua/Dark Aqua layout passed; no window shown or key posted"
     );
 }
