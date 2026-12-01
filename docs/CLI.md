@@ -76,6 +76,10 @@ voiceport --json sources probe-cancel OPERATION
 
 仓库开发者比较两个版本的合成听写时，使用 `python3 -I scripts/performance_compare.py --help` 和[性能基线操作指南](PERFORMANCE_BASELINE.md#生成-pr-对照-markdown)。这是本地开发入口，不是安装版 `voiceport` 的录音或来源探测命令。
 
+## GUI 听写失败或没有文字
+
+使用同一个 `--socket` 执行 `voiceport --json status`，将 `data.input.gui_diagnostics` 的 `session`、`generation` 与 `data.input.gui_receipt` 及正在排查的 GUI 尝试对齐。`capture.signal` 可用于区分未采到帧、静音、低电平以及已采到信号。需要打开下一步页面时，使用 `app open microphone` 查看输入设备和测试控件，或用 `app open settings` 查看来源与识别语言。页面内的操作仍由使用者触发。[信号档位和结果页规则](INPUT_DELIVERY.md#听写结果的投递详情)
+
 ## 已识别但未输入
 
 先用同一 `--socket` 读取 `status`，核对 `bundle_path`、PID 和 `permissions`，然后查看 `input.gui_receipt` 的 `session`、`generation`、转写和投递状态。`input.automatic` 与 `input.start` 仍用于检查设置和启动路径。旧版 App 可能缺少 `gui_receipt`，旧 `input.method` 和 `input.failure_stage` 可能沿用此前一轮的值。需要展示设置时用 `app show --settings`。CLI 听写始终为 `delivery:"none"`。

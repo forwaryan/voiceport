@@ -48,8 +48,8 @@ fn main() {
             unsafe { from.setNextKeyView(Some(to)) };
         }
         assert!(std::ptr::eq(keys[0], &***page.disclosure));
-        assert!(std::ptr::eq(keys[4], &***page.copy));
-        assert!(std::ptr::eq(keys[5], &***page.result));
+        assert!(std::ptr::eq(keys[5], &***page.copy));
+        assert!(std::ptr::eq(keys[6], &***page.result));
         assert_eq!(
             page.disclosure.action(),
             Some(sel!(toggleDictationDiagnostics:))
@@ -108,6 +108,7 @@ fn main() {
             page.refresh(Snapshot {
                 attempt: Some(attempt),
                 retained: None,
+                active_generation: 18,
                 origin: Some(TranscriptOrigin {
                     generation,
                     final_text,
@@ -132,6 +133,7 @@ fn main() {
         page.refresh(Snapshot {
             attempt: Some(attempt),
             retained: None,
+            active_generation: 18,
             origin: Some(TranscriptOrigin {
                 generation: 18,
                 final_text: true,
@@ -236,6 +238,7 @@ fn main() {
             page.refresh(Snapshot {
                 attempt,
                 retained,
+                active_generation: attempt.map_or(0, |result| result.receipt.generation),
                 origin: generation.map(|generation| TranscriptOrigin {
                     generation,
                     final_text: true,

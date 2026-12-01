@@ -1291,6 +1291,7 @@ impl Delegate {
                         source: result.context.source.as_deref(),
                         target: result.context.target.as_deref(),
                     }),
+                active_generation: c.state.generation(),
                 origin,
                 original: &c.transcript,
                 raw_available: c.raw_transcript.is_some(),
