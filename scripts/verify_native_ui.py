@@ -31,13 +31,23 @@ SCENES = {
     'light-result-edit': '原生听写页编辑临时副本',
 }
 LEGACY_SCENES = tuple(SCENES)[:5]
+PREVIOUS_EXTENDED_SCENES = tuple(SCENES)
+SCENES.update({
+    'light-update-current': '最新版时快捷面板收起更新提示',
+    'light-update-available': '浅色快捷面板显示有新版小标',
+    'dark-update-downloading': '深色短视口显示下载中小标',
+    'dark-update-ready': '深色短视口显示可安装小标',
+})
 MARKERS = (
     'stable IDs, disabled reason, key-view links and scroll-to-last focus',
     'waiting recovery and once-per-generation copy verified without a clipboard',
     'two real Controller finals, one old-entry memory copy, one target write each',
     'never showed or made the fixture window key',
 )
-EXTENDED_MARKER = 'native-ui: owned, non-presented AppKit captures completed without activation'
+EXTENDED_MARKERS = (
+    'native-ui: owned, non-presented AppKit captures completed without activation',
+    'update badge: native routes, manual check, focus order, idle/latest collapse, active phases and staged-to-current refresh',
+)
 TIMINGS = {'first_offscreen_frame_us', 'busy_offscreen_refresh_us'}
 
 
@@ -104,7 +114,7 @@ def compare_baseline(path, report):
             or baseline.get('mode') != report['mode']):
         raise ValueError('expected a passing native UI baseline report in the same mode')
     old_scenes = baseline['scenes']
-    if set(old_scenes) not in (set(LEGACY_SCENES), set(SCENES)):
+    if set(old_scenes) not in (set(LEGACY_SCENES), set(PREVIOUS_EXTENDED_SCENES), set(SCENES)):
         raise ValueError('baseline has an unrecognized or incomplete scene set')
     new_scenes = report['scenes']
     differences = {}
@@ -221,7 +231,7 @@ def verify(args, out):
         if suite != args.suite:
             raise ValueError(f'expected {args.suite} scene set, captured {suite}')
         replay_log = Path(replay['stdout']).read_text()
-        required = MARKERS + ((EXTENDED_MARKER,) if suite == 'extended' else ())
+        required = MARKERS + (EXTENDED_MARKERS if suite == 'extended' else ())
         if any(marker not in replay_log for marker in required):
             raise ValueError('replay did not report every expected interaction checkpoint')
         if log_facts(binary, None)[0] != binary_facts:

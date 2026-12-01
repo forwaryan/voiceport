@@ -67,10 +67,7 @@ pub(super) fn run(mtm: MainThreadMarker, cli: &Path) {
     d.prepare_quick_panel(panel);
     assert!(panel.toggle.isEnabled());
     assert_eq!(panel.device.stringValue().to_string(), "麦克风：指定输入");
-    assert_eq!(
-        panel.update.title().to_string(),
-        format!("软件更新：当前版本 {}", env!("CARGO_PKG_VERSION"))
-    );
+    assert!(panel.update.isHidden());
     assert!(!panel.is_shown());
 
     let started = cli_call(&d, cli, &socket, "check", 0);
@@ -118,10 +115,8 @@ pub(super) fn run(mtm: MainThreadMarker, cli: &Path) {
     let p95 = open[(open.len() * 95).div_ceil(100) - 1];
     assert!(p95 <= Duration::from_millis(100), "open prep p95 {p95:?}");
     assert_eq!(panel.device.stringValue().to_string(), "麦克风：指定输入");
-    assert_eq!(
-        panel.update.title().to_string(),
-        format!("软件更新：{}", item.title())
-    );
+    assert!(!panel.update.isHidden());
+    assert_eq!(panel.update.title().to_string(), "检查中");
     let mut queries = Vec::new();
     for _ in 0..16 {
         let start = Instant::now();
@@ -194,10 +189,7 @@ pub(super) fn run(mtm: MainThreadMarker, cli: &Path) {
     panel.refresh_update(&d, false, due - Duration::from_millis(1));
     assert_eq!(panel.update.title(), previous);
     panel.refresh_update(&d, false, due);
-    assert_eq!(
-        panel.update.title().to_string(),
-        format!("软件更新：{}", item.title())
-    );
+    assert_eq!(panel.update.title().to_string(), "检查失败");
     let toggle = d.ivars().menu_toggle.get().unwrap();
     d.with_controller(|c| {
         let generation = c.state.begin().unwrap();
