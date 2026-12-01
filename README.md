@@ -6,9 +6,9 @@ VoicePort 是一个插件化的语音能力转接器。为已有 App 接好适�
 
 [下载 macOS 开发预览版 v0.3.20](https://github.com/forwaryan/voiceport/releases/tag/v0.3.20) · [快速开始](#快速开始) · [插件接入](#通过插件接入-app) · [命令行与集成](#命令行与集成)
 
-<a href="docs/images/voiceport-quick-panel-05fe8cb.png"><img src="docs/images/voiceport-quick-panel-05fe8cb.png" alt="VoicePort 菜单栏快捷面板。尚未配置来源，可添加转写方式、打开完整界面或进入音频文件转写。" width="320"></a>
+<a href="docs/images/voiceport-quick-panel-6980291.png"><img src="docs/images/voiceport-quick-panel-6980291.png" alt="VoicePort 菜单栏快捷面板显示未配置来源。面板提供添加转写方式、打开完整界面和转写音频文件入口。" width="320"></a>
 
-*菜单栏快捷面板。这里可以查看当前来源和快捷键，也可以添加来源或打开工作台。截图来自 `main` 的 macOS 原生界面，使用离屏合成场景。[早期快捷面板](docs/images/voiceport-quick-panel-20261116.webp)*
+*macOS 快捷面板，基于 `main` 的 `6980291`，使用原生 AppKit 离屏渲染的合成场景。此时尚未配置转写来源。[早期快捷面板](docs/images/voiceport-quick-panel-20261116.webp)*
 
 ## 快速开始
 
@@ -16,7 +16,7 @@ VoicePort 是一个插件化的语音能力转接器。为已有 App 接好适�
 2. **选择转写来源。** 右键点击 VoicePort 的菜单栏图标，打开「语音模型…」。下载一个支持你所用语言的本机模型，再点「使用」。首次下载会安装共用识别引擎，之后可离线识别。也可改用 [已有 App 的插件](#通过插件接入-app)、默认的 ChatGPT 来源或兼容 HTTP 服务。
 3. **试一次听写。** 在「首次使用与自检」中准备麦克风权限。开启自动输入时还需辅助功能权限。回到目标输入框点好光标，按 **Control + Option + Space** 开始，再按一次结束。检查结果后自行发送。想先试本机识别，可以在自检里点「试一次仅转写」，在窗口内查看文字。
 
-首次打开会显示就绪检查。Mac 右上角菜单栏是日常入口。若已运行，可从快捷面板打开工作台。详见 [菜单栏、权限与快捷键](docs/USAGE.md)。
+首次打开会显示就绪检查。Mac 右上角菜单栏是日常入口。若已运行，可从快捷面板打开工作台。详见 [菜单栏、权限与快捷键](docs/USAGE.md)。也可按 [从源码构建](#从源码构建) 的步骤安装。
 
 ## 听写如何工作
 
@@ -34,7 +34,7 @@ VoicePort 是一个插件化的语音能力转接器。为已有 App 接好适�
 
 - **已有适配器。** 安装适配程序后，从「添加转写方式… → 导入本地插件…」导入 JSON 清单，核对程序和参数，再配置、启用并选用该来源。导入不会执行程序。执行转写时，外部程序以当前用户权限运行，并可能联网。
 - **编写适配器。** 外部 v1 插件通过本机程序的 stdin/stdout 交换 JSONL 请求和结果。停录后，VoicePort 将 WAV 音频、语言与来源配置交给适配器，由它调用 App 或服务并返回文字。可从「添加转写方式… → AI / Skill 帮助…」取得接入说明，或查阅 [插件协议](docs/TRANSCRIPTION_PLUGINS.md) 和 [接入 Skill](skills/voiceport-plugins/SKILL.md)。
-- **兼容转写 API。** 有 OpenAI-compatible 音频转写接口时，可以直接配置基础 URL、模型和可选的独立密钥。详见 [HTTP 来源配置](docs/CUSTOM_SOURCES.md#添加兼容服务)。
+- **兼容转写 API。** 在「管理来源… → 添加转写方式… → 连接兼容 API…」中，填写完整转写地址，例如 `https://api.example.com/v1/audio/transcriptions`，并配置模型及服务需要的 API 密钥。VoicePort 会原样请求此地址。详见 [HTTP 来源配置](docs/CUSTOM_SOURCES.md#添加兼容服务)。
 
 ## 已有来源
 
@@ -64,7 +64,7 @@ VoicePort 是一个插件化的语音能力转接器。为已有 App 接好适�
 | **Intel Mac** | 尚未完成构建与运行验证。 |
 | **Windows x64** | 源码已接通托盘与全局快捷键的听写入口，CI 覆盖编译、链接和离线测试。真实桌面、麦克风和跨 App 投递仍待验证，暂无下载包。见 [Windows 的实现与 CI 范围](docs/WINDOWS.md#native-windows-ci)。 |
 
-**下载版与源码的差异。** v0.3.20（build 26）由 `4885181` 构建，已包含本机批量文件转写、逐行配置应用规则、首次本机听写试用和按应用筛选最近听写。此页核对的 `main`（`05fe8cb`）还调整了工作台侧栏层次和可滚动的偏好设置，新增「词典、场景与输出」等分组入口。设置路径以各版本界面为准。[v0.3.20 发布说明](https://github.com/forwaryan/voiceport/releases/tag/v0.3.20) · [布局变更](https://github.com/forwaryan/voiceport/pull/102)
+**下载版与源码的差异。** v0.3.20（build 26）由 `4885181` 构建，已包含本机批量文件转写、逐行配置应用规则、首次本机听写试用和按应用筛选最近听写。此页核对的 `main`（`6980291`）还调整了工作台侧栏和可滚动的偏好设置，新增「词典、场景与输出」等分组入口，并用小标提示软件更新。设置路径以各版本界面为准。[v0.3.20 发布说明](https://github.com/forwaryan/voiceport/releases/tag/v0.3.20) · [布局变更](https://github.com/forwaryan/voiceport/pull/102)
 
 ## 命令行与集成
 

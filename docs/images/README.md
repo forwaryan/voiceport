@@ -4,7 +4,13 @@ README 使用真实产品截图展示界面，再用一张机制图解释“来�
 
 ## 当前素材
 
-更新日期：2026-11-16。
+- [菜单栏快捷面板](voiceport-quick-panel-6980291.png) 使用 #103 验收提交 `2cc6e36` 与 `main` `6980291` 的同源 AppKit 离屏夹具，展示未配置来源的合成场景。
+- [偏好设置](voiceport-preferences-05fe8cb.png) 来自 #102 的隔离 VoicePort Test 实窗，源码树对应 `main` `05fe8cb`，使用独立测试配置。
+- [听写结果页](voiceport-dictation-result-05fe8cb.png) 来自 `05fe8cb` 的 AppKit 离屏合成场景，作为正文的补充链接。
+
+原[插件转接机制图](voiceport-app-bridge-20261116.webp) 继续在插件小节展示。[生成记录](#生成图)
+
+## 2026-11-16 历史展示
 
 | 图片 | 类型与内容 | 实际尺寸 | 格式与大小 |
 | --- | --- | --- | --- |
@@ -12,17 +18,17 @@ README 使用真实产品截图展示界面，再用一张机制图解释“来�
 | [偏好设置](voiceport-preferences-20261116.webp) | 用户提供的 macOS 设置截图；显示转写来源、自动输入、识别语言与快捷键。 | 1514 × 1032 | 无损 WebP，51,846 字节 |
 | [插件转接机制](voiceport-app-bridge-20261116.webp) | 不同来源 App 经各自插件接入，再用于编辑器、终端与聊天输入。 | 1536 × 768 | WebP，61,466 字节 |
 
-两张界面截图在 README 双列表格中并排，显示宽度分别为 340px、468px，点击可查看原图；机制图以 880px 显示。三张素材合计约 164 KiB。
+2026-11-16 版 README 将两张界面截图在双列表格中并排展示，宽度分别为 340px、468px。机制图的展示宽度为 880px。三张素材合计约 164 KiB。
 
 ### 页首徽章
 
-[preview.svg](badges/preview.svg)、[rust.svg](badges/rust.svg)、[macos.svg](badges/macos.svg) 和 [license.svg](badges/license.svg) 为仓库内自绘的静态 SVG，采用深灰标签和彩色值的矩形样式。它们分别对应现有 v0.3.8 开发预览标签、workspace 的 Rust 1.95 要求、macOS 13+ / ARM64 支持范围和项目 MIT 许可。相关信息变化时需同步更新 SVG 与 README 链接；徽章不表示最新正式版本或实时 CI 状态。
+[preview.svg](badges/preview.svg)、[rust.svg](badges/rust.svg)、[macos.svg](badges/macos.svg) 和 [license.svg](badges/license.svg) 为当时页首自绘的静态 SVG，采用深灰标签和彩色值的矩形样式。它们记录了当时的 v0.3.8 开发预览标签、workspace 的 Rust 1.95 要求、macOS 13+ / ARM64 支持范围和项目 MIT 许可。
 
 页首的居中标题、定位、徽章与导航结构参考 [feishu-cli](https://github.com/riba2534/feishu-cli)，未复用其品牌标志或统计数字。
 
 ### 真实截图
 
-当前两张界面截图由用户提供。发布处理仅转换为无损 WebP，保留原始尺寸和像素，未裁剪、拼接或改动界面内容。
+历史双列表格中的两张界面截图均由用户提供。发布处理仅转换为无损 WebP，保留原始尺寸和像素，未裁剪、拼接或改动界面内容。
 
 界面展示已经配置的 QQ 来源，不能据此认为 QQ 桥接可以免配置使用或已经完成所有语音验收。接入要求见 [QQ 桥接说明](../../scripts/qq_bridge/README.md)。
 
@@ -44,7 +50,7 @@ Use the image_generation tool to render a restrained, precise software documenta
 
 ## 历史素材
 
-[原完整设置窗口截图](voiceport-settings-qq-20261116.webp) 为先前使用的 macOS 0.3.8 开发版截图，1240 × 1104、53,006 字节；已由当前双图表格替换，文件保留供历史引用。
+[原完整设置窗口截图](voiceport-settings-qq-20261116.webp) 为先前使用的 macOS 0.3.8 开发版截图，1240 × 1104、53,006 字节；在 2026-11-16 的历史版式中已由双列截图替换，文件保留供历史引用。
 
 [voiceport-hero.png](voiceport-hero.png) 和 [voiceport-workflow.png](voiceport-workflow.png) 是早期产品方向图，已退出当前 README。它们把来源切换标为规划中，并包含尚未接入的微信语音设想，不能作为当前功能说明。文件保留供历史引用，完整生成记录可通过本文件的 Git 历史查看。
 
