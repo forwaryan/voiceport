@@ -1032,7 +1032,312 @@ pub fn isolated_audio_start_regression(
     );
 
     prepare();
+    let first = backend.counts();
+    backend.reconfigure_next_start(24_000);
+    let operation = cli_start(&fixture);
+    let mut generation = 0;
+    until(|| {
+        let mut recording = false;
+        owner.with_controller(|c| {
+            assert_ne!(
+                c.state.phase,
+                Phase::Failed,
+                "startup reconfiguration: {}",
+                c.message
+            );
+            recording = c.state.phase == Phase::Recording;
+            generation = c.state.generation();
+        });
+        recording
+    });
+    assert_eq!(
+        backend.counts(),
+        (first.0 + 2, first.1 + 2, first.2 + 1, first.3 + 1)
+    );
+    assert!(
+        fixture.call(&["microphone", "status"], 0)["data"]["active_route"]
+            .as_str()
+            .is_some_and(|route| route.contains("Synthetic input 1"))
+    );
+    sampled(&fixture);
+    fixture.call(&["dictation", "stop", &operation], 0);
+    released(&fixture);
+    until(|| asr.complete(generation));
+    phase(&fixture, Phase::Ready);
+    assert_eq!(
+        fixture.call(&["dictation", "result", &operation], 0)["data"]["text"],
+        "Synthetic capture result"
+    );
+    asr.assert_no_job();
+    assert_eq!(cache_count(), 1);
+    println!(
+        "audio-start reconfiguration: 48 to 24 kHz, same input opened twice, one admitted tap and one finalized AAC job"
+    );
 
+    for (failure, expected_opens) in [
+        ("default changed", 1),
+        ("permission revoked", 1),
+        ("repeat", 2),
+    ] {
+        prepare();
+        let before = backend.counts();
+        let resume = backend.block_next_open();
+        backend.reconfigure_next_start(32_000);
+        let operation = cli_start(&fixture);
+        until(|| backend.counts().0 == before.0 + 1);
+        match failure {
+            "default changed" => backend.set_default(2),
+            "permission revoked" => backend.set_authorized(false),
+            _ => backend.reconfigure_next_start(48_000),
+        }
+        resume.send(true).unwrap();
+        phase(&fixture, Phase::Failed);
+        released(&fixture);
+        assert_eq!(backend.counts().0, before.0 + expected_opens, "{failure}");
+        assert_eq!(backend.counts().2, before.2, "{failure}");
+        assert_eq!(backend.counts().3, before.3 + expected_opens, "{failure}");
+        assert_eq!(
+            fixture.call(&["dictation", "result", &operation], 1)["data"]["retry_available"],
+            false
+        );
+        assert_eq!(cache_count(), 1);
+        asr.assert_no_job();
+        println!(
+            "audio-start reconfiguration guard: {failure}, {expected_opens} opens and no admission or ASR"
+        );
+    }
+
+    let mut startup_regressions = Vec::new();
+    for after_final_id in [false, true] {
+        prepare();
+        let first = backend.counts();
+        let resume_open = backend.block_next_open();
+        let operation = cli_start(&fixture);
+        until(|| backend.counts().0 == first.0 + 1);
+        let (resume, entered) = if after_final_id {
+            backend.block_next_final_default_id()
+        } else {
+            backend.block_next_default_query()
+        };
+        resume_open.send(true).unwrap();
+        until(|| entered.try_recv().is_ok());
+        assert_eq!(cache_count(), 2, "writer prepared before route validation");
+        assert_eq!(backend.counts().2, first.2);
+        backend.reconfigure_open_input(if after_final_id { 48_000 } else { 24_000 });
+        resume.send(()).unwrap();
+        let mut state = Phase::Idle;
+        let mut generation = 0;
+        until(|| {
+            owner.with_controller(|c| {
+                state = c.state.phase;
+                generation = c.state.generation();
+            });
+            matches!(state, Phase::Failed | Phase::Recording)
+        });
+        println!(
+            "audio-start late reconfiguration: final_id={after_final_id}, opens={}, state={state:?}",
+            backend.counts().0 - first.0
+        );
+        if state == Phase::Failed {
+            startup_regressions.push("late reconfiguration rejected");
+        } else {
+            assert_eq!(backend.counts().0, first.0 + 2);
+            assert_eq!(backend.counts().2, first.2 + 1);
+            assert_eq!(backend.counts().3, first.3 + 1);
+            sampled(&fixture);
+            fixture.call(&["dictation", "stop", &operation], 0);
+            until(|| asr.complete(generation));
+            phase(&fixture, Phase::Ready);
+            assert_eq!(
+                fixture.call(&["dictation", "result", &operation], 0)["data"]["text"],
+                "Synthetic capture result"
+            );
+        }
+        released(&fixture);
+        assert_eq!(cache_count(), 1);
+        asr.assert_no_job();
+    }
+    for return_to_default in [false, true] {
+        prepare();
+        // Exercise both the system default and the fallback from a missing UID.
+        owner.with_controller(|c| c.microphone_uid = return_to_default.then(|| "missing".into()));
+        let first = backend.counts();
+        let resume_open = backend.block_next_open();
+        backend.reconfigure_next_start(32_000);
+        let operation = cli_start(&fixture);
+        until(|| backend.counts().0 == first.0 + 1);
+        let (resume, entered) = backend.block_next_default_query();
+        resume_open.send(true).unwrap();
+        until(|| entered.try_recv().is_ok());
+        backend.set_default(2);
+        if return_to_default {
+            assert!(backend.notify_default_changed());
+            backend.set_default(1);
+            assert!(backend.notify_default_changed());
+        }
+        // The persistent change is readable even without a notification.
+        resume.send(()).unwrap();
+        let mut state = Phase::Idle;
+        until(|| {
+            owner.with_controller(|c| state = c.state.phase);
+            matches!(state, Phase::Failed | Phase::Recording)
+        });
+        let opened = backend.counts().0 - first.0;
+        let attached = backend.counts().2 - first.2;
+        println!(
+            "audio-start default during retry details: returned={return_to_default}, opens={opened}, attached={attached}"
+        );
+        if (opened, attached) != (1, 0) {
+            startup_regressions.push("stale default reopened");
+        }
+        if state == Phase::Recording {
+            fixture.call(&["dictation", "cancel", &operation], 0);
+        }
+        released(&fixture);
+        assert_eq!(cache_count(), 1);
+        asr.assert_no_job();
+    }
+    assert!(startup_regressions.is_empty(), "{startup_regressions:?}");
+    owner.with_controller(|c| c.microphone_uid = None);
+
+    prepare();
+    let first = backend.counts();
+    let (resume, entered) = backend.block_next_default_query();
+    let operation = cli_start(&fixture);
+    until(|| entered.try_recv().is_ok());
+    for id in [2, 1] {
+        backend.set_default(id);
+        assert!(backend.notify_default_changed());
+    }
+    resume.send(()).unwrap();
+    phase(&fixture, Phase::Failed);
+    released(&fixture);
+    assert_eq!(backend.counts(), first);
+    assert_eq!(cache_count(), 1);
+    assert_eq!(
+        fixture.call(&["dictation", "result", &operation], 1)["data"]["retry_available"],
+        false
+    );
+    asr.assert_no_job();
+    println!("audio-start initial default lookup: delivered A-B-A, no open or admission");
+
+    prepare();
+    let first = backend.counts();
+    let resume_open = backend.block_next_open();
+    backend.reconfigure_next_start(32_000);
+    cli_start(&fixture);
+    until(|| backend.counts().0 == first.0 + 1);
+    let (resume, entered) = backend.block_next_final_default_id();
+    resume_open.send(true).unwrap();
+    until(|| entered.try_recv().is_ok());
+    assert_eq!(backend.counts().3, first.3 + 1);
+    backend.set_authorized(false);
+    resume.send(()).unwrap();
+    phase(&fixture, Phase::Failed);
+    released(&fixture);
+    assert_eq!(backend.counts().0, first.0 + 1);
+    assert_eq!(backend.counts().2, first.2);
+    assert_eq!(cache_count(), 1);
+    asr.assert_no_job();
+    println!("audio-start restart ID read: revoked permission blocked the second open");
+
+    for revoke_permission in [false, true] {
+        prepare();
+        let first = backend.counts();
+        let resume_open = backend.block_next_open();
+        let operation = cli_start(&fixture);
+        until(|| backend.counts().0 == first.0 + 1);
+        let (resume, entered) = backend.block_next_final_default_id();
+        resume_open.send(true).unwrap();
+        until(|| entered.try_recv().is_ok());
+        assert_eq!(cache_count(), 2);
+        backend.reconfigure_open_input(32_000);
+        if revoke_permission {
+            backend.set_authorized(false);
+        } else {
+            fixture.call(&["dictation", "cancel", &operation], 0);
+        }
+        resume.send(()).unwrap();
+        phase(
+            &fixture,
+            if revoke_permission {
+                Phase::Failed
+            } else {
+                Phase::Idle
+            },
+        );
+        released(&fixture);
+        assert_eq!(
+            backend.counts(),
+            (first.0 + 1, first.1 + 1, first.2, first.3 + 1)
+        );
+        assert_eq!(cache_count(), 1);
+        asr.assert_no_job();
+        println!(
+            "audio-start late reconfiguration: revoked={revoke_permission}, no restart, attachment or ASR"
+        );
+    }
+
+    prepare();
+    let first = backend.counts();
+    let resume_open = backend.block_next_open();
+    let start = fixture.call(&["microphone", "test-start", "--confirm"], 0);
+    let test = &start["data"]["test"];
+    let operation = test["operation"].as_str().unwrap();
+    assert_eq!(test["pending"], true);
+    until(|| backend.counts().0 == first.0 + 1);
+    let (resume, entered) = backend.block_next_final_default_id();
+    resume_open.send(true).unwrap();
+    until(|| entered.try_recv().is_ok());
+    assert_eq!(cache_count(), 1);
+    assert_eq!(backend.counts().2, first.2);
+    backend.reconfigure_open_input(24_000);
+    resume.send(()).unwrap();
+    until(|| {
+        let status = fixture.call(&["microphone", "status"], 0);
+        let test = &status["data"]["test"];
+        assert_eq!(test["operation"], operation);
+        assert_eq!(test["recorded"], false);
+        assert_eq!(test["uploaded"], false);
+        assert!(test["pending"] == true || test["running"] == true, "{test}");
+        test["running"] == true
+            && test["detail"]
+                .as_str()
+                .is_some_and(|detail| detail.contains("-18 dBFS"))
+    });
+    assert_eq!(
+        backend.counts(),
+        (first.0 + 2, first.1 + 2, first.2 + 1, first.3 + 1)
+    );
+    let stopped = fixture.call(&["microphone", "test-stop", operation], 0);
+    assert_eq!(stopped["data"]["test"]["running"], false);
+    released(&fixture);
+    assert_eq!(backend.counts().3, first.3 + 2);
+    assert_eq!(cache_count(), 1);
+    asr.assert_no_job();
+    println!("audio-start level test: two opens, one measured input, no cache or ASR");
+
+    prepare();
+    backend.set_samples(0, 0.);
+    let first = backend.counts();
+    let operation = cli_start(&fixture);
+    phase(&fixture, Phase::Recording);
+    fixture.call(&["dictation", "stop", &operation], 0);
+    phase(&fixture, Phase::Failed);
+    released(&fixture);
+    assert_eq!(
+        backend.counts(),
+        (first.0 + 1, first.1 + 1, first.2 + 1, first.3 + 1)
+    );
+    let result = fixture.call(&["dictation", "result", &operation], 1);
+    assert_eq!(result["data"]["retry_available"], false);
+    assert_eq!(result["data"]["fragment_available"], false);
+    assert_eq!(cache_count(), 1);
+    asr.assert_no_job();
+    backend.set_samples(1024, 0.125);
+    println!("audio-start immediate stop: admitted input with zero frames did not submit ASR");
+
+    prepare();
     let first = backend.counts();
     let _keep_init_blocked_until_process_exit = backend.block_next_open();
     cli_start(&fixture);
