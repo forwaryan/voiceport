@@ -105,6 +105,24 @@ impl Delegate {
         self.sync_first_run_practice(controller);
     }
 
+    pub(super) fn poll_recording_ready_cue(&self) {
+        let mut generation = None;
+        self.with_controller(|c| generation = c.take_recording_ready_cue());
+        let Some(generation) = generation else { return };
+        if self.ivars().quitting.get() || !self.recording_ready_cue_enabled() {
+            return;
+        }
+        // Key-up can reach the physical-state sample before Carbon delivers
+        // its release edge. Leave that edge to the existing Hold stop path.
+        if self.ivars().hold_session.get().is_some_and(|session| {
+            session.generation == generation
+                && self.active_shortcut_stroke() != Some(session.stroke)
+        }) {
+            return;
+        }
+        self.play_recording_ready_cue();
+    }
+
     fn poll_held_events(&self, active: Option<Stroke>) {
         let pending_at_entry = self
             .ivars()

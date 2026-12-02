@@ -11,6 +11,7 @@ use crate::{
 use objc2_foundation::NSDate;
 
 mod performance;
+mod ready_cue;
 pub use performance::isolated_performance_baseline;
 
 pub(super) fn pump() {
@@ -1336,6 +1337,8 @@ pub fn isolated_audio_start_regression(
     asr.assert_no_job();
     backend.set_samples(1024, 0.125);
     println!("audio-start immediate stop: admitted input with zero frames did not submit ASR");
+
+    ready_cue::exercise(&fixture, &backend, &asr);
 
     prepare();
     let first = backend.counts();

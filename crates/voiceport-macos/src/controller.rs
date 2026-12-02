@@ -2106,8 +2106,18 @@ impl Controller {
         .into();
     }
 
+    pub(crate) fn take_recording_ready_cue(&mut self) -> Option<u64> {
+        if self.state.phase != Phase::Recording || self.current_gui_receipt().is_none() {
+            return None;
+        }
+        let capture = self.capture.as_ref()?;
+        (self.state.accepts(capture.generation) && capture.take_first_frame())
+            .then_some(capture.generation)
+    }
+
     fn poll_capture(&mut self, start_allowed: &mut impl FnMut(u64) -> bool) {
-        let Some(capture) = &self.capture else {
+        let opening = self.opening_microphone();
+        let Some(capture) = &mut self.capture else {
             return;
         };
         let generation = capture.generation;
@@ -2115,7 +2125,6 @@ impl Controller {
             self.cancel_capture();
             return;
         }
-        let opening = self.opening_microphone();
         let now = Instant::now();
         if opening {
             if !start_allowed(generation) {
@@ -2165,7 +2174,9 @@ impl Controller {
                 preview,
                 lease,
                 route,
+                initial_frames,
             } if opening => {
+                capture.initial_frames = initial_frames;
                 self.capture_route = Some(route);
                 self.capture_recovered = false;
                 let incoming = self.capture_incoming.take();

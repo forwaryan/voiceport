@@ -77,7 +77,7 @@ impl Delegate {
         page.addSubview(&scroll);
         let groups = [
             (
-                234.,
+                276.,
                 "听写与快捷键",
                 ns_string!("voiceport.settings.dictation"),
                 Self::build_dictation_preferences as fn(&Self, &NSView),
@@ -149,15 +149,15 @@ impl Delegate {
         let right = section.bounds().size.width - 16.;
         let popup_x = right - POPUP_WIDTH;
         let caption_width = popup_x - 28.;
-        self.label(section, "保留最近听写", rect(16., 171., 280., 20.), 13.);
+        self.label(section, "保留最近听写", rect(16., 213., 280., 20.), 13.);
         self.caption(
             section,
             "仅在本次运行中保留，关闭时清空。",
-            rect(16., 154., 295., 17.),
+            rect(16., 196., 295., 17.),
         );
         let history = NSSwitch::initWithFrame(
             NSSwitch::alloc(self.mtm()),
-            rect(right - 42., 158., 42., 28.),
+            rect(right - 42., 200., 42., 28.),
         );
         pin_right(&history);
         unsafe {
@@ -170,6 +170,28 @@ impl Delegate {
             .setAccessibilityIdentifier(Some(ns_string!("voiceport.settings.recent-dictations")));
         section.addSubview(&history);
         let _ = self.ivars().recent_dictations_switch.set(history);
+
+        self.label(section, "录音就绪提示音", rect(16., 171., 280., 20.), 13.);
+        self.caption(
+            section,
+            "收到首个音频帧时播放系统提示音。",
+            rect(16., 154., 295., 17.),
+        );
+        let ready = NSSwitch::initWithFrame(
+            NSSwitch::alloc(self.mtm()),
+            rect(right - 42., 158., 42., 28.),
+        );
+        pin_right(&ready);
+        ready.setState(status_overlay::checked(self.recording_ready_cue_enabled()));
+        unsafe {
+            ready.setTarget(Some(self));
+            ready.setAction(Some(sel!(setRecordingReadyCue:)));
+        }
+        ready.setAccessibilityLabel(Some(ns_string!("录音就绪提示音")));
+        ready
+            .setAccessibilityIdentifier(Some(ns_string!("voiceport.settings.recording-ready-cue")));
+        section.addSubview(&ready);
+        let _ = self.ivars().recording_ready_cue_switch.set(ready);
 
         self.label(section, "快捷键模式", rect(16., 126., 275., 20.), 13.);
         self.caption(
