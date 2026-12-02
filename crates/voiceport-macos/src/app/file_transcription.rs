@@ -13,6 +13,8 @@ use voiceport_core::audio::MAXIMUM_LOCAL_FILES;
 #[path = "file_transcription_batch.rs"]
 mod batch;
 use batch::Batch;
+#[path = "file_transcription_export.rs"]
+mod export;
 
 const SINGLE_FILE: service::Error =
     service::Error::new("invalid_file_count", "请只选择一个本地音频文件。");
@@ -47,6 +49,7 @@ pub(super) struct Page {
     result_caption: Retained<NSTextField>,
     save_text: Retained<NSButton>,
     save_markdown: Retained<NSButton>,
+    save_srt: Retained<NSButton>,
     save_batch: Retained<NSButton>,
     panel: RefCell<Option<Retained<NSSavePanel>>>,
     selection: RefCell<Option<Selection>>,
@@ -281,23 +284,33 @@ impl Page {
             sel!(exportFileTranscriptionText:),
             18.,
             12.,
-            132.,
+            111.,
         );
         let save_markdown = owner.button(
             &area,
             "导出 Markdown…",
             sel!(exportFileTranscriptionMarkdown:),
-            158.,
+            137.,
             12.,
-            166.,
+            148.,
         );
+        let save_srt = owner.button(
+            &area,
+            "导出 SRT…",
+            sel!(exportFileTranscriptionSrt:),
+            293.,
+            12.,
+            104.,
+        );
+        save_srt.setAccessibilityIdentifier(Some(ns_string!("voiceport.file.export-srt")));
+        save_srt.setEnabled(false);
         let save_batch = owner.button(
             &area,
             "导出成功项…",
             sel!(exportFileBatch:),
-            332.,
+            405.,
             12.,
-            140.,
+            126.,
         );
         save_batch.setAccessibilityElement(true);
         save_batch.setAccessibilityRole(Some(unsafe { NSAccessibilityButtonRole }));
@@ -349,6 +362,7 @@ impl Page {
             result_caption,
             save_text,
             save_markdown,
+            save_srt,
             save_batch,
             panel: RefCell::new(None),
             selection: RefCell::new(None),
@@ -367,7 +381,7 @@ impl Page {
         self.view.clone().into_super()
     }
 
-    pub(super) fn key_views(&self) -> [&NSView; 9] {
+    pub(super) fn key_views(&self) -> [&NSView; 10] {
         [
             &self.choose,
             &self.batch_files,
@@ -377,6 +391,7 @@ impl Page {
             &self.result,
             &self.save_text,
             &self.save_markdown,
+            &self.save_srt,
             &self.save_batch,
         ]
     }
@@ -640,6 +655,11 @@ impl Page {
             .setEnabled(cleanup || state == Some(State::Working));
         self.save_text.setEnabled(can_select && has_result);
         self.save_markdown.setEnabled(can_select && has_result);
+        self.refresh_subtitle_export(
+            &controller.file_jobs,
+            operation.as_ref().map(|job| job.id.as_str()),
+            can_select && has_result,
+        );
         let activity = match state {
             _ if cleanup => "等待外部程序退出",
             Some(State::Working) => "正在转写…",
@@ -836,7 +856,12 @@ impl Delegate {
 
     pub(super) fn export_file_transcription(&self, format: ExportFormat) {
         let page = self.file_page();
-        if self.ivars().quitting.get() || !page.save_text.isEnabled() {
+        let button = match format {
+            ExportFormat::Text => &page.save_text,
+            ExportFormat::Markdown => &page.save_markdown,
+            ExportFormat::Srt => &page.save_srt,
+        };
+        if self.ivars().quitting.get() || !button.isEnabled() {
             return;
         }
         let Some(operation) = page.export_operation() else {
@@ -903,8 +928,10 @@ impl Delegate {
             rect(70., 5., 152., 28.),
             false,
         );
-        formats.addItemWithTitle(ns_string!("TXT"));
-        formats.addItemWithTitle(ns_string!("Markdown"));
+        let choices = page.batch_export_formats(self);
+        for (_, title) in &choices {
+            formats.addItemWithTitle(title);
+        }
         formats.setAccessibilityLabel(Some(ns_string!("导出格式")));
         accessory.addSubview(&formats);
 
@@ -930,12 +957,10 @@ impl Delegate {
             &RcBlock::new(move |response| {
                 let page = owner.file_page();
                 page.panel.borrow_mut().take();
-                if response == NSModalResponseOK && !owner.ivars().quitting.get() {
-                    let format = if formats.indexOfSelectedItem() == 1 {
-                        ExportFormat::Markdown
-                    } else {
-                        ExportFormat::Text
-                    };
+                if response == NSModalResponseOK
+                    && !owner.ivars().quitting.get()
+                    && let Some(&(format, _)) = choices.get(formats.indexOfSelectedItem() as usize)
+                {
                     page.finish_batch_export(&owner, selected_panel.URL().as_deref(), format);
                 }
                 selected_panel.setAccessoryView(None);

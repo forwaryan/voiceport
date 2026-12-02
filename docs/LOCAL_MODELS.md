@@ -23,6 +23,16 @@
 
 安装后可关闭 App，用 `voiceport transcribe-local AUDIO --model ID` 转写已有文件。命令复用下文的模型/引擎发现和文件校验，不读取当前来源选择，不触发安装或下载。默认语言为 `auto`；需要显式语言时传 `--language CODE`。命令在加载前按固定发行物校验两份引擎库的字节数和 SHA-256，再从本次运行的私有副本加载。兼容 2.0.1 和 1.12.37 的原始发行库。缺少模型或引擎时，先在「语音模型」安装，再运行文件命令。若库与发行物不符，可先移出该引擎目录再安装，保留已有模型。支持范围与回执见 [独立本地文件转写](../skills/voiceport/references/cli.md#standalone-local-file-transcription)。
 
+### 文件字幕（SRT）
+
+Apple Silicon macOS 上使用 **Whisper Tiny 与 sherpa-onnx 2.0.1** 转写文件时，可以把识别器返回的分段导出为 UTF‑8 `.srt`。每段使用识别器给出的起点、时长和文字。时码按原音频坐标换算为毫秒，跨识别块继续累计，段落之间的静音保留在时间轴上。时码边界随识别结果而定。
+
+正文、TXT 和 Markdown 始终使用普通解码的文字。符合资格的 App 文件任务、以及指定 `--format srt` 的独立 CLI，会复用已解码的 PCM，额外在含识别文字的块上运行时码识别。其他独立 CLI 调用只运行普通识别。额外识别可能增加本地耗时与内存；发现时码无效或分段文字不能覆盖对应的普通正文时，不再尝试该文件的后续时码。取消在原生调用前后生效，正在运行的原生解码须先返回。
+
+分段时码缺失、不完整或无效时，普通正文仍可读取并导出 TXT 或 Markdown。SRT 导出返回 `missing_timestamps`，不创建该文件。其他来源、模型或旧引擎请求 SRT 时返回 `unsupported_format`。在批量转写中，SRT 导出会继续保存具有有效时码的成功项，并分别报告其他项的导出错误。写入沿用普通文件导出的新文件命名和防覆盖规则。
+
+参考 [Buzz 的分段与导出](https://github.com/chidiwilliams/buzz/blob/804acd28eb8cf77ee6bdbbeee7fdb11c395a69d6/docs/docs/usage/6_transcription_viewer.md#L18-L28) 和 [whisper.cpp 的 SRT 写入](https://github.com/ggml-org/whisper.cpp/blob/197887742188b0ca0368e350b6815e57a80e1375/examples/cli/cli.cpp#L503-L521)。
+
 ## 下载、导入、更新与删除
 
 1. 在「全部模型」选择「下载」。首次会安装 sherpa-onnx **2.0.1** 共享引擎，也可先点击「安装识别引擎」，再离线导入模型。

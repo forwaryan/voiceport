@@ -473,6 +473,10 @@ define_class!(
         fn export_file_markdown_action(&self, _sender: Option<&AnyObject>) {
             self.export_file_transcription(crate::file_transcription::ExportFormat::Markdown);
         }
+        #[unsafe(method(exportFileTranscriptionSrt:))]
+        fn export_file_srt_action(&self, _sender: Option<&AnyObject>) {
+            self.export_file_transcription(crate::file_transcription::ExportFormat::Srt);
+        }
         #[unsafe(method(exportFileBatch:))]
         fn export_file_batch_action(&self, _sender: Option<&AnyObject>) { self.export_file_batch(); }
         #[unsafe(method(showPreferences:))]

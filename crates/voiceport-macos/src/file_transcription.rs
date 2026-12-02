@@ -1,5 +1,6 @@
 //! Single-file work owns its audio and cancellation independently of dictation.
 use crate::{
+    FileTranscript,
     local_models::{Catalog, SessionSource},
     plugin_process::Custody,
     plugins::{Adapter, validate_endpoint},
@@ -124,10 +125,6 @@ const TRANSCRIPTION: Error =
     Error::new("transcription_error", "所选来源转写失败，请检查来源配置。");
 const EMPTY_TRANSCRIPT: Error = Error::new("empty_transcript", "未识别到文字。");
 const CLEANUP: Error = Error::new("cleanup_pending", "外部程序尚未确认退出，请检查退出状态。");
-const EXPORT: Error = Error::new(
-    "export_error",
-    "无法保存转写结果，请选择可写目录中的新文件名。",
-);
 
 #[derive(Clone, Copy)]
 enum Format {
@@ -378,8 +375,13 @@ impl Work {
     fn execute(
         self,
         open_input: impl FnOnce() -> Result<Input, Error>,
-        transcribe: impl FnOnce(&Plan, &Path, &CancellationToken, &Custody) -> Result<String, Error>,
-    ) -> Result<String, Error> {
+        transcribe: impl FnOnce(
+            &Plan,
+            &Path,
+            &CancellationToken,
+            &Custody,
+        ) -> Result<FileTranscript, Error>,
+    ) -> Result<FileTranscript, Error> {
         check_cancel(&self.cancel)?;
         let snapshot = open_input()?.stage(&self.cancel)?;
         let path = if matches!(self.plan.source, SessionSource::ChatGpt) {
@@ -393,9 +395,9 @@ impl Work {
             snapshot.path.clone()
         };
         check_cancel(&self.cancel)?;
-        let text = transcribe(&self.plan, &path, &self.cancel, &self.custody)?;
+        let result = transcribe(&self.plan, &path, &self.cancel, &self.custody)?;
         check_cancel(&self.cancel)?;
-        finish_text(&text)
+        finish_result(result)
     }
 }
 
@@ -404,15 +406,18 @@ fn validate_audio(path: &Path, cancel: &CancellationToken) -> Result<(), Error> 
         .map_err(|_| INVALID_AUDIO)
 }
 
-fn finish_text(text: &str) -> Result<String, Error> {
-    let text = text.trim();
+fn finish_result(mut result: FileTranscript) -> Result<FileTranscript, Error> {
+    let text = result.text.trim();
     if text.is_empty() {
         return Err(EMPTY_TRANSCRIPT);
     }
     if text.len() > MAX_TEXT_BYTES {
         return Err(Error::new("transcript_too_large", "转写结果超过大小限制。"));
     }
-    Ok(text.to_owned())
+    if text.len() != result.text.len() {
+        result.text = text.to_owned();
+    }
+    Ok(result)
 }
 
 /// Decode a user-selected file via one explicit local model, without opening
@@ -423,20 +428,17 @@ pub fn transcribe_local_file(
     model_id: &str,
     language: &str,
     cancel: &CancellationToken,
-) -> Result<String, voiceport_control::Response> {
+    subtitles: bool,
+) -> Result<FileTranscript, voiceport_control::Response> {
     let run = || {
         check_cancel(cancel)?;
-        let (mut model, language) = select_local_model(model_id, language)?;
+        let (mut model, language) = select_local_model(model_id, language, subtitles)?;
         transcribe_local_input(path, cancel, |audio| {
             // Keep single-file error precedence: validate input before staging the engine.
             let _runtime = stage_local_runtime(&mut model)?;
             check_cancel(cancel)?;
             crate::local_runtime::transcribe_file_classified(
-                &model,
-                language,
-                audio,
-                cancel,
-                |_| {},
+                &model, language, audio, cancel, subtitles,
             )
             .map_err(local_file_error)
         })
@@ -453,15 +455,17 @@ pub fn transcribe_local_batch(
     language: &str,
     cancel: &CancellationToken,
     interrupted: &AtomicBool,
-) -> Result<Vec<Result<String, voiceport_control::Failure>>, voiceport_control::Response> {
+    subtitles: bool,
+) -> Result<Vec<Result<FileTranscript, voiceport_control::Failure>>, voiceport_control::Response> {
     let run = || {
         check_batch_cancel(cancel, interrupted)?;
-        let (mut model, language) = select_local_model(model_id, language)?;
+        let (mut model, language) = select_local_model(model_id, language, subtitles)?;
         check_batch_cancel(cancel, interrupted)?;
         let _runtime = stage_local_runtime(&mut model)?;
         check_batch_cancel(cancel, interrupted)?;
-        let mut recognizer = crate::local_runtime::BatchRecognizer::open(&model, language, cancel)
-            .map_err(|_| LOCAL_UNAVAILABLE)?;
+        let mut recognizer =
+            crate::local_runtime::BatchRecognizer::open(&model, language, cancel, subtitles)
+                .map_err(|_| LOCAL_UNAVAILABLE)?;
         transcribe_local_batch_inputs(paths, cancel, interrupted, |audio| {
             recognizer
                 .transcribe(audio, cancel)
@@ -489,6 +493,7 @@ const LOCAL_UNAVAILABLE: Error = Error::new(
 fn select_local_model<'a>(
     model_id: &str,
     language: &'a str,
+    subtitles: bool,
 ) -> Result<(crate::local_models::Model, &'a str), Error> {
     use crate::model_library::{MODELS, Paths};
     let definition = MODELS.iter().find(|m| m.id == model_id).ok_or(Error::new(
@@ -504,6 +509,10 @@ fn select_local_model<'a>(
             "所选来源不支持当前语言。",
         ));
     }
+    if subtitles && !definition.kind.supports_subtitles() {
+        let error = export::ExportError::UnsupportedFormat;
+        return Err(Error::new(error.code(), error.message()));
+    }
     let paths = Paths::system().map_err(|_| {
         Error::new(
             "invalid_config",
@@ -511,10 +520,16 @@ fn select_local_model<'a>(
         )
     })?;
     let catalog = Catalog::system_models(model_id, Some(&paths));
-    match catalog.snapshot(model_id) {
-        Ok(SessionSource::Local(model)) => Ok((model, language)),
-        _ => Err(LOCAL_UNAVAILABLE),
+    let Ok(SessionSource::Local(model)) = catalog.snapshot(model_id) else {
+        return Err(LOCAL_UNAVAILABLE);
+    };
+    if subtitles && !model.supports_subtitles() {
+        return Err(Error::new(
+            "unsupported_format",
+            "SRT 字幕需要 sherpa-onnx 2.0.1。",
+        ));
     }
+    Ok((model, language))
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -564,8 +579,8 @@ fn transcribe_local_batch_inputs(
     paths: &[std::path::PathBuf],
     cancel: &CancellationToken,
     interrupted: &AtomicBool,
-    mut recognize: impl FnMut(&Path) -> Result<String, Error>,
-) -> Result<Vec<Result<String, Error>>, Error> {
+    mut recognize: impl FnMut(&Path) -> Result<FileTranscript, Error>,
+) -> Result<Vec<Result<FileTranscript, Error>>, Error> {
     paths
         .iter()
         .map(|path| {
@@ -581,8 +596,8 @@ fn transcribe_local_batch_inputs(
 fn transcribe_local_input(
     path: &Path,
     cancel: &CancellationToken,
-    recognize: impl FnOnce(&Path) -> Result<String, Error>,
-) -> Result<String, Error> {
+    recognize: impl FnOnce(&Path) -> Result<FileTranscript, Error>,
+) -> Result<FileTranscript, Error> {
     check_cancel(cancel)?;
     let path = std::path::absolute(path).map_err(|_| INVALID_FILE)?;
     let snapshot = Input::open(&path)?.stage(cancel)?;
@@ -590,7 +605,7 @@ fn transcribe_local_input(
     check_cancel(cancel)?;
     let result = recognize(&snapshot.path);
     check_cancel(cancel)?;
-    finish_text(&result?)
+    finish_result(result?)
 }
 
 fn stage_upload_wav(path: &Path, cancel: &CancellationToken) -> Result<std::path::PathBuf, Error> {
@@ -607,24 +622,24 @@ fn stage_upload_wav(path: &Path, cancel: &CancellationToken) -> Result<std::path
     Ok(normalized)
 }
 
-type Transcriber = fn(&Plan, &Path, &CancellationToken, &Custody) -> Result<String, Error>;
-
+type Transcriber = fn(&Plan, &Path, &CancellationToken, &Custody) -> Result<FileTranscript, Error>;
 fn run_source(
     plan: &Plan,
     path: &Path,
     cancel: &CancellationToken,
     custody: &Custody,
-) -> Result<String, Error> {
+) -> Result<FileTranscript, Error> {
     let language = &plan.target.language;
     let source = plan.source.clone().pin().map_err(|_| UNAVAILABLE)?;
     check_cancel(cancel)?;
     match source {
         SessionSource::Local(model) => {
-            crate::local_runtime::transcribe_file(&model, language, path, cancel, |_| {})
+            crate::local_runtime::transcribe_file_classified(&model, language, path, cancel, true)
                 .map_err(|_| TRANSCRIPTION)
         }
         SessionSource::Plugin(plugin) => plugin
             .transcribe(path, language, cancel, custody)
+            .map(FileTranscript::plain)
             .map_err(|_| TRANSCRIPTION),
         SessionSource::ChatGpt => {
             let runtime = tokio::runtime::Builder::new_current_thread()
@@ -643,6 +658,7 @@ fn run_source(
                         cancel,
                     )
                     .await
+                    .map(FileTranscript::plain)
                     .map_err(|error| match error {
                         voiceport_core::Error::EmptyTranscript => EMPTY_TRANSCRIPT,
                         _ => TRANSCRIPTION,
@@ -657,7 +673,7 @@ fn run_local_batch_source(
     path: &Path,
     cancel: &CancellationToken,
     _: &Custody,
-) -> Result<String, Error> {
+) -> Result<FileTranscript, Error> {
     let SessionSource::Local(model) = &plan.source else {
         return Err(UNAVAILABLE);
     };
@@ -666,7 +682,7 @@ fn run_local_batch_source(
         &plan.target.language,
         path,
         cancel,
-        |_| {},
+        true,
     )
     .map_err(local_batch_error)
 }
@@ -691,15 +707,15 @@ fn check_cancel(cancel: &CancellationToken) -> Result<(), Error> {
 struct Active {
     status: Status,
     batch_row: Option<usize>,
-    receiver: Receiver<(u64, Result<String, Error>)>,
-    completion: Option<Result<String, Error>>,
+    receiver: Receiver<(u64, Result<FileTranscript, Error>)>,
+    completion: Option<Result<FileTranscript, Error>>,
     cancel: CancellationToken,
     custody: Custody,
 }
 
 struct Completed {
     status: Status,
-    text: Option<String>,
+    transcript: Option<FileTranscript>,
 }
 
 #[derive(Default)]
@@ -831,11 +847,11 @@ impl Jobs {
         } else {
             active.completion.take().expect("settled job")
         };
-        let text = match result {
-            Ok(text) => {
+        let transcript = match result {
+            Ok(transcript) => {
                 active.status.state = State::Ready;
                 active.status.error = None;
-                Some(text)
+                Some(transcript)
             }
             Err(error) => {
                 active.status.state = if error == CANCELLED {
@@ -849,7 +865,7 @@ impl Jobs {
         };
         let completed = Completed {
             status: active.status,
-            text,
+            transcript,
         };
         if let Some(row) = active.batch_row {
             self.page_batch[row] = Some(completed);
@@ -899,7 +915,8 @@ impl Jobs {
     pub(crate) fn result(&self, operation: &str) -> Result<(&Status, Option<&str>), Error> {
         let status = self.status(operation)?;
         let text = if status.state == State::Ready {
-            self.completed(operation)?.text.as_deref()
+            self.export_result(operation)
+                .map(|result| result.text.as_str())
         } else {
             None
         };
@@ -933,15 +950,22 @@ impl Jobs {
         }
     }
 
+    pub(crate) fn export_result(&self, operation: &str) -> Option<&FileTranscript> {
+        self.completed(operation).ok()?.transcript.as_ref()
+    }
+
     pub(crate) fn export(
         &self,
         operation: &str,
         path: &Path,
         format: ExportFormat,
     ) -> Result<(), Error> {
-        let (_, text) = self.result(operation)?;
-        let text = text.ok_or(Error::new("invalid_state", "转写结果尚不可导出。"))?;
-        export::save(path, format, text).map_err(|_| EXPORT)
+        self.status(operation)?;
+        let result = self
+            .export_result(operation)
+            .ok_or(Error::new("invalid_state", "转写结果尚不可导出。"))?;
+        export::save(path, format, result)
+            .map_err(|error| Error::new(error.code(), error.message()))
     }
 
     #[cfg(any(test, debug_assertions))]

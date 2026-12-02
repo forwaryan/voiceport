@@ -1,6 +1,8 @@
 //! Offscreen AppKit fixture for native actions, decoding, loopback and export.
 use super::*;
 use crate::{
+    FileTranscript,
+    file_transcript::SubtitleCue,
     local_models::CHATGPT,
     plugin_process::Custody,
     plugins::{HTTP, Source, Store},
@@ -26,7 +28,7 @@ fn transcribe(
     audio: &Path,
     _: &CancellationToken,
     _: &Custody,
-) -> Result<String, service::Error> {
+) -> Result<FileTranscript, service::Error> {
     assert_eq!(plan.target.destination, service::Destination::ChatGpt);
     assert_eq!(plan.target.source, CHATGPT);
     assert_eq!(plan.target.language, "en");
@@ -45,7 +47,7 @@ fn transcribe(
     );
     assert_eq!(fs::read(audio).unwrap(), crate::plugin_runtime::sample());
     CALLS.fetch_add(1, Ordering::SeqCst);
-    Ok(TEXT.into())
+    Ok(FileTranscript::plain(TEXT))
 }
 
 fn known_failure(
@@ -53,7 +55,7 @@ fn known_failure(
     audio: &Path,
     cancel: &CancellationToken,
     custody: &Custody,
-) -> Result<String, service::Error> {
+) -> Result<FileTranscript, service::Error> {
     transcribe(plan, audio, cancel, custody)?;
     Err(service::Error::new("transcription_error", "合成来源失败。"))
 }
@@ -63,7 +65,7 @@ fn delayed_result(
     audio: &Path,
     cancel: &CancellationToken,
     custody: &Custody,
-) -> Result<String, service::Error> {
+) -> Result<FileTranscript, service::Error> {
     let text = transcribe(plan, audio, cancel, custody)?;
     let deadline = Instant::now() + Duration::from_secs(5);
     while !RELEASE_CANCELLED.load(Ordering::SeqCst) {
@@ -345,6 +347,7 @@ pub fn isolated_file_transcription_regression(mtm: MainThreadMarker) {
         result,
         text,
         markdown,
+        srt,
         batch_export,
     ] = page.key_views();
     assert!(choose.isDescendantOf(&view) && source.isDescendantOf(&view));
@@ -356,6 +359,8 @@ pub fn isolated_file_transcription_regression(mtm: MainThreadMarker) {
         result.isDescendantOf(&view)
             && text.isDescendantOf(&view)
             && markdown.isDescendantOf(&view)
+            && srt.isDescendantOf(&view)
+            && !page.save_srt.isEnabled()
     );
     assert!(
         page.result
@@ -625,12 +630,18 @@ fn batch_export_layout(app: &NSApplication, page: &Page, output: &Path) {
         let bounds = root.bounds();
         assert!(frame.origin.x >= 0. && frame.origin.y >= 0.);
         assert!(frame.max().x <= bounds.max().x && frame.max().y <= bounds.max().y);
-        assert!(page.save_markdown.frame().max().x < button.frame().origin.x);
         assert!(page.save_text.frame().max().x < page.save_markdown.frame().origin.x);
+        assert!(page.save_markdown.frame().max().x < page.save_srt.frame().origin.x);
+        assert!(page.save_srt.frame().max().x < button.frame().origin.x);
         assert!(button.window().is_some_and(|owner| owner == window) && !window.isVisible());
         let batch_button: &NSView = button;
+        let subtitle_button: &NSView = &page.save_srt;
         assert_eq!(
             unsafe { page.save_markdown.nextKeyView() }.as_deref(),
+            Some(subtitle_button)
+        );
+        assert_eq!(
+            unsafe { page.save_srt.nextKeyView() }.as_deref(),
             Some(batch_button)
         );
         let bitmap = root.bitmapImageRepForCachingDisplayInRect(bounds).unwrap();
@@ -701,7 +712,18 @@ fn local_batch(app: &NSApplication, owner: &Delegate, folder: &Path) {
             match sample {
                 0 => Err(service::local_batch_error(FileError::NoSpeech)),
                 4 => Err(service::local_batch_error(FileError::NoText)),
-                _ => Ok(format!("row {sample}")),
+                1 => Ok(FileTranscript {
+                    text: "row 1".into(),
+                    subtitles: Some(vec![SubtitleCue {
+                        start_ms: 20,
+                        end_ms: 50,
+                        text: "row 1 中英".into(),
+                    }]),
+                }),
+                _ => Ok(FileTranscript {
+                    text: format!("row {sample}"),
+                    subtitles: Some(vec![]),
+                }),
             }
         });
         page.prepare_sources(c, None);
@@ -742,6 +764,12 @@ fn local_batch(app: &NSApplication, owner: &Delegate, folder: &Path) {
     act(&page.start);
     wait_for_state(owner, page, State::Ready);
     assert_eq!(page.result.string().to_string(), "row 1");
+    assert!(page.save_srt.isEnabled());
+    let single_subtitles = folder.join("row-1.srt");
+    page.fixture.borrow_mut().as_mut().unwrap().save = Some(url(&single_subtitles));
+    act(&page.save_srt);
+    let expected_srt = "1\n00:00:00,020 --> 00:00:00,050\nrow 1 中英\n\n";
+    assert_eq!(fs::read_to_string(&single_subtitles).unwrap(), expected_srt);
     CALLS.lock().unwrap().clear();
     choose(&[&urls[0], &urls[1], &urls[2]]);
     assert!(
@@ -839,6 +867,25 @@ fn local_batch(app: &NSApplication, owner: &Delegate, folder: &Path) {
         act(&page.save_batch);
     };
     let original_audio = paths.each_ref().map(|path| fs::read(path).unwrap());
+    let subtitle_exports = folder.join("batch-srt");
+    fs::create_dir(&subtitle_exports).unwrap();
+    assert!(
+        page.batch_export_formats(owner)
+            .iter()
+            .any(|(format, _)| *format == ExportFormat::Srt)
+    );
+    export(&subtitle_exports, ExportFormat::Srt);
+    assert_eq!(
+        page.notice.stringValue().to_string(),
+        "已导出 1 项，1 项缺少有效时码。"
+    );
+    assert_eq!(fs::read_dir(&subtitle_exports).unwrap().count(), 1);
+    assert_eq!(
+        fs::read_to_string(subtitle_exports.join("batch-same.srt")).unwrap(),
+        expected_srt
+    );
+    select(2);
+    assert!(page.save_text.isEnabled() && !page.save_srt.isEnabled());
     export(&exports, ExportFormat::Text);
     assert_eq!(page.notice.stringValue().to_string(), "已导出 2 项。");
     assert_eq!(fs::read_dir(&exports).unwrap().count(), 3);

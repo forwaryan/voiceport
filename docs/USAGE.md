@@ -155,6 +155,8 @@ open "$HOME/Applications/VoicePort.app" --args --show-window
 
 批次结束且有成功结果时，点击「导出成功项…」，在同一面板选择目录和 TXT 或 Markdown。确认后按批次顺序为每个成功项保存一份文件，文件名沿用音频的名称并换成所选格式的扩展名。遇到重名会尝试追加编号，例如 `会议-2.txt`。文件名过长时会缩短主文件名，为编号和扩展名留出空间，保留目录中已有的文件。取消面板不会写入。写入结束后，文件页显示实际导出数和保存失败数，仍可查看或单独导出已有结果。命令行可用 [`transcribe-local --output-dir`](../skills/voiceport/references/cli.md#standalone-local-file-transcription) 批量转写和导出。
 
+有有效分段时码的结果可用「导出 SRT…」保存字幕。批次有可导出字幕的结果时，在「导出成功项…」的格式菜单选择「SRT 字幕」。保存回执会列出实际导出数、缺少时码的项数和写入失败数。适用模型和时码规则见[文件字幕](LOCAL_MODELS.md#文件字幕srt)。
+
 ## ChatGPT 登录与网络
 
 ChatGPT 来源读取以下位置的文件登录：

@@ -40,13 +40,13 @@ impl Row {
 }
 
 impl Batch {
-    fn successful_results<'a>(
+    pub(super) fn successful_results<'a>(
         &'a self,
         jobs: &'a service::Jobs,
-    ) -> impl Iterator<Item = (&'a std::path::Path, &'a str)> {
+    ) -> impl Iterator<Item = (&'a std::path::Path, &'a crate::FileTranscript)> {
         self.rows.iter().filter_map(move |row| {
-            let (_, text) = jobs.result(row.operation()?).ok()?;
-            Some((row.path.as_path(), text?))
+            let result = jobs.export_result(row.operation()?)?;
+            Some((row.path.as_path(), result))
         })
     }
 
@@ -188,14 +188,7 @@ impl Page {
                 format,
                 batch.successful_results(&controller.file_jobs),
             );
-            let written = outcomes.iter().filter(|outcome| outcome.is_ok()).count();
-            let failed = outcomes.len() - written;
-            let message = if failed == 0 {
-                format!("已导出 {written} 项。")
-            } else {
-                format!("已导出 {written} 项，{failed} 项保存失败。请检查所选目录。")
-            };
-            set_label(&self.notice, &message);
+            set_label(&self.notice, &export::batch_export_message(&outcomes));
         });
     }
 
@@ -280,6 +273,7 @@ impl Page {
         self.save_text.setEnabled(can_choose && result.is_some());
         self.save_markdown
             .setEnabled(can_choose && result.is_some());
+        self.refresh_subtitle_export(jobs, result.map(|(id, _, _)| id), can_choose);
         self.save_batch.setEnabled(
             can_choose && batch.started && batch.successful_results(jobs).next().is_some(),
         );

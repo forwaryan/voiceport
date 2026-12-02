@@ -17,7 +17,7 @@
  X(SherpaOnnxCreateOfflineRecognizer) X(SherpaOnnxDestroyOfflineRecognizer) \
  X(SherpaOnnxCreateOfflineStream) X(SherpaOnnxDestroyOfflineStream) \
  X(SherpaOnnxAcceptWaveformOffline) X(SherpaOnnxDecodeOfflineStream) \
- X(SherpaOnnxGetOfflineStreamResultAsJson) X(SherpaOnnxDestroyOfflineStreamResultJson)
+ X(SherpaOnnxGetOfflineStreamResult) X(SherpaOnnxDestroyOfflineRecognizerResult)
 
 struct Runtime {
   void *ort = nullptr, *library = nullptr;
@@ -103,13 +103,23 @@ fail:
   return false;
 }
 
+// Read only the recognized text and segment fields. JSON also serializes
+// individual byte-BPE tokens, which can contain incomplete UTF-8 sequences.
+struct OfflineResultView {
+  const char *text;
+  const float *starts;
+  const float *durations;
+  const char *const *texts;
+  int32_t count;
+};
+
 extern "C" {
 void vp_local_close(Runtime *r) { delete r; }
 const char *vp_local_error(Runtime *r) { return r->error; }
 
 Runtime *vp_local_open(const char *directory, const char *encoder,
     const char *decoder, const char *joiner, const char *tokens, const char *language,
-    const char *version, int mode, char *error, size_t capacity) {
+    const char *version, int mode, bool subtitles, char *error, size_t capacity) {
   if (!check_runtime_configuration(version, mode, error, capacity)) return nullptr;
   if (mode >= ParakeetTdtV3 && (!joiner || !joiner[0])) {
     snprintf(error, capacity, "Transducer model requires a joiner");
@@ -172,6 +182,7 @@ Runtime *vp_local_open(const char *directory, const char *encoder,
         c.model_config.whisper.decoder = decoder;
         c.model_config.whisper.language = language;
         c.model_config.whisper.task = "transcribe";
+        c.model_config.whisper.enable_segment_timestamps = subtitles;
         c.model_config.model_type = "whisper";
       }
       c.model_config.tokens = tokens;
@@ -216,20 +227,26 @@ char *vp_local_result(Runtime *r) {
   } CATCH_ERROR(r->error, sizeof(r->error))
   return nullptr;
 }
-char *vp_local_offline(Runtime *r, const float *samples, int32_t count) {
+const SherpaOnnxOfflineRecognizerResult *vp_local_offline(Runtime *r,
+    const float *samples, int32_t count, OfflineResultView *view) {
   const SherpaOnnxOfflineStream *stream = nullptr;
-  char *copy = nullptr;
+  const SherpaOnnxOfflineRecognizerResult *result = nullptr;
   try {
     stream = r->SherpaOnnxCreateOfflineStream(r->offline);
     if (!stream) return nullptr;
     r->SherpaOnnxAcceptWaveformOffline(stream, 16000, samples, count);
     r->SherpaOnnxDecodeOfflineStream(r->offline, stream);
-    const char *json = r->SherpaOnnxGetOfflineStreamResultAsJson(stream);
-    copy = json ? strdup(json) : nullptr;
-    if (json) r->SherpaOnnxDestroyOfflineStreamResultJson(json);
+    result = r->SherpaOnnxGetOfflineStreamResult(stream);
+    if (result) {
+      *view = {result->text, result->segment_timestamps, result->segment_durations,
+               result->segment_texts_arr, result->segment_count};
+    }
   } CATCH_ERROR(r->error, sizeof(r->error))
   if (stream) r->SherpaOnnxDestroyOfflineStream(stream);
-  return copy;
+  return result;
+}
+void vp_local_offline_release(Runtime *r, const SherpaOnnxOfflineRecognizerResult *result) {
+  r->SherpaOnnxDestroyOfflineRecognizerResult(result);
 }
 void vp_local_free(char *text) { free(text); }
 }
