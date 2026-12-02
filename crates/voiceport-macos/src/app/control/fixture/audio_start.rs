@@ -10,6 +10,7 @@ use crate::{
 };
 use objc2_foundation::NSDate;
 
+mod hold_reconfiguration;
 mod performance;
 mod ready_cue;
 pub use performance::isolated_performance_baseline;
@@ -421,6 +422,9 @@ pub fn isolated_audio_start_regression(
     released(&fixture);
     assert_eq!(backend.counts().2, first.2);
     asr.assert_no_job();
+
+    hold_reconfiguration::regression(&fixture, &backend, &asr);
+    hold_reconfiguration::stop_while_reopening(&fixture, &backend, &asr);
 
     // Run the GUI start through recovery and stop, advancing the same overlay
     // projection used by Delegate::refresh without opening a desktop window.
@@ -1036,7 +1040,8 @@ pub fn isolated_audio_start_regression(
 
     prepare();
     let first = backend.counts();
-    backend.reconfigure_next_start(24_000);
+    backend.reconfigure_next_start(44_100);
+    backend.reconfigure_next_start(48_000);
     let operation = cli_start(&fixture);
     let mut generation = 0;
     until(|| {
@@ -1055,7 +1060,7 @@ pub fn isolated_audio_start_regression(
     });
     assert_eq!(
         backend.counts(),
-        (first.0 + 2, first.1 + 2, first.2 + 1, first.3 + 1)
+        (first.0 + 3, first.1 + 3, first.2 + 1, first.3 + 2)
     );
     assert!(
         fixture.call(&["microphone", "status"], 0)["data"]["active_route"]
@@ -1074,24 +1079,27 @@ pub fn isolated_audio_start_regression(
     asr.assert_no_job();
     assert_eq!(cache_count(), 1);
     println!(
-        "audio-start reconfiguration: 48 to 24 kHz, same input opened twice, one admitted tap and one finalized AAC job"
+        "audio-start reconfiguration: two changes before admission, same input opened three times, one admitted tap and one finalized AAC job"
     );
 
     for (failure, expected_opens) in [
         ("default changed", 1),
         ("permission revoked", 1),
-        ("repeat", 2),
+        ("repeat", 3),
     ] {
         prepare();
         let before = backend.counts();
         let resume = backend.block_next_open();
         backend.reconfigure_next_start(32_000);
-        let operation = cli_start(&fixture);
+        owner.toggle_action(sel!(toggle:), None);
         until(|| backend.counts().0 == before.0 + 1);
         match failure {
             "default changed" => backend.set_default(2),
             "permission revoked" => backend.set_authorized(false),
-            _ => backend.reconfigure_next_start(48_000),
+            _ => {
+                backend.reconfigure_next_start(48_000);
+                backend.reconfigure_next_start(44_100);
+            }
         }
         resume.send(true).unwrap();
         phase(&fixture, Phase::Failed);
@@ -1099,14 +1107,23 @@ pub fn isolated_audio_start_regression(
         assert_eq!(backend.counts().0, before.0 + expected_opens, "{failure}");
         assert_eq!(backend.counts().2, before.2, "{failure}");
         assert_eq!(backend.counts().3, before.3 + expected_opens, "{failure}");
-        assert_eq!(
-            fixture.call(&["dictation", "result", &operation], 1)["data"]["retry_available"],
-            false
-        );
+        owner.with_controller(|c| {
+            let receipt = c.gui_dictation_receipt().unwrap();
+            assert_eq!(receipt.generation, c.state.generation());
+            assert_eq!(
+                receipt.transcription,
+                voiceport_control::TranscriptionState::NotStarted
+            );
+            assert_eq!(
+                receipt.block_reason,
+                Some(voiceport_control::DictationBlockReason::CaptureFailed)
+            );
+            assert!(!c.state.retry_available);
+        });
         assert_eq!(cache_count(), 1);
         asr.assert_no_job();
         println!(
-            "audio-start reconfiguration guard: {failure}, {expected_opens} opens and no admission or ASR"
+            "audio-start reconfiguration guard: {failure}, {expected_opens} opens, not_started and no admission or ASR"
         );
     }
 
