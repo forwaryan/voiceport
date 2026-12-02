@@ -1,0 +1,62 @@
+name: Item 211 isolated startup receipt
+run-name: Item 211 isolated startup receipt (${{ github.sha }})
+
+on:
+  push:
+    branches: [ci/item211-launch-pair-aqua-startup-f2985505c735]
+
+permissions:
+  contents: read
+
+jobs:
+  launch-pair:
+    if: github.repository == 'forwaryan/voiceport' && github.event.created && !github.event.deleted && github.run_attempt == '1'
+    runs-on: macos-15
+    timeout-minutes: 210
+    env:
+      VP_OFFLINE_POLICY: '(version 1) (allow default) (deny network* (remote ip))'
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        timeout-minutes: 5
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Verify actual right-click, synthetic target action, and cleanup
+        timeout-minutes: 5
+        run: |
+          umask 077
+          /usr/bin/sandbox-exec -p "$VP_OFFLINE_POLICY" python3 -I -B scripts/hosted_launch_pair.py preflight \
+            2>"$RUNNER_TEMP/voiceport-launch-pair-preflight.stderr"
+      - name: Fetch the two fixed public preview packages
+        timeout-minutes: 8
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          umask 077
+          for version in 0.3.21 0.3.22; do
+            stage="$RUNNER_TEMP/voiceport-launch-pair/$version"
+            mkdir -m 700 "$stage"
+            if ! gh release download "v$version" -R forwaryan/voiceport \
+              --pattern "VoicePort-v$version-macos-arm64.zip" --dir "$stage" \
+              >"$stage/download.stdout" 2>"$stage/download.stderr"; then
+              printf 'Fixed release asset download failed for %s\n' "$version" >&2
+              exit 1
+            fi
+          done
+      - name: Measure 30 alternated pairs with 60-second idle windows
+        timeout-minutes: 185
+        run: |
+          umask 077
+          /usr/bin/sandbox-exec -p "$VP_OFFLINE_POLICY" python3 -I -B scripts/hosted_launch_pair.py measure \
+            2>"$RUNNER_TEMP/voiceport-launch-pair-measure.stderr"
+      - name: Retain only the fixed-schema receipt
+        if: always()
+        timeout-minutes: 4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: voiceport-launch-pair-startup-receipt-${{ github.run_id }}
+          path: ${{ runner.temp }}/voiceport-launch-pair-receipt/receipt.json
+          retention-days: 3
+          if-no-files-found: warn
