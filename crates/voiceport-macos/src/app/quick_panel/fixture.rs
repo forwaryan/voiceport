@@ -6,8 +6,23 @@ use std::{path::Path, time::Instant};
 mod visual;
 pub(super) use visual::result_scene;
 
+mod readiness;
 mod refresh;
 mod update;
+
+pub(super) fn render(panel: &QuickPanel, d: &Delegate, c: &Controller) {
+    let snapshot = menu_surface::Snapshot::read(d, c, true);
+    let readiness = Readiness::project(c, &snapshot, || "authorized", || (false, None));
+    panel.refresh_contents(d, c, &snapshot, &readiness);
+}
+
+fn primary(panel: &QuickPanel) -> (Action, Retained<NSButton>) {
+    panel
+        .primary
+        .borrow()
+        .clone()
+        .expect("visible primary action")
+}
 
 pub(super) fn check_viewport(panel: &QuickPanel, view: &NSView) {
     let frame = view.convertRect_toView(view.bounds(), Some(&panel.document));
@@ -28,7 +43,12 @@ pub(super) fn capture(panel: &QuickPanel, window: &NSWindow, dir: &Path, file: &
     visual::capture_view(window, &panel.scroll, &dir.join(file))
 }
 
-pub(in crate::app) fn run(mtm: MainThreadMarker, output: &Path, cli: Option<&Path>) {
+pub(in crate::app) fn run(
+    mtm: MainThreadMarker,
+    output: &Path,
+    cli: Option<&Path>,
+    quick_panel_only: bool,
+) {
     let app = NSApplication::sharedApplication(mtm);
     let target = NSApplicationActivationPolicy::Prohibited;
     let setter_accepted = app.setActivationPolicy(target);
@@ -67,12 +87,12 @@ pub(in crate::app) fn run(mtm: MainThreadMarker, output: &Path, cli: Option<&Pat
     let mut template = c.catalog.entries[0].clone();
     template.title = "短来源".into();
     c.catalog.entries = vec![template.clone()];
-    panel.refresh_contents(&d, &c, "就绪", "⌃⌥空格", true);
+    render(&panel, &d, &c);
     let light = NSAppearance::appearanceNamed(unsafe { NSAppearanceNameAqua }).unwrap();
     window.setAppearance(Some(&light));
     assert_eq!(panel.header.effectiveAppearance().name(), light.name());
-    assert_eq!(panel.current.stringValue().to_string(), "短来源");
-    assert!(!panel.checkmark.isHidden());
+    assert_eq!(panel.current.stringValue().to_string(), "当前来源：短来源");
+    assert!(primary(&panel).1.isEnabled());
     assert!(panel.disclosure.isHidden());
     assert!(panel.sources.isHidden());
     check_viewport(&panel, &panel.open);
@@ -107,7 +127,8 @@ pub(in crate::app) fn run(mtm: MainThreadMarker, output: &Path, cli: Option<&Pat
     window.setAppearance(Some(&dark));
     assert_eq!(panel.header.effectiveAppearance().name(), dark.name());
     let busy_update = Instant::now();
-    panel.refresh_contents(&d, &c, "正在转写", "⌃⌥空格", false);
+    c.state.phase = Phase::Transcribing;
+    render(&panel, &d, &c);
     assert!(
         panel
             .current
@@ -132,7 +153,8 @@ pub(in crate::app) fn run(mtm: MainThreadMarker, output: &Path, cli: Option<&Pat
         rendered_at.duration_since(busy_update).as_micros()
     );
     panel.expanded.set(true);
-    panel.refresh_contents(&d, &c, "需要处理 · 打开查看", "⌃⌥空格", true);
+    c.state.phase = Phase::Idle;
+    render(&panel, &d, &c);
     assert!(panel.disclosure.isAccessibilityExpanded());
     assert!(panel.scroll.bounds().size.height > collapsed);
     assert!(panel.document.bounds().size.height > panel.scroll.bounds().size.height);
@@ -168,13 +190,14 @@ pub(in crate::app) fn run(mtm: MainThreadMarker, output: &Path, cli: Option<&Pat
             unsafe { panel.disclosure.nextKeyView() }.as_deref(),
             Some(&***rows[0].button)
         );
+        let (_, start) = primary(&panel);
         assert_eq!(
             unsafe { rows[39].button.nextKeyView() }.as_deref(),
-            Some(&***panel.open)
+            Some(&***start)
         );
         assert_eq!(
-            unsafe { panel.open.nextKeyView() }.as_deref(),
-            Some(&***panel.toggle)
+            unsafe { start.nextKeyView() }.as_deref(),
+            Some(&***panel.open)
         );
         assert!(panel.update.isHidden());
         assert!(
@@ -186,33 +209,49 @@ pub(in crate::app) fn run(mtm: MainThreadMarker, output: &Path, cli: Option<&Pat
             unsafe { rows[39].button.previousKeyView() }.as_deref(),
             Some(&***rows[38].button)
         );
-        window.selectPreviousKeyView(None);
-        assert_eq!(
-            window.firstResponder().as_deref(),
-            Some(&****rows[38].button)
-        );
-        window.selectNextKeyView(None);
-        assert_eq!(
-            window.firstResponder().as_deref(),
-            Some(&****rows[39].button)
-        );
-        assert!(window.makeFirstResponder(Some(&rows[0].button)));
-        window.selectNextKeyView(None);
-        assert_eq!(
-            window.firstResponder().as_deref(),
-            Some(&****rows[2].button)
-        );
+        if NSApplication::sharedApplication(mtm).isFullKeyboardAccessEnabled() {
+            window.selectPreviousKeyView(None);
+            assert_eq!(
+                window.firstResponder().as_deref(),
+                Some(&****rows[38].button)
+            );
+            window.selectNextKeyView(None);
+            assert_eq!(
+                window.firstResponder().as_deref(),
+                Some(&****rows[39].button)
+            );
+            assert!(window.makeFirstResponder(Some(&rows[0].button)));
+            window.selectNextKeyView(None);
+            assert_eq!(
+                window.firstResponder().as_deref(),
+                Some(&****rows[2].button)
+            );
+        }
     }
     let retained = panel.rows.borrow()[2].button.clone();
+    assert!(window.makeFirstResponder(Some(&retained)));
+    assert_eq!(window.firstResponder().as_deref(), Some(&****retained));
+    let reply = c.fixture_catalog_refresh();
+    render(&panel, &d, &c);
+    assert!(!retained.isEnabled());
+    assert_eq!(
+        window.firstResponder().as_deref(),
+        Some(&****panel.disclosure)
+    );
+    check_viewport(&panel, &panel.disclosure);
     let visible = panel.scroll.documentVisibleRect();
-    c.catalog.entries[3].title = "合成来源更新".into();
-    c.catalog.entries.remove(4);
-    panel.refresh_contents(&d, &c, "就绪", "⌃⌥空格", true);
+    let mut updated = c.catalog.clone();
+    updated.entries[3].title = "合成来源更新".into();
+    updated.entries.remove(4);
+    reply.send(updated).unwrap();
+    c.poll_with_start_gate(|_| false);
+    render(&panel, &d, &c);
     assert!(std::ptr::eq(&*panel.rows.borrow()[2].button, &*retained));
-    assert!(std::ptr::eq(
-        window.firstResponder().as_deref().unwrap(),
-        &****retained
-    ));
+    assert!(retained.isEnabled());
+    assert_eq!(
+        window.firstResponder().as_deref(),
+        Some(&****panel.disclosure)
+    );
     assert_eq!(
         panel.rows.borrow()[2].button.title().to_string(),
         "合成来源更新"
@@ -220,7 +259,13 @@ pub(in crate::app) fn run(mtm: MainThreadMarker, output: &Path, cli: Option<&Pat
     assert_eq!(c.source_id, template.id);
     let new_visible = panel.scroll.documentVisibleRect();
     assert_eq!(visible.origin.y - new_visible.origin.y, ROW_HEIGHT);
-    println!("source delta: retained native control, responder, selection and viewport inset");
+    assert!(window.makeFirstResponder(Some(&retained)));
+    c.catalog.entries[3].title = "合成来源标题".into();
+    render(&panel, &d, &c);
+    assert_eq!(window.firstResponder().as_deref(), Some(&****retained));
+    println!(
+        "source delta: retained native control, responder, selection and viewport inset; disabled focus moves to disclosure"
+    );
 
     panel.scroll_to_top();
     check_viewport(&panel, &panel.status);
@@ -232,17 +277,10 @@ pub(in crate::app) fn run(mtm: MainThreadMarker, output: &Path, cli: Option<&Pat
     panel.expanded.set(false);
     c.catalog.entries[0].source = Err("合成来源不可用".into());
     panel.screen_height.set(260.);
-    panel.refresh_contents(&d, &c, "转写完成 · 自动输入未完成", "⌃⌥空格", true);
-    assert!(panel.checkmark.isHidden());
-    assert!(!panel.guidance.isHidden());
+    render(&panel, &d, &c);
+    assert!(!panel.reason.isHidden());
     let (recovery, show) = panel.fixture_recovery(&d, false);
-    panel.position(PanelLayout::new(
-        0,
-        true,
-        0.,
-        recovery,
-        panel.screen_height.get(),
-    ));
+    panel.position(panel.layout_for(0, 0., recovery));
     panel.relink_key_views();
     panel.scroll_to_top();
     assert_eq!(panel.scroll.bounds().size.height, 236.);
@@ -253,13 +291,7 @@ pub(in crate::app) fn run(mtm: MainThreadMarker, output: &Path, cli: Option<&Pat
     panel.scroll_to_top();
     capture(&panel, &window, output, "dark-small-recovery.png");
     let (recovery, copy) = panel.fixture_recovery(&d, true);
-    panel.position(PanelLayout::new(
-        0,
-        true,
-        0.,
-        recovery,
-        panel.screen_height.get(),
-    ));
+    panel.position(panel.layout_for(0, 0., recovery));
     panel.relink_key_views();
     assert!(window.makeFirstResponder(Some(&copy)));
     check_viewport(&panel, &copy);
@@ -273,23 +305,22 @@ pub(in crate::app) fn run(mtm: MainThreadMarker, output: &Path, cli: Option<&Pat
     history::fixture::run(&panel, &d, &window, output);
 
     c.catalog.entries.clear();
-    panel.refresh_contents(&d, &c, "就绪", "⌃⌥空格", true);
+    render(&panel, &d, &c);
     panel.scroll_to_top();
     window.setAppearance(Some(&light));
-    assert_eq!(panel.current.stringValue().to_string(), "未配置来源");
-    assert!(
-        panel.disclosure.isHidden()
-            && panel.guidance.isHidden()
-            && panel.fixture_recovery_is_empty()
-    );
-    assert!(panel.manage.isEnabled());
-    check_viewport(&panel, &panel.manage);
+    assert!(panel.disclosure.isHidden() && panel.fixture_recovery_is_empty());
+    assert!(panel.manage.isHidden());
+    check_viewport(&panel, &primary(&panel).1);
     capture(&panel, &window, output, "light-empty.png");
+    readiness::run(&panel, &d, &window);
     assert!(!window.isVisible() && !window.isKeyWindow());
     window.close();
     println!("empty: add remains available; never showed or made the fixture window key");
     if let Some(cli) = cli {
         refresh::run(mtm, cli);
+    }
+    if !quick_panel_only {
+        crate::app::recent_dictations::workbench::run_fixture(mtm);
     }
     println!("native-ui: owned, non-presented AppKit captures completed without activation");
 }

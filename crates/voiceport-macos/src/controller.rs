@@ -323,6 +323,7 @@ pub struct Controller {
     pub source_tests: crate::source_tests::SourceTests,
     pub(crate) file_jobs: crate::file_transcription::Jobs,
     discovery: Option<Receiver<Catalog>>,
+    catalog_refresh_failed: bool,
     recorded_source: SessionSource,
     recorded_app_assets: Option<Arc<AppModelAssets>>,
     partial: PartialSlot,
@@ -488,6 +489,7 @@ impl Controller {
             source_tests: crate::source_tests::SourceTests::new(),
             file_jobs: crate::file_transcription::Jobs::default(),
             discovery: None,
+            catalog_refresh_failed: false,
             recorded_source: SessionSource::ChatGpt,
             recorded_app_assets: None,
             partial: Arc::new(Mutex::new(None)),
@@ -550,9 +552,19 @@ impl Controller {
                 let _ = sender.send(Catalog::system(&saved));
             }) {
             Ok(_) => self.discovery = Some(receiver),
-            Err(_) => self.message = "无法检查本地模型，请再次刷新。".into(),
+            Err(_) => {
+                self.catalog_refresh_failed = true;
+                self.message = "无法检查本地模型，请再次刷新。".into();
+            }
         }
     }
+    #[cfg(debug_assertions)]
+    pub(crate) fn fixture_catalog_refresh(&mut self) -> Sender<Catalog> {
+        let (sender, receiver) = mpsc::channel();
+        assert!(self.discovery.replace(receiver).is_none());
+        sender
+    }
+
     pub fn uses_system_speech(&self) -> bool {
         self.catalog
             .snapshot(&self.source_id)
@@ -560,6 +572,9 @@ impl Controller {
     }
     pub fn discovering(&self) -> bool {
         self.discovery.is_some()
+    }
+    pub(crate) fn catalog_refresh_failed(&self) -> bool {
+        self.catalog_refresh_failed
     }
     pub fn seconds(&self) -> u64 {
         self.started.map(|s| s.elapsed().as_secs()).unwrap_or(0)
@@ -1020,7 +1035,13 @@ impl Controller {
             |delivery, expected, original| {
                 delivery.begin_in_application_reporting(expected, Some(original))
             },
-            Delivery::history_focus,
+            |target| {
+                if fixture {
+                    None
+                } else {
+                    Delivery::history_focus(target)
+                }
+            },
         );
         if let Some((generation, use_speech)) = start {
             self.overlay_origin_pid = origin;
@@ -1136,7 +1157,10 @@ impl Controller {
             |delivery| delivery.begin_in_application_reporting(None, None),
         )
     }
-    fn app_rule_for_target(&self, target: Option<&ApplicationTarget>) -> AppRuleSelection<'_> {
+    pub(crate) fn app_rule_for_target(
+        &self,
+        target: Option<&ApplicationTarget>,
+    ) -> AppRuleSelection<'_> {
         let bundle_id = target
             .filter(|target| target.pid > 0 && target.pid as u32 != std::process::id())
             .map(|target| target.bundle.as_str());
@@ -2315,9 +2339,11 @@ impl Controller {
                     self.source_tests.retain_catalog(&catalog.entries);
                     self.catalog = catalog;
                     self.discovery = None;
+                    self.catalog_refresh_failed = false;
                 }
                 Err(TryRecvError::Disconnected) => {
                     self.discovery = None;
+                    self.catalog_refresh_failed = true;
                     self.message = "本地模型发现线程已退出，请刷新模型。".into();
                 }
                 Err(TryRecvError::Empty) => {}

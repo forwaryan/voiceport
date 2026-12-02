@@ -36,7 +36,7 @@ pub(super) fn run(panel: &QuickPanel, d: &Delegate, window: &NSWindow, output: &
         assert_eq!(panel.document.frame().size.height, height);
         assert_eq!(
             window.initialFirstResponder().as_deref(),
-            Some(&***panel.update)
+            Some(&***primary(panel).1)
         );
         assert_eq!(
             unsafe { panel.update.nextKeyView() }.as_deref(),
@@ -83,7 +83,7 @@ pub(super) fn run(panel: &QuickPanel, d: &Delegate, window: &NSWindow, output: &
     assert_eq!(window.firstResponder().as_deref(), Some(&****panel.open));
     assert_eq!(
         window.initialFirstResponder().as_deref(),
-        Some(&***panel.open)
+        Some(&***primary(panel).1)
     );
     capture(panel, window, output, "light-update-current.png");
 
@@ -96,11 +96,13 @@ pub(super) fn run(panel: &QuickPanel, d: &Delegate, window: &NSWindow, output: &
     check_viewport(panel, &panel.update);
     capture(panel, window, output, "light-update-available.png");
 
-    assert!(window.makeFirstResponder(Some(&panel.update)));
-    window.selectNextKeyView(None);
-    assert_eq!(window.firstResponder().as_deref(), Some(&****panel.open));
-    window.selectPreviousKeyView(None);
-    assert_eq!(window.firstResponder().as_deref(), Some(&****panel.update));
+    if NSApplication::sharedApplication(d.mtm()).isFullKeyboardAccessEnabled() {
+        assert!(window.makeFirstResponder(Some(&panel.update)));
+        window.selectNextKeyView(None);
+        assert_eq!(window.firstResponder().as_deref(), Some(&****panel.open));
+        window.selectPreviousKeyView(None);
+        assert_eq!(window.firstResponder().as_deref(), Some(&****panel.update));
+    }
     d.prepare_workbench(Some(workbench::Page::Result));
     unsafe { panel.update.performClick(None) };
     assert!(!workbench.isVisible() && !workbench.isKeyWindow());
@@ -112,7 +114,8 @@ pub(super) fn run(panel: &QuickPanel, d: &Delegate, window: &NSWindow, output: &
     let light = window.appearance();
     let dark = NSAppearance::appearanceNamed(unsafe { NSAppearanceNameDarkAqua }).unwrap();
     window.setAppearance(Some(&dark));
-    panel.position(PanelLayout::new(0, false, 0., 0., 220.));
+    panel.screen_height.set(220.);
+    panel.position(panel.layout_for(0, 0., 0.));
     assert_eq!(panel.scroll.bounds().size.height, 196.);
     panel.scroll_to_top();
     let (done, progress) = d.begin_fixture_download();
@@ -145,7 +148,8 @@ pub(super) fn run(panel: &QuickPanel, d: &Delegate, window: &NSWindow, output: &
     assert_eq!(d.update_snapshot()["state"], "up_to_date");
     window.setAppearance(light.as_deref());
     set_label_text(&panel.device, "");
-    panel.position(PanelLayout::new(0, false, 0., 0., f64::INFINITY));
+    panel.screen_height.set(f64::INFINITY);
+    panel.position(panel.layout_for(0, 0., 0.));
     assert!(window.makeFirstResponder(Some(window)));
     workbench.close();
     println!(

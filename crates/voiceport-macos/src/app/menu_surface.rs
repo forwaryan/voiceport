@@ -81,6 +81,7 @@ pub(super) struct Snapshot {
     pub toggle_title: &'static str,
     pub can_toggle: bool,
     pub can_cancel: bool,
+    pub trusted: bool,
     can_copy: bool,
     repaste_registered: bool,
     output_notice: Option<&'static str>,
@@ -160,6 +161,7 @@ impl Snapshot {
             can_toggle: !controls_locked
                 && (opening || recording || (!busy && release_notice.is_none())),
             can_cancel: !iv.quitting.get() && ((busy && !c.file_jobs.busy()) || returning),
+            trusted,
             can_copy: !controls_locked && !busy && c.has_latest_result(),
             repaste_registered: iv.repaste_hotkey.borrow().is_some(),
             output_notice: c.latest_output_notice(),
