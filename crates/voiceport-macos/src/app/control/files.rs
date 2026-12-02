@@ -2,11 +2,11 @@
 use super::{Response, err, missing};
 use crate::{
     controller::Controller,
-    file_transcription::{self as files, ExportFormat, Input, Plan, Status},
+    file_transcription::{self as files, Input, Plan, Status},
 };
 use serde_json::{Value, json};
 use std::collections::VecDeque;
-use voiceport_control::{FileFormat, FileRequest};
+use voiceport_control::FileRequest;
 
 pub(super) struct Prepared {
     pub input: Input,
@@ -115,10 +115,6 @@ impl FileControl {
                 if locked || c.busy() {
                     return super::busy();
                 }
-                let format = match format {
-                    FileFormat::Text => ExportFormat::Text,
-                    FileFormat::Markdown => ExportFormat::Markdown,
-                };
                 match c.file_jobs.export(id, &path, format) {
                     Ok(()) => Response::ok(
                         json!({"operation":id,"exported":true,"format":format.extension(),"delivery":"none"}),

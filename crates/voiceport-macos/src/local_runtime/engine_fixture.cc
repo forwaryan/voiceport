@@ -6,8 +6,8 @@ extern "C" int vp_fixture_ort();
 
 struct SherpaOnnxOnlineRecognizer {};
 struct SherpaOnnxOnlineStream {};
-struct SherpaOnnxOfflineRecognizer {};
-struct SherpaOnnxOfflineStream {};
+struct SherpaOnnxOfflineRecognizer { bool subtitles; };
+struct SherpaOnnxOfflineStream { bool subtitles; };
 using Online = SherpaOnnxOnlineRecognizer;
 using Stream = SherpaOnnxOnlineStream;
 using Offline = SherpaOnnxOfflineRecognizer;
@@ -50,20 +50,29 @@ void SherpaOnnxOnlineStreamSetOption(const Stream *, const char *, const char *)
 
 const Offline *SherpaOnnxCreateOfflineRecognizer(const SherpaOnnxOfflineRecognizerConfig *config) {
   if (!model_has_fixture_marker(config->model_config.whisper.encoder)) return nullptr;
-  static const Offline recognizer;
-  return &recognizer;
+  return new Offline{config->model_config.whisper.enable_segment_timestamps != 0};
 }
-void SherpaOnnxDestroyOfflineRecognizer(const Offline *) {}
-const OfflineStream *SherpaOnnxCreateOfflineStream(const Offline *) {
-  static const OfflineStream stream;
-  return &stream;
+void SherpaOnnxDestroyOfflineRecognizer(const Offline *recognizer) { delete recognizer; }
+const OfflineStream *SherpaOnnxCreateOfflineStream(const Offline *recognizer) {
+  return new OfflineStream{recognizer->subtitles};
 }
-void SherpaOnnxDestroyOfflineStream(const OfflineStream *) {}
+void SherpaOnnxDestroyOfflineStream(const OfflineStream *stream) { delete stream; }
 void SherpaOnnxAcceptWaveformOffline(const OfflineStream *, int32_t, const float *, int32_t) {}
 #ifndef FIXTURE_OMIT_OFFLINE_DECODE
 void SherpaOnnxDecodeOfflineStream(const Offline *, const OfflineStream *) {}
 #endif
-const char *SherpaOnnxGetOfflineStreamResultAsJson(const OfflineStream *) {
-  return R"({"text":"synthetic offline"})";
+const SherpaOnnxOfflineRecognizerResult *SherpaOnnxGetOfflineStreamResult(const OfflineStream *stream) {
+  auto *result = new SherpaOnnxOfflineRecognizerResult{};
+  result->text = "synthetic offline";
+  if (stream->subtitles) {
+    static const float starts[] = {0.20f, 0.60f};
+    static const float durations[] = {0.20f, 0.30f};
+    static const char *const texts[] = {"synthetic", "中文"};
+    result->segment_timestamps = starts;
+    result->segment_durations = durations;
+    result->segment_texts_arr = texts;
+    result->segment_count = 2;
+  }
+  return result;
 }
-void SherpaOnnxDestroyOfflineStreamResultJson(const char *) {}
+void SherpaOnnxDestroyOfflineRecognizerResult(const SherpaOnnxOfflineRecognizerResult *result) { delete result; }

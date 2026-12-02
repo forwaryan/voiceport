@@ -496,8 +496,8 @@ fn file(words: &[&str]) -> Result<FileRequest, Response> {
             operation: (*operation).into(),
             path: absolute_path(path)?,
             format: match rest {
-                [] | ["--format", "text"] => FileFormat::Text,
-                ["--format", "markdown"] => FileFormat::Markdown,
+                [] => FileFormat::Text,
+                ["--format", format] => format.parse().map_err(|_| invalid())?,
                 _ => return Err(invalid()),
             },
         },

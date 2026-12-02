@@ -261,10 +261,11 @@ fn local_batch_export_options_at_normal_entry_point() {
         );
         for options in [
             vec!["--format", "text"],
+            vec!["--format", "srt"],
             vec!["--output-dir"],
             vec!["--output-dir", "relative"],
             vec!["--output-dir", directory, "--output-dir", directory],
-            vec!["--output-dir", directory, "--format", "srt"],
+            vec!["--output-dir", directory, "--format", "vtt"],
             vec![
                 "--output-dir",
                 directory,
@@ -295,6 +296,7 @@ fn local_batch_export_options_at_normal_entry_point() {
             vec![],
             vec!["--format", "text"],
             vec!["--format", "markdown"],
+            vec!["--format", "srt"],
         ] {
             let mut args = vec![
                 "transcribe-local",
@@ -309,6 +311,28 @@ fn local_batch_export_options_at_normal_entry_point() {
             assert_eq!(response["error"]["code"], code);
             assert!(response["data"].is_null());
         }
+        let (exit, code) = if native {
+            (1, "unsupported_format")
+        } else {
+            (7, "unsupported")
+        };
+        let response = invoke(
+            binary,
+            temp.path(),
+            &[
+                "transcribe-local",
+                "absent.wav",
+                "--model",
+                "orca:sensevoice",
+                "--output-dir",
+                directory,
+                "--format",
+                "srt",
+            ],
+            exit,
+        );
+        assert_eq!(response["error"]["code"], code);
+        assert!(response["data"].is_null());
     }
     assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 0);
 }

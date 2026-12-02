@@ -592,6 +592,19 @@ fn real_binaries_and_transport_carry_product_requests_and_mock_receipts() {
             "file",
             json!({"action":"export", "operation":"fixture-op", "path":"/synthetic result.md", "format":"markdown"}),
         ),
+        example(
+            &[
+                "file",
+                "export",
+                "fixture-op",
+                "--output",
+                "/synthetic result.srt",
+                "--format",
+                "srt",
+            ],
+            "file",
+            json!({"action":"export", "operation":"fixture-op", "path":"/synthetic result.srt", "format":"srt"}),
+        ),
     ];
     let temp = tempfile::tempdir_in("/tmp").unwrap();
     let socket = temp

@@ -211,11 +211,35 @@ pub enum HistoryRequest {
     },
 }
 
-#[derive(Clone, Copy, Deserialize, Serialize)]
+#[derive(Clone, Copy, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FileFormat {
     Text,
     Markdown,
+    Srt,
+}
+
+impl FileFormat {
+    pub fn extension(self) -> &'static str {
+        match self {
+            Self::Text => "txt",
+            Self::Markdown => "md",
+            Self::Srt => "srt",
+        }
+    }
+}
+
+impl std::str::FromStr for FileFormat {
+    type Err = ();
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "text" => Ok(Self::Text),
+            "markdown" => Ok(Self::Markdown),
+            "srt" => Ok(Self::Srt),
+            _ => Err(()),
+        }
+    }
 }
 
 #[derive(Deserialize, Serialize)]

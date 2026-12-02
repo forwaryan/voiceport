@@ -1,5 +1,6 @@
 //! Worker-owned native recognizer. No auth, proxy, network, Node or shell calls.
 use crate::{
+    file_transcript::{FileTranscript, SubtitleCue},
     local_audio::{Incoming, MAX_SAMPLES, Packet, RATE, Resampler, Transcript, quiet_split},
     local_models::{Model, ModelKind},
 };
@@ -53,6 +54,7 @@ unsafe extern "C" {
         language: *const c_char,
         version: *const c_char,
         mode: i32,
+        subtitles: bool,
         error: *mut c_char,
         capacity: usize,
     ) -> *mut c_void;
@@ -65,12 +67,92 @@ unsafe extern "C" {
     fn vp_local_reset(runtime: *mut c_void) -> i32;
     fn vp_local_finish(runtime: *mut c_void) -> i32;
     fn vp_local_result(runtime: *mut c_void) -> *mut c_char;
-    fn vp_local_offline(runtime: *mut c_void, samples: *const f32, count: i32) -> *mut c_char;
+    fn vp_local_offline(
+        runtime: *mut c_void,
+        samples: *const f32,
+        count: i32,
+        view: *mut OfflineResultView,
+    ) -> *const c_void;
+    fn vp_local_offline_release(runtime: *mut c_void, result: *const c_void);
     fn vp_local_free(text: *mut c_char);
 }
+
+#[derive(Default)]
+#[repr(C)]
+struct OfflineResultView {
+    text: *const c_char,
+    starts: *const f32,
+    durations: *const f32,
+    texts: *const *const c_char,
+    count: i32,
+}
+
+struct OfflineResult<'a> {
+    native: &'a Native,
+    handle: *const c_void,
+    view: OfflineResultView,
+}
+
+impl OfflineResult<'_> {
+    fn text(&self) -> Result<&str, String> {
+        if self.view.text.is_null() {
+            return Err("本地识别结果缺少文字。".into());
+        }
+        // SAFETY: The bridge's view borrows a NUL-terminated string from this result.
+        unsafe { CStr::from_ptr(self.view.text) }
+            .to_str()
+            .map(str::trim)
+            .map_err(|_| "本地识别结果格式无效。".into())
+    }
+
+    fn append_cues(
+        &self,
+        cues: &mut Vec<SubtitleCue>,
+        offset: usize,
+        samples: usize,
+    ) -> Option<()> {
+        let count = usize::try_from(self.view.count).ok()?;
+        if count == 0
+            || count > 1500
+            || self.view.starts.is_null()
+            || self.view.durations.is_null()
+            || self.view.texts.is_null()
+        {
+            return None;
+        }
+        // SAFETY: The pinned Sherpa ABI exposes three parallel arrays, each of
+        // segment_count entries, owned by the result until it is released.
+        let starts = unsafe { std::slice::from_raw_parts(self.view.starts, count) };
+        let durations = unsafe { std::slice::from_raw_parts(self.view.durations, count) };
+        let texts = unsafe { std::slice::from_raw_parts(self.view.texts, count) };
+        for ((&start, &duration), &text) in starts.iter().zip(durations).zip(texts) {
+            if text.is_null() {
+                return None;
+            }
+            // SAFETY: Each non-null element is a NUL-terminated segment string.
+            let text = unsafe { CStr::from_ptr(text) }.to_str().ok()?;
+            let cue = SubtitleCue::from_chunk(start, duration, text, offset, samples)?;
+            if cues
+                .last()
+                .is_some_and(|previous| previous.end_ms > cue.start_ms)
+            {
+                return None;
+            }
+            cues.push(cue);
+        }
+        Some(())
+    }
+}
+
+impl Drop for OfflineResult<'_> {
+    fn drop(&mut self) {
+        unsafe { vp_local_offline_release(self.native.0.as_ptr(), self.handle) }
+    }
+}
+
 struct Native(NonNull<c_void>);
 impl Native {
-    fn open(model: &Model, language: &str) -> Result<Self, String> {
+    fn open(model: &Model, language: &str, subtitles: bool) -> Result<Self, String> {
         model.validate()?;
         if !model.kind.supports_language(language) {
             return Err("本地转写语言不受支持。".into());
@@ -104,6 +186,7 @@ impl Native {
                 language.as_ptr(),
                 version.as_ptr(),
                 model.kind.native_mode(),
+                subtitles,
                 error.as_mut_ptr(),
                 error.len(),
             )
@@ -156,6 +239,26 @@ impl Native {
         }
         Ok(())
     }
+    fn offline(&self, samples: &[f32]) -> Result<OfflineResult<'_>, String> {
+        let mut view = OfflineResultView::default();
+        let handle = unsafe {
+            vp_local_offline(
+                self.0.as_ptr(),
+                samples.as_ptr(),
+                samples.len() as i32,
+                &mut view,
+            )
+        };
+        if handle.is_null() {
+            return Err("本地识别未返回有效结果。".into());
+        }
+        Ok(OfflineResult {
+            native: self,
+            handle,
+            view,
+        })
+    }
+
     fn result(&self) -> Result<String, String> {
         let pointer = unsafe { vp_local_result(self.0.as_ptr()) };
         if pointer.is_null() {
@@ -210,16 +313,27 @@ struct Session {
     transcript: Transcript,
     offline: Vec<f32>,
     heard_audio: bool,
+    subtitles: bool,
 }
 impl Session {
     fn new(model: &Model, language: &str, cancel: &CancellationToken) -> Result<Self, String> {
-        check_cancel(cancel)?;
-        let native = Native::open(model, language)?;
-        check_cancel(cancel)?;
-        Ok(Self::from_native(native, model.kind))
+        Self::with_subtitles(model, language, cancel, false)
     }
 
-    fn from_native(native: Native, kind: ModelKind) -> Self {
+    fn with_subtitles(
+        model: &Model,
+        language: &str,
+        cancel: &CancellationToken,
+        subtitles: bool,
+    ) -> Result<Self, String> {
+        check_cancel(cancel)?;
+        let subtitles = subtitles && model.supports_subtitles();
+        let native = Native::open(model, language, subtitles)?;
+        check_cancel(cancel)?;
+        Ok(Self::from_native(native, model.kind, subtitles))
+    }
+
+    fn from_native(native: Native, kind: ModelKind, subtitles: bool) -> Self {
         Self {
             native,
             kind,
@@ -227,6 +341,7 @@ impl Session {
             transcript: Transcript::default(),
             offline: vec![],
             heard_audio: false,
+            subtitles,
         }
     }
     fn push(
@@ -285,9 +400,9 @@ impl Session {
         path: &Path,
         cancel: &CancellationToken,
         mut partial: impl FnMut(String),
-    ) -> Result<String, FileError> {
+    ) -> Result<FileTranscript, FileError> {
         crate::audio::read_pcm(path, |packet| self.push(packet, cancel, &mut partial))?;
-        self.finish(cancel, &mut partial)
+        self.finish_file(cancel, &mut partial)
     }
 
     fn finish(
@@ -295,11 +410,21 @@ impl Session {
         cancel: &CancellationToken,
         partial: &mut impl FnMut(String),
     ) -> Result<String, FileError> {
+        self.finish_file(cancel, partial).map(|result| result.text)
+    }
+
+    fn finish_file(
+        &mut self,
+        cancel: &CancellationToken,
+        partial: &mut impl FnMut(String),
+    ) -> Result<FileTranscript, FileError> {
         let tail = self.resampler.finish()?;
         self.accept(&tail, cancel, partial)?;
         if !self.heard_audio {
             return Err(FileError::NoSpeech);
         }
+        let mut subtitles = self.subtitles.then(Vec::new);
+        let mut all_chunks_timed = true;
         match self.kind {
             ModelKind::Paraformer | ModelKind::ParakeetUnified | ModelKind::Nemotron => {
                 let padding = vec![0.0; RATE * 8 / 10];
@@ -322,26 +447,30 @@ impl Session {
                     let count = quiet_split(&self.offline[offset..]);
                     let samples = &self.offline[offset..offset + count];
                     if samples.iter().any(|s| s.abs() > 0.0001) {
-                        let text = Native::json(unsafe {
-                            vp_local_offline(
-                                self.native.0.as_ptr(),
-                                samples.as_ptr(),
-                                samples.len() as i32,
-                            )
-                        })?;
-                        self.transcript.commit(&text);
+                        let result = self.native.offline(samples)?;
+                        let text = result.text()?;
+                        self.transcript.commit(text);
+                        if let Some(cues) = subtitles.as_mut()
+                            && !text.is_empty()
+                            && all_chunks_timed
+                        {
+                            all_chunks_timed = result.append_cues(cues, offset, count).is_some();
+                        }
                     }
                     offset += count;
                 }
             }
         }
         check_cancel(cancel)?;
-        let result = self.transcript.current("");
-        if result.trim().is_empty() {
-            Err(FileError::NoText)
-        } else {
-            Ok(result)
+        let text = self.transcript.current("");
+        if text.trim().is_empty() {
+            return Err(FileError::NoText);
         }
+        // A text-bearing chunk with no valid cues must not produce a partial SRT.
+        if !all_chunks_timed {
+            subtitles = Some(Vec::new());
+        }
+        Ok(FileTranscript { text, subtitles })
     }
 }
 
@@ -393,7 +522,10 @@ pub fn transcribe_file(
     cancel: &CancellationToken,
     partial: impl FnMut(String),
 ) -> Result<String, String> {
-    transcribe_file_classified(model, language, path, cancel, partial)
+    Session::new(model, language, cancel)
+        .map_err(FileError::from)
+        .and_then(|mut session| session.transcribe_file(path, cancel, partial))
+        .map(|result| result.text)
         .map_err(FileError::into_message)
 }
 
@@ -402,15 +534,20 @@ pub(crate) fn transcribe_file_classified(
     language: &str,
     path: &Path,
     cancel: &CancellationToken,
-    partial: impl FnMut(String),
-) -> Result<String, FileError> {
-    Session::new(model, language, cancel)?.transcribe_file(path, cancel, partial)
+    subtitles: bool,
+) -> Result<FileTranscript, FileError> {
+    Session::with_subtitles(model, language, cancel, subtitles)?.transcribe_file(
+        path,
+        cancel,
+        |_| {},
+    )
 }
 
 #[cfg(target_arch = "aarch64")]
 pub(crate) struct BatchRecognizer<'a> {
     model: &'a Model,
     language: &'a str,
+    subtitles: bool,
     ready: Option<Session>,
 }
 
@@ -420,11 +557,13 @@ impl<'a> BatchRecognizer<'a> {
         model: &'a Model,
         language: &'a str,
         cancel: &CancellationToken,
+        subtitles: bool,
     ) -> Result<Self, String> {
         Ok(Self {
             model,
             language,
-            ready: Some(Session::new(model, language, cancel)?),
+            subtitles,
+            ready: Some(Session::with_subtitles(model, language, cancel, subtitles)?),
         })
     }
 
@@ -432,17 +571,21 @@ impl<'a> BatchRecognizer<'a> {
         &mut self,
         path: &Path,
         cancel: &CancellationToken,
-    ) -> Result<String, FileError> {
+    ) -> Result<FileTranscript, FileError> {
         let mut session = match self.ready.take() {
             Some(session) => session,
-            None => Session::new(self.model, self.language, cancel)?,
+            None => Session::with_subtitles(self.model, self.language, cancel, self.subtitles)?,
         };
         let result = session.transcribe_file(path, cancel, |_| {});
         // Offline decoding creates a fresh native stream for each segment. The
         // other recognizers own a stream that cannot be reused after InputFinished.
         // Drop a failed native session rather than carrying it into the next file.
         if !self.model.kind.streaming() && !matches!(result, Err(FileError::Failed(_))) {
-            self.ready = Some(Session::from_native(session.native, self.model.kind));
+            self.ready = Some(Session::from_native(
+                session.native,
+                self.model.kind,
+                session.subtitles,
+            ));
         }
         result
     }
@@ -456,7 +599,7 @@ pub(crate) fn probe(
     cancel: &CancellationToken,
 ) -> Result<(), String> {
     check_cancel(cancel)?;
-    let native = Native::open(model, language)?;
+    let native = Native::open(model, language, false)?;
     check_cancel(cancel)?;
     let silence = vec![0.0; RATE];
     match model.kind {
@@ -471,9 +614,7 @@ pub(crate) fn probe(
         | ModelKind::SenseVoice
         | ModelKind::ParakeetTdtV3
         | ModelKind::ParakeetTdtV2 => {
-            Native::json(unsafe {
-                vp_local_offline(native.0.as_ptr(), silence.as_ptr(), silence.len() as i32)
-            })?;
+            native.offline(&silence)?.text()?;
         }
     }
     check_cancel(cancel)
@@ -488,7 +629,10 @@ mod tests {
         use std::fs;
 
         let temp = tempfile::tempdir().unwrap();
-        let (_, libraries) = fixture_catalog(temp.path());
+        let (_, libraries) = app_engine::fixture_catalog_with_runtime(
+            temp.path(),
+            crate::local_models::RUNTIME_VERSION,
+        );
         let directory = temp.path().join("whisper-tiny");
         fs::create_dir(&directory).unwrap();
         for name in [
@@ -514,18 +658,20 @@ mod tests {
             transcribe_file(&model, "en", &wave, &cancel, |_| {}).unwrap(),
             "synthetic offline"
         );
-        let mut batch = BatchRecognizer::open(&model, "en", &cancel).unwrap();
+        let mut batch = BatchRecognizer::open(&model, "en", &cancel, true).unwrap();
+        let first = batch.transcribe(&wave, &cancel).unwrap();
+        assert_eq!(first.text, "synthetic offline");
+        let cues = first.subtitles.as_deref().unwrap();
         assert_eq!(
-            batch.transcribe(&wave, &cancel).unwrap(),
-            "synthetic offline"
+            cues.iter()
+                .map(|cue| (cue.start_ms, cue.end_ms, cue.text.as_str()))
+                .collect::<Vec<_>>(),
+            [(200, 400, "synthetic"), (600, 900, "中文")]
         );
         // A new recognizer would reopen model files. The second file uses the
         // already-loaded offline recognizer, with a fresh stream.
         fs::remove_file(&model.encoder).unwrap();
-        assert_eq!(
-            batch.transcribe(&later, &cancel).unwrap(),
-            "synthetic offline"
-        );
+        assert_eq!(batch.transcribe(&later, &cancel).unwrap(), first);
         assert!(transcribe_file(&model, "en", &later, &cancel, |_| {}).is_err());
     }
 
@@ -542,6 +688,7 @@ mod tests {
                 std::ptr::null(),
                 std::ptr::null(),
                 99,
+                false,
                 error.as_mut_ptr(),
                 error.len(),
             )
