@@ -33,7 +33,7 @@ struct State {
     attached: AtomicU32,
     released: AtomicU32,
     open_gates: Mutex<VecDeque<mpsc::Receiver<bool>>>,
-    next_start_rates: Mutex<VecDeque<u32>>,
+    next_start_changes: Mutex<VecDeque<(u32, bool)>>,
     first_input_rate: AtomicU32,
     release_gate: Mutex<Option<(mpsc::Receiver<bool>, mpsc::Sender<()>)>>,
     default_gate: QueryGate,
@@ -74,7 +74,7 @@ impl Backend {
             attached: AtomicU32::new(0),
             released: AtomicU32::new(0),
             open_gates: Mutex::default(),
-            next_start_rates: Mutex::default(),
+            next_start_changes: Mutex::default(),
             first_input_rate: AtomicU32::new(48_000),
             release_gate: Mutex::default(),
             default_gate: Mutex::default(),
@@ -93,10 +93,18 @@ impl Backend {
 
     pub(crate) fn reconfigure_next_start(&self, sample_rate: u32) {
         self.0
-            .next_start_rates
+            .next_start_changes
             .lock()
             .unwrap()
-            .push_back(sample_rate);
+            .push_back((sample_rate, false));
+    }
+
+    pub(crate) fn reconfigure_next_start_with_error(&self, sample_rate: u32) {
+        self.0
+            .next_start_changes
+            .lock()
+            .unwrap()
+            .push_back((sample_rate, true));
     }
 
     pub(crate) fn reconfigure_open_input(&self, rate: u32) {
@@ -257,13 +265,21 @@ impl Backend {
         // Model a configuration notification after the engine has read its
         // initial format, without starting CoreAudio or querying permissions.
         if device.id == 1
-            && let Some(sample_rate) = self.0.next_start_rates.lock().unwrap().pop_front()
+            && let Some((sample_rate, start_failed)) =
+                self.0.next_start_changes.lock().unwrap().pop_front()
         {
             self.0
                 .first_input_rate
                 .store(sample_rate, Ordering::Release);
             input.gate.invalidate();
-            input.verify_opened(device, check, Ok(()))?;
+            let started = if start_failed {
+                Err(OpenError::Unavailable(
+                    "Synthetic engine start failed.".into(),
+                ))
+            } else {
+                Ok(())
+            };
+            input.verify_opened(device, check, started)?;
         }
         Ok((input, prepared))
     }

@@ -408,39 +408,53 @@ impl Recorder {
             Self::check_microphone()?;
             check()
         };
-        let (route, (input, bridge)) =
-            match OpenInput::open_prepared(preferred_uid, None, &verify_recovery, |new_format| {
-                recovery_pcm::FormatBridge::new(new_format, &format)
-            }) {
-                Ok(prepared) => prepared,
-                Err(error) => {
-                    // No replacement tap was admitted. An ordinary availability
-                    // failure is distinct from failed identity or permission checks.
-                    verify_recovery()?;
-                    let unavailable = matches!(error, devices::OpenError::Unavailable(_));
-                    let reason = format!("麦克风已断开，无法继续本轮录音：{}", error.message());
-                    return if unavailable && confirmed_loss {
-                        Ok(Recovery::Interrupted(reason))
-                    } else {
-                        Err(format!("{reason} 请重新开始。"))
-                    };
-                }
-            };
-        input.verify_start(&route, &verify_recovery)?;
+        let prepare =
+            |new_format: &AVAudioFormat| recovery_pcm::FormatBridge::new(new_format, &format);
+        let can_reopen = || !stopping();
+        let prepared = match OpenInput::select_prepared(
+            preferred_uid,
+            true,
+            &verify_recovery,
+            prepare,
+            can_reopen,
+        ) {
+            Ok(prepared) => prepared,
+            Err(devices::OpenError::AdmissionClosed) if stopping() => {
+                verify_recovery()?;
+                return stop_during_loss();
+            }
+            Err(error) => {
+                // No replacement tap was admitted. An ordinary availability
+                // failure is distinct from failed identity or permission checks.
+                verify_recovery()?;
+                let unavailable = matches!(error, devices::OpenError::Unavailable(_));
+                let reason = format!("麦克风已断开，无法继续本轮录音：{}", error.message());
+                return if unavailable && confirmed_loss {
+                    Ok(Recovery::Interrupted(reason))
+                } else {
+                    Err(format!("{reason} 请重新开始。"))
+                };
+            }
+        };
         let activity = self
             .activity
             .clone()
             .expect("recording owns its tap admission");
-        let attached = sink.attach(
-            &input,
-            &verify_recovery,
-            move || activity.accepting(),
-            bridge,
-        );
+        let attached =
+            prepared.admit_prepared(&verify_recovery, prepare, can_reopen, |input, bridge| {
+                let activity = activity.clone();
+                sink.attach(
+                    input,
+                    &verify_recovery,
+                    move || activity.accepting(),
+                    bridge,
+                )
+            });
         if matches!(attached, Err(devices::OpenError::AdmissionClosed)) && stopping() {
+            verify_recovery()?;
             return stop_during_loss();
         }
-        attached?;
+        let (route, input, ()) = attached?;
         self.input = Some(input);
         self.route = Some(route);
         Ok(Recovery::Recovered)
