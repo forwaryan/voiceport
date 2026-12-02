@@ -25,6 +25,7 @@ struct State {
     pub storage: Storage,
     default: AtomicU32,
     missing: AtomicU32,
+    replaced_uid: AtomicU32,
     authorized: AtomicBool,
     sample: AtomicU32,
     frames: AtomicU32,
@@ -33,10 +34,11 @@ struct State {
     attached: AtomicU32,
     released: AtomicU32,
     open_gates: Mutex<VecDeque<mpsc::Receiver<bool>>>,
-    next_start_rates: Mutex<VecDeque<u32>>,
+    next_start_changes: Mutex<VecDeque<(u32, bool)>>,
     first_input_rate: AtomicU32,
     release_gate: Mutex<Option<(mpsc::Receiver<bool>, mpsc::Sender<()>)>>,
     default_gate: QueryGate,
+    default_details_gate: QueryGate,
     final_id_gate: QueryGate,
     default_admission: Mutex<Weak<DefaultAdmission>>,
     current_tap: Mutex<Weak<TapGate>>,
@@ -65,6 +67,7 @@ impl Backend {
             storage,
             default: AtomicU32::new(1),
             missing: AtomicU32::new(0),
+            replaced_uid: AtomicU32::new(0),
             authorized: AtomicBool::new(true),
             sample: AtomicU32::new(0.125_f32.to_bits()),
             frames: AtomicU32::new(1024),
@@ -73,10 +76,11 @@ impl Backend {
             attached: AtomicU32::new(0),
             released: AtomicU32::new(0),
             open_gates: Mutex::default(),
-            next_start_rates: Mutex::default(),
+            next_start_changes: Mutex::default(),
             first_input_rate: AtomicU32::new(48_000),
             release_gate: Mutex::default(),
             default_gate: Mutex::default(),
+            default_details_gate: Mutex::default(),
             final_id_gate: Mutex::default(),
             default_admission: Mutex::default(),
             current_tap: Mutex::default(),
@@ -91,10 +95,18 @@ impl Backend {
 
     pub(crate) fn reconfigure_next_start(&self, sample_rate: u32) {
         self.0
-            .next_start_rates
+            .next_start_changes
             .lock()
             .unwrap()
-            .push_back(sample_rate);
+            .push_back((sample_rate, false));
+    }
+
+    pub(crate) fn reconfigure_next_start_with_error(&self, sample_rate: u32) {
+        self.0
+            .next_start_changes
+            .lock()
+            .unwrap()
+            .push_back((sample_rate, true));
     }
 
     pub(crate) fn reconfigure_open_input(&self, rate: u32) {
@@ -117,6 +129,10 @@ impl Backend {
 
     pub(crate) fn block_next_default_query(&self) -> (mpsc::SyncSender<()>, mpsc::Receiver<()>) {
         block_query(&self.0.default_gate)
+    }
+
+    pub(crate) fn block_next_default_details(&self) -> (mpsc::SyncSender<()>, mpsc::Receiver<()>) {
+        block_query(&self.0.default_details_gate)
     }
 
     pub(crate) fn block_next_final_default_id(&self) -> (mpsc::SyncSender<()>, mpsc::Receiver<()>) {
@@ -158,6 +174,11 @@ impl Backend {
         self.0.default.store(id, Ordering::Release);
     }
 
+    // Simulate reuse of a numeric device ID without delivering a default notification.
+    pub(crate) fn replace_device_uid(&self, id: u32) {
+        self.0.replaced_uid.store(id, Ordering::Release);
+    }
+
     pub(crate) fn disconnect(&self, id: u32) {
         self.0.missing.store(id, Ordering::Release);
     }
@@ -186,7 +207,11 @@ impl Backend {
         }
         Some(Device {
             id,
-            uid: format!("fixture-{id}"),
+            uid: if self.0.replaced_uid.load(Ordering::Acquire) == id {
+                format!("fixture-{id}-replacement")
+            } else {
+                format!("fixture-{id}")
+            },
             name: format!("Synthetic input {id}"),
         })
     }
@@ -239,7 +264,7 @@ impl Backend {
         let input = OpenInput {
             native: InputEngine::Synthetic(Input {
                 backend: self.clone(),
-                id: device.id,
+                device: device.clone(),
                 pcm,
             }),
             format,
@@ -250,15 +275,22 @@ impl Backend {
         *self.0.current_tap.lock().unwrap() = Arc::downgrade(&input.gate);
         // Model a configuration notification after the engine has read its
         // initial format, without starting CoreAudio or querying permissions.
+        let mut started = Ok(());
         if device.id == 1
-            && let Some(sample_rate) = self.0.next_start_rates.lock().unwrap().pop_front()
+            && let Some((sample_rate, start_failed)) =
+                self.0.next_start_changes.lock().unwrap().pop_front()
         {
             self.0
                 .first_input_rate
                 .store(sample_rate, Ordering::Release);
             input.gate.invalidate();
-            input.verify_opened(device, check, Ok(()))?;
+            if start_failed {
+                started = Err(OpenError::Unavailable(
+                    "Synthetic engine start failed.".into(),
+                ));
+            }
         }
+        input.verify_opened(device, check, started)?;
         Ok((input, prepared))
     }
 }
@@ -275,7 +307,9 @@ impl Inventory for Backend {
         // Match HAL: capture the ID before looking up the device details.
         let id = self.0.default.load(Ordering::Acquire);
         pause_query(&self.0.default_gate);
-        Ok(self.device(id))
+        let details = self.device(id);
+        pause_query(&self.0.default_details_gate);
+        Ok(details)
     }
 
     fn default_id(&self) -> Result<u32, String> {
@@ -293,13 +327,15 @@ impl Inventory for Backend {
 
 pub(super) struct Input {
     pub backend: Backend,
-    id: u32,
+    device: Device,
     pcm: Retained<AVAudioPCMBuffer>,
 }
 
 impl Input {
     pub(super) fn healthy(&self) -> bool {
-        self.backend.device(self.id).is_some()
+        self.backend
+            .device(self.device.id)
+            .is_some_and(|current| current.same_input(&self.device))
     }
 
     pub(super) fn attached(&self) {
