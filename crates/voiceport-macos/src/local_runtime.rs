@@ -108,6 +108,7 @@ impl OfflineResult<'_> {
     fn append_cues(
         &self,
         cues: &mut Vec<SubtitleCue>,
+        plain: &str,
         offset: usize,
         samples: usize,
     ) -> Option<()> {
@@ -125,6 +126,7 @@ impl OfflineResult<'_> {
         let starts = unsafe { std::slice::from_raw_parts(self.view.starts, count) };
         let durations = unsafe { std::slice::from_raw_parts(self.view.durations, count) };
         let texts = unsafe { std::slice::from_raw_parts(self.view.texts, count) };
+        let first = cues.len();
         for ((&start, &duration), &text) in starts.iter().zip(durations).zip(texts) {
             if text.is_null() {
                 return None;
@@ -140,7 +142,14 @@ impl OfflineResult<'_> {
             }
             cues.push(cue);
         }
-        Some(())
+        // Segment boundaries may add or remove spaces. Do not accept cues
+        // that omit, add, or substitute any of the ordinary transcript text.
+        cues[first..]
+            .iter()
+            .flat_map(|cue| cue.text.chars())
+            .filter(|ch| !ch.is_whitespace())
+            .eq(plain.chars().filter(|ch| !ch.is_whitespace()))
+            .then_some(())
     }
 }
 
@@ -314,6 +323,7 @@ struct Session {
     offline: Vec<f32>,
     heard_audio: bool,
     subtitles: bool,
+    timed: Option<Native>,
 }
 impl Session {
     fn new(model: &Model, language: &str, cancel: &CancellationToken) -> Result<Self, String> {
@@ -328,12 +338,25 @@ impl Session {
     ) -> Result<Self, String> {
         check_cancel(cancel)?;
         let subtitles = subtitles && model.supports_subtitles();
-        let native = Native::open(model, language, subtitles)?;
+        let native = Native::open(model, language, false)?;
         check_cancel(cancel)?;
-        Ok(Self::from_native(native, model.kind, subtitles))
+        let timed = if subtitles {
+            // Timestamp mode can change recognized text. It must never replace
+            // the ordinary recognizer, even if it is the only mode that has cues.
+            Native::open(model, language, true).ok()
+        } else {
+            None
+        };
+        check_cancel(cancel)?;
+        Ok(Self::from_native(native, model.kind, subtitles, timed))
     }
 
-    fn from_native(native: Native, kind: ModelKind, subtitles: bool) -> Self {
+    fn from_native(
+        native: Native,
+        kind: ModelKind,
+        subtitles: bool,
+        timed: Option<Native>,
+    ) -> Self {
         Self {
             native,
             kind,
@@ -342,6 +365,7 @@ impl Session {
             offline: vec![],
             heard_audio: false,
             subtitles,
+            timed,
         }
     }
     fn push(
@@ -424,7 +448,7 @@ impl Session {
             return Err(FileError::NoSpeech);
         }
         let mut subtitles = self.subtitles.then(Vec::new);
-        let mut all_chunks_timed = true;
+        let mut timed = self.timed.as_ref();
         match self.kind {
             ModelKind::Paraformer | ModelKind::ParakeetUnified | ModelKind::Nemotron => {
                 let padding = vec![0.0; RATE * 8 / 10];
@@ -450,11 +474,23 @@ impl Session {
                         let result = self.native.offline(samples)?;
                         let text = result.text()?;
                         self.transcript.commit(text);
-                        if let Some(cues) = subtitles.as_mut()
+                        if let (Some(recognizer), Some(cues)) = (timed, subtitles.as_mut())
                             && !text.is_empty()
-                            && all_chunks_timed
                         {
-                            all_chunks_timed = result.append_cues(cues, offset, count).is_some();
+                            check_cancel(cancel)?;
+                            if recognizer
+                                .offline(samples)
+                                .ok()
+                                .and_then(|segments| {
+                                    segments.append_cues(cues, text, offset, count)
+                                })
+                                .is_none()
+                            {
+                                // Continue ordinary decoding, but do not spend any
+                                // more time on this file's already incomplete SRT.
+                                cues.clear();
+                                timed = None;
+                            }
                         }
                     }
                     offset += count;
@@ -465,10 +501,6 @@ impl Session {
         let text = self.transcript.current("");
         if text.trim().is_empty() {
             return Err(FileError::NoText);
-        }
-        // A text-bearing chunk with no valid cues must not produce a partial SRT.
-        if !all_chunks_timed {
-            subtitles = Some(Vec::new());
         }
         Ok(FileTranscript { text, subtitles })
     }
@@ -585,6 +617,7 @@ impl<'a> BatchRecognizer<'a> {
                 session.native,
                 self.model.kind,
                 session.subtitles,
+                session.timed,
             ));
         }
         result
@@ -650,9 +683,15 @@ mod tests {
         .unwrap();
         let wave = temp.path().join("first.wav");
         let later = temp.path().join("second.wav");
+        let incomplete = temp.path().join("incomplete.wav");
         let audio = crate::plugin_runtime::wav(&[0.25; 16000]).unwrap();
         fs::write(&wave, &audio).unwrap();
         fs::write(&later, audio).unwrap();
+        fs::write(
+            &incomplete,
+            crate::plugin_runtime::wav(&[0.25; 32000]).unwrap(),
+        )
+        .unwrap();
         let cancel = CancellationToken::new();
         assert_eq!(
             transcribe_file(&model, "en", &wave, &cancel, |_| {}).unwrap(),
@@ -666,10 +705,15 @@ mod tests {
             cues.iter()
                 .map(|cue| (cue.start_ms, cue.end_ms, cue.text.as_str()))
                 .collect::<Vec<_>>(),
-            [(200, 400, "synthetic"), (600, 900, "中文")]
+            [(200, 400, "synthetic"), (600, 900, "offline")]
         );
-        // A new recognizer would reopen model files. The second file uses the
-        // already-loaded offline recognizer, with a fresh stream.
+        let missing = batch.transcribe(&incomplete, &cancel).unwrap();
+        assert_eq!(missing.text, first.text);
+        assert_eq!(missing.subtitles.as_deref(), Some([].as_slice()));
+        let plain = transcribe_file_classified(&model, "en", &incomplete, &cancel, false).unwrap();
+        assert_eq!(plain, FileTranscript::plain(first.text.as_str()));
+        // A new recognizer would reopen model files. The next file uses both
+        // loaded offline recognizers, with fresh streams, even after a bad cue.
         fs::remove_file(&model.encoder).unwrap();
         assert_eq!(batch.transcribe(&later, &cancel).unwrap(), first);
         assert!(transcribe_file(&model, "en", &later, &cancel, |_| {}).is_err());

@@ -228,3 +228,143 @@ pub(super) fn error_response(error: &files::Error) -> Response {
     }
     reply
 }
+
+#[cfg(all(test, target_arch = "aarch64"))]
+mod tests {
+    use super::*;
+    use crate::local_models::{Catalog, Model, ModelKind, WHISPER, local_entry};
+    use std::{
+        fs,
+        path::PathBuf,
+        thread,
+        time::{Duration, Instant},
+    };
+    use voiceport_control::FileFormat;
+
+    #[test]
+    #[ignore = "explicit Tiny 2.0.1 test using private synthesized en.wav and en-late.wav"]
+    fn missing_subtitles_keep_full_file_and_control_results() {
+        let root = PathBuf::from(std::env::var_os("VOICEPORT_TEST_FILE_SUBTITLES_ROOT").unwrap());
+        assert!(root.is_absolute());
+        let model = Model::discover(
+            root.join("models/whisper-tiny"),
+            &root.join("models/runtime-2.0.1"),
+            ModelKind::Whisper,
+        )
+        .unwrap();
+        let mut c = Controller::new();
+        c.catalog = Catalog {
+            entries: vec![local_entry(WHISPER, model)],
+        };
+        let plan = Plan::resolve(&c.catalog, WHISPER, "en").unwrap();
+        let out = tempfile::tempdir().unwrap();
+        let full = "The quick brown fox jumps over the lazy dog. This is a second sentence with a very clear pause.";
+        for (entry, file, timed) in [
+            ("single", "en-late.wav", false),
+            ("batch-row", "en-late.wav", false),
+            ("control", "en-late.wav", false),
+            ("control-normal", "en.wav", true),
+        ] {
+            let path = root.join(file);
+            let mut control = FileControl::default();
+            let operation = match entry {
+                "single" => {
+                    c.file_jobs
+                        .start(Input::open(&path).unwrap(), plan.clone(), false)
+                        .unwrap()
+                        .operation
+                }
+                "batch-row" => {
+                    c.file_jobs
+                        .start_local_path(0, path, plan.clone())
+                        .unwrap()
+                        .operation
+                }
+                _ => {
+                    let prepared = control.prepare(Box::new(Prepared {
+                        input: Input::open(&path).unwrap(),
+                        plan: plan.clone(),
+                    }));
+                    let operation = prepared.data["operation"].as_str().unwrap().to_owned();
+                    let start = control.dispatch(
+                        &mut c,
+                        FileRequest::Start {
+                            operation: operation.clone(),
+                            confirm: true,
+                        },
+                        false,
+                    );
+                    assert_eq!(start.data["state"], "working");
+                    operation
+                }
+            };
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while c.file_jobs.has_active() {
+                assert!(
+                    Instant::now() < deadline,
+                    "file recognition did not settle: {entry}"
+                );
+                c.file_jobs.poll();
+                thread::sleep(Duration::from_millis(5));
+            }
+            let controlled = entry.starts_with("control");
+            if controlled {
+                let reply = control.dispatch(
+                    &mut c,
+                    FileRequest::Result {
+                        operation: operation.clone(),
+                    },
+                    false,
+                );
+                assert_eq!(reply.data["state"], "ready");
+                assert_eq!(reply.data["text"], full);
+            } else {
+                let (status, text) = c.file_jobs.result(&operation).unwrap();
+                assert_eq!(status.state, files::State::Ready);
+                assert_eq!(text, Some(full));
+            }
+            for format in [FileFormat::Text, FileFormat::Markdown, FileFormat::Srt] {
+                let path = out.path().join(format!("{entry}.{}", format.extension()));
+                let error = if controlled {
+                    control
+                        .dispatch(
+                            &mut c,
+                            FileRequest::Export {
+                                operation: operation.clone(),
+                                path: path.clone(),
+                                format,
+                            },
+                            false,
+                        )
+                        .error
+                        .map(|error| error.code)
+                } else {
+                    c.file_jobs
+                        .export(&operation, &path, format)
+                        .err()
+                        .map(|error| error.code.to_owned())
+                };
+                if format == FileFormat::Srt && !timed {
+                    assert_eq!(error.as_deref(), Some("missing_timestamps"));
+                    assert!(!path.exists());
+                } else {
+                    assert!(error.is_none(), "{entry}: {error:?}");
+                    let saved = fs::read_to_string(path).unwrap();
+                    match format {
+                        FileFormat::Text => assert_eq!(saved, full),
+                        FileFormat::Markdown => assert!(saved.contains(full)),
+                        FileFormat::Srt => {
+                            assert!(saved.contains("00:00:00,000 --> 00:00:07,000"));
+                            assert!(saved.contains("00:00:09,000 --> 00:00:13,000"));
+                            assert!(
+                                saved
+                                    .contains("This is a second sentence with a very clear pause.")
+                            );
+                        }
+                    }
+                }
+            }
+            println!("PASS {entry}: full text, TXT/Markdown, expected SRT (available={timed})");
+        }
+    }
+}

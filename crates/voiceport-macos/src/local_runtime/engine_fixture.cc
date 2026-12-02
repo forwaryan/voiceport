@@ -7,7 +7,7 @@ extern "C" int vp_fixture_ort();
 struct SherpaOnnxOnlineRecognizer {};
 struct SherpaOnnxOnlineStream {};
 struct SherpaOnnxOfflineRecognizer { bool subtitles; };
-struct SherpaOnnxOfflineStream { bool subtitles; };
+struct SherpaOnnxOfflineStream { bool subtitles; mutable int32_t frames = 0; };
 using Online = SherpaOnnxOnlineRecognizer;
 using Stream = SherpaOnnxOnlineStream;
 using Offline = SherpaOnnxOfflineRecognizer;
@@ -57,7 +57,9 @@ const OfflineStream *SherpaOnnxCreateOfflineStream(const Offline *recognizer) {
   return new OfflineStream{recognizer->subtitles};
 }
 void SherpaOnnxDestroyOfflineStream(const OfflineStream *stream) { delete stream; }
-void SherpaOnnxAcceptWaveformOffline(const OfflineStream *, int32_t, const float *, int32_t) {}
+void SherpaOnnxAcceptWaveformOffline(const OfflineStream *stream, int32_t, const float *, int32_t frames) {
+  stream->frames = frames;
+}
 #ifndef FIXTURE_OMIT_OFFLINE_DECODE
 void SherpaOnnxDecodeOfflineStream(const Offline *, const OfflineStream *) {}
 #endif
@@ -67,11 +69,13 @@ const SherpaOnnxOfflineRecognizerResult *SherpaOnnxGetOfflineStreamResult(const 
   if (stream->subtitles) {
     static const float starts[] = {0.20f, 0.60f};
     static const float durations[] = {0.20f, 0.30f};
-    static const char *const texts[] = {"synthetic", "中文"};
+    static const char *const texts[] = {"synthetic", "offline"};
     result->segment_timestamps = starts;
     result->segment_durations = durations;
     result->segment_texts_arr = texts;
-    result->segment_count = 2;
+    // Reproduce engines that return valid timings but omit part of the text.
+    result->segment_count = stream->frames >= 32000 ? 1 : 2;
+    if (result->segment_count == 1) result->text = "synthetic";
   }
   return result;
 }

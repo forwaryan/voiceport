@@ -306,7 +306,7 @@ After observing `ready`, run the following only if the user asks to retrieve the
 vp_same && vp file result "$PROPOSAL"
 ```
 
-If the user asks for an export, set `OUTPUT` to the requested new absolute path. Use `--format text` for `.txt`, `--format markdown` for `.md`, or `--format srt` for `.srt`. For SRT, verify the source supports subtitles and report `unsupported_format` or `missing_timestamps` if returned. [File subtitles](../../../docs/LOCAL_MODELS.md#文件字幕srt)
+If the user asks for an export, set `OUTPUT` to the requested new absolute path. Use `--format text` for `.txt`, `--format markdown` for `.md`, or `--format srt` for `.srt`. SRT requires Whisper Tiny (`orca:whisper-tiny`) with sherpa-onnx 2.0.1 on Apple Silicon macOS. If the App reports `unsupported_format` or `missing_timestamps`, report that no SRT was saved. The transcript can still be exported as TXT or Markdown if requested.
 
 ```sh
 vp_same && vp file export "$PROPOSAL" --output "$OUTPUT" --format text
