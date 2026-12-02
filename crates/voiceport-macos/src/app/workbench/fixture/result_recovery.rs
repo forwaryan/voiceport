@@ -42,7 +42,7 @@ pub(super) fn run(mtm: MainThreadMarker) {
     );
     assert_eq!(
         unsafe { recovery_view.nextKeyView() }.as_deref(),
-        Some(&***page.raw_original)
+        Some(&***page.disclosure)
     );
 
     let failed = GuiDictationReceipt {
