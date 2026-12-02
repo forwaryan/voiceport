@@ -5,6 +5,7 @@ use crate::{
     plugin_process::Custody,
     plugins::{HTTP, Source, Store},
 };
+use objc2_foundation::{NSIndexSet, NSPoint};
 use std::{
     collections::BTreeMap,
     fs,
@@ -72,6 +73,16 @@ fn delayed_result(
     }
     assert!(cancel.is_cancelled());
     Ok(text)
+}
+
+fn drop_item(url: &NSURL) -> Retained<NSPasteboardItem> {
+    let item = NSPasteboardItem::new();
+    assert!(
+        item.setString_forType(&url.absoluteString().unwrap(), unsafe {
+            NSPasteboardTypeFileURL
+        })
+    );
+    item
 }
 
 fn operation_id(page: &Page) -> String {
@@ -216,6 +227,17 @@ fn source_selection(app: &NSApplication, input: &Path) {
     );
     choose();
     select(index);
+    let item = drop_item(&NSURL::fileURLWithPath(&NSString::from_str(
+        input.to_str().unwrap(),
+    )));
+    assert!(
+        !page
+            .view
+            .accept_drop(Some(&NSArray::from_slice(&[&*item, &*item])))
+    );
+    assert!(page.batch.borrow().is_none() && !page.start.isEnabled());
+    choose();
+    select(index);
     assert!(page.start.isEnabled());
     assert_no_request(&wrong);
     assert_no_request(&tail);
@@ -338,17 +360,17 @@ pub fn isolated_file_transcription_regression(mtm: MainThreadMarker) {
     host.addSubview(&view);
     let [
         choose,
-        files,
         source,
         start_control,
         cancel,
+        files,
         result,
         text,
         markdown,
         batch_export,
     ] = page.key_views();
     assert!(choose.isDescendantOf(&view) && source.isDescendantOf(&view));
-    assert!(files.isDescendantOf(&view) && files.isHidden());
+    assert!(files.isDescendantOf(&view) && files.isHiddenOrHasHiddenAncestor());
     assert!(batch_export.isDescendantOf(&view) && batch_export.isHidden());
     assert!(!page.save_batch.isEnabled());
     assert!(start_control.isDescendantOf(&view) && cancel.isDescendantOf(&view));
@@ -464,12 +486,7 @@ pub fn isolated_file_transcription_regression(mtm: MainThreadMarker) {
 
     let next_input = folder.path().join("next synthetic.wav");
     fs::write(&next_input, &audio).unwrap();
-    let item = NSPasteboardItem::new();
-    assert!(
-        item.setString_forType(&url(&next_input).absoluteString().unwrap(), unsafe {
-            NSPasteboardTypeFileURL
-        })
-    );
+    let item = drop_item(&url(&next_input));
     assert!(area.accept_drop(Some(&NSArray::from_slice(&[&*item]))));
     assert!(page.start.isEnabled());
     assert_eq!(
@@ -481,7 +498,11 @@ pub fn isolated_file_transcription_regression(mtm: MainThreadMarker) {
         page.result_caption.stringValue().to_string(),
         "synthetic input.wav · 仅在此页显示"
     );
-    assert!(!area.accept_drop(Some(&NSArray::from_slice(&[&*item, &*item]))));
+    assert!(
+        !page
+            .view
+            .accept_drop(Some(&NSArray::from_slice(&[&*item, &*item])))
+    );
     assert!(page.notice.stringValue().to_string().contains("一个"));
     assert!(!page.start.isEnabled());
     assert_eq!(page.result.string().to_string(), TEXT);
@@ -574,9 +595,53 @@ pub fn isolated_file_transcription_regression(mtm: MainThreadMarker) {
         "PASS AppKit chooser/drop -> decoded file -> authorized fixture -> selectable result -> explicit TXT/Markdown; no-clobber; input unchanged; delivery:none; dictation generation unchanged"
     );
     source_selection(&app, &input);
+    external_source(&app, &input);
 }
 
-fn batch_export_layout(app: &NSApplication, page: &Page, output: &Path) {
+fn external_source(app: &NSApplication, input: &Path) {
+    let marker = input.with_file_name("external-started");
+    let store: Store = serde_json::from_value(serde_json::json!({
+        "schema_version": 1,
+        "plugins": [{
+            "schema_version": 1, "protocol_version": 1, "id": "fixture.program", "version": "1",
+            "name": "Synthetic program", "origin": "Local AppKit fixture", "adapter": "jsonl",
+            "capabilities": {"batch": true, "streaming": false, "system_preview": false}, "fields": [],
+            "program": {"executable": "/bin/sh", "args": ["-c",
+                r#"/bin/cat >/dev/null && /usr/bin/touch "$1" && printf '%s\n' '{"protocol_version":1,"event":"final","text":"program fixture"}'"#,
+                "fixture", marker]},
+        }],
+        "sources": [{"id": "program", "name": "Synthetic program", "plugin_id": "fixture.program",
+            "plugin_version": "1", "enabled": true, "config": {}, "credential_refs": {}}],
+    })).unwrap();
+    let owner = Delegate::new(app.mtm());
+    owner.ivars().controller.replace(Some(Controller::new()));
+    owner.with_controller(|c| {
+        c.catalog.add_configured(&store);
+        c.source_id = "program".into();
+    });
+    let page = owner.file_page_with_bounds(rect(0., 0., PAGE_WIDTH, PAGE_HEIGHT));
+    page.fixture.replace(Some(FixtureChoices::default()));
+    let item = drop_item(&NSURL::fileURLWithPath(&NSString::from_str(
+        input.to_str().unwrap(),
+    )));
+    assert!(
+        !page
+            .view
+            .accept_drop(Some(&NSArray::from_slice(&[&*item, &*item])))
+    );
+    assert!(!marker.exists() && !page.start.isEnabled());
+    assert!(page.view.accept_drop(Some(&NSArray::from_slice(&[&*item]))));
+    assert!(page.batch.borrow().is_none() && page.start.isEnabled());
+    assert_eq!(page.start.title().to_string(), "同意发送并转写");
+    assert!(!marker.exists());
+    owner.start_file_transcription();
+    wait_for_state(&owner, page, State::Ready);
+    assert!(marker.is_file());
+    assert_eq!(page.result.string().to_string(), "program fixture");
+    println!("PASS external program starts only after single-file confirmation");
+}
+
+fn batch_queue_layout(app: &NSApplication, page: &Page, output: Option<&Path>) {
     use objc2_foundation::NSDictionary;
     let policy = NSApplicationActivationPolicy::Prohibited;
     app.setActivationPolicy(policy);
@@ -593,6 +658,38 @@ fn batch_export_layout(app: &NSApplication, page: &Page, output: &Path) {
     workbench.select(workbench::Page::Files);
     window.setContentSize(window.contentMinSize());
     let root = window.contentView().unwrap();
+    let queue: &NSView = &page.queue;
+    let queue_responder: &NSResponder = queue;
+    let result: &NSResponder = &page.result;
+    assert_eq!(page.queue.selectedRow(), 1);
+    assert!(window.makeFirstResponder(Some(queue_responder)));
+    for (key, code, row, text) in [
+        (ns_string!("\u{f700}"), 126, 0, "row 1"),
+        (ns_string!("\u{f701}"), 125, 1, "完整解码"),
+    ] {
+        let event = NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
+            NSEventType::KeyDown, NSPoint::ZERO, NSEventModifierFlags::Function | NSEventModifierFlags::NumericPad,
+            0., window.windowNumber(), None, key, key, false, code,
+        ).unwrap();
+        page.queue.keyDown(&event);
+        assert_eq!(page.queue.selectedRow(), row);
+        assert!(page.result.string().to_string().contains(text));
+        assert_eq!(window.firstResponder().as_deref(), Some(queue_responder));
+    }
+    window.selectNextKeyView(None);
+    assert_eq!(window.firstResponder().as_deref(), Some(result));
+    for pair in page.key_views().windows(2) {
+        assert_eq!(unsafe { pair[0].nextKeyView() }.as_deref(), Some(pair[1]));
+    }
+    let full_keyboard = app.isFullKeyboardAccessEnabled();
+    if full_keyboard {
+        window.selectNextKeyView(None);
+        assert_eq!(
+            window.firstResponder().as_deref(),
+            Some(&*page.save_batch as &NSResponder)
+        );
+    }
+    println!("PASS queue arrows and Tab to result; full keyboard access={full_keyboard}");
     let background = NSBox::initWithFrame(NSBox::alloc(app.mtm()), root.bounds());
     background.setBoxType(NSBoxType::Custom);
     background.setTitlePosition(NSTitlePosition::NoTitle);
@@ -627,30 +724,51 @@ fn batch_export_layout(app: &NSApplication, page: &Page, output: &Path) {
         assert!(frame.max().x <= bounds.max().x && frame.max().y <= bounds.max().y);
         assert!(page.save_markdown.frame().max().x < button.frame().origin.x);
         assert!(page.save_text.frame().max().x < page.save_markdown.frame().origin.x);
+        assert!(page.queue_scroll.frame().max().x < page.result_scroll.frame().origin.x);
+        assert!(page.queue_scroll.frame().size.height > 120.);
+        let status_column = page.queue.rectOfColumn(1);
+        let clip_width = page.queue_scroll.contentSize().width;
+        assert!(
+            status_column.max().x <= clip_width,
+            "status column {status_column:?}, clip width {clip_width}"
+        );
+        assert_eq!(
+            page.queue_scroll.frame().size.height,
+            page.result_scroll.frame().size.height
+        );
+        assert_eq!(
+            queue.accessibilityLabel().as_deref(),
+            Some(ns_string!("转写队列"))
+        );
+        assert!(page.start.isEnabled() && !page.queue.isHiddenOrHasHiddenAncestor());
+        assert_eq!(page.start.title().to_string(), "只重试失败");
         assert!(button.window().is_some_and(|owner| owner == window) && !window.isVisible());
         let batch_button: &NSView = button;
         assert_eq!(
             unsafe { page.save_markdown.nextKeyView() }.as_deref(),
             Some(batch_button)
         );
-        let bitmap = root.bitmapImageRepForCachingDisplayInRect(bounds).unwrap();
-        expected_appearance.performAsCurrentDrawingAppearance(&RcBlock::new(|| {
-            background.setFillColor(&NSColor::windowBackgroundColor().colorWithAlphaComponent(1.));
-            root.setNeedsDisplay(true);
-            root.display();
-            root.cacheDisplayInRect_toBitmapImageRep(bounds, &bitmap);
-        }));
-        let png = unsafe {
-            bitmap.representationUsingType_properties(
-                NSBitmapImageFileType::PNG,
-                &NSDictionary::new(),
-            )
-        }
-        .unwrap();
-        fs::File::create_new(output.join(format!("files-batch-export-{name}.png")))
-            .unwrap()
-            .write_all(&png.to_vec())
+        if let Some(output) = output {
+            let bitmap = root.bitmapImageRepForCachingDisplayInRect(bounds).unwrap();
+            expected_appearance.performAsCurrentDrawingAppearance(&RcBlock::new(|| {
+                background
+                    .setFillColor(&NSColor::windowBackgroundColor().colorWithAlphaComponent(1.));
+                root.setNeedsDisplay(true);
+                root.display();
+                root.cacheDisplayInRect_toBitmapImageRep(bounds, &bitmap);
+            }));
+            let png = unsafe {
+                bitmap.representationUsingType_properties(
+                    NSBitmapImageFileType::PNG,
+                    &NSDictionary::new(),
+                )
+            }
             .unwrap();
+            fs::File::create_new(output.join(format!("files-queue-{name}.png")))
+                .unwrap()
+                .write_all(&png.to_vec())
+                .unwrap();
+        }
         assert_offscreen();
         println!(
             "PASS {name} minimum workbench {}x{}: export AXButton labeled 导出成功项, enabled, visible, no overlap",
@@ -749,6 +867,10 @@ fn local_batch(app: &NSApplication, owner: &Delegate, folder: &Path) {
         "local multiselect after single-file success"
     );
     assert!(page.start.isEnabled() && !page.source.isEnabled());
+    assert_eq!(
+        page.file_label.stringValue().to_string(),
+        "已完成 0 · 失败 0 · 剩余 3"
+    );
     assert!(!page.save_batch.isHidden() && !page.save_batch.isEnabled());
     assert!(CALLS.lock().unwrap().is_empty());
     fs::write(&paths[1], b"corrupt").unwrap();
@@ -763,16 +885,22 @@ fn local_batch(app: &NSApplication, owner: &Delegate, folder: &Path) {
         }
     };
     let select = |index| {
-        page.batch_files.selectItemAtIndex(index);
-        act(&page.batch_files);
+        page.queue
+            .selectRowIndexes_byExtendingSelection(&NSIndexSet::indexSetWithIndex(index), false);
+        assert_eq!(page.queue.selectedRow(), index as isize);
     };
-    let title = |index| {
-        page.batch_files
-            .itemAtIndex(index)
+    let cell = |row, column| {
+        let view = page
+            .queue
+            .viewAtColumn_row_makeIfNecessary(column, row, true)
+            .unwrap();
+        let view = view.downcast::<NSTableCellView>().unwrap();
+        unsafe { view.textField() }
             .unwrap()
-            .title()
+            .stringValue()
             .to_string()
     };
+    let title = |row| cell(row, 1);
     let storage = crate::storage::Storage::at(folder.join(crate::storage::NAMESPACE));
     let backend = crate::audio::devices::fixture::Backend::new(storage);
     let start_trial = |c: &mut Controller| {
@@ -791,6 +919,9 @@ fn local_batch(app: &NSApplication, owner: &Delegate, folder: &Path) {
     act(&page.start);
     let first = page.export_operation().unwrap();
     assert!(!page.save_batch.isEnabled());
+    assert_eq!(title(0), "转写中");
+    select(2);
+    assert_eq!(page.result.string().to_string(), "待转写");
     owner.with_controller(|c| {
         c.language = "zh".into();
         c.source_id = "first".into();
@@ -818,22 +949,27 @@ fn local_batch(app: &NSApplication, owner: &Delegate, folder: &Path) {
         assert_eq!(*CALLS.lock().unwrap(), [1]);
     });
     settle();
-    assert!(
-        title(0).starts_with("已完成")
-            && title(1).starts_with("失败")
-            && title(2).starts_with("已完成")
+    assert_eq!(page.queue.selectedRow(), 2);
+    assert_eq!(page.result.string().to_string(), "row 3");
+    assert_eq!(
+        page.file_label.stringValue().to_string(),
+        "已完成 2 · 失败 1 · 剩余 0"
     );
+    assert_eq!([title(0), title(1), title(2)], ["已完成", "失败", "已完成"]);
+    assert_eq!(cell(1, 0), "batch-bad.wav");
     select(1);
-    assert!(page.notice.stringValue().to_string().contains("完整解码"));
+    assert!(page.result.string().to_string().contains("完整解码"));
     assert!(!page.save_text.isEnabled() && page.save_batch.isEnabled());
     assert_eq!(*CALLS.lock().unwrap(), [1, 3]);
+    let screenshots = std::env::var_os("VOICEPORT_FILE_FIXTURE_SCREENSHOTS");
+    batch_queue_layout(app, page, screenshots.as_deref().map(Path::new));
     let exports = folder.join("batch-exports");
     fs::create_dir(&exports).unwrap();
     let previous = exports.join("batch-same.txt");
     fs::write(&previous, b"existing result").unwrap();
     act(&page.save_batch); // Cancelled picker.
     assert_eq!(fs::read_dir(&exports).unwrap().count(), 1);
-    assert!(page.notice.stringValue().to_string().contains("完整解码"));
+    assert!(page.result.string().to_string().contains("完整解码"));
     let export = |folder: &Path, format| {
         page.fixture.borrow_mut().as_mut().unwrap().batch_save = Some((url(folder), format));
         act(&page.save_batch);
@@ -872,10 +1008,31 @@ fn local_batch(app: &NSApplication, owner: &Delegate, folder: &Path) {
         paths.each_ref().map(|path| fs::read(path).unwrap()),
         original_audio
     );
+    page.source
+        .selectItemAtIndex(page.source.indexOfItemWithTitle(ns_string!("Tail")));
+    act(&page.source);
+    let item = drop_item(&urls[0]);
+    assert!(
+        !page
+            .view
+            .accept_drop(Some(&NSArray::from_slice(&[&*item, &*item])))
+    );
+    assert_eq!(page.queue.numberOfRows(), 3);
+    assert!(!page.start.isEnabled() && page.save_batch.isEnabled());
+    page.source.selectItemAtIndex(
+        page.source
+            .indexOfItemWithTitle(ns_string!("Synthetic local model")),
+    );
+    act(&page.source);
+    select(1);
     write(1, 2);
     act(&page.start);
+    assert_eq!(
+        page.file_label.stringValue().to_string(),
+        "已完成 2 · 失败 0 · 剩余 1"
+    );
     settle();
-    select(1);
+    assert_eq!(page.queue.selectedRow(), 1);
     assert_eq!(page.result.string().to_string(), "row 2");
     assert_eq!(*CALLS.lock().unwrap(), [1, 3, 2]);
     let blocked = folder.join("blocked-exports");
@@ -910,9 +1067,6 @@ fn local_batch(app: &NSApplication, owner: &Delegate, folder: &Path) {
     println!(
         "PASS batch export: explicit action, cancelled picker, input-order TXT and Markdown bytes, regular and symlink collisions, partial failure and original results"
     );
-    if let Some(directory) = std::env::var_os("VOICEPORT_FILE_FIXTURE_SCREENSHOTS") {
-        batch_export_layout(app, page, Path::new(&directory));
-    }
     let mut generation_after_trial = 0;
     owner.with_controller(|c| {
         assert!(!c.busy());
@@ -935,7 +1089,7 @@ fn local_batch(app: &NSApplication, owner: &Delegate, folder: &Path) {
         (1, "empty_transcript", "未识别到文字。"),
     ] {
         select(index);
-        assert_eq!(page.notice.stringValue().to_string(), message);
+        assert_eq!(page.result.string().to_string(), message);
         assert!(!page.save_text.isEnabled());
         owner.with_controller(|c| {
             let id = page.export_operation().unwrap();
@@ -966,9 +1120,18 @@ fn local_batch(app: &NSApplication, owner: &Delegate, folder: &Path) {
         std::thread::sleep(Duration::from_millis(4));
     }
     act(&page.cancel);
+    assert_eq!(title(0), "取消中");
+    assert_eq!(
+        page.file_label.stringValue().to_string(),
+        "已完成 0 · 失败 0 · 剩余 1 · 已取消 2"
+    );
     settle();
     BLOCK.store(false, Ordering::SeqCst);
-    assert!((0..3).all(|index| title(index).starts_with("已取消")));
+    assert!((0..3).all(|index| title(index) == "已取消"));
+    assert_eq!(
+        page.file_label.stringValue().to_string(),
+        "已完成 0 · 失败 0 · 剩余 0 · 已取消 3"
+    );
     assert!(!page.start.isEnabled() && !page.save_text.isEnabled());
     assert_eq!(*CALLS.lock().unwrap(), [1]);
     for index in [1, 2] {
@@ -986,5 +1149,77 @@ fn local_batch(app: &NSApplication, owner: &Delegate, folder: &Path) {
     });
     println!(
         "PASS local file batch: single-to-multi selection, input cap, ordered mixed results, frozen local plan, Busy between files, silence and empty-text diagnostics, independent export, failed-only retry, cancellation, zero loopback/delivery"
+    );
+
+    CALLS.lock().unwrap().clear();
+    let mut full_queue: Vec<_> = (5..18)
+        .map(|marker| {
+            let path = folder.join(format!("recording-{marker}.wav"));
+            let mut audio = crate::plugin_runtime::sample();
+            *audio.last_mut().unwrap() = marker;
+            fs::write(&path, audio).unwrap();
+            url(&path)
+        })
+        .collect();
+    let unsupported = folder.join("unsupported.txt");
+    fs::write(&unsupported, crate::plugin_runtime::sample()).unwrap();
+    let oversized = folder.join("oversized.wav");
+    fs::File::create(&oversized)
+        .unwrap()
+        .set_len(voiceport_core::audio::MAXIMUM_AUDIO_BYTES + 1)
+        .unwrap();
+    let long = folder.join("181-seconds.wav");
+    let mut header = crate::plugin_runtime::sample();
+    let bytes = 181u32 * 32_000;
+    header[4..8].copy_from_slice(&(bytes + 36).to_le_bytes());
+    header[40..44].copy_from_slice(&bytes.to_le_bytes());
+    let mut wave = fs::File::create(&long).unwrap();
+    wave.write_all(&header[..44]).unwrap();
+    wave.set_len(44 + u64::from(bytes)).unwrap();
+    full_queue.extend([url(&unsupported), url(&oversized), url(&long)]);
+    choose(&full_queue.iter().map(|url| &**url).collect::<Vec<_>>());
+    assert_eq!(page.queue.numberOfRows(), MAXIMUM_LOCAL_FILES as isize);
+    let items: Vec<_> = full_queue.iter().rev().map(|url| drop_item(url)).collect();
+    let mut refs: Vec<_> = items.iter().map(|item| &**item).collect();
+    let drop =
+        |items: &[&NSPasteboardItem]| page.view.accept_drop(Some(&NSArray::from_slice(items)));
+    let result_area = DropArea::new(owner, NSRect::ZERO);
+    assert!(!result_area.accept_drop(Some(&NSArray::from_slice(&refs[..2]))));
+    assert!(drop(&refs));
+    assert!(CALLS.lock().unwrap().is_empty());
+    assert_eq!(
+        page.file_label.stringValue().to_string(),
+        "已完成 0 · 失败 0 · 剩余 16"
+    );
+    select(15);
+    page.queue.scrollRowToVisible(15);
+    let viewport = page.queue_scroll.documentVisibleRect();
+    assert!(viewport.origin.y > 0.);
+    let invalid =
+        drop_item(&NSURL::URLWithString(ns_string!("https://example.invalid/audio.wav")).unwrap());
+    assert!(!drop(&[refs[0], &invalid]));
+    refs.push(&items[0]);
+    assert!(!drop(&refs));
+    assert!(page.notice.stringValue().to_string().contains("16"));
+    assert_eq!(page.queue.selectedRow(), 15);
+    assert_eq!(cell(0, 0), "181-seconds.wav");
+    assert_eq!(cell(15, 0), "recording-5.wav");
+    act(&page.start);
+    settle();
+    assert_eq!(*CALLS.lock().unwrap(), (5..18).rev().collect::<Vec<_>>());
+    assert_eq!(page.queue.selectedRow(), 15);
+    assert_eq!(page.queue_scroll.documentVisibleRect(), viewport);
+    assert_eq!(page.result.string().to_string(), "row 5");
+    assert_eq!(
+        page.file_label.stringValue().to_string(),
+        "已完成 13 · 失败 3 · 剩余 0"
+    );
+    for (row, error) in [(0, "180 秒"), (1, "20 MB"), (2, "完整解码")] {
+        select(row);
+        assert_eq!(title(row as isize), "失败");
+        assert!(page.result.string().to_string().contains(error));
+    }
+    println!(
+        "PASS chooser and drop at 16 rows, 17 rejected, order and selection preserved, type/size/duration failures remain local"
     );
 }
