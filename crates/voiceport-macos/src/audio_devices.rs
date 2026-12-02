@@ -606,8 +606,12 @@ fn verify_route_identity(
             .any(|current| device.same_input(current))
     };
     check()?;
-    if !unchanged || watch.is_some_and(|watch| !watch.admission.pending()) {
+    if !unchanged {
         return Err(INPUT_CHANGED.into());
+    }
+    if let Some(watch) = watch {
+        // The default can change while the captured device's details are read.
+        watch.verify(inventory, check)?;
     }
     Ok(())
 }
@@ -620,9 +624,6 @@ fn verify_reopen(
     can_reopen: &impl Fn() -> bool,
 ) -> Result<(), OpenError> {
     verify_route_identity(inventory, device, watch, check)?;
-    if let Some(watch) = watch {
-        watch.verify(inventory, check)?;
-    }
     if !can_reopen() {
         // The numeric ID can survive a UID change during the final ID read.
         verify_route_identity(inventory, device, watch, check)?;

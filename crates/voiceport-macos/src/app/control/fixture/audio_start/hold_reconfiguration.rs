@@ -154,6 +154,8 @@ pub(super) fn stop_while_reopening(
         Preferred,
         Fallback,
         StopDuringFallback,
+        FallbackFinalDefaultChanged,
+        FallbackFinalDefaultNotified,
         PreferredUidChanged,
         FallbackUidChanged,
         RetryUidChanged,
@@ -167,20 +169,26 @@ pub(super) fn stop_while_reopening(
         Case::Preferred,
         Case::Fallback,
         Case::StopDuringFallback,
+        Case::FallbackFinalDefaultChanged,
+        Case::FallbackFinalDefaultNotified,
         Case::FallbackUidChanged,
         Case::RetryUidChanged,
         Case::LateUidChanged,
         Case::PreferredUidChanged,
         Case::RouteChanged,
     ] {
-        let preferred = matches!(
+        let fallback_stop = matches!(
             case,
-            Case::Preferred
-                | Case::Fallback
-                | Case::StopDuringFallback
+            Case::StopDuringFallback
+                | Case::FallbackFinalDefaultChanged
+                | Case::FallbackFinalDefaultNotified
                 | Case::FallbackUidChanged
-                | Case::PreferredUidChanged
         );
+        let preferred = fallback_stop
+            || matches!(
+                case,
+                Case::Preferred | Case::Fallback | Case::PreferredUidChanged
+            );
         backend.set_default(if preferred { 2 } else { 1 });
         owner.with_controller(|c| c.microphone_uid = preferred.then(|| "fixture-1".into()));
         let operation = cli_start(fixture);
@@ -199,10 +207,7 @@ pub(super) fn stop_while_reopening(
             let reply = fixture.call(&["dictation", "stop", &operation], 0);
             assert_eq!(reply["data"]["state"], "transcribing");
         };
-        if !matches!(
-            case,
-            Case::Fallback | Case::StopDuringFallback | Case::FallbackUidChanged
-        ) {
+        if !fallback_stop && !matches!(case, Case::Fallback) {
             stop();
         }
         if matches!(
@@ -227,8 +232,7 @@ pub(super) fn stop_while_reopening(
             }
             resume.send(()).unwrap();
         } else {
-            let fallback = matches!(case, Case::StopDuringFallback | Case::FallbackUidChanged)
-                .then(|| backend.block_next_default_details());
+            let fallback = fallback_stop.then(|| backend.block_next_default_details());
             if matches!(case, Case::PreferredUidChanged) {
                 backend.replace_device_uid(1);
             }
@@ -240,7 +244,24 @@ pub(super) fn stop_while_reopening(
                     backend.replace_device_uid(2);
                 }
                 stop();
+                // The next combined identity lookup has grabbed the numeric
+                // default ID, but has not read that device's details yet.
+                let final_details = (!matches!(case, Case::FallbackUidChanged))
+                    .then(|| backend.block_next_default_query());
                 resume.send(()).unwrap();
+                if let Some((resume, entered)) = final_details {
+                    until(|| entered.try_recv().is_ok());
+                    if matches!(
+                        case,
+                        Case::FallbackFinalDefaultChanged | Case::FallbackFinalDefaultNotified
+                    ) {
+                        backend.set_default(1);
+                    }
+                    if matches!(case, Case::FallbackFinalDefaultNotified) {
+                        assert!(backend.notify_default_changed());
+                    }
+                    resume.send(()).unwrap();
+                }
             }
         }
 
@@ -251,6 +272,8 @@ pub(super) fn stop_while_reopening(
             let fragment = !matches!(
                 case,
                 Case::RouteChanged
+                    | Case::FallbackFinalDefaultChanged
+                    | Case::FallbackFinalDefaultNotified
                     | Case::FallbackUidChanged
                     | Case::RetryUidChanged
                     | Case::LateUidChanged
