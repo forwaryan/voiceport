@@ -39,7 +39,11 @@ pub(super) struct ResultDetails<'a> {
     pub(super) target: Option<&'a str>,
 }
 
-impl ResultDetails<'_> {
+impl<'a> ResultDetails<'a> {
+    fn source_description(self) -> &'a str {
+        self.source.unwrap_or("无本轮来源记录")
+    }
+
     fn matching_diagnostics(&self) -> Option<&GuiDictationDiagnostics> {
         self.diagnostics.filter(|d| {
             (d.session, d.generation) == (self.receipt.session, self.receipt.generation)
@@ -109,7 +113,7 @@ pub(super) struct Snapshot<'a> {
     pub(super) activity: Activity<'a>,
 }
 
-fn receipt_text(receipt: &GuiDictationReceipt) -> &'static str {
+fn transcription_text(receipt: &GuiDictationReceipt) -> &'static str {
     use TranscriptionState::*;
     match receipt.transcription {
         NotStarted => "本轮未开始",
@@ -117,13 +121,11 @@ fn receipt_text(receipt: &GuiDictationReceipt) -> &'static str {
         Empty => "本轮没有识别到文字",
         Failed => "本轮转写失败",
         Cancelled => "本轮已取消",
-        Completed if receipt.block_reason == Some(Reason::RetryPanelOnly) => {
-            "重试完成 · 正文保留在工作台"
-        }
+        Completed if receipt.block_reason == Some(Reason::RetryPanelOnly) => "重试转写完成",
         Completed if receipt.block_reason == Some(Reason::InterruptedPanelOnly) => {
             "不完整 · 录音片段转写完成"
         }
-        Completed => delivery_text(receipt),
+        Completed => "本轮转写完成",
     }
 }
 
@@ -143,6 +145,13 @@ fn delivery_text(receipt: &GuiDictationReceipt) -> &'static str {
     }
 }
 
+fn delivery_summary(receipt: &GuiDictationReceipt) -> &'static str {
+    match receipt.block_reason {
+        Some(Reason::RetryPanelOnly | Reason::InterruptedPanelOnly) => "仅工作台（保留原投递回执）",
+        _ => delivery_text(receipt),
+    }
+}
+
 fn confirmed_in_place(receipt: &GuiDictationReceipt) -> bool {
     let delivery = receipt.delivery;
     delivery.state == DeliveryState::Confirmed
@@ -150,6 +159,13 @@ fn confirmed_in_place(receipt: &GuiDictationReceipt) -> bool {
         && delivery.confirmed_operations == delivery.submitted_operations
         && !delivery.stopped
         && receipt.failure_stage.is_none()
+}
+
+fn waiting_for_delivery(receipt: &GuiDictationReceipt) -> bool {
+    matches!(
+        receipt.delivery.state,
+        DeliveryState::Waiting | DeliveryState::AwaitingConfirmation
+    )
 }
 
 fn needs_inspection(receipt: &GuiDictationReceipt) -> bool {
@@ -205,6 +221,17 @@ fn next_step(receipt: Option<&GuiDictationReceipt>) -> &'static str {
     if needs_inspection(receipt) {
         return "先检查原输入框已有的内容，再决定是否复制正文并手动补写。";
     }
+    if receipt.transcription == TranscriptionState::Completed
+        && confirmed_in_place(receipt)
+        && receipt.block_reason.is_none()
+    {
+        return "可查看正文或编辑临时副本。";
+    }
+    if receipt.block_reason == Some(Reason::PanelOnly)
+        && receipt.transcription == TranscriptionState::Completed
+    {
+        return "可复制正文，再手动粘贴到所需位置。";
+    }
     if let Some(reason) = receipt.block_reason {
         return reason_text(reason);
     }
@@ -234,11 +261,7 @@ fn append_reason(text: &mut String, receipt: &GuiDictationReceipt, recovery: Opt
     }
 }
 
-fn details(
-    shown: ResultDetails<'_>,
-    newer: Option<ResultDetails<'_>>,
-    recovery: Option<Recovery>,
-) -> String {
+fn details(shown: ResultDetails<'_>, recovery: Option<Recovery>) -> String {
     let r = shown.receipt;
     let automatic = if r.automatic { "是" } else { "否" };
     let stopped = if r.delivery.stopped { "是" } else { "否" };
@@ -254,8 +277,8 @@ fn details(
     } else {
         "未取得原输入框的读回确认"
     };
-    let is_retry = r.session != r.generation;
-    let delivery_label = if is_retry {
+    let has_original_delivery = r.session != r.generation;
+    let delivery_label = if has_original_delivery {
         "原尝试的投递回执"
     } else {
         "投递回执"
@@ -265,7 +288,7 @@ fn details(
     let mut text = format!(
         "原目标应用：{target}\n{delivery_label}：{}\n原位确认：{confirmation}\n来源设置：{}\n\n会话 {} · 尝试 {}\n自动输入请求：{automatic}\n路径：{}\n失败阶段：{}\n写入操作：提交 {} / 读回确认 {}\n已停止：{stopped}",
         delivery_text(r),
-        shown.source.unwrap_or("无本轮来源记录"),
+        shown.source_description(),
         r.session,
         r.generation,
         r.method.as_deref().unwrap_or("—"),
@@ -273,10 +296,10 @@ fn details(
         r.delivery.submitted_operations,
         r.delivery.confirmed_operations,
     );
-    if is_retry {
-        text.push_str("\n上方写入与读回记录属于原尝试。重试转写仅在工作台保留正文。");
+    if has_original_delivery {
+        text.push_str("\n上方写入与读回记录属于原尝试。");
     }
-    append_reason(&mut text, r, recovery.filter(|_| newer.is_none()));
+    append_reason(&mut text, r, recovery);
     if let Some(d) = shown.matching_diagnostics() {
         if let Some(c) = d.capture {
             let signal = match c.signal {
@@ -307,13 +330,6 @@ fn details(
     } else {
         text.push_str("\n无匹配的本轮采集或耗时记录。");
     }
-    if let Some(newer) = newer {
-        text.push_str(&format!(
-            "\n\n最近一次尝试：{}",
-            receipt_text(newer.receipt)
-        ));
-        append_reason(&mut text, newer.receipt, recovery);
-    }
     text
 }
 
@@ -342,9 +358,12 @@ define_class!(
 
 pub(super) struct Page {
     area: Retained<NSView>,
-    headline: Retained<NSTextField>,
+    pub(super) headline: Retained<NSTextField>,
+    pub(super) source: Retained<NSTextField>,
+    pub(super) delivery: Retained<NSTextField>,
     pub(super) guidance: Retained<NSTextField>,
-    result_label: Retained<NSTextField>,
+    pub(super) previous_source: Retained<NSTextField>,
+    pub(super) result_label: Retained<NSTextField>,
     empty: Retained<NSTextField>,
     shortcut: Retained<NSTextField>,
     feedback: Retained<NSTextField>,
@@ -360,7 +379,7 @@ pub(super) struct Page {
     toggle: Retained<NSButton>,
     pub(super) open_file: Retained<NSButton>,
     cancel: Retained<NSButton>,
-    retry: Retained<NSButton>,
+    pub(super) retry: Retained<NSButton>,
     origin: Cell<Option<TranscriptOrigin>>,
     original: RefCell<String>,
     editing: Cell<bool>,
@@ -464,6 +483,28 @@ fn set_title(button: &NSButton, text: &str) {
     }
 }
 
+fn emphasize(button: &NSButton, active: bool) {
+    if button.bezelColor().is_some() != active {
+        let color = active.then(NSColor::controlAccentColor);
+        button.setBezelColor(color.as_deref());
+    }
+}
+
+fn show_action(button: &NSButton, visible: bool, fallback: &NSButton) -> bool {
+    if button.isHidden() != visible {
+        return false;
+    }
+    if !visible
+        && let Some(window) = button.window()
+        && window.firstResponder().as_deref() == Some(&****button)
+    {
+        window.makeFirstResponder(Some(fallback));
+    }
+    button.setEnabled(visible);
+    button.setHidden(!visible);
+    true
+}
+
 impl Page {
     pub(super) fn build(mtm: MainThreadMarker, target: &AnyObject, area: &NSView) -> Self {
         let NSSize { width, height } = area.bounds().size;
@@ -478,43 +519,55 @@ impl Page {
             "转写音频文件…",
             sel!(chooseFileTranscription:),
             "voiceport.dictation.open-file",
-            trailing(270.),
+            width - 145.,
             top(375.),
             145.,
         );
-        let disclosure = make(
-            "展开投递详情",
-            sel!(toggleDictationDiagnostics:),
-            "voiceport.dictation.diagnostics-toggle",
-            trailing(422.),
-            top(375.),
-            150.,
-        );
-        disclosure.setAccessibilityExpanded(false);
-        let headline = label(mtm, area, "就绪", rect(2., top(344.), width - 4., 25.), 16.);
+        let source = label(mtm, area, "", rect(2., top(352.), width - 4., 20.), 12.);
+        let headline = label(mtm, area, "就绪", rect(2., top(325.), width - 4., 24.), 16.);
         let recovery = make(
             "查看麦克风测试…",
             sel!(microphoneSettings:),
             "voiceport.dictation.recovery-settings",
-            trailing(422.),
-            top(340.),
+            width - 150.,
+            top(321.),
             150.,
         );
         recovery.setHidden(true);
         recovery.setEnabled(false);
-        let guidance = label(mtm, area, "", rect(2., top(305.), width - 4., 35.), 12.);
-        let result_label = label(
-            mtm,
-            area,
-            "转写正文",
-            rect(2., top(276.), trailing(175.), 24.),
-            13.,
+        let delivery = label(mtm, area, "", rect(2., top(301.), width - 158., 21.), 13.);
+        let disclosure = make(
+            "展开投递详情",
+            sel!(toggleDictationDiagnostics:),
+            "voiceport.dictation.diagnostics-toggle",
+            width - 150.,
+            top(292.),
+            150.,
         );
+        disclosure.setAccessibilityExpanded(false);
+        let retry = make(
+            "重试转写",
+            sel!(retry:),
+            "voiceport.dictation.retry-recording",
+            width - 136.,
+            top(259.),
+            136.,
+        );
+        retry.setHidden(true);
+        retry.setEnabled(false);
+        let guidance = label(mtm, area, "", rect(2., top(254.), width - 4., 36.), 12.);
+        let previous_source = label(mtm, area, "", rect(2., top(235.), width - 4., 18.), 12.);
+        for line in [&source, &previous_source] {
+            line.setTextColor(Some(&NSColor::secondaryLabelColor()));
+            line.setMaximumNumberOfLines(1);
+            line.setLineBreakMode(NSLineBreakMode::ByTruncatingMiddle);
+        }
+        let result_label = label(mtm, area, "转写正文", rect(2., top(214.), 302., 20.), 13.);
         let empty = label(
             mtm,
             area,
             "完成听写后，正文会显示在这里。",
-            rect(2., top(233.), width - 4., 28.),
+            rect(2., top(173.), width - 4., 28.),
             13.,
         );
         empty.setTextColor(Some(&NSColor::secondaryLabelColor()));
@@ -523,72 +576,67 @@ impl Page {
             "查看原始转写",
             sel!(showOriginalTranscript:),
             "voiceport.dictation.raw-original",
-            trailing(178.),
-            top(272.),
-            146.,
+            trailing(170.),
+            top(208.),
+            137.,
         );
         raw_original.setHidden(true);
         let edit = make(
             "编辑副本",
             sel!(editDictationCopy:),
             "voiceport.dictation.edit-copy",
-            trailing(331.),
-            top(272.),
-            116.,
+            trailing(308.),
+            top(208.),
+            125.,
         );
         let copy = make(
             "复制原文",
             sel!(copyDictationResult:),
             "voiceport.dictation.copy",
-            trailing(454.),
-            top(272.),
-            118.,
+            trailing(435.),
+            top(208.),
+            137.,
         );
         let (result_scroll, result) = text_area(
             mtm,
             area,
-            rect(0., 104., width, top(162.)),
+            rect(0., 66., width, top(138.)),
             "voiceport.transcript",
             "转写正文（只读）",
         );
         let (diagnostic_scroll, diagnostic) = text_area(
             mtm,
             area,
-            rect(width / 2. + 7., 104., width / 2. - 7., top(162.)),
+            rect(width / 2. + 7., 66., width / 2. - 7., top(138.)),
             "voiceport.dictation.diagnostics",
             "投递详情（只读）",
         );
         diagnostic_scroll.setHidden(true);
-        let feedback = label(mtm, area, "", rect(2., 69., width - 4., 31.), 12.);
+        let feedback = label(mtm, area, "", rect(2., 39., width - 4., 23.), 12.);
         let toggle = make(
             "开始听写",
             sel!(toggle:),
             "voiceport.dictation.start-stop",
             0.,
-            27.,
+            4.,
             136.,
         );
         let cancel = make(
             "取消听写",
             sel!(cancel:),
             "voiceport.dictation.cancel",
-            trailing(348.),
-            27.,
+            width - 104.,
+            4.,
             104.,
         );
-        let retry = make(
-            "重试转写",
-            sel!(retry:),
-            "voiceport.dictation.retry-recording",
-            trailing(460.),
-            27.,
-            112.,
-        );
-        let shortcut = label(mtm, area, "", rect(152., 30., 187., 25.), 12.);
+        let shortcut = label(mtm, area, "", rect(152., 8., width - 268., 25.), 12.);
         Self {
             area: area.retain(),
             headline,
+            source,
+            delivery,
             guidance,
+            previous_source,
             result_label,
             empty,
             shortcut,
@@ -620,9 +668,10 @@ impl Page {
     // AppKit still decides which disabled/hidden views are valid key targets.
     pub(super) fn key_views(&self) -> [&NSView; 11] {
         [
-            &self.disclosure,
             &self.open_file,
             &self.recovery,
+            &self.disclosure,
+            &self.retry,
             &self.raw_original,
             &self.edit,
             &self.copy,
@@ -630,15 +679,19 @@ impl Page {
             &self.diagnostic,
             &self.toggle,
             &self.cancel,
-            &self.retry,
         ]
     }
 
-    pub(super) fn refresh(&self, s: Snapshot<'_>) {
-        let attempt = s.attempt.map(|details| details.receipt);
-        let text_details = s.text_details();
-        let text_receipt = text_details.map(|details| details.receipt);
-        let title = s
+    fn update_summary(
+        &self,
+        s: &Snapshot<'_>,
+        previous: Option<ResultDetails<'_>>,
+        recovery: Option<Recovery>,
+        incomplete: bool,
+    ) {
+        let attempt = s.attempt.map(|result| result.receipt);
+        let transcription = attempt.map(transcription_text);
+        let activity = s
             .activity
             .title
             .or_else(|| {
@@ -646,70 +699,87 @@ impl Page {
                     .can_transcribe_fragment
                     .then_some("麦克风断开 · 已保留录音片段")
             })
-            .or_else(|| s.activity.source_issue.map(|(title, _)| title))
-            .or_else(|| attempt.map(receipt_text))
-            .unwrap_or("就绪");
-        set_label(&self.headline, title);
+            .or_else(|| s.activity.source_issue.map(|(title, _)| title));
+        let title = if attempt.is_some_and(|r| r.transcription == TranscriptionState::Completed) {
+            transcription
+        } else {
+            activity.or(transcription)
+        };
+        set_label(&self.headline, title.unwrap_or("就绪"));
+        let current_source = s
+            .attempt
+            .map(|result| format!("来源与语言 · {}", result.source_description()));
+        set_label(&self.source, current_source.as_deref().unwrap_or(""));
+        let delivery = attempt.map(|receipt| format!("投递 · {}", delivery_summary(receipt)));
+        set_label(&self.delivery, delivery.as_deref().unwrap_or(""));
+        let previous_source = previous.map(|result| {
+            let prefix = if needs_inspection(result.receipt) || waiting_for_delivery(result.receipt)
+            {
+                "请先检查上一轮输入框 · 来源"
+            } else {
+                "上一轮来源"
+            };
+            format!("{prefix} · {}", result.source_description())
+        });
+        set_label(
+            &self.previous_source,
+            previous_source.as_deref().unwrap_or(""),
+        );
+        self.previous_source.setHidden(previous.is_none());
 
-        let current_round = s
-            .origin
-            .zip(attempt)
-            .is_some_and(|(origin, receipt)| origin.generation == receipt.generation);
-        let has_text = !s.original.trim().is_empty();
-        let is_final = s.origin.is_some_and(|origin| origin.final_text) && has_text;
-        let incomplete = s.origin.is_some_and(|origin| origin.incomplete);
-        let displayed_receipt = if has_text { text_receipt } else { attempt };
         let source_issue = s.activity.source_issue.map(|(_, detail)| detail);
-        let guidance = if s.activity.can_transcribe_fragment {
+        let next = if s.activity.can_transcribe_fragment {
             "可确认原来源、语言及音频去向后转写片段。原输入框可能已有实时文字。"
         } else if incomplete {
             "不完整 · 仅供查看或复制。原输入框可能已有实时文字。"
-        } else if has_text && !current_round && text_receipt.is_some_and(needs_inspection) {
-            "下方是保留正文。先检查它的原输入框，再决定是否复制并补写。"
         } else if let Some(detail) = source_issue {
             detail
-        } else if has_text && !current_round {
-            "下方是保留正文。最新尝试的状态显示在上方。"
+        } else if self.retry.isEnabled() {
+            "可用本轮保留的录音重试转写。"
         } else {
-            next_step(displayed_receipt)
+            next_step(attempt)
         };
-        let recovery = s
-            .attempt
-            .filter(|attempt| attempt.receipt.generation == s.active_generation)
-            .filter(|_| {
-                s.activity.title.is_none() && !s.activity.can_transcribe_fragment && !incomplete
-            })
-            .and_then(Recovery::from_result);
-        self.update_recovery_button(recovery);
-        if let Some(recovery) = recovery {
-            if (has_text && !current_round)
-                || source_issue.is_some()
-                || displayed_receipt.is_some_and(needs_inspection)
-            {
-                set_label(
-                    &self.guidance,
-                    &format!("{}\n{guidance}", recovery.observation),
-                );
-            } else {
-                set_label(&self.guidance, recovery.observation);
+        match recovery {
+            Some(hint) if source_issue.is_some() || attempt.is_some_and(needs_inspection) => {
+                set_label(&self.guidance, &format!("{}\n{next}", hint.observation));
             }
-        } else {
-            set_label(&self.guidance, guidance);
+            Some(hint) => set_label(&self.guidance, hint.observation),
+            None => set_label(&self.guidance, next),
         }
         let tooltip = source_issue.map(NSString::from_str);
         if self.guidance.toolTip() != tooltip {
             self.guidance.setToolTip(tooltip.as_deref());
         }
+    }
+
+    pub(super) fn refresh(&self, s: Snapshot<'_>) {
+        let attempt = s.attempt.map(|details| details.receipt);
+        let text_details = s.text_details();
+        let text_receipt = text_details.map(|details| details.receipt);
+        let current_round = text_receipt.zip(attempt).is_some_and(|(text, latest)| {
+            (text.session, text.generation) == (latest.session, latest.generation)
+        });
+        let has_text = !s.original.trim().is_empty();
+        let is_final = s.origin.is_some_and(|origin| origin.final_text) && has_text;
+        let incomplete = s.origin.is_some_and(|origin| origin.incomplete);
+        let previous = text_details.filter(|_| has_text && !current_round);
+        let recovery = s
+            .attempt
+            .filter(|attempt| attempt.receipt.generation == s.active_generation)
+            .filter(|_| {
+                s.activity.title.is_none()
+                    && !s.activity.can_transcribe_fragment
+                    && !(current_round && incomplete)
+            })
+            .and_then(Recovery::from_result);
+        self.update_recovery_button(recovery);
+        self.update_retry_button(&s, attempt);
+        self.update_summary(&s, previous, recovery, current_round && incomplete);
 
         let can_edit = is_final
             && !incomplete
-            && text_receipt.is_none_or(|receipt| {
-                !needs_inspection(receipt)
-                    && !matches!(
-                        receipt.delivery.state,
-                        DeliveryState::Waiting | DeliveryState::AwaitingConfirmation
-                    )
-            });
+            && text_receipt
+                .is_none_or(|receipt| !needs_inspection(receipt) && !waiting_for_delivery(receipt));
         let origin_changed = self.origin.replace(s.origin) != s.origin;
         if origin_changed
             || self.original.borrow().as_str() != s.original
@@ -721,7 +791,13 @@ impl Page {
             self.result.setString(&NSString::from_str(s.original));
             set_label(&self.feedback, "");
         }
-        let name = if self.editing.get() {
+        let name = if previous.is_some() && self.editing.get() {
+            "上一轮副本"
+        } else if previous.is_some() && incomplete {
+            "上一轮正文（不完整）"
+        } else if previous.is_some() && is_final {
+            "上一轮正文"
+        } else if self.editing.get() {
             "编辑副本"
         } else if !has_text {
             "暂无正文"
@@ -734,9 +810,16 @@ impl Page {
         } else if current_round {
             "本轮转写正文"
         } else {
-            "其他尝试的保留正文"
+            "保留正文"
         };
-        set_label(&self.result_label, name);
+        if let Some(previous) = previous {
+            set_label(
+                &self.result_label,
+                &format!("{name} · {}", delivery_summary(previous.receipt)),
+            );
+        } else {
+            set_label(&self.result_label, name);
+        }
         let ax_name = NSString::from_str(&format!(
             "{name}（{}）",
             if self.editing.get() {
@@ -755,6 +838,11 @@ impl Page {
         self.raw_original.setEnabled(raw_visible && s.can_open_raw);
         self.disclosure
             .setEnabled(s.attempt.is_some() || text_details.is_some());
+        let show_receipt = |receipt| needs_inspection(receipt) || waiting_for_delivery(receipt);
+        emphasize(
+            &self.disclosure,
+            attempt.is_some_and(show_receipt) || text_receipt.is_some_and(show_receipt),
+        );
         if !has_text
             && !self.result_scroll.isHidden()
             && let Some(w) = self.area.window()
@@ -771,7 +859,9 @@ impl Page {
         }
         if self.result_scroll.isHidden() == has_text {
             self.result_scroll.setHidden(!has_text);
-            self.empty.setHidden(has_text);
+            self.empty
+                .setHidden(has_text || !self.diagnostic_scroll.isHidden());
+            self.layout_text_panes();
         }
         set_title(
             &self.edit,
@@ -781,16 +871,22 @@ impl Page {
                 "编辑副本"
             },
         );
+        let panel_only = is_final
+            && text_receipt.is_some_and(|r| {
+                r.block_reason == Some(Reason::PanelOnly)
+                    && r.delivery.state == DeliveryState::NotSent
+            });
         set_title(
             &self.copy,
-            if self.editing.get() {
-                "复制副本"
-            } else if raw_visible {
-                "复制正文"
-            } else {
-                "复制原文"
+            match (self.editing.get(), previous.is_some()) {
+                (true, true) => "复制上一轮副本",
+                (true, false) => "复制副本",
+                (false, true) => "复制上一轮正文",
+                (false, false) if panel_only || raw_visible => "复制正文",
+                (false, false) => "复制原文",
             },
         );
+        emphasize(&self.copy, panel_only && current_round);
         set_title(
             &self.toggle,
             if s.activity.recording {
@@ -801,31 +897,23 @@ impl Page {
         );
         self.toggle.setEnabled(s.activity.can_toggle);
         self.cancel.setEnabled(s.activity.can_cancel);
-        set_title(
-            &self.retry,
-            if s.activity.can_transcribe_fragment {
-                "转写片段"
-            } else {
-                "重试转写"
-            },
-        );
-        self.retry.setEnabled(
-            s.activity.can_transcribe_fragment
-                || (s.activity.can_retry && !attempt.is_some_and(needs_inspection)),
-        );
         set_label(&self.shortcut, s.shortcut);
         if !self.diagnostic_scroll.isHidden() {
             if !self.disclosure.isEnabled() {
                 self.toggle_details();
                 return;
             }
-            let detail = if let Some(shown) = text_details {
-                let newer = s
-                    .attempt
-                    .filter(|attempt| attempt.receipt.generation != shown.receipt.generation);
-                details(shown, newer, recovery)
+            let detail = if let (Some(previous), Some(latest)) = (previous, s.attempt) {
+                format!(
+                    "上一轮正文的投递详情\n{}\n\n最近一次尝试 · {}\n{}",
+                    details(previous, None),
+                    transcription_text(latest.receipt),
+                    details(latest, recovery)
+                )
+            } else if let Some(shown) = text_details {
+                details(shown, recovery)
             } else if let Some(attempt) = s.attempt {
-                let description = details(attempt, None, recovery);
+                let description = details(attempt, recovery);
                 if has_text {
                     format!("当前正文没有对应的 GUI 回执。\n\n最近一次 GUI 尝试\n{description}")
                 } else {
@@ -850,15 +938,7 @@ impl Page {
                 unsafe { self.recovery.setAction(Some(action)) };
             }
         }
-        if self.recovery.isHidden() == visible {
-            if !visible
-                && let Some(window) = self.recovery.window()
-                && window.firstResponder().as_deref() == Some(&****self.recovery)
-            {
-                window.makeFirstResponder(Some(&self.open_file));
-            }
-            self.recovery.setEnabled(visible);
-            self.recovery.setHidden(!visible);
+        if show_action(&self.recovery, visible, &self.open_file) {
             self.headline.setFrameSize(NSSize::new(
                 if visible {
                     self.recovery.frame().origin.x - 10.
@@ -867,6 +947,46 @@ impl Page {
                 },
                 self.headline.frame().size.height,
             ));
+        }
+    }
+
+    fn update_retry_button(&self, s: &Snapshot<'_>, attempt: Option<&GuiDictationReceipt>) {
+        let fragment = s.activity.can_transcribe_fragment;
+        let can_retry = s.activity.can_retry
+            && attempt.is_some_and(|r| {
+                r.generation == s.active_generation
+                    && !needs_inspection(r)
+                    && !waiting_for_delivery(r)
+            });
+        let available = fragment || can_retry;
+        set_title(
+            &self.retry,
+            if fragment {
+                "转写片段"
+            } else {
+                "重试本轮转写"
+            },
+        );
+        if show_action(&self.retry, available, &self.open_file) {
+            let mut size = self.guidance.frame().size;
+            size.width = if available {
+                self.retry.frame().origin.x - 10.
+            } else {
+                self.area.bounds().size.width - 4.
+            };
+            self.guidance.setFrameSize(size);
+        }
+    }
+
+    fn layout_text_panes(&self) {
+        let mut result = self.result_scroll.frame();
+        let width = self.area.bounds().size.width;
+        let columns = !self.result_scroll.isHidden() && !self.diagnostic_scroll.isHidden();
+        result.size.width = if columns { width / 2. - 7. } else { width };
+        self.result_scroll.setFrame(result);
+        if !self.diagnostic_scroll.isHidden() {
+            result.origin.x = width - result.size.width;
+            self.diagnostic_scroll.setFrame(result);
         }
     }
 
@@ -898,13 +1018,8 @@ impl Page {
         if !open {
             self.diagnostic.setString(&NSString::from_str(""));
         }
-        let NSSize { width, height } = self.area.bounds().size;
-        self.result_scroll.setFrame(rect(
-            0.,
-            104.,
-            if open { width / 2. - 7. } else { width },
-            height - 246.,
-        ));
+        self.empty.setHidden(open || !self.result_scroll.isHidden());
+        self.layout_text_panes();
         set_title(
             &self.disclosure,
             if open {

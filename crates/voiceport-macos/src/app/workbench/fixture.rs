@@ -1,6 +1,7 @@
 //! Offscreen AppKit checks with unshown workbench windows and synthetic state.
 use super::*;
 
+mod result_delivery;
 mod result_recovery;
 
 pub(in crate::app) fn isolated_regression(mtm: MainThreadMarker) {
@@ -271,4 +272,5 @@ pub(in crate::app) fn isolated_regression(mtm: MainThreadMarker) {
         "workbench_native: native groups, bilingual names, selection, key loop, appearance and production window reuse passed offscreen"
     );
     result_recovery::run(mtm);
+    result_delivery::run(mtm);
 }
