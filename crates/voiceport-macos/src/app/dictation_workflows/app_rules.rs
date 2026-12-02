@@ -2,8 +2,16 @@ use super::*;
 use crate::{
     controller::FailedAppRule,
     dictation_app_rules::{AppRuleSelection, AppRules, MAX_RULES, RuleRow, valid_bundle_id},
+    local_models::SessionSource,
 };
 use objc2::{Message, runtime::Sel};
+use objc2_foundation::NSRange;
+
+use super::source_manager::destination::Destination;
+
+const CHOOSE_APPLICATION: &str = "选择应用…";
+const CHOOSE_ERROR: &str = "所选应用没有有效的 Bundle ID。";
+const PREVIEW_PROMPT: &str = "选择本机应用，或输入 Bundle ID 后预览。";
 
 struct EditorState {
     owner: Retained<Delegate>,
@@ -18,6 +26,10 @@ struct EditorState {
     missing_scene: RefCell<Option<String>>,
     scope: Retained<NSPopUpButton>,
     feedback: Retained<NSTextField>,
+    preview_id: Retained<NSTextField>,
+    preview_result: Retained<NSTextView>,
+    previewed_id: RefCell<Option<String>>,
+    restore: OnceCell<Retained<NSButton>>,
     add: OnceCell<Retained<NSButton>>,
     remove: OnceCell<Retained<NSButton>>,
 }
@@ -75,28 +87,50 @@ define_class!(
 
         #[unsafe(method(chooseRuleApplication:))]
         fn choose_app(&self, _sender: &NSButton) {
-            let panel = NSOpenPanel::openPanel(self.mtm());
-            panel.setCanChooseFiles(true);
-            panel.setCanChooseDirectories(false);
-            panel.setAllowsMultipleSelection(false);
-            panel.setTreatsFilePackagesAsDirectories(false);
-            panel.setPrompt(Some(ns_string!("选择应用")));
-            #[allow(deprecated)]
-            panel.setAllowedFileTypes(Some(&NSArray::from_slice(&[ns_string!("app")])));
-            if panel.runModal() != NSModalResponseOK || self.ivars().owner.ivars().quitting.get() { return; }
-            let id = panel.URL().and_then(|url| NSBundle::bundleWithURL(&url))
-                .and_then(|bundle| bundle.bundleIdentifier()).filter(|id| valid_bundle_id(&id.to_string()));
-            if let Some(id) = id {
-                self.store_row();
-                let state = self.ivars();
-                let index = state.selected.get();
-                state.rows.borrow_mut()[index].bundle_id = id.to_string();
-                self.display_row(index, None);
-                self.focus(&state.scene);
-            } else {
-                self.feedback("所选应用没有有效的 Bundle ID。");
-                self.focus(&self.ivars().id);
+            let state = self.ivars();
+            match self.choose_application() {
+                Some(Ok(id)) => {
+                    self.store_row();
+                    let index = state.selected.get();
+                    state.rows.borrow_mut()[index].bundle_id = id;
+                    self.display_row(index, None);
+                    self.focus(&state.scene);
+                }
+                Some(Err(error)) => {
+                    self.feedback(error);
+                    self.focus(&state.id);
+                }
+                None => {}
             }
+        }
+
+        #[unsafe(method(choosePreviewApplication:))]
+        fn choose_preview_app(&self, _sender: &NSButton) {
+            let field = &self.ivars().preview_id;
+            match self.choose_application() {
+                Some(Ok(id)) => {
+                    field.abortEditing();
+                    field.setStringValue(&NSString::from_str(&id));
+                    self.preview_selected_id();
+                }
+                Some(Err(error)) => self.display_match_preview(Some(error)),
+                None => {}
+            }
+        }
+
+        #[unsafe(method(previewSavedAppRule:))]
+        fn preview_match(&self, _sender: &AnyObject) { self.preview_selected_id(); }
+
+        #[unsafe(method(restoreAppRules:))]
+        fn restore_app_rules(&self, _sender: &NSButton) {
+            let state = self.ivars();
+            if state.owner.ivars().quitting.get() { return; }
+            let notice = match self.restore_saved_matching() {
+                Ok(()) => "已恢复应用匹配。规则草稿仍需另行保存。".into(),
+                Err(error) => format!("无法恢复应用匹配：{error}"),
+            };
+            self.display_match_preview(Some(&notice));
+            self.focus(&state.preview_result);
         }
     }
 );
@@ -109,7 +143,26 @@ impl Editor {
         issue: Option<&str>,
     ) -> Retained<Self> {
         let mtm = owner.mtm();
-        let view = owner.workflow_view(270.);
+        let view = owner.workflow_view(493.);
+        let title = NSTextField::labelWithString(ns_string!("应用匹配预览"), mtm);
+        title.setFont(Some(&NSFont::boldSystemFontOfSize(13.)));
+        title.setFrame(rect(0., 464., 235., 22.));
+        view.addSubview(&title);
+        let saved = NSTextField::labelWithString(
+            ns_string!("按已保存的设置预览。下方的规则草稿需另行保存。"),
+            mtm,
+        );
+        saved.setFrame(rect(0., 437., 410., 21.));
+        view.addSubview(&saved);
+        let preview_id =
+            NSTextField::initWithFrame(NSTextField::alloc(mtm), rect(0., 402., 229., 24.));
+        preview_id.setPlaceholderString(Some(ns_string!("输入 Bundle ID")));
+        preview_id.setAccessibilityLabel(Some(ns_string!("要预览的应用 Bundle ID")));
+        preview_id.setAccessibilityIdentifier(Some(ns_string!("voiceport.app-rules.preview-id")));
+        view.addSubview(&preview_id);
+        let preview_result = owner.workflow_text(&view, "", "应用匹配结果", 282., 112., false);
+        preview_result
+            .setAccessibilityIdentifier(Some(ns_string!("voiceport.app-rules.preview-result")));
         let enabled = owner.workflow_checkbox(
             &view,
             "启用应用输出规则",
@@ -157,6 +210,10 @@ impl Editor {
             missing_scene: RefCell::new(None),
             scope,
             feedback,
+            preview_id,
+            preview_result,
+            previewed_id: RefCell::new(None),
+            restore: OnceCell::new(),
             add: OnceCell::new(),
             remove: OnceCell::new(),
         });
@@ -172,12 +229,43 @@ impl Editor {
                 popup.setAction(Some(action));
             }
         }
-        editor.button(
-            &state.form,
-            "选择应用…",
-            sel!(chooseRuleApplication:),
-            rect(295., 83., 115., 30.),
-        );
+        unsafe {
+            state.preview_id.setTarget(Some(&*editor));
+            state.preview_id.setAction(Some(sel!(previewSavedAppRule:)));
+        }
+        editor
+            .button(
+                &state.view,
+                CHOOSE_APPLICATION,
+                sel!(choosePreviewApplication:),
+                rect(234., 399., 108., 30.),
+            )
+            .setAccessibilityLabel(Some(ns_string!("选择要预览的应用")));
+        editor
+            .button(
+                &state.view,
+                "预览",
+                sel!(previewSavedAppRule:),
+                rect(346., 399., 64., 30.),
+            )
+            .setAccessibilityLabel(Some(ns_string!("预览已保存的应用匹配")));
+        state
+            .restore
+            .set(editor.button(
+                &state.view,
+                "恢复应用匹配",
+                sel!(restoreAppRules:),
+                rect(268., 460., 142., 30.),
+            ))
+            .unwrap();
+        editor
+            .button(
+                &state.form,
+                CHOOSE_APPLICATION,
+                sel!(chooseRuleApplication:),
+                rect(295., 83., 115., 30.),
+            )
+            .setAccessibilityLabel(Some(ns_string!("选择规则要绑定的应用")));
         state
             .add
             .set(editor.button(
@@ -203,6 +291,8 @@ impl Editor {
             rect(295., 0., 115., 32.),
         );
         save.setKeyEquivalent(ns_string!("\r"));
+        save.setKeyEquivalentModifierMask(NSEventModifierFlags::Command);
+        editor.display_match_preview(None);
         editor.display_row(row, issue);
         editor
     }
@@ -219,6 +309,96 @@ impl Editor {
         button.setFrame(frame);
         view.addSubview(&button);
         button
+    }
+
+    fn choose_application(&self) -> Option<Result<String, &'static str>> {
+        let panel = NSOpenPanel::openPanel(self.mtm());
+        panel.setCanChooseFiles(true);
+        panel.setCanChooseDirectories(false);
+        panel.setAllowsMultipleSelection(false);
+        panel.setTreatsFilePackagesAsDirectories(false);
+        panel.setPrompt(Some(ns_string!("选择应用")));
+        #[allow(deprecated)]
+        panel.setAllowedFileTypes(Some(&NSArray::from_slice(&[ns_string!("app")])));
+        if panel.runModal() != NSModalResponseOK || self.ivars().owner.ivars().quitting.get() {
+            return None;
+        }
+        Some(
+            panel
+                .URL()
+                .and_then(|url| NSBundle::bundleWithURL(&url))
+                .and_then(|bundle| bundle.bundleIdentifier())
+                .map(|id| id.to_string())
+                .filter(|id| valid_bundle_id(id))
+                .ok_or(CHOOSE_ERROR),
+        )
+    }
+
+    fn preview_selected_id(&self) {
+        let state = self.ivars();
+        let value = state
+            .preview_id
+            .currentEditor()
+            .map_or_else(|| state.preview_id.stringValue(), |editor| editor.string())
+            .to_string();
+        let id = value.trim();
+        let valid = valid_bundle_id(id);
+        state.previewed_id.replace(valid.then(|| id.to_owned()));
+        self.display_match_preview((!valid).then_some("请输入有效的 Bundle ID。"));
+        self.focus(if valid {
+            &state.preview_result as &NSView
+        } else {
+            &state.preview_id
+        });
+    }
+
+    fn display_match_preview(&self, notice: Option<&str>) {
+        let state = self.ivars();
+        let slot = state.owner.ivars().controller.borrow();
+        let c = slot.as_ref().unwrap();
+        let rules = &c.workflows.app_rules;
+        let manual = match rules.selection(None, &c.workflows.presets) {
+            AppRuleSelection::Manual(name) => Some(name),
+            _ => None,
+        };
+        state.restore.get().unwrap().setHidden(manual.is_none());
+        let result = match state.previewed_id.borrow().as_deref() {
+            Some(id) => {
+                let own_id = NSBundle::mainBundle().bundleIdentifier();
+                match_preview(c, id, own_id.is_some_and(|own| own.to_string() == id))
+            }
+            None => match manual {
+                Some(name) => format!("手动场景「{name}」正在覆盖应用匹配。\n{PREVIEW_PROMPT}"),
+                None => PREVIEW_PROMPT.into(),
+            },
+        };
+        let message = match notice {
+            Some(notice) => format!("{notice}\n\n{result}"),
+            None => result,
+        };
+        state
+            .preview_result
+            .setString(&NSString::from_str(&message));
+        state
+            .preview_result
+            .scrollRangeToVisible(NSRange::new(0, 0));
+    }
+
+    fn restore_saved_matching(&self) -> Result<(), String> {
+        let owner = &self.ivars().owner;
+        let slot = owner.ivars().controller.borrow();
+        let c = slot.as_ref().ok_or("听写尚未就绪。")?;
+        let mut next = c.workflows.clone();
+        if !matches!(
+            next.app_rules.selection(None, &next.presets),
+            AppRuleSelection::Manual(_)
+        ) {
+            return Err("当前没有手动场景覆盖。".into());
+        }
+        next.app_rules
+            .set_enabled(true, &next.presets, &c.catalog)?;
+        drop(slot);
+        owner.update_workflows(next)
     }
 
     fn store_row(&self) {
@@ -393,6 +573,106 @@ impl Editor {
     }
 }
 
+fn match_preview(c: &Controller, bundle_id: &str, own_app: bool) -> String {
+    let workflows = &c.workflows;
+    let (reason, local_preset) = match workflows
+        .app_rules
+        .selection((!own_app).then_some(bundle_id), &workflows.presets)
+    {
+        AppRuleSelection::Global => {
+            let reason = if !workflows.app_rules.enabled {
+                "应用规则已关闭"
+            } else if own_app {
+                "从 VoicePort 自身开始"
+            } else {
+                "无可用的精确匹配"
+            };
+            (format!("{reason} · 使用全局设置"), None)
+        }
+        AppRuleSelection::Manual(name) => {
+            (format!("手动场景「{name}」优先 · 使用当前全局设置"), None)
+        }
+        AppRuleSelection::Application {
+            preset,
+            local_source,
+        } => {
+            let scope = if local_source {
+                "同时使用本机模型"
+            } else {
+                "仅输出，使用全局来源与语言"
+            };
+            (
+                format!("精确命中场景「{}」 · {scope}", preset.name),
+                local_source.then_some(preset),
+            )
+        }
+        AppRuleSelection::MissingLocalScene(name) => {
+            return format!(
+                "应用：{bundle_id}\n精确匹配的场景「{name}」已不存在\n来源与识别语言：不可用\n音频去向：无（无法开始听写）"
+            );
+        }
+    };
+    let (source_id, code) = local_preset.map_or((&c.source_id, &c.language), |preset| {
+        (&preset.source_id, &preset.language)
+    });
+    let configured = c.catalog.snapshot(source_id);
+    let checking = c.discovering() && configured.is_err();
+    let source = match local_preset {
+        Some(preset) if !checking => preset
+            .app_local_model(&c.catalog)
+            .map(SessionSource::Local)
+            .map_err(|(_, error)| error),
+        _ => configured.and_then(|source| {
+            if let SessionSource::Local(model) = &source {
+                model.validate()?;
+            }
+            Ok(source)
+        }),
+    };
+    let source = source.and_then(|source| {
+        if let SessionSource::Local(model) = &source
+            && model.managed
+            && let Some(definition) = crate::model_library::MODELS
+                .iter()
+                .find(|definition| definition.kind == model.kind)
+        {
+            definition.validate_assets(&model.directory)?;
+        }
+        Ok(source)
+    });
+    let (destination, status) = match source {
+        Ok(source) => (
+            Destination::for_session(&source).summary(),
+            if source.is_local() {
+                "\n模型就绪尚未确认，开始听写时仍需验证。".into()
+            } else {
+                String::new()
+            },
+        ),
+        Err(_) if checking => (
+            "待确认".into(),
+            "\n正在检查来源状态，稍后可再次预览。".into(),
+        ),
+        Err(error) => ("无（来源不可用）".into(), format!("\n{error}")),
+    };
+    let title = c
+        .catalog
+        .entries
+        .iter()
+        .find(|entry| &entry.id == source_id)
+        .map_or_else(
+            || crate::local_models::title(source_id),
+            |entry| &entry.title,
+        );
+    let language = language::LANGUAGES
+        .iter()
+        .find(|(key, _)| key == code)
+        .map_or(code.as_str(), |(_, label)| *label);
+    format!(
+        "应用：{bundle_id}\n{reason}\n来源：{title}\n识别语言：{language}\n音频去向：{destination}{status}"
+    )
+}
+
 #[cfg(debug_assertions)]
 pub(in crate::app) fn isolated_editor_regression(mtm: MainThreadMarker) {
     let owner = Delegate::new(mtm);
@@ -514,6 +794,180 @@ pub(in crate::app) fn isolated_editor_regression(mtm: MainThreadMarker) {
     println!("PASS app rule recovery: exact saved row, current issue and stale binding rejection");
 }
 
+#[cfg(all(debug_assertions, target_arch = "aarch64"))]
+pub(in crate::app) fn isolated_match_preview_regression(
+    owner: &Delegate,
+    defaults: &NSUserDefaults,
+    model: &crate::local_models::Model,
+) {
+    const LOCAL: &str = "com.example.Editor";
+    const OUTPUT: &str = "com.example.Writer";
+    let key = ns_string!("dictationWorkflowsV1");
+    let saved_text = || defaults.stringForKey(key).unwrap().to_string();
+    owner.with_controller(|c| {
+        c.language = "en".into();
+        let mut next = c.workflows.clone();
+        next.presets[0].language = "zh".into();
+        next.app_rules
+            .assign(OUTPUT, "Synthetic", &next.presets)
+            .unwrap();
+        next.app_rules.prioritize_manual_scene("Synthetic");
+        owner.commit_workflows(c, next).unwrap();
+    });
+    let (_, editor) = owner.app_rule_editor(None).unwrap();
+    let state = editor.ivars();
+    let alert = NSAlert::new(owner.mtm());
+    alert.setAccessoryView(Some(&state.view));
+    alert.layout();
+    assert!(!state.preview_result.isEditable() && state.preview_result.isSelectable());
+    assert_eq!(
+        state.preview_id.accessibilityLabel().unwrap().to_string(),
+        "要预览的应用 Bundle ID"
+    );
+    assert_eq!(
+        state
+            .preview_result
+            .accessibilityLabel()
+            .unwrap()
+            .to_string(),
+        "应用匹配结果"
+    );
+    let restore = state.restore.get().unwrap();
+    let app = NSApplication::sharedApplication(owner.mtm());
+    let preview = |id: &str, takes_app_model: bool, expected: &[&str]| {
+        owner.with_controller(|c| {
+            let target = crate::delivery::model::ApplicationTarget {
+                pid: i32::MAX,
+                bundle: id.into(),
+            };
+            assert_eq!(c.requires_app_local_source(Some(&target)), takes_app_model);
+        });
+        state.preview_id.setStringValue(&NSString::from_str(id));
+        assert!(unsafe {
+            app.sendAction_to_from(
+                sel!(previewSavedAppRule:),
+                Some(&*editor),
+                Some(&*state.preview_id),
+            )
+        });
+        let text = state.preview_result.string().to_string();
+        for expected in expected {
+            assert!(text.contains(expected), "{expected}: {text}");
+        }
+    };
+    assert!(!restore.isHidden());
+    let overridden = saved_text();
+    preview(
+        LOCAL,
+        false,
+        &["手动场景「Synthetic」优先", "ChatGPT", "English"],
+    );
+    state.enabled.setState(NSControlStateValueOff);
+    state
+        .id
+        .setStringValue(ns_string!("com.example.UnsavedDraft"));
+    state.scope.selectItemAtIndex(0);
+    let check_draft = || {
+        assert_eq!(
+            state.id.stringValue().to_string(),
+            "com.example.UnsavedDraft"
+        );
+        assert_eq!(state.enabled.state(), NSControlStateValueOff);
+        assert_eq!(state.scope.indexOfSelectedItem(), 0);
+        assert_eq!(state.selected.get(), 0);
+    };
+    let encoder = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&model.encoder)
+        .unwrap();
+    let length = encoder.metadata().unwrap().len();
+    encoder.set_len(1).unwrap();
+    unsafe { restore.performClick(None) };
+    assert!(
+        state
+            .preview_result
+            .string()
+            .to_string()
+            .contains("无法恢复应用匹配")
+    );
+    assert!(!restore.isHidden());
+    assert_eq!(saved_text(), overridden);
+    check_draft();
+    encoder.set_len(length).unwrap();
+    unsafe { restore.performClick(None) };
+    assert!(
+        state
+            .preview_result
+            .string()
+            .to_string()
+            .contains("已恢复应用匹配")
+    );
+    assert!(restore.isHidden());
+    let mut expected: serde_json::Value = serde_json::from_str(&overridden).unwrap();
+    assert_eq!(
+        expected["app_rules"]
+            .as_object_mut()
+            .unwrap()
+            .remove("manual_scene"),
+        Some(serde_json::json!("Synthetic"))
+    );
+    let restored: serde_json::Value = serde_json::from_str(&saved_text()).unwrap();
+    assert!(
+        restored == expected,
+        "restoring must change only the saved override"
+    );
+    check_draft();
+
+    let unchanged = saved_text();
+    preview(
+        LOCAL,
+        true,
+        &[
+            "同时使用本机模型",
+            "Paraformer",
+            "识别语言：中文",
+            "音频去向：本机模型",
+            "模型就绪尚未确认",
+        ],
+    );
+    preview(
+        OUTPUT,
+        false,
+        &["仅输出", "English", "音频去向：远端服务 · ChatGPT"],
+    );
+    preview(
+        "com.example.editor",
+        false,
+        &["无可用的精确匹配", "English"],
+    );
+    encoder.set_len(1).unwrap();
+    preview(
+        LOCAL,
+        true,
+        &["同时使用本机模型", "音频去向：无（来源不可用）"],
+    );
+    encoder.set_len(length).unwrap();
+    check_draft();
+    assert_eq!(saved_text(), unchanged);
+    owner.with_controller(|c| {
+        assert_eq!(c.state.generation(), 0);
+        assert_eq!(c.source_id, crate::local_models::CHATGPT);
+        assert_eq!(c.language, "en");
+        let mut disabled = c.workflows.clone();
+        disabled
+            .app_rules
+            .set_enabled(false, &disabled.presets, &c.catalog)
+            .unwrap();
+        owner.commit_workflows(c, disabled).unwrap();
+    });
+    let disabled = saved_text();
+    preview(LOCAL, false, &["应用规则已关闭", "ChatGPT", "English"]);
+    assert_eq!(saved_text(), disabled);
+    println!(
+        "PASS saved app match preview and native restore: selection, paths, unavailable and unconfirmed model, settings transaction and draft retention"
+    );
+}
+
 impl Delegate {
     pub(in crate::app) fn show_app_rules(&self) {
         self.present_app_rules(None);
@@ -551,27 +1005,18 @@ impl Delegate {
             let Some((preferences, editor)) = self.app_rule_editor(recovery) else {
                 return Ok(());
             };
-            let mut detail = String::from(if preferences.presets.is_empty() {
-                "请先在「听写场景…」保存场景。"
+            let detail = if preferences.presets.is_empty() {
+                "在「听写场景…」保存场景后即可添加规则。"
             } else {
-                "添加规则，或选择要编辑的规则行。"
-            });
-            if let AppRuleSelection::Manual(name) =
-                preferences.app_rules.selection(None, &preferences.presets)
-            {
-                detail.push_str(&format!(
-                    "\n当前优先使用手动场景「{name}」。勾选并保存可恢复应用匹配。"
-                ));
-            }
-            let alert = self.workflow_alert("应用输出规则", &detail, &["取消"]);
+                "预览指定应用的匹配结果，或在下方编辑规则。"
+            };
+            let alert = self.workflow_alert("应用输出规则", detail, &["取消"]);
             let state = editor.ivars();
             alert.setAccessoryView(Some(&state.view));
-            let initial: &NSView = if !state.form.isHidden() {
+            let initial = if recovery.is_some() {
                 &state.id
-            } else if state.add.get().unwrap().isEnabled() {
-                state.add.get().unwrap()
             } else {
-                &state.enabled
+                &state.preview_id
             };
             alert.window().setInitialFirstResponder(Some(initial));
             if recovery.is_some() {

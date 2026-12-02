@@ -231,6 +231,11 @@ pub fn isolated_dictionary_exchange_regression(mtm: MainThreadMarker, cli: &Path
         println!(
             "PASS app-rules CLI rejects stale managed weights before saving and keeps manual override; disabling and re-enabling after repair work"
         );
+        super::super::super::dictation_workflows::app_rules::isolated_match_preview_regression(
+            &fixture.owner,
+            &defaults.store,
+            &model,
+        );
     }
     println!(
         "PASS dictionary CLI -> owned socket -> Delegate -> isolated defaults: preview pages, merge, cancel, validation, snapshot, stale plan, private CSV round trip, maximum dictionary readback"
