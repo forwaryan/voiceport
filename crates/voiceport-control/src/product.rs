@@ -35,6 +35,7 @@ pub enum PreferencesRequest {
     Language { language: String },
     AutomaticInput { enabled: bool },
     StatusOverlay { enabled: bool },
+    RecordingReadyCue { enabled: bool },
     RecordingMode { mode: RecordingMode },
 }
 
