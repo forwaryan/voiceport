@@ -358,6 +358,7 @@ define_class!(
 
 pub(super) struct Page {
     area: Retained<NSView>,
+    activity_notice: Retained<NSTextField>,
     pub(super) headline: Retained<NSTextField>,
     pub(super) source: Retained<NSTextField>,
     pub(super) delivery: Retained<NSTextField>,
@@ -523,6 +524,10 @@ impl Page {
             top(375.),
             145.,
         );
+        let activity_notice = label(mtm, area, "", rect(182., top(382.), width - 337., 20.), 13.);
+        activity_notice.setMaximumNumberOfLines(1);
+        activity_notice.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
+        activity_notice.setHidden(true);
         let source = label(mtm, area, "", rect(2., top(352.), width - 4., 20.), 12.);
         let headline = label(mtm, area, "就绪", rect(2., top(325.), width - 4., 24.), 16.);
         let recovery = make(
@@ -632,6 +637,7 @@ impl Page {
         let shortcut = label(mtm, area, "", rect(152., 8., width - 268., 25.), 12.);
         Self {
             area: area.retain(),
+            activity_notice,
             headline,
             source,
             delivery,
@@ -700,15 +706,25 @@ impl Page {
                     .then_some("麦克风断开 · 已保留录音片段")
             })
             .or_else(|| s.activity.source_issue.map(|(title, _)| title));
-        let title = if attempt.is_some_and(|r| r.transcription == TranscriptionState::Completed) {
+        let completed = attempt.is_some_and(|r| r.transcription == TranscriptionState::Completed);
+        // The latest GUI receipt can outlive the operation described by Activity.
+        let activity_notice = s.activity.title.filter(|_| completed);
+        set_label(&self.activity_notice, activity_notice.unwrap_or(""));
+        self.activity_notice.setHidden(activity_notice.is_none());
+        let title = if completed {
             transcription
         } else {
             activity.or(transcription)
         };
         set_label(&self.headline, title.unwrap_or("就绪"));
+        let source_prefix = if activity_notice.is_some() {
+            "最近一次听写 · 来源与语言"
+        } else {
+            "来源与语言"
+        };
         let current_source = s
             .attempt
-            .map(|result| format!("来源与语言 · {}", result.source_description()));
+            .map(|result| format!("{source_prefix} · {}", result.source_description()));
         set_label(&self.source, current_source.as_deref().unwrap_or(""));
         let delivery = attempt.map(|receipt| format!("投递 · {}", delivery_summary(receipt)));
         set_label(&self.delivery, delivery.as_deref().unwrap_or(""));

@@ -267,6 +267,7 @@ pub(super) fn run(mtm: MainThreadMarker) {
         snapshot(attempt(&confirmed), None),
         snapshot(latest, Some(attempt(&confirmed))),
     );
+    check_activity_with_result(window, page, snapshot(attempt(&confirmed), None));
     page.refresh(snapshot(latest, Some(attempt(&uncertain))));
     assert!(!page.edit.isEnabled() && page.retry.isEnabled());
     assert!(
@@ -366,6 +367,81 @@ fn check_copy_and_focus(
     println!(
         "result_delivery_native: copy callback, retained draft/selection/focus, forward/reverse local keys and window shrink (system keyboard navigation={navigation})"
     );
+}
+
+fn check_activity_with_result(window: &NSWindow, page: &dictation_page::Page, ready: Snapshot<'_>) {
+    page.refresh(Snapshot { ..ready });
+    unsafe { page.disclosure.performClick(None) };
+    page.refresh(Snapshot { ..ready });
+    unsafe { page.edit.performClick(None) };
+    let draft = NSString::from_str("活动期间保留的合成副本");
+    let selection = NSRange::new(1, 3);
+    page.result.setString(&draft);
+    page.result.setSelectedRange(selection);
+    let receipt = page.diagnostic.string().to_string();
+    assert!(receipt.contains("会话 10 · 尝试 10") && receipt.contains("合成编辑器"));
+    let source = page.source.stringValue().to_string();
+    let visible_notice = |title| {
+        page.view()
+            .subviews()
+            .iter()
+            .filter_map(|view| view.downcast::<NSTextField>().ok())
+            .find(|label| {
+                !label.isHiddenOrHasHiddenAncestor() && label.stringValue().to_string() == title
+            })
+    };
+
+    for (generation, title) in [
+        (ready.active_generation, "正在测试来源"),
+        (
+            ready.active_generation + 1,
+            crate::status_overlay::WAITING_FOR_AUDIO_RELEASE,
+        ),
+    ] {
+        page.refresh(Snapshot {
+            active_generation: generation,
+            activity: Activity {
+                title: Some(title),
+                can_toggle: false,
+                ..ready.activity
+            },
+            ..ready
+        });
+        let notice = visible_notice(title).expect(title);
+        assert!(notice.frame().max().x <= page.open_file.frame().origin.x);
+        assert_eq!(page.headline.stringValue().to_string(), "本轮转写完成");
+        assert_eq!(
+            page.source.stringValue().to_string(),
+            format!("最近一次听写 · {source}")
+        );
+        assert_eq!(
+            page.delivery.stringValue().to_string(),
+            "投递 · 原输入框已确认"
+        );
+        assert_eq!(page.diagnostic.string().to_string(), receipt);
+        assert!(page.edit.isEnabled() && page.copy.isEnabled() && page.retry.isHidden());
+        assert_eq!(*page.result.string(), *draft);
+        assert_eq!(NSTextInputClient::selectedRange(&*page.result), selection);
+        assert_eq!(window.firstResponder().as_deref(), Some(&****page.result));
+
+        page.refresh(Snapshot {
+            active_generation: generation,
+            ..ready
+        });
+        assert!(visible_notice(title).is_none());
+        assert_eq!(page.source.stringValue().to_string(), source);
+        assert_eq!(page.diagnostic.string().to_string(), receipt);
+        assert_eq!(*page.result.string(), *draft);
+        assert_eq!(NSTextInputClient::selectedRange(&*page.result), selection);
+        assert_eq!(window.firstResponder().as_deref(), Some(&****page.result));
+        println!(
+            "result_delivery_native: {title} with receipt 10/10, active={generation}, cleared after activity"
+        );
+    }
+    unsafe {
+        page.disclosure.performClick(None);
+        page.edit.performClick(None);
+    }
 }
 
 fn capture(window: &NSWindow, output: &Path) {
