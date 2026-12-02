@@ -2,6 +2,7 @@
 #import <ApplicationServices/ApplicationServices.h>
 #import <Foundation/Foundation.h>
 #import <Security/AuthSession.h>
+#include <errno.h>
 #include <libproc.h>
 #include <signal.h>
 #include <sys/resource.h>
@@ -21,6 +22,19 @@ int vp_console(unsigned session) {
                [info[(__bridge NSString *)kCGSessionOnConsoleKey] isEqual:@YES] &&
                [info[(__bridge NSString *)kCGSessionLoginDoneKey] isEqual:@YES] &&
                ![info[@"CGSSessionScreenIsLocked"] boolValue];
+    }
+}
+
+int vp_recording_cache_empty(void) {
+    @autoreleasepool {
+        NSString *home = NSHomeDirectory();
+        if (!home.length) return 0;
+        NSString *cache = [home stringByAppendingPathComponent:@"Library/Caches/io.voiceport.rust-recordings-v1"];
+        struct stat entry;
+        if (lstat(cache.fileSystemRepresentation, &entry)) return errno == ENOENT;
+        if (!S_ISDIR(entry.st_mode)) return 0;
+        NSArray *entries = [NSFileManager.defaultManager contentsOfDirectoryAtPath:cache error:NULL];
+        return entries && entries.count == 0;
     }
 }
 

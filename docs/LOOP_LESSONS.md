@@ -180,3 +180,4 @@
 - **规则：** 读取 Core Graphics 的会话字典时使用 SDK 的键常量。最小正负控使用这三项实际键检查已登录、未锁的控制台通过，错误 session、锁屏、离开控制台和未登录被拒。
 - **原因：** 启动探针原先用字符串 `kCGSessionOnConsoleKey` 查字典，SDK 常量对应的实际键为 `kCGSSessionOnConsoleKey`。正确字典被旧探针拒绝。
 - **证据：** Item 211 首次托管预检返回 `aqua_console_unavailable`，AX 观察和事件权限预检均为真，实际应用各阶段未测。使用 SDK 常量构造的定向夹具在旧版有效字典条件下退出 `1`，修正后通过正负控。[首次托管作业](https://github.com/forwaryan/voiceport/actions/runs/46864183820/attempts/1)
+- **同日独评返修：** 配对结束要复验完整签名，封存的 `AppIcon.icns` 被改时原四个摘要不动。当前轮偏好导入已确认且自有进程已退出时，清理前读取超时也要做有界清除与读回，并保留原错误。以真实包、替代子进程和合成偏好复验，两个反例均退出 `1` 且无差值，偏好超时后的清理由读回确认。[PR #121](https://github.com/forwaryan/voiceport/pull/121)

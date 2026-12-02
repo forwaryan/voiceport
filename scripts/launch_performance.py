@@ -314,6 +314,29 @@ def app_preferences():
     return preferences
 
 
+def clean_owned_preferences(row):
+    errors = {}
+    with deferred_termination() as pending:
+        try:
+            has_preferences = bool(app_preferences())
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            errors['before_delete'] = str(error)
+            has_preferences = True  # A successful import already established ownership.
+        if has_preferences:
+            try:
+                defaults('delete', APP_ID)
+            except (OSError, subprocess.SubprocessError) as error:
+                errors['delete'] = str(error)
+        try:
+            row['profile_cleanup_confirmed'] = not app_preferences()
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            errors['readback'] = str(error)
+        if errors:
+            row['profile_cleanup_errors'] = errors
+    if pending:
+        raise KeyboardInterrupt
+
+
 def paired_sample(native, session, bundle, out, row, idle_seconds):
     if not native.vp_console(session):
         raise ValueError('authorized Aqua console is no longer current')
@@ -321,20 +344,25 @@ def paired_sample(native, session, bundle, out, row, idle_seconds):
     if app_preferences():
         raise ValueError('VoicePort preferences already exist; use a fresh disposable guest account')
     row['profile_cleanup_confirmed'] = False
+    owned = False
     try:
-        defaults('import', APP_ID, '-', input=plistlib.dumps(PAIR_PROFILE))
+        with deferred_termination() as pending:
+            defaults('import', APP_ID, '-', input=plistlib.dumps(PAIR_PROFILE))
+            owned = True
+        if pending:
+            raise KeyboardInterrupt
         if app_preferences() != PAIR_PROFILE:
             raise ValueError('guest preferences did not match the paired launch profile')
         binary, cli = (bundle / 'Contents/MacOS' / name for name in (MAIN, CLI))
         sample(native, session, bundle, binary, cli, out, row, idle_seconds=idle_seconds)
     finally:
-        if 'pid' not in row or row.get('cleanup_confirmed'):
-            with deferred_termination() as pending:
-                if app_preferences():
-                    defaults('delete', APP_ID)
-                row['profile_cleanup_confirmed'] = not app_preferences()
-            if pending:
-                raise KeyboardInterrupt
+        if owned and ('pid' not in row or row.get('cleanup_confirmed')):
+            clean_owned_preferences(row)
+
+
+def guest_account_state(native):
+    return {'recording_cache_empty': bool(native.vp_recording_cache_empty()),
+            'preferences_empty': not app_preferences()}
 
 
 def run_pair(native, session, args, out, report):
@@ -345,7 +373,7 @@ def run_pair(native, session, args, out, report):
     for side, path, release, commit in inputs:
         bundles[side] = bundle = release_bundle(path, *release, signer, preview=args.preview)
         report['builds'][side] = dict(version=release[0], build=release[1], commit=commit,
-                                      bundle=bundle_identity(bundle))
+                                      bundle=bundle_identity(bundle), verified_before=True, verified_after=False)
     if bundles['base'].samefile(bundles['candidate']):
         raise ValueError('stage two separate VoicePort.app bundles, including for an A/A control')
     base, candidate = (report['builds'][side]['bundle'] for side in ('base', 'candidate'))
@@ -362,9 +390,20 @@ def run_pair(native, session, args, out, report):
             paired_sample(native, session, bundle, out, row, report['idle_seconds'])
             if not row['cleanup_confirmed'] or not row['profile_cleanup_confirmed']:
                 raise ValueError('owned process or disposable preferences cleanup unconfirmed')
+            if 'profile_cleanup_errors' in row:
+                raise ValueError('disposable preferences cleanup reported errors')
+            row['recording_cache_empty'] = bool(native.vp_recording_cache_empty())
+            if not row['recording_cache_empty']:
+                raise ValueError('native guest recording cache changed during measurement')
     for side, bundle in bundles.items():
-        if bundle_identity(bundle) != report['builds'][side]['bundle']:
+        identity = report['builds'][side]
+        if bundle_identity(bundle) != identity['bundle']:
             raise ValueError(f'{side} bundle inputs changed during measurement')
+        try:
+            release_bundle(bundle, identity['version'], identity['build'], signer, preview=args.preview)
+        except (OSError, ValueError, AssertionError, subprocess.SubprocessError) as error:
+            raise ValueError(f'{side} bundle failed post-measurement verification: {error}') from error
+        identity['verified_after'] = True
 
 
 def process_failed(row):
@@ -470,7 +509,18 @@ def main():
                     raise ValueError('current Aqua console does not match the authorized session')
                 if paired:
                     report['guest'] = dict(boot_uuid=boot, aqua_session_id=session)
-                    run_pair(native, session, args, out, report)
+                    account = report['guest_account'] = {'before': guest_account_state(native)}
+                    if not all(account['before'].values()):
+                        raise ValueError('native guest recording cache and VoicePort preferences must be empty')
+                    try:
+                        run_pair(native, session, args, out, report)
+                    finally:
+                        try:
+                            account['after'] = guest_account_state(native)
+                        except (OSError, ValueError, subprocess.SubprocessError) as error:
+                            account['after_error'] = str(error)
+                    if 'after_error' in account or not all(account['after'].values()):
+                        raise ValueError('native guest recording cache or preferences failed final verification')
                 else:
                     run_single(native, session, args, out, report)
             except (OSError, ValueError, AssertionError, KeyError, TypeError,

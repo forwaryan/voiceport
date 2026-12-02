@@ -292,10 +292,13 @@ class LaunchPerformanceTests(unittest.TestCase):
                        menu_usable_ms=probe.observation('valid', ms=row['iteration'] * 10),
                        idle=probe.observation('valid', rss_bytes=row['iteration'] * 100))
 
-        with patch.object(probe, 'release_bundle', side_effect=lambda path, *a, **k: path), patch.object(
-                Path, 'samefile', return_value=False), patch.object(probe, 'bundle_identity', side_effect=str), patch.object(
-                probe, 'write_report'), patch.object(probe, 'paired_sample', side_effect=launch) as sample:
-            probe.run_pair(None, 7, args, Path('/out'), report)
+        with (patch.object(probe, 'release_bundle', side_effect=lambda path, *a, **k: path) as verify,
+              patch.object(Path, 'samefile', return_value=False),
+              patch.object(probe, 'bundle_identity', side_effect=str), patch.object(probe, 'write_report'),
+              patch.object(probe, 'paired_sample', side_effect=launch) as sample):
+            probe.run_pair(Mock(), 7, args, Path('/out'), report)
+            self.assertEqual([call.args[0] for call in verify.call_args_list], [args.app, args.candidate_app] * 2)
+            self.assertTrue(all(build['verified_after'] for build in report['builds'].values()))
         self.assertEqual([call.args[2] for call in sample.call_args_list], [args.app, args.candidate_app] * 3)
         self.assertEqual([(row['round'], row['side'], row['build'], row['commit']) for row in report['rows']],
                          [(i, side, build, sha) for i in range(1, 4) for side, build, sha in
@@ -336,3 +339,26 @@ class LaunchPerformanceTests(unittest.TestCase):
                 probe.paired_sample(Mock(), 7, Path('/app'), Path('/out'), row, 60)
         self.assertTrue(row['profile_cleanup_confirmed'])
         self.assertEqual([call.args[0] for call in defaults.call_args_list], ['import', 'delete'])
+
+    def test_pair_cleans_owned_preferences_despite_pre_delete_read_timeout(self):
+        timeout = subprocess.TimeoutExpired(['defaults', 'export'], 5)
+        row = {}
+        with (patch.object(probe, 'refuse_running_app'), patch.object(probe, 'app_preferences',
+              side_effect=[{}, probe.PAIR_PROFILE, timeout, {}]), patch.object(probe, 'defaults') as defaults,
+              patch.object(probe, 'sample', side_effect=OSError('launch failure'))):
+            with self.assertRaisesRegex(OSError, 'launch failure'):
+                probe.paired_sample(Mock(), 7, Path('/app'), Path('/out'), row, 60)
+        self.assertEqual([call.args[0] for call in defaults.call_args_list], ['import', 'delete'])
+        self.assertTrue(row['profile_cleanup_confirmed'])
+        self.assertEqual(row['profile_cleanup_errors'], {'before_delete': str(timeout)})
+
+    def test_pair_does_not_delete_preferences_after_unconfirmed_import(self):
+        row = {}
+        with (patch.object(probe, 'refuse_running_app'), patch.object(probe, 'app_preferences', return_value={}),
+              patch.object(probe, 'defaults', side_effect=subprocess.TimeoutExpired('import', 5)) as defaults,
+              patch.object(probe, 'sample') as launch):
+            with self.assertRaises(subprocess.TimeoutExpired):
+                probe.paired_sample(Mock(), 7, Path('/app'), Path('/out'), row, 60)
+        self.assertEqual([call.args[0] for call in defaults.call_args_list], ['import'])
+        self.assertFalse(row['profile_cleanup_confirmed'])
+        launch.assert_not_called()
