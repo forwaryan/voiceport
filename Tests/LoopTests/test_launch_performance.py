@@ -1,4 +1,5 @@
 import ctypes
+import errno
 import json
 from pathlib import Path
 from types import SimpleNamespace
@@ -47,7 +48,7 @@ class LaunchPerformanceTests(unittest.TestCase):
                 epochs = iter([100.0, 200.0])
                 calls = []
 
-                def menu(pid, session, action, deadline, posted):
+                def menu(pid, session, action, deadline, posted, operation, size):
                     self.assertEqual((pid, session), (22, 7))
                     calls.append((action, deadline))
                     if action == probe.CLICK:
@@ -77,7 +78,7 @@ class LaunchPerformanceTests(unittest.TestCase):
                 clock = [10.0]
                 calls = []
 
-                def menu(pid, session, action, deadline, posted):
+                def menu(pid, session, action, deadline, posted, operation, size):
                     calls.append((action, deadline))
                     if action == probe.CLICK:
                         click = sum(op == probe.CLICK for op, _ in calls)
@@ -163,12 +164,49 @@ class LaunchPerformanceTests(unittest.TestCase):
     def test_late_ax_error_preserves_native_code_as_timeout(self):
         app = SimpleNamespace(pid=22, poll=lambda: None)
         native = Mock()
-        native.vp_menu.return_value = -25204
+        def failed(pid, session, action, deadline, posted, operation, size):
+            self.assertEqual(size, len(operation))
+            operation.value = b'AXHitAtPosition'
+            return -25204
+
+        native.vp_menu.side_effect = failed
         with patch.object(probe, 'now', side_effect=[10, 16]):
             row = {}
             self.assertTrue(probe.menu_samples(native, app, 7, 10, row))
         self.assertEqual(row['menu_ready_ms']['status'], 'timeout')
         self.assertEqual(row['menu_ready_ms']['error_code'], -25204)
+        self.assertEqual(row['menu_ready_ms']['error_operation'], 'AXHitAtPosition')
+        self.assertEqual([call.args[2] for call in native.vp_menu.call_args_list], [probe.BUTTON])
+
+    def test_process_check_refuses_before_profile_and_spawn_with_safe_receipt(self):
+        native = Mock()
+
+        def denied(main, test, raw, operation):
+            self.assertEqual((main, test, raw), (b'voiceport-app', b'voiceport-test-app', b'voiceport-macos'))
+            ctypes.cast(operation, ctypes.POINTER(ctypes.c_int))[0] = 3
+            return -errno.EPERM
+
+        native.vp_running_app.side_effect = denied
+        with (patch.object(probe, 'app_preferences') as preferences,
+              patch.object(probe.subprocess, 'Popen') as spawn):
+            for stage, call in (
+                ('before_profile', lambda: probe.paired_sample(native, 7, None, None, {}, 60)),
+                ('before_spawn', lambda: probe.sample(native, 7, None, None, None, None, {'iteration': 1})),
+            ):
+                with self.subTest(stage=stage), self.assertRaises(probe.ProcessCheckError) as denied_check:
+                    call()
+                self.assertEqual(denied_check.exception.receipt,
+                                 {'stage': stage, 'status': 'unavailable', 'operation': 'table_read', 'errno': errno.EPERM})
+            preferences.assert_not_called()
+            spawn.assert_not_called()
+
+    def test_guest_process_presence_is_rejected_and_clear_snapshot_is_accepted(self):
+        native = Mock()
+        native.vp_running_app.side_effect = [1, 0]
+        with self.assertRaises(probe.ProcessCheckError) as occupied:
+            probe.refuse_running_app(native, 'synthetic_preflight')
+        self.assertEqual(occupied.exception.receipt, {'stage': 'synthetic_preflight', 'status': 'occupied'})
+        probe.refuse_running_app(native, 'synthetic_preflight')
 
     def test_idle_end_is_checked_once_even_if_state_recovers(self):
         native = Mock()
@@ -253,8 +291,8 @@ class LaunchPerformanceTests(unittest.TestCase):
             self.assertEqual(probe.release_bundle(bundle, '0.3.19', '25', 'A1B2C3D4E5'), bundle)
             verify.assert_called_once_with(bundle, version='0.3.19', build='25',
                                            signature='distribution', team_id='A1B2C3D4E5')
-        with patch.object(probe.subprocess, 'check_output', return_value=' /old/VoicePort.app/Contents/MacOS/voiceport-app\n'), patch.object(
-                probe.subprocess, 'Popen') as spawn:
+        native.vp_running_app.return_value = 1
+        with patch.object(probe.subprocess, 'Popen') as spawn:
             with self.assertRaisesRegex(ValueError, 'another VoicePort process'):
                 probe.sample(native, 7, None, None, None, None, {'iteration': 1})
             spawn.assert_not_called()

@@ -3,6 +3,7 @@
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 import ctypes
+import errno
 import json
 import os
 from pathlib import Path
@@ -37,10 +38,22 @@ class FirstRunWindow(ValueError):
 
 
 class ObservationError(ValueError):
-    def __init__(self, reason, code, *, retry=False):
+    def __init__(self, reason, code, *, retry=False, operation=None):
         super().__init__(reason)
         self.code = code
         self.retry = retry
+        self.operation = operation
+
+
+class ProcessCheckError(ValueError):
+    def __init__(self, stage, result, operation):
+        self.receipt = {'stage': stage, 'status': 'occupied' if result == 1 else 'unavailable'}
+        if result != 1:
+            self.receipt['operation'] = {1: 'table_size', 2: 'table_allocate', 3: 'table_read',
+                                         4: 'table_validate', 5: 'executable_name'}.get(operation, 'unknown')
+            self.receipt['errno'] = -result if result < 0 else errno.EIO
+        super().__init__('another VoicePort process is running in the guest' if result == 1 else
+                         'guest process check unavailable')
 
 
 def now():
@@ -66,6 +79,8 @@ def observe(process, start, condition, *, once=False):
             detail = {'reason': str(error)}
             if isinstance(error, ObservationError):
                 detail['error_code'] = error.code
+                if error.operation:
+                    detail['error_operation'] = error.operation
         if observed > end:
             return observation('timeout', **detail)
         if process.poll() is not None:
@@ -116,10 +131,13 @@ def menu_samples(native, process, session, start, row):
         missing = ('menu_ready_ms', *clicks, *(['menu_usable_ms'] if usable else []))
         row.update(dict.fromkeys(missing, observation('unavailable', reason='accessibility_observation_unavailable')))
         return True
+    operation = ctypes.create_string_buffer(48)
+
     def menu(action, deadline, posted=None):
-        result = native.vp_menu(process.pid, session, action, deadline, posted)
+        operation.value = b''
+        result = native.vp_menu(process.pid, session, action, deadline, posted, operation, len(operation))
         if result < 0:
-            raise ObservationError('AX observation failed', result)
+            raise ObservationError('AX observation failed', result, operation=operation.value.decode('ascii'))
         return result == 1
 
     row['menu_ready_ms'] = observe(process, start, lambda deadline: menu(BUTTON, deadline))
@@ -181,18 +199,19 @@ def idle_sample(native, process, ready, seconds=IDLE_SECONDS):
                        package_idle_wakeups=package, interrupt_wakeups=interrupt, rss_bytes=after[3])
 
 
-def refuse_running_app():
-    commands = subprocess.check_output(['/bin/ps', '-axww', '-o', 'comm='], text=True, timeout=3)
-    if any(Path(command.strip()).name in (MAIN, TEST_MAIN, 'voiceport-macos')
-           for command in commands.splitlines()):
-        raise ValueError('another VoicePort process is running in the guest')
+def refuse_running_app(native, stage):
+    operation = ctypes.c_int()
+    result = native.vp_running_app(MAIN.encode('ascii'), TEST_MAIN.encode('ascii'), b'voiceport-macos',
+                                   ctypes.byref(operation))
+    if result:
+        raise ProcessCheckError(stage, result, operation.value)
 
 
 def sample(native, session, bundle, binary, cli, out, row, *, idle_seconds=IDLE_SECONDS):
     label = f"launch-{row['iteration']:02}"
     if not native.vp_console(session):
         raise ValueError('authorized Aqua console is no longer current')
-    refuse_running_app()
+    refuse_running_app(native, 'before_spawn')
     with tempfile.TemporaryDirectory(prefix='vp-launch.', dir='/private/tmp') as private, (
             out / f'{label}.stdout').open('xb') as stdout, (out / f'{label}.stderr').open('xb') as stderr:
         sock = Path(private) / 'control.sock'
@@ -275,10 +294,15 @@ def native_probe(out, report):
     report['checks'].append({'label': 'build-native-probe', **check})
     if not check['passed']:
         raise ValueError('native probe build failed')
+    return load_native_probe(library)
+
+
+def load_native_probe(library):
     native = ctypes.CDLL(str(library))
+    native.vp_running_app.argtypes = (ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.POINTER(ctypes.c_int))
     native.vp_console.argtypes = (ctypes.c_uint,)
     native.vp_menu.argtypes = (ctypes.c_int, ctypes.c_uint, ctypes.c_int, ctypes.c_double,
-                               ctypes.POINTER(ctypes.c_double))
+                               ctypes.POINTER(ctypes.c_double), ctypes.c_char_p, ctypes.c_size_t)
     native.vp_window.argtypes = (ctypes.c_int, ctypes.c_double)
     native.vp_usage.argtypes = (ctypes.c_int, ctypes.POINTER(ctypes.c_uint64), ctypes.POINTER(ctypes.c_double))
     return native
@@ -340,7 +364,7 @@ def clean_owned_preferences(row):
 def paired_sample(native, session, bundle, out, row, idle_seconds):
     if not native.vp_console(session):
         raise ValueError('authorized Aqua console is no longer current')
-    refuse_running_app()
+    refuse_running_app(native, 'before_profile')
     if app_preferences():
         raise ValueError('VoicePort preferences already exist; use a fresh disposable guest account')
     row['profile_cleanup_confirmed'] = False
@@ -526,6 +550,8 @@ def main():
             except (OSError, ValueError, AssertionError, KeyError, TypeError,
                     subprocess.SubprocessError, KeyboardInterrupt) as error:
                 report['error'] = str(error)
+                if isinstance(error, ProcessCheckError):
+                    report['process_check'] = error.receipt
             finally:
                 (finish_pair if paired else finish_report)(report)
                 write_report(out / 'report.json', report)
