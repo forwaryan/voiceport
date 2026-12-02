@@ -122,7 +122,7 @@ python3 -I "$inputs/check.py" compare \
 
 ## 发行版启动与状态菜单
 
-在已获准且独占的 macOS VM 中，从已登录、解锁的本地 Aqua 控制台运行。使用可丢弃的测试账户和离线环境，预先放置固定的 Developer ID 发行版 `VoicePort.app`，路径避开系统与用户的 `Applications`，账户中无日常应用数据或登录凭据。使用预期发行版本、build 和 Team ID，记录包的来源提交。探针核对虚拟机、启动 UUID 和会话，沿用同机双锁与发行包的布局、签名检查。每轮只读检查有无已有 VoicePort 进程，发现后拒绝启动。系统辅助功能与事件投递权限仅预检。运行期间保留菜单栏可见并闲置该桌面，跨版本比较使用一致的账户初态。
+在已获准且独占的 macOS VM 中，从已登录、解锁的本地 Aqua 控制台运行。使用可丢弃的测试账户和离线环境，预先放置固定的 Developer ID 发行版 `VoicePort.app`，路径避开系统与用户的 `Applications`，账户中无日常应用数据或登录凭据。使用预期发行版本、build 和 Team ID，记录包的来源提交。探针核对虚拟机、启动 UUID 和会话，沿用同机双锁与发行包的布局、签名检查。每轮只读检查 Darwin 进程表，发现已有 VoicePort 进程或无法确认进程表时拒绝启动。进程检查失败报告记录 `process_check` 的阶段与状态。系统读取失败时附操作和 `errno`，不保存进程表或可执行文件路径。系统辅助功能与事件投递权限仅预检。运行期间保留菜单栏可见并闲置该桌面，跨版本比较使用一致的账户初态。
 
 ```sh
 python3 -I scripts/launch_performance.py \
@@ -139,7 +139,7 @@ python3 -I scripts/launch_performance.py \
 | `first_click_ms` / `warm_click_ms` | 从发送系统右键抬起事件前，到真正的菜单中「打开结果与设置…」已启用、支持 AXPress 且可在屏幕命中。每次发送前核对 Aqua 会话、状态栏项所属 PID、屏幕命中及菜单已关闭。首次关闭经读回确认后才发温态点击。 |
 | `idle` | 已确认菜单关闭（未投递点击时跳过该检查），在无普通应用窗口且匹配 IPC 状态为 `idle`、无忙碌或发现任务时开始 60 秒窗口。窗口结束只做一次有界状态判断，稍后恢复的状态不计入该轮。能识别的首启窗口使该阶段记 `unavailable`，原因为 `first_run_window`。以两次 Darwin 计数读回时刻计算时长和单核 CPU 百分比，另记录两种唤醒增量和结束 RSS。 |
 
-默认每轮一个新进程、各一次首点和温点、一个空闲窗口，合计 30 轮。`--runs 1` 供启动核验。进程级首轮保留系统缓存。报告保存包输入摘要、逐轮结果、清理前已观察到的进程退出码和最终清理回执。延迟汇总沿用最近秩 P50/P95。阶段期限为 5 秒，每次 AX 和 IPC 查询使用该阶段的剩余预算。权限或事件无法取得时记 `unavailable`，未进入的阶段记 `not_measured`，期限内的非重试观察错误记 `failed`，逾期记 `timeout` 并保留原错误码。结构化 IPC 超时仅在剩余预算内重试，空闲窗口末端仍只判断一次。报告终态和命令退出码相对应。是否取得真实菜单样本须读各指标计数。此探针测右键状态菜单，左键快捷面板的真实点击预算按上节另行取证。
+默认每轮一个新进程、各一次首点和温点、一个空闲窗口，合计 30 轮。`--runs 1` 供启动核验。进程级首轮保留系统缓存。报告保存包输入摘要、逐轮结果、清理前已观察到的进程退出码和最终清理回执。延迟汇总沿用最近秩 P50/P95。阶段期限为 5 秒，每次 AX 和 IPC 查询使用该阶段的剩余预算。权限或事件无法取得时记 `unavailable`，未进入的阶段记 `not_measured`，期限内的非重试观察错误记 `failed`，逾期记 `timeout` 并保留原错误码。菜单 AX 查询出错时附 `error_operation`，可区分元素发现、归属、几何、屏幕命中及菜单操作。结构化 IPC 超时仅在剩余预算内重试，空闲窗口末端仍只判断一次。报告终态和命令退出码相对应。是否取得真实菜单样本须读各指标计数。此探针测右键状态菜单，左键快捷面板的真实点击预算按上节另行取证。
 
 点击投递逾期时，该次点击保留 `timeout`，并以 `phase: click_dispatch` 和 `posted` 记录投递阶段及是否已经发送鼠标抬起事件。已发送时仍在限定时间内尝试复位，首点逾期时跳过温点。
 
@@ -148,6 +148,25 @@ python3 -I scripts/launch_performance.py \
 ```sh
 python3 -I -m unittest discover -s Tests/LoopTests -p test_launch_performance.py
 ```
+
+### 同机交替比较两份 App
+
+在同一获准的隔离 Aqua VM 及同一开机期，预先暂存两份真实 `VoicePort.app`，两份使用同一签名类型及签名身份。`--candidate-app` 启用配对，固定两侧版本、build 和来源提交。探针在测量前后核对两份包的完整布局、签名及固定输入摘要，来源 SHA 由采样者按实际构建记录提供。Developer ID 包传 Team ID，使用本地签名的预览包时加 `--preview` 并传两份包共用的证书 SHA-1。两份包内容相同的 A/A 正控在报告中单列。保持 VM 配额、系统、供电、菜单栏和负载条件一致，不直接对比不同机器或不同开机期的报告。
+
+```sh
+python3 -I scripts/launch_performance.py \
+  --authorized-isolated-vm "$BOOT_UUID" "$AQUA_SESSION_ID" \
+  --app "$BASE_APP" --release "$BASE_VERSION" "$BASE_BUILD" "$TEAM_ID" \
+  --candidate-app "$CANDIDATE_APP" --candidate-release "$CANDIDATE_VERSION" "$CANDIDATE_BUILD" \
+  --pair-commits "$BASE_SHA" "$CANDIDATE_SHA" \
+  --evidence-dir .voiceport/launch-pair-01
+```
+
+使用没有已有 VoicePort 偏好或正式数据的新测试账户。探针读取原生账户的 `NSHomeDirectory()`，核对录音缓存不存在或为空，并记录采样起止的缓存与偏好验空结果。每轮按基线、候选顺序各启动一次，从相同测试设置开始，跳过上手窗口，关闭自动更新和自动粘贴。探针拒绝非空偏好，只在本轮已确认导入且自有进程组已退出时清理临时设置。清理前读回失败时仍尝试有界删除并验证结果，报告保留任何清理错误并暂停采样。两侧每次各自使用独立空目录作为 HOME、临时目录、IPC 和来源/模型数据路径。运行前保持访客网络离线并留出独占桌面。若清理回执未知，应核对该次进程组和测试账户的偏好域后再运行。
+
+`menu_usable_ms` 从开始派生进程计到首个真实右键菜单中目标项可操作。它包括轮询和事件投递，沿用上表的 AX、PID、命中和目标菜单项检查。`idle_rss_bytes` 是同一轮进程的空闲窗口结束 RSS，默认 60 秒，`--idle-seconds` 缩短仅作 smoke。轮次一按每侧在该次命令中的首个进程报告，后续轮次按温态报告，每轮仍启动新进程，系统缓存和 VM 开机期保持连续。此处首次指配置完成后的首次采样，右键首点和同进程温点仍保存在各轮原始记录中。
+
+`report.json` 的 `launch_pair` 模式记录实际启动顺序、每轮包版本与测量状态，以及两侧各档最近秩 P50/P95、有效数 `n` 和状态计数。`delta` 为候选分位数减基线分位数。整轮缺失、输入变化或清理未确认时不算差值。AX 或事件投递不可用、菜单观测超时、首次引导窗口或空闲观测失败时，保留原因，对应档位的缺测指标不算差值。完整配对退出 `0`，指标缺测或证据不完整退出 `1`。默认 30 轮指每侧 30 个进程，`--runs 1` 只测首次。数值供同机观察，无性能提升或预算判决。入口供显式运行，默认 CI 不启动 App 采样。交替和固定测试配置的参考见 [TypeWhisper 启动对照](https://github.com/TypeWhisper/typewhisper-mac/blob/e5660a759e3086fe8b7d3d48763075f3ff379c3c/scripts/performance/launch_benchmark.py#L1-L32)。
 
 ## 中文和中英混合语音
 

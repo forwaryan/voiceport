@@ -10,9 +10,7 @@ pub(in crate::app::quick_panel) fn run(
     window: &NSWindow,
     output: &Path,
 ) {
-    fn refresh(panel: &QuickPanel, d: &Delegate, c: &Controller) {
-        panel.refresh_contents(d, c, "就绪", "⌃⌥空格", !c.busy());
-    }
+    use super::super::fixture::render as refresh;
 
     let mut source = SyntheticDictations::new();
     let history = &panel.history;
@@ -378,5 +376,4 @@ pub(in crate::app::quick_panel) fn run(
     println!(
         "recent-history: count 5, 16 KiB entry and 48 KiB text budget, whole or unavailable, stale control rejection, in-flight clear, opt-out and fresh instance"
     );
-    crate::app::recent_dictations::workbench::run_fixture(d.mtm());
 }

@@ -12,16 +12,21 @@ use voiceport_core::audio::MAXIMUM_LOCAL_FILES;
 
 #[path = "file_transcription_batch.rs"]
 mod batch;
-use batch::Batch;
 #[path = "file_transcription_export.rs"]
 mod export;
+#[path = "file_transcription_queue.rs"]
+mod queue;
+use batch::Batch;
+use queue::Queue;
 
 const SINGLE_FILE: service::Error =
     service::Error::new("invalid_file_count", "请只选择一个本地音频文件。");
-const FILE_HINT: &str = "拖入 WAV、M4A 或 MP3 · 最多 20 MB / 180 秒";
+const FILE_HINT: &str = "拖入 WAV、M4A 或 MP3 · 每个最多 20 MB / 180 秒";
 const RESULT_HINT: &str = "文字保留在此页，导出时才保存";
 const PAGE_WIDTH: f64 = 572.;
 const PAGE_HEIGHT: f64 = 436.;
+const QUEUE_WIDTH: f64 = 232.;
+const DETAIL_X: f64 = 24. + QUEUE_WIDTH + 12.;
 
 struct Selection {
     input: Input,
@@ -38,7 +43,8 @@ pub(super) struct Page {
     view: Retained<DropArea>,
     choose: Retained<NSButton>,
     file_label: Retained<NSTextField>,
-    batch_files: Retained<NSPopUpButton>,
+    queue: Retained<Queue>,
+    queue_scroll: Retained<NSScrollView>,
     source: Retained<NSPopUpButton>,
     destination: Retained<NSTextField>,
     start: Retained<NSButton>,
@@ -46,7 +52,10 @@ pub(super) struct Page {
     activity: Retained<NSTextField>,
     notice: Retained<NSTextField>,
     result: Retained<NSTextView>,
+    result_scroll: Retained<NSScrollView>,
+    result_heading: Retained<NSTextField>,
     result_caption: Retained<NSTextField>,
+    queue_heading: Retained<NSTextField>,
     save_text: Retained<NSButton>,
     save_markdown: Retained<NSButton>,
     save_srt: Retained<NSButton>,
@@ -129,35 +138,30 @@ fn file_name(path: &std::path::Path) -> String {
         .collect()
 }
 
-fn single_url(urls: &NSArray<NSURL>) -> Result<PathBuf, service::Error> {
-    if urls.count() != 1 {
-        return Err(SINGLE_FILE);
-    }
-    path_from_url(&urls.objectAtIndex(0)).ok_or(SINGLE_FILE)
+fn dropped_path(item: &NSPasteboardItem) -> Option<PathBuf> {
+    let value = item.stringForType(unsafe { NSPasteboardTypeFileURL })?;
+    let url = NSURL::URLWithString(&value)?;
+    path_from_url(&url)
 }
 
-fn dropped_url(items: &NSArray<NSPasteboardItem>) -> Result<PathBuf, service::Error> {
-    if items.count() != 1 {
-        return Err(SINGLE_FILE);
-    }
-    let url = items
-        .objectAtIndex(0)
-        .stringForType(unsafe { NSPasteboardTypeFileURL })
-        .and_then(|value| NSURL::URLWithString(&value))
-        .ok_or(SINGLE_FILE)?;
-    path_from_url(&url).ok_or(SINGLE_FILE)
+pub(super) struct DropTarget {
+    owner: Weak<Delegate>,
+    allows_batch: bool,
 }
 
 define_class!(
     #[unsafe(super = NSView)]
     #[thread_kind = MainThreadOnly]
-    #[ivars = Weak<Delegate>]
+    #[ivars = DropTarget]
     pub(super) struct DropArea;
     unsafe impl NSObjectProtocol for DropArea {}
     unsafe impl NSDraggingDestination for DropArea {
         #[unsafe(method(draggingEntered:))]
         fn dragging_entered(&self, info: &ProtocolObject<dyn NSDraggingInfo>) -> NSDragOperation {
-            if info.draggingSourceOperationMask().contains(NSDragOperation::Copy) {
+            if info
+                .draggingSourceOperationMask()
+                .contains(NSDragOperation::Copy)
+            {
                 NSDragOperation::Copy
             } else {
                 NSDragOperation::None
@@ -165,7 +169,8 @@ define_class!(
         }
         #[unsafe(method(performDragOperation:))]
         fn perform_drop(&self, info: &ProtocolObject<dyn NSDraggingInfo>) -> bool {
-            info.draggingSourceOperationMask().contains(NSDragOperation::Copy)
+            info.draggingSourceOperationMask()
+                .contains(NSDragOperation::Copy)
                 && self.accept_drop(info.draggingPasteboard().pasteboardItems().as_deref())
         }
     }
@@ -173,30 +178,43 @@ define_class!(
 
 impl DropArea {
     pub(super) fn new(owner: &Delegate, frame: NSRect) -> Retained<Self> {
-        let area = Self::alloc(owner.mtm()).set_ivars(Weak::from_retained(&owner.retain()));
+        Self::build(owner, frame, false)
+    }
+
+    fn build(owner: &Delegate, frame: NSRect, allows_batch: bool) -> Retained<Self> {
+        let area = Self::alloc(owner.mtm()).set_ivars(DropTarget {
+            owner: Weak::from_retained(&owner.retain()),
+            allows_batch,
+        });
         let area: Retained<Self> = unsafe { msg_send![super(area), initWithFrame: frame] };
         area.registerForDraggedTypes(&NSArray::from_slice(&[unsafe { NSPasteboardTypeFileURL }]));
         area
     }
 
     fn accept_drop(&self, items: Option<&NSArray<NSPasteboardItem>>) -> bool {
-        let Some(owner) = self.ivars().load() else {
+        let Some(owner) = self.ivars().owner.load() else {
             return false;
         };
         if owner.ivars().quitting.get() {
             return false;
         }
-        let selection = items.ok_or(SINGLE_FILE).and_then(dropped_url);
-        owner
-            .present_file_page()
-            .accept_selection(&owner, selection)
+        let page = owner.present_file_page();
+        if let Some(items) = items.filter(|items| self.ivars().allows_batch || items.count() == 1) {
+            page.accept_paths(
+                &owner,
+                items.count(),
+                items.iter().map(|item| dropped_path(&item)),
+            )
+        } else {
+            page.accept_selection(&owner, Err(SINGLE_FILE))
+        }
     }
 }
 
 impl Page {
     fn build(owner: &Delegate, bounds: NSRect) -> Self {
         let mtm = owner.mtm();
-        let area = DropArea::new(owner, rect(0., 0., PAGE_WIDTH, PAGE_HEIGHT));
+        let area = DropArea::build(owner, rect(0., 0., PAGE_WIDTH, PAGE_HEIGHT), true);
         let choose = owner.button(
             &area,
             "选择音频…",
@@ -209,14 +227,6 @@ impl Page {
         file_label.setLineBreakMode(NSLineBreakMode::ByTruncatingMiddle);
         file_label.setMaximumNumberOfLines(1);
         file_label.setAccessibilityIdentifier(Some(ns_string!("voiceport.file.selection")));
-        let batch_files = owner.popup(
-            &area,
-            &[],
-            sel!(selectFileBatchRow:),
-            rect(149., 385., 399., 30.),
-        );
-        batch_files.setAccessibilityLabel(Some(ns_string!("批次文件与状态")));
-        batch_files.setHidden(true);
         let source_label = owner.label(&area, "来源", rect(24., 354., 74., 22.), 13.);
         let source = owner.popup(
             &area,
@@ -251,6 +261,20 @@ impl Page {
         notice.setAccessibilityIdentifier(Some(ns_string!("voiceport.file.notice")));
         let result_heading = owner.label(&area, "转写结果", rect(24., 219., 84., 22.), 14.);
         result_heading.setFont(Some(&NSFont::boldSystemFontOfSize(14.)));
+        let queue_heading = owner.label(&area, "转写队列", rect(24., 219., 84., 22.), 14.);
+        queue_heading.setFont(Some(&NSFont::boldSystemFontOfSize(14.)));
+        queue_heading.setHidden(true);
+        let queue_scroll = NSScrollView::initWithFrame(
+            NSScrollView::alloc(mtm),
+            rect(24., 52., QUEUE_WIDTH, 162.),
+        );
+        queue_scroll.setHasVerticalScroller(true);
+        queue_scroll.setBorderType(NSBorderType::BezelBorder);
+        queue_scroll.setAutoresizingMask(NSAutoresizingMaskOptions::ViewHeightSizable);
+        let queue = Queue::new(owner, queue_scroll.contentSize().width);
+        queue_scroll.setDocumentView(Some(&queue));
+        queue_scroll.setHidden(true);
+        area.addSubview(&queue_scroll);
         let result_caption = owner.caption(&area, RESULT_HINT, rect(112., 219., 436., 21.));
         result_caption.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
         result_caption.setMaximumNumberOfLines(1);
@@ -318,13 +342,19 @@ impl Page {
         save_batch.setAccessibilityLabel(Some(ns_string!("导出成功项")));
         save_batch.setHidden(true);
         save_batch.setEnabled(false);
-        let fixed_width: [&NSView; 5] = [&choose, &source_label, &start, &cancel, &result_heading];
+        let fixed_width: [&NSView; 6] = [
+            &choose,
+            &source_label,
+            &start,
+            &cancel,
+            &result_heading,
+            &queue_heading,
+        ];
         for view in fixed_width {
             view.setAutoresizingMask(NSAutoresizingMaskOptions::ViewMinYMargin);
         }
-        let flexible_width: [&NSView; 7] = [
+        let flexible_width: [&NSView; 6] = [
             &file_label,
-            &batch_files,
             &source,
             &destination,
             &activity,
@@ -351,7 +381,8 @@ impl Page {
             view: area,
             choose,
             file_label,
-            batch_files,
+            queue,
+            queue_scroll,
             source,
             destination,
             start,
@@ -359,7 +390,10 @@ impl Page {
             activity,
             notice,
             result,
+            result_scroll: scroll,
+            result_heading,
             result_caption,
+            queue_heading,
             save_text,
             save_markdown,
             save_srt,
@@ -384,10 +418,10 @@ impl Page {
     pub(super) fn key_views(&self) -> [&NSView; 10] {
         [
             &self.choose,
-            &self.batch_files,
             &self.source,
             &self.start,
             &self.cancel,
+            &self.queue,
             &self.result,
             &self.save_text,
             &self.save_markdown,
@@ -434,6 +468,7 @@ impl Page {
         set_label(&self.notice, "");
         owner.with_controller(|controller| {
             if self.batch.borrow_mut().take().is_some() {
+                self.queue.replace_files(std::iter::empty());
                 controller.file_jobs.clear_page_batch();
             }
             let local = self.local_plan().map(|plan| plan.target.source);
@@ -518,6 +553,7 @@ impl Page {
         if self.batch.borrow().is_some() {
             owner.with_controller(|controller| {
                 if let Some(batch) = self.batch.borrow_mut().as_mut() {
+                    set_label(&self.notice, "");
                     batch.start(controller);
                 }
                 self.refresh(controller);
@@ -569,11 +605,33 @@ impl Page {
         });
     }
 
+    fn set_batch_layout(&self, batch: bool) {
+        let hidden = !batch;
+        if self.queue_scroll.isHidden() == hidden {
+            return;
+        }
+        self.queue_scroll.setHidden(hidden);
+        self.queue_heading.setHidden(hidden);
+        self.save_batch.setHidden(hidden);
+        let left = if batch { DETAIL_X } else { 24. };
+        let right = self.view.bounds().size.width - 24.;
+        for (view, x) in [
+            (&*self.result_scroll as &NSView, left),
+            (&*self.result_caption, left + 88.),
+        ] {
+            let mut frame = view.frame();
+            frame.origin.x = x;
+            frame.size.width = right - x;
+            view.setFrame(frame);
+        }
+        let mut heading = self.result_heading.frame();
+        heading.origin.x = left;
+        self.result_heading.setFrame(heading);
+    }
+
     fn refresh(&self, controller: &Controller) {
         let batch = self.batch.borrow();
-        self.batch_files.setHidden(batch.is_none());
-        self.file_label.setHidden(batch.is_some());
-        self.save_batch.setHidden(batch.is_none());
+        self.set_batch_layout(batch.is_some());
         if let Some(batch) = batch.as_ref() {
             self.refresh_batch(batch, controller);
             return;
@@ -684,11 +742,12 @@ impl Page {
             set_label(&self.notice, message);
         }
         let text = current.and_then(|(_, text)| text);
-        self.show_result(
-            operation
-                .as_ref()
-                .and_then(|job| text.map(|text| (job.id.as_str(), job.file_name.as_str(), text))),
-        );
+        if let Some((job, text)) = operation.as_ref().zip(text) {
+            let caption = format!("{} · 仅在此页显示", job.file_name);
+            self.show_result(Some((&job.id, &caption, text)));
+        } else {
+            self.show_result(None);
+        }
     }
 
     fn show_result(&self, result: Option<(&str, &str, &str)>) {
@@ -698,24 +757,49 @@ impl Page {
             self.result
                 .setString(&NSString::from_str(result.map_or("", |(_, _, text)| text)));
             *displayed = desired.map(str::to_owned);
-            let caption = result.map_or_else(
-                || RESULT_HINT.into(),
-                |(_, name, _)| format!("{name} · 仅在此页显示"),
-            );
-            set_label(&self.result_caption, &caption);
+            let caption = result.map_or(RESULT_HINT, |(_, caption, _)| caption);
+            set_label(&self.result_caption, caption);
             self.result_caption
-                .setToolTip(result.map(|_| NSString::from_str(&caption)).as_deref());
+                .setToolTip(result.map(|_| NSString::from_str(caption)).as_deref());
         }
     }
 
-    fn finish_open(&self, owner: &Delegate, urls: &NSArray<NSURL>) {
-        if urls.count() > 1
-            && let Some(plan) = self.local_plan()
-        {
-            self.accept_batch(owner, urls, plan);
-        } else {
-            self.accept_selection(owner, single_url(urls));
+    fn accept_paths(
+        &self,
+        owner: &Delegate,
+        count: usize,
+        mut paths: impl Iterator<Item = Option<PathBuf>>,
+    ) -> bool {
+        if owner.ivars().quitting.get() || !self.choose.isEnabled() {
+            return false;
         }
+        if count == 1 {
+            return self.accept_selection(owner, paths.next().flatten().ok_or(SINGLE_FILE));
+        }
+        let Some(plan) = self.local_plan().filter(|_| count > 1) else {
+            return self.accept_selection(owner, Err(SINGLE_FILE));
+        };
+        if count > MAXIMUM_LOCAL_FILES {
+            set_label(
+                &self.notice,
+                &format!("每批最多选择 {MAXIMUM_LOCAL_FILES} 个本地音频文件。"),
+            );
+            return false;
+        }
+        let Some(paths) = paths.collect() else {
+            set_label(&self.notice, "请选择本地音频文件。");
+            return false;
+        };
+        self.accept_batch(owner, paths, plan);
+        true
+    }
+
+    fn finish_open(&self, owner: &Delegate, urls: &NSArray<NSURL>) {
+        self.accept_paths(
+            owner,
+            urls.count(),
+            urls.iter().map(|url| path_from_url(&url)),
+        );
     }
 
     fn finish_export(
@@ -830,7 +914,6 @@ impl Delegate {
 
     pub(super) fn select_file_batch_result(&self) {
         let page = self.file_page();
-        page.displayed_error.set(None);
         set_label(&page.notice, "");
         self.with_controller(|controller| page.refresh(controller));
     }
