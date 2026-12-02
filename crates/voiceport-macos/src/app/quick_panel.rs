@@ -276,7 +276,9 @@ impl QuickPanel {
             });
             self.reason.setFrameSize(NSSize::new(width, height));
         }
-        self.reason.setHidden(readiness.reason.is_none());
+        let show_reason = readiness.reason.is_some();
+        self.reason.setHidden(!show_reason);
+        self.reason.setAccessibilityElement(show_reason);
         let changed = self.set_primary(d, readiness.action);
         let cancel_changed = self.cancel.isHidden() == can_cancel;
         if cancel_changed {
@@ -294,7 +296,7 @@ impl QuickPanel {
         }
         let action_row = readiness.action.is_some() || can_cancel;
         let reason_y = if action_row { 102. } else { 68. };
-        let reason_height = if readiness.reason.is_some() {
+        let reason_height = if show_reason {
             self.reason.frame().size.height
         } else {
             0.
@@ -721,6 +723,9 @@ impl Delegate {
             12.,
         );
         reason.setMaximumNumberOfLines(4);
+        reason.setHidden(true);
+        reason.setAccessibilityElement(false);
+        reason.setAccessibilityRole(Some(unsafe { NSAccessibilityStaticTextRole }));
         reason.setAccessibilityIdentifier(Some(ns_string!("voiceport.quick.reason")));
         let cancel = panel_button(
             self,

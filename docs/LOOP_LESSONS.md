@@ -190,3 +190,9 @@
 - **证据**　[PR #120](https://github.com/forwaryan/voiceport/pull/120) 首轮 `27681e7` 的独立探针观测到右键报告「场景本机来源不可用 · 未录音」而快捷面板仍显示 Start。返修夹具在旧投影上复现旧回调使 Controller generation 从 4 变化为 5，退出 `101`。修复后定向离屏通过，确认旧 sender 无法提交、失效原因随绑定和资源变化重新求值，恢复后有效本机规则可再次开始。[原生场景](NATIVE_UI_SCENARIOS.md#运行离屏场景)
 
 独立观察日期为 2026-12-02。
+
+## 原因文本验收须查询原生辅助功能子元素（2026-12-02）
+
+- **规则**　原生界面新增动态原因时，验证可见控件的完整标签、角色和实际子元素归属。状态恢复后再查同一控件是否随隐藏退出层级。
+- **原因**　AppKit 文本控件可以直接返回完整 `accessibilityLabel`，同时被辅助功能层级忽略。只读标签会漏掉此状态。
+- **证据**　[PR #120](https://github.com/forwaryan/voiceport/pull/120) 的 `a78ba4d` 独立复验在深浅外观均读到可见原因，却无法在 `NSAccessibilityUnignoredChildrenForOnlyChild` 或 header 的 `accessibilityChildren()` 取得该控件。合并主分支后的定向夹具在修复前复现相同缺失并退出 `101`。[原生场景](NATIVE_UI_SCENARIOS.md#运行离屏场景)

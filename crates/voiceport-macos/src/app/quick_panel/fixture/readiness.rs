@@ -256,6 +256,40 @@ pub(super) fn run(panel: &QuickPanel, d: &Delegate, window: &NSWindow) {
         assert!(d.ivars().controller.replace(Some(c)).is_none());
         d.ivars().audio_fixture_stroke.set(Some(None));
 
+        let check_reason = |case: &str, expected: Option<&str>| {
+            let reason: &objc2::runtime::AnyObject = &panel.reason;
+            let unignored =
+                unsafe { objc2_app_kit::NSAccessibilityUnignoredChildrenForOnlyChild(reason) }
+                    .iter()
+                    .any(|child| std::ptr::eq(&*child, reason));
+            let in_header = NSAccessibility::accessibilityChildren(&*panel.header)
+                .is_some_and(|children| children.iter().any(|child| std::ptr::eq(&*child, reason)));
+            let element = panel.reason.isAccessibilityElement();
+            let visible = expected.is_some();
+            println!(
+                "quick-panel reason {case}: visible={} element={element} unignored={unignored} header_child={in_header}",
+                !panel.reason.isHidden()
+            );
+            assert_eq!(panel.reason.isHidden(), !visible, "{case}");
+            assert_eq!(
+                (element, unignored, in_header),
+                (visible, visible, visible),
+                "{case}: native reason accessibility must follow visibility"
+            );
+            if let Some(expected) = expected {
+                assert_eq!(
+                    panel.reason.accessibilityRole().unwrap().to_string(),
+                    "AXStaticText"
+                );
+                assert_eq!(panel.reason.stringValue().to_string(), expected);
+                assert_eq!(panel.reason.toolTip().unwrap().to_string(), expected);
+                assert_eq!(
+                    panel.reason.accessibilityLabel().unwrap().to_string(),
+                    expected
+                );
+            }
+        };
+
         // AppKit can dispatch the old Start before it has painted the failure.
         assert!(start.isEnabled());
         d.activate_quick_primary(panel, &start, project);
@@ -280,12 +314,7 @@ pub(super) fn run(panel: &QuickPanel, d: &Delegate, window: &NSWindow) {
                 check_local(c, frame, "应用规则来源不可用", Action::AppRule);
                 assert_eq!(panel.reason.effectiveAppearance().name(), appearance.name());
                 assert!(panel.reason.bounds().size.height > REASON_HEIGHT);
-                assert_eq!(panel.reason.stringValue().to_string(), failure.issue);
-                assert_eq!(panel.reason.toolTip().unwrap().to_string(), failure.issue);
-                assert_eq!(
-                    panel.reason.accessibilityLabel().unwrap().to_string(),
-                    failure.issue
-                );
+                check_reason(frame, Some(&failure.issue));
                 check_viewport(panel, &panel.reason);
             }
             assert_eq!(window.firstResponder().as_deref(), Some(&****panel.open));
@@ -296,10 +325,14 @@ pub(super) fn run(panel: &QuickPanel, d: &Delegate, window: &NSWindow) {
             let other = Readiness::project(c, &snapshot, || "authorized", || (false, Some(notes)));
             assert_eq!(other.action, Some(Action::AppRule));
             assert_eq!(other.local_preset.unwrap().name, "笔记");
-            assert_eq!(
-                other.reason.as_deref(),
-                Some("所选转写来源不可用，请在设置中重新选择或刷新模型。")
+            panel.refresh_contents(d, c, &snapshot, &other);
+            check_reason(
+                "notes-target",
+                Some("所选转写来源不可用，请在设置中重新选择或刷新模型。"),
             );
+            let selected = Readiness::project(c, &snapshot, || "authorized", frontmost);
+            panel.refresh_contents(d, c, &snapshot, &selected);
+            check_reason("editor-target", Some(&failure.issue));
             let unmatched = Readiness::project(c, &snapshot, || "authorized", || (false, None));
             assert_eq!(unmatched.action, Some(Action::Source));
 
@@ -318,7 +351,7 @@ pub(super) fn run(panel: &QuickPanel, d: &Delegate, window: &NSWindow) {
             std::fs::rename(&removed_engine, &engine).unwrap();
             assert!(c.failed_app_rule().is_none());
             check_local(c, "app-local-recovered", "就绪", Action::Start);
-            assert!(panel.reason.isHidden());
+            check_reason("app-local-recovered", None);
         });
         d.activate_quick_primary(panel, &start, project);
         let mut c = d.ivars().controller.take().unwrap();
