@@ -1,10 +1,11 @@
-//! A mounted, offscreen AppKit window with synthetic focus, strokes and audio.
+//! Mounted offscreen AppKit controls, native selectors and synthetic PCM/ASR.
 use super::*;
 use crate::{
     audio::devices::fixture::Backend,
     controller::AudioFixtureAsr,
-    hotkey::{HotKeyEvent, Stroke},
+    hotkey::{HotKeyEvent, KeyPress, Stroke},
 };
+use voiceport_control::{Action, Page, transport};
 
 pub(in crate::app::first_run) fn run(
     delegate: &Delegate,
@@ -14,76 +15,61 @@ pub(in crate::app::first_run) fn run(
     let iv = delegate.ivars();
     let panel = iv.first_run.get().unwrap();
     let practice = &panel.practice;
+    let window = &panel.window;
     let app = NSApplication::sharedApplication(delegate.mtm());
-    iv.shortcut_binding.set(Shortcut::ALTERNATIVE);
-    let (tx, rx) = std::sync::mpsc::channel();
-    iv.hotkey_rx.replace(Some(rx));
-    let sequence = Cell::new(0);
-    let press = || {
-        sequence.set(sequence.get() + 1);
-        KeyPress {
-            stroke: Stroke::fixture_stroke(sequence.get()),
-            at: Instant::now(),
-            application: Some(NSRunningApplication::currentApplication()),
-            target: None,
-        }
-    };
-    let poll = |active| {
-        iv.audio_fixture_stroke.set(Some(active));
-        delegate.poll_shortcut();
-        delegate.poll_toggle_shortcut();
-    };
-    let enqueue = |press, native_at| {
-        if let Some(event) = delegate.classify_first_run_press(press, native_at) {
-            tx.send(event).unwrap();
-        }
-    };
-    let down = || {
-        let event = press();
-        let stroke = event.stroke;
-        enqueue(event, event_time());
-        poll(Some(stroke));
-        stroke
-    };
-    let up = |stroke| {
-        tx.send(HotKeyEvent::Release(stroke)).unwrap();
-        poll(None);
+    let socket_dir = tempfile::tempdir_in("/tmp").unwrap();
+    let socket = socket_dir
+        .path()
+        .canonicalize()
+        .unwrap()
+        .join("ipc/control.sock");
+    iv.control.borrow_mut().server = Some(transport::Server::bind(&socket).unwrap());
+    iv.audio_fixture_stroke.set(Some(None));
+    practice.fixture_focused.set(Some(true));
+
+    let cli = |action, args: &[&str], exit| control(delegate, &socket, action, args, exit);
+    let start_cli = |exit| {
+        cli(
+            Action::DictationStart {
+                source: "synthetic-local".into(),
+                language: "zh".into(),
+            },
+            &[
+                "dictation",
+                "start",
+                "--source",
+                "synthetic-local",
+                "--language",
+                "zh",
+            ],
+            exit,
+        )
     };
     let render = || {
         delegate.with_controller(|c| {
-            let microphone = c.capture_permission_status().0;
+            let (mic, _) = c.capture_permission_status();
             panel.render(
                 readiness::Readiness {
                     instance: readiness::Instance::Matched,
-                    microphone: if microphone == "authorized" {
+                    microphone: if mic == "authorized" {
                         Permission::Granted
                     } else {
                         Permission::Denied
                     },
                     speech: Permission::NotDetermined,
                     accessibility: Permission::Denied,
-                    hotkey: if panel.practice_registered(delegate) {
-                        Hotkey::Registered
-                    } else {
-                        Hotkey::Unknown
-                    },
+                    hotkey: Hotkey::Conflict,
                     next_steps: Vec::new(),
                 },
                 c.automatic,
                 false,
-                &iv.shortcut_binding.get().label(),
+                "⌃⌥空格",
                 !c.busy(),
             );
-            panel.render_trial(c, microphone, true);
-            panel.render_practice(delegate, c);
-        });
+            panel.render_trial(c, mic, delegate.trial_unlocked());
+            panel.render_practice(delegate, c, mic, delegate.trial_unlocked());
+        })
     };
-    let click = || {
-        unsafe { practice.button.performClick(None) };
-        render();
-    };
-    let status = || practice.status.stringValue().to_string();
-    let result = || panel.trial_text.string().to_string();
     let wait = |phase, predicate: &dyn Fn(&Controller) -> bool| {
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
@@ -105,536 +91,427 @@ pub(in crate::app::first_run) fn run(
         }
         render();
     };
+    let idle = || wait(Phase::Idle, &|c| !c.audio_input_busy());
     let recording = || {
         wait(Phase::Recording, &|c| c.capture_level().is_some());
-        practice.exercise.get().unwrap().generation.unwrap()
+        practice.exercise.get().unwrap().generation
     };
-    let idle = || wait(Phase::Idle, &|c| !c.audio_input_busy());
+    let status = || practice.status.stringValue().to_string();
+    let result = || panel.trial_text.string().to_string();
+    let menu =
+        |selector| assert!(unsafe { app.sendAction_to_from(selector, Some(delegate), None) });
+    let open = |page, arg| {
+        let reply = cli(Action::Open { page }, &["app", "open", arg], 0);
+        assert_eq!(reply.status, "ok");
+        assert_eq!(
+            reply.data["next"],
+            "use_first_run_permission_or_input_controls"
+        );
+        assert!(std::ptr::eq(iv.first_run.get().unwrap(), panel));
+    };
+    let event = |kind, modifiers, repeated, window_number, timestamp| {
+        NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
+            kind, NSPoint::ZERO, modifiers, timestamp, window_number, None,
+            ns_string!(" "), ns_string!(" "), repeated, SPACE_KEY_CODE,
+        ).unwrap()
+    };
+    let did_close = Cell::new(false);
+    let dispatch = |event: &NSEvent| {
+        if did_close.get() {
+            // The prohibited application never orders the closed window back on screen.
+            // Deliver the retained NSWindow's local event to its actual first responder.
+            let responder = window.firstResponder().unwrap();
+            match event.r#type() {
+                NSEventType::KeyDown => responder.keyDown(event),
+                NSEventType::KeyUp => responder.keyUp(event),
+                _ => unreachable!(),
+            }
+        } else {
+            window.sendEvent(event);
+        }
+    };
+    let key = |kind, repeated| {
+        let event = event(
+            kind,
+            NSEventModifierFlags::empty(),
+            repeated,
+            window.windowNumber(),
+            event_uptime(),
+        );
+        dispatch(&event);
+    };
+    let down = || key(NSEventType::KeyDown, false);
+    let up = || key(NSEventType::KeyUp, false);
+    let tap = || {
+        down();
+        up();
+    };
+    let focus = || assert!(window.makeFirstResponder(Some(&practice.button)));
+    let focus_gained = || {
+        practice.fixture_focused.set(Some(true));
+        let delegate: &ProtocolObject<dyn NSWindowDelegate> = ProtocolObject::from_ref(delegate);
+        let notification = unsafe {
+            NSNotification::notificationWithName_object(
+                NSWindowDidBecomeKeyNotification,
+                Some(window),
+            )
+        };
+        delegate.windowDidBecomeKey(&notification);
+    };
 
+    menu(sel!(showFirstRunChecks:));
+    open(Page::FirstRun, "first-run");
     render();
-    assert!(!practice.button.isEnabled());
-    assert!(status().contains("请先注册听写快捷键"));
-    delegate.toggle_first_run_practice(&practice.button);
-    assert!(!practice.is_armed());
-    practice.fixture_focused.set(Some(true));
+    assert!(
+        practice.button.isEnabled(),
+        "practice is independent of the global registration conflict"
+    );
+    assert!(window.makeFirstResponder(Some(&panel.field)));
+    tap();
+    assert!(!practice.is_running());
+    focus();
 
     backend.set_authorized(false);
+    down(); // Stale ready UI cannot request a permission or start capture.
+    up();
     render();
-    assert!(!practice.button.isEnabled() && panel.trial.isEnabled());
-    assert!(status().contains("请先授权麦克风"));
-    delegate.toggle_first_run_practice(&practice.button);
-    assert!(!practice.is_armed());
+    assert!(!practice.button.isEnabled() && status().contains("请先授权麦克风"));
     backend.set_authorized(true);
-    let mut source = String::new();
-    delegate.with_controller(|c| source = std::mem::replace(&mut c.source_id, "missing".into()));
+    delegate.with_controller(|c| c.language = "ja".into());
     render();
-    assert!(!practice.button.isEnabled() && panel.trial.isEnabled());
-    assert!(status().contains("来源不可用"));
-    delegate.with_controller(|c| {
-        c.source_id = source;
-        c.language = "ja".into();
-    });
-    render();
-    assert!(!practice.button.isEnabled() && panel.trial.isEnabled());
-    assert!(status().contains("不支持所选语言"));
+    assert!(!practice.button.isEnabled() && status().contains("不支持所选语言"));
     delegate.with_controller(|c| c.language = "zh".into());
     render();
-    assert!(practice.button.isEnabled());
-
-    let old = press();
-    let old_at = event_time();
-    click();
-    assert!(practice.is_armed() && !panel.trial.isEnabled());
-    assert!(status().contains(&Shortcut::ALTERNATIVE.label()));
-    assert!(status().contains("等待按下快捷键"));
-    capture_layout(panel, unsafe { NSAppearanceNameAqua }, "light");
     let before = backend.counts();
-    enqueue(old, old_at);
-    poll(None);
-    delegate.with_controller(|c| assert!(c.first_run_trial().is_none()));
-    backend.set_authorized(false);
-    down();
-    render();
-    assert!(!practice.is_armed() && !practice.button.isEnabled());
+    for (flags, window_number) in [
+        (
+            NSEventModifierFlags::Control | NSEventModifierFlags::Option,
+            window.windowNumber(),
+        ),
+        (NSEventModifierFlags::empty(), window.windowNumber() + 1),
+    ] {
+        window.sendEvent(&event(
+            NSEventType::KeyDown,
+            flags,
+            false,
+            window_number,
+            event_uptime(),
+        ));
+    }
+    key(NSEventType::KeyDown, true);
+    assert!(!practice.is_running());
     assert_eq!(backend.counts(), before);
     asr.assert_no_job();
-    backend.set_authorized(true);
-    render();
 
-    for mode in [ShortcutMode::Toggle, ShortcutMode::Hold] {
+    for mode in [ShortcutMode::Hold, ShortcutMode::Toggle] {
         iv.shortcut_mode.set(mode);
-        click();
+        render();
         if mode == ShortcutMode::Hold {
-            let before = backend.counts();
-            let tap = press();
-            let stroke = tap.stroke;
-            enqueue(tap, event_time());
-            tx.send(HotKeyEvent::Release(stroke)).unwrap();
-            poll(None);
-            render();
-            assert!(status().contains(RELEASED_EARLY));
-
-            let stroke = down();
-            delegate.with_controller(|c| assert_eq!(c.state.phase, Phase::Permissions));
-            up(stroke);
-            idle();
-            assert!(status().contains(RELEASED_EARLY));
-
-            down();
-            iv.audio_fixture_stroke.set(Some(None));
+            unsafe { practice.button.performClick(None) };
+            assert!(
+                !practice.is_running(),
+                "Hold activation focuses the Space control"
+            );
+            tap();
             idle();
             assert!(status().contains(RELEASED_EARLY));
             assert_eq!(backend.counts(), before);
             asr.assert_no_job();
         }
-        let stroke = down();
-        if mode == ShortcutMode::Toggle {
-            up(stroke);
-        }
+        focus();
+        down();
+        assert_phase(delegate, Phase::Permissions);
+        render();
+        assert!(!panel.trial.isEnabled() && !practice.cancel.isHidden());
         let generation = recording();
-        assert!(status().contains("正在录音"));
+        key(NSEventType::KeyDown, true);
+        down();
+        assert_phase(delegate, Phase::Recording);
+        let rejected = start_cli(4);
+        assert_eq!(rejected.error.unwrap().code, "busy");
         if mode == ShortcutMode::Hold {
             capture_layout(panel, unsafe { NSAppearanceNameDarkAqua }, "dark");
-            up(stroke);
+            up();
         } else {
-            assert!(status().contains("再按一次"));
-            let second = down();
-            up(second);
+            up();
+            assert_phase(delegate, Phase::Recording);
+            tap();
         }
         wait(Phase::Transcribing, &|c| !c.finalizing_capture());
         assert!(status().contains("正在本机转写"));
         asr.take_live_local(generation, true);
-        asr.send_result(generation, Ok("Synthetic shortcut result"));
+        asr.send_result(generation, Ok("Synthetic practice result"));
         wait(Phase::Ready, &|c| !c.audio_input_busy());
-        assert!(!practice.is_armed() && panel.trial.isEnabled());
-        assert!(status().contains("快捷键练习完成"));
-        assert_eq!(result(), "Synthetic shortcut result");
-        if mode == ShortcutMode::Hold {
-            capture_layout(panel, unsafe { NSAppearanceNameDarkAqua }, "completed");
-        }
+        assert_eq!(result(), "Synthetic practice result");
+        assert!(
+            status().contains("练习完成") && practice.cancel.isHidden() && panel.trial.isEnabled()
+        );
         delegate.with_controller(|c| {
             assert_eq!(c.transcript, "Previous dictation");
             assert!(c.automatic && !c.has_recent_dictations());
-            assert!(c.gui_dictation_receipt().is_none() && !c.has_retained_recording());
+            assert!(
+                c.gui_dictation_receipt().is_none()
+                    && !c.has_retained_recording()
+                    && !c.state.retry_available
+            );
         });
         assert!(iv.last_start_trace.borrow().is_none());
         assert_eq!(backend.counts().2, backend.counts().3);
     }
-
-    // Fresh strokes after practice use the normal route. Change only the
-    // fixture controller's in-memory delivery flag to avoid target capture.
-    delegate.with_controller(|c| c.automatic = false);
-    for mode in [ShortcutMode::Hold, ShortcutMode::Toggle] {
-        iv.shortcut_mode.set(mode);
-        let stroke = down();
-        delegate.with_controller(|c| {
-            assert_eq!(c.state.phase, Phase::Permissions);
-            assert!(c.first_run_trial().is_none());
-        });
-        assert_eq!(
-            iv.last_start_trace.borrow().as_ref().unwrap()["outcome"],
-            "panel_only"
-        );
-        if mode == ShortcutMode::Hold {
-            up(stroke);
-        } else {
-            delegate.with_controller(Controller::cancel);
-        }
-        idle();
-    }
-    // The real menu action can start without resigning the first-run window.
-    let menu_toggle = || {
-        assert!(unsafe { app.sendAction_to_from(sel!(toggle:), Some(delegate), None) });
-    };
-    click();
-    let armed_at = practice.exercise.get().unwrap().armed_at;
-    let mut before = None;
-    delegate.with_controller(|c| {
-        before = Some((
-            c.state.generation(),
-            std::mem::replace(&mut c.source_id, "missing".into()),
-        ));
-    });
-    let (generation, source) = before.unwrap();
-    menu_toggle();
-    delegate.with_controller(|c| {
-        // A rejected GUI start can still allocate a session for its receipt.
-        assert_ne!(c.state.generation(), generation);
-        assert_eq!(c.state.phase, Phase::Failed);
-        assert!(!c.busy() && c.first_run_trial().is_none());
-        c.source_id.clone_from(&source);
-    });
-    assert!(matches!(
-        delegate.classify_first_run_press(press(), event_time()),
-        Some(HotKeyEvent::PracticePress(_, owner)) if owner == armed_at
-    ));
-    click();
-
-    let mut outcomes = Vec::new();
-    for phase in [Phase::Permissions, Phase::Recording] {
-        click();
-        let queued = delegate
-            .classify_first_run_press(press(), event_time())
-            .unwrap();
-        assert!(matches!(queued, HotKeyEvent::PracticePress(..)));
-        let delayed = press();
-        let delayed_at = event_time();
-        let resume = (phase == Phase::Permissions).then(|| backend.block_next_open());
-        menu_toggle();
-        let mut ordinary_generation = 0;
-        delegate.with_controller(|c| {
-            assert_eq!(c.state.phase, Phase::Permissions);
-            assert!(c.first_run_trial().is_none());
-            assert_eq!(c.source_id, source);
-            assert_eq!(c.language, "zh");
-            assert!(!c.automatic);
-            ordinary_generation = c.state.generation();
-        });
-        {
-            let trace = iv.last_start_trace.borrow();
-            let trace = trace.as_ref().unwrap();
-            assert_eq!(trace["origin"], "window_or_menu");
-            assert_eq!(trace["session"], ordinary_generation);
-        }
-        wait(phase, &|c| match phase {
-            Phase::Permissions => c.opening_microphone(),
-            _ => c.capture_level().is_some(),
-        });
-        assert!(!practice.is_armed());
-        assert!(status().contains("已开始普通听写"));
-        tx.send(queued).unwrap();
-        poll(None);
-        delegate.with_controller(|c| assert_eq!(c.state.phase, phase));
-
-        assert!(event_time() - delayed_at < START_DEADLINE.as_secs_f64());
-        let routed = delegate.classify_first_run_press(delayed, delayed_at);
-        let normal_route = matches!(routed, Some(HotKeyEvent::Press(_)));
-        let rejected = routed.is_none();
-        if let Some(event) = routed {
-            tx.send(event).unwrap();
-        }
-        poll(None);
-        let mut unchanged = false;
-        delegate.with_controller(|c| {
-            unchanged = c.state.phase == phase && c.state.generation() == ordinary_generation;
-            println!(
-                "menu takeover probe: {phase:?}, normal_route={normal_route}, after={:?}",
-                c.state.phase
-            );
-        });
-        outcomes.push(rejected && unchanged);
-        if unchanged {
-            // A synthetic press whose source time follows the real menu action.
-            down();
-        }
-        if let Some(resume) = resume {
-            resume.send(true).unwrap();
-            idle();
-            asr.assert_no_job();
-        } else {
-            wait(Phase::Transcribing, &|c| !c.finalizing_capture());
-            asr.take_local_with_retry(ordinary_generation, true, true);
-            asr.send_result(ordinary_generation, Ok(""));
-            wait(Phase::Ready, &|c| !c.audio_input_busy());
-        }
-    }
-    assert_eq!(
-        outcomes,
-        [true, true],
-        "menu takeover let late practice presses stop ordinary capture"
-    );
+    capture_layout(panel, unsafe { NSAppearanceNameAqua }, "completed");
     println!(
-        "shortcut practice repair: a fresh Toggle stopped ordinary menu recording; queued and first-callback old presses did not stop preparation or recording"
+        "window practice: Hold down/up and early release, Toggle start/stop and repeat rejection, readiness, local result with PCM/ASR"
     );
 
-    // The press occurred inside the armed window but Carbon first delivered it
-    // after the explicit cancellation. The window is still focused.
-    click();
-    let armed_at = practice.exercise.get().unwrap().armed_at;
-    let delayed_at = event_time();
-    let delayed = press();
-    click();
-    assert!(!practice.is_armed() && status().contains("已取消快捷键练习"));
-    assert!(delayed_at >= armed_at && delayed_at < event_time());
-    assert!(event_time() - delayed_at < START_DEADLINE.as_secs_f64());
-    let before = backend.counts();
-    delegate.with_controller(|c| assert_eq!(c.state.phase, Phase::Ready));
-    let routed = delegate.classify_first_run_press(delayed, delayed_at);
-    let normal_route = matches!(routed, Some(HotKeyEvent::Press(_)));
-    let rejected = routed.is_none();
-    if let Some(event) = routed {
-        tx.send(event).unwrap();
-    }
-    poll(None);
-    delegate.with_controller(|c| {
-        assert!(
-            rejected && c.state.phase == Phase::Ready,
-            "first Carbon callback after explicit cancel: normal_route={normal_route}, phase={:?}",
-            c.state.phase
-        );
-    });
-    assert_eq!(backend.counts(), before);
-    asr.assert_no_job();
-    down();
-    delegate.with_controller(|c| {
-        assert_eq!(c.state.phase, Phase::Permissions);
-        assert!(c.first_run_trial().is_none());
-        c.cancel();
-    });
-    idle();
-    println!(
-        "shortcut practice repair: explicit cancel rejected a short-delayed practice press; a new press still reached ordinary permission preparation"
+    // Native button activation starts Toggle. The cancel button remains reachable during capture.
+    unsafe { practice.button.performClick(None) };
+    let interrupted = recording();
+    let (incoming, token) = asr.take_live_local(interrupted, false);
+    let old_down = event(
+        NSEventType::KeyDown,
+        NSEventModifierFlags::empty(),
+        false,
+        window.windowNumber(),
+        event_uptime(),
     );
-
-    // Carbon delivered this down more than 60 seconds after the exercise ended.
-    // The ordinary Instant is clamped newer than the scope; the raw time is within it.
-    let now = event_time();
-    practice.ended.borrow_mut().push(RetiredExercise {
-        interval: (now - 63.1)..(now - 61.1),
-        reject_before: now - 63.1,
-    });
-    let before = backend.counts();
-    let mapped_now = Instant::now();
-    let delayed = KeyPress {
-        at: mapped_now
-            .checked_sub(Duration::from_secs(60))
-            .unwrap_or(mapped_now),
-        application: None,
-        ..press()
-    };
-    assert!(
-        delegate
-            .classify_first_run_press(delayed, now - 62.1)
-            .is_none()
-    );
-    poll(None);
-    delegate.with_controller(|c| assert_eq!(c.state.phase, Phase::Idle));
-    assert_eq!(backend.counts(), before);
-    asr.assert_no_job();
-    println!(
-        "shortcut practice repair: the >60-second-old Carbon press did not start ordinary recording"
-    );
-
-    for foreign_app in [false, true] {
-        click();
-        let old = delegate
-            .classify_first_run_press(press(), event_time())
-            .unwrap();
-        assert!(matches!(old, HotKeyEvent::PracticePress(..)));
-        practice.fixture_focused.set(Some(false));
-        let mut new = press();
-        if foreign_app {
-            new.application = None;
-            new.target = Some(crate::input_target::ApplicationTarget {
-                pid: 12345,
-                bundle: "voiceport.fixture.foreign".into(),
-            });
-        }
-        let new_at = event_time();
-        let late_callback = KeyPress {
-            application: new.application.clone(),
-            target: new.target.clone(),
-            ..press()
-        };
-        let late_at = event_time();
-        let new = delegate.classify_first_run_press(new, new_at).unwrap();
-        assert!(matches!(new, HotKeyEvent::Press(_)));
-        assert!(
-            practice.is_armed(),
-            "AppKit has not notified the delegate yet"
-        );
-        let mut generation = 0;
-        delegate.with_controller(|c| generation = c.state.generation());
-        tx.send(old).unwrap();
-        tx.send(new).unwrap();
-        poll(None);
-        assert!(!practice.is_armed());
-        assert!(
-            practice
-                .ended
-                .borrow()
-                .iter()
-                .any(|scope| scope.interval.contains(&new_at) && scope.interval.contains(&late_at))
-        );
-        assert!(matches!(
-            delegate.classify_first_run_press(late_callback, late_at),
-            Some(HotKeyEvent::Press(_))
-        ));
-        delegate.with_controller(|c| assert_eq!(c.state.generation(), generation));
-        poll(None);
-        delegate.with_controller(|c| {
-            assert_eq!(c.state.phase, Phase::Permissions);
-            assert!(c.state.generation() > generation && c.first_run_trial().is_none());
-            c.cancel();
-        });
-        idle();
-        practice.fixture_focused.set(Some(true));
-        render();
-    }
-    println!(
-        "shortcut practice repair: queued old practice presses were discarded; fresh other-window and external presses used ordinary routing before the loss callback"
-    );
-    let window_delegate: &ProtocolObject<dyn NSWindowDelegate> = ProtocolObject::from_ref(delegate);
-    let app_delegate: &ProtocolObject<dyn NSApplicationDelegate> =
-        ProtocolObject::from_ref(delegate);
-    for foreign_app in [false, true] {
-        click();
-        let old_at = event_time();
-        // Observe this exact practice window still focused after the old down.
-        // The down has not reached Carbon classification yet.
-        delegate.with_controller(|c| delegate.sync_first_run_practice(c));
-        practice.fixture_focused.set(Some(false));
-        let after_focus_loss = || {
-            let mut event = press();
-            if foreign_app {
-                event.application = None;
-                event.target = Some(crate::input_target::ApplicationTarget {
-                    pid: 12345,
-                    bundle: "voiceport.fixture.foreign".into(),
-                });
-            }
-            event
-        };
-        let new_at = event_time();
-        if foreign_app {
-            let notification = unsafe {
-                NSNotification::notificationWithName_object(
-                    NSApplicationDidResignActiveNotification,
-                    Some(&app),
-                )
-            };
-            app_delegate.applicationDidResignActive(&notification);
-        } else {
-            let notification = unsafe {
-                NSNotification::notificationWithName_object(
-                    NSWindowDidResignKeyNotification,
-                    Some(&panel.window),
-                )
-            };
-            window_delegate.windowDidResignKey(&notification);
-        }
-        assert!(!practice.is_armed());
-        assert!(event_time() - old_at < START_DEADLINE.as_secs_f64());
-        let before = backend.counts();
-        let old = delegate.classify_first_run_press(after_focus_loss(), old_at);
-        let normal_route = matches!(old, Some(HotKeyEvent::Press(_)));
-        let rejected = old.is_none();
-        if let Some(event) = old {
-            tx.send(event).unwrap();
-        }
-        poll(None);
-        delegate.with_controller(|c| {
-            let phase = c.state.phase;
-            if phase == Phase::Permissions {
-                c.cancel(); // Keep even the negative control before audio admission.
-            }
-            assert!(
-                rejected && phase == Phase::Idle,
-                "first callback after observed focus loss: normal_route={normal_route}, phase={phase:?}"
-            );
-        });
-        assert_eq!(backend.counts(), before);
-        asr.assert_no_job();
-
-        // Both callbacks observe the same destination. The new press happened
-        // after the synthetic focus switch but before the loss notification.
-        let new = delegate
-            .classify_first_run_press(after_focus_loss(), new_at)
-            .unwrap();
-        assert!(matches!(new, HotKeyEvent::Press(_)));
-        tx.send(new).unwrap();
-        poll(None);
-        delegate.with_controller(|c| {
-            assert_eq!(c.state.phase, Phase::Permissions);
-            assert!(c.first_run_trial().is_none());
-            c.cancel();
-        });
-        idle();
-        practice.fixture_focused.set(Some(true));
-        render();
-    }
-    println!(
-        "shortcut practice repair: late old keys rejected after window and app resignation, new keys before the notification still reached ordinary preparation"
-    );
-    delegate.with_controller(|c| c.automatic = true);
-    render();
-
-    // Cancellation during capture drops late press and ASR callbacks.
-    click();
-    down();
-    let generation = recording();
-    let (incoming, token) = asr.take_live_local(generation, false);
-    let queued = delegate
-        .classify_first_run_press(press(), event_time())
-        .unwrap();
-    assert!(matches!(queued, HotKeyEvent::PracticePress(..)));
-    click();
+    unsafe { practice.cancel.performClick(None) };
     assert!(token.is_cancelled());
     drop(incoming);
-    asr.stale_reply(generation);
+    asr.stale_reply(interrupted);
     idle();
-    tx.send(queued).unwrap();
-    poll(None);
-    delegate.with_controller(|c| assert_eq!(c.state.phase, Phase::Idle));
-    assert!(status().contains("已取消快捷键练习"));
+    assert!(status().contains("已取消练习") && !result().contains("Late"));
+    focus();
+    window.sendEvent(&old_down);
+    assert_phase(delegate, Phase::Idle);
 
-    click();
+    // Changing the window's first responder while holding cancels that press.
+    iv.shortcut_mode.set(ShortcutMode::Hold);
+    render();
+    focus();
+    down();
+    assert_phase(delegate, Phase::Permissions);
+    assert!(window.makeFirstResponder(Some(&panel.trial_text)));
+    idle();
+    assert!(status().contains(LOST_FOCUS));
+
+    iv.shortcut_mode.set(ShortcutMode::Toggle);
+    render();
+    focus();
+    tap();
+    assert_phase(delegate, Phase::Permissions);
+    let window_delegate: &ProtocolObject<dyn NSWindowDelegate> = ProtocolObject::from_ref(delegate);
     let unrelated = NSView::initWithFrame(NSView::alloc(delegate.mtm()), NSRect::ZERO);
     let resign = |object: &AnyObject| unsafe {
         NSNotification::notificationWithName_object(NSWindowDidResignKeyNotification, Some(object))
     };
     window_delegate.windowDidResignKey(&resign(&unrelated));
-    assert!(practice.is_armed());
-    window_delegate.windowDidResignKey(&resign(&panel.window));
-    render();
-    assert!(!practice.is_armed() && status().contains(LOST_FOCUS));
-
-    click();
-    down();
-    let generation = recording();
-    let (incoming, token) = asr.take_live_local(generation, false);
+    assert_phase(delegate, Phase::Permissions);
     practice.fixture_focused.set(Some(false));
-    drop(incoming);
-    asr.stale_reply(generation);
+    window_delegate.windowDidResignKey(&resign(window));
     idle();
-    assert!(token.is_cancelled() && !practice.is_armed());
     assert!(status().contains(LOST_FOCUS));
+    focus_gained();
 
-    practice.fixture_focused.set(Some(true));
-    click();
-    down();
-    let generation = recording();
-    let (incoming, token) = asr.take_live_local(generation, false);
-    let old_at = event_time();
-    let old = press();
-    delegate.with_controller(|c| delegate.sync_first_run_practice(c));
-    panel.window.close();
-    assert!(token.is_cancelled() && !practice.is_armed());
-    assert!(delegate.classify_first_run_press(old, old_at).is_none());
-    assert!(result().is_empty());
+    tap();
+    let interrupted = recording();
+    let (incoming, token) = asr.take_live_local(interrupted, false);
+    let old_up = event(
+        NSEventType::KeyUp,
+        NSEventModifierFlags::empty(),
+        false,
+        window.windowNumber(),
+        event_uptime(),
+    );
+    let old_down = event(
+        NSEventType::KeyDown,
+        NSEventModifierFlags::empty(),
+        false,
+        window.windowNumber(),
+        event_uptime(),
+    );
+    window.close();
+    did_close.set(true);
+    assert!(token.is_cancelled() && result().is_empty());
+    // Reopen before the cancellation completion. It reuses the AppKit panel.
+    practice.fixture_focused.set(Some(false));
+    open(Page::Permissions, "permissions");
+    focus_gained();
+    dispatch(&old_down);
+    assert!(!practice.is_running());
     drop(incoming);
-    asr.stale_reply(generation);
-    practice.fixture_focused.set(None);
+    asr.stale_reply(interrupted);
     idle();
-    delegate.toggle_first_run_practice(&practice.button);
-    assert!(!practice.is_armed());
-    practice.fixture_focused.set(Some(true)); // Synthetic re-entry, without ordering front.
-    render();
-    click();
+    focus();
+    dispatch(&old_down);
+    assert_phase(delegate, Phase::Idle);
+
+    iv.shortcut_mode.set(ShortcutMode::Hold);
     down();
-    delegate.with_controller(|c| assert_eq!(c.state.phase, Phase::Permissions));
+    assert!(
+        practice.button.ivars().down_at.get().is_some(),
+        "fresh down after close: window={}, control enabled={}, focused={}, since={:?}",
+        window.windowNumber(),
+        practice.button.isEnabled(),
+        panel.practice_has_key_focus(delegate),
+        practice.button.ivars().focused_since.get()
+    );
+    assert_phase(delegate, Phase::Permissions);
+    dispatch(&old_up);
+    assert_phase(delegate, Phase::Permissions);
+    up();
+    idle();
+    assert!(status().contains(RELEASED_EARLY));
+
+    // A rejected local start neither consumes the pending ordinary handoff nor acquires audio.
+    let mut sequence = 0;
+    let mut ordinary_press = || {
+        sequence += 1;
+        KeyPress {
+            stroke: Stroke::fixture_stroke(sequence),
+            at: Instant::now(),
+            application: Some(NSRunningApplication::currentApplication()),
+            target: None,
+        }
+    };
+    let pending = ordinary_press();
+    let pending_stroke = pending.stroke;
+    *iv.pending_hotkey.borrow_mut() = Some(pending);
+    let before = backend.counts();
+    tap();
+    assert_eq!(
+        iv.pending_hotkey.borrow().as_ref().unwrap().stroke,
+        pending_stroke
+    );
+    assert_phase(delegate, Phase::Idle);
+    assert_eq!(backend.counts(), before);
+    iv.pending_hotkey.take();
+
+    delegate.with_controller(|c| c.automatic = false);
+    iv.shortcut_mode.set(ShortcutMode::Toggle);
+    render();
+    menu(sel!(toggle:));
+    assert_phase(delegate, Phase::Permissions);
+    dispatch(&old_down);
+    tap();
+    assert_phase(delegate, Phase::Permissions);
+    wait(Phase::Recording, &|c| c.capture_level().is_some());
+    tap();
+    assert_phase(delegate, Phase::Recording);
+    let ordinary_generation = iv.last_start_trace.borrow().as_ref().unwrap()["session"]
+        .as_u64()
+        .unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    iv.hotkey_rx.replace(Some(rx));
+    tx.send(HotKeyEvent::Press(ordinary_press())).unwrap();
+    delegate.poll_toggle_shortcut();
+    wait(Phase::Transcribing, &|c| !c.finalizing_capture());
+    asr.take_local_with_retry(ordinary_generation, true, true);
+    asr.send_result(ordinary_generation, Ok("Synthetic ordinary result"));
+    wait(Phase::Ready, &|c| !c.audio_input_busy());
+    delegate.with_controller(|c| assert_eq!(c.transcript, "Synthetic ordinary result"));
+    assert!(!result().contains("Synthetic ordinary result"));
+
+    let started = start_cli(0);
+    let operation = started.data["operation"].as_str().unwrap().to_owned();
+    assert_eq!(started.data["delivery"], "none");
+    wait(Phase::Recording, &|c| c.capture_level().is_some());
+    tap();
+    assert_phase(delegate, Phase::Recording);
+    let mut generation = 0;
+    delegate.with_controller(|c| {
+        generation = c.state.generation();
+        assert!(c.first_run_trial().is_none());
+    });
+    let stop = cli(
+        Action::DictationStop {
+            operation: operation.clone(),
+        },
+        &["dictation", "stop", &operation],
+        0,
+    );
+    assert_eq!(stop.status, "ok");
+    wait(Phase::Transcribing, &|c| !c.finalizing_capture());
+    asr.take_local_with_retry(generation, true, true);
+    asr.send_result(generation, Ok("Synthetic CLI result"));
+    wait(Phase::Ready, &|c| !c.audio_input_busy());
+    assert!(!result().contains("Synthetic CLI result"));
+
+    render();
+    focus();
+    tap();
+    assert_phase(delegate, Phase::Permissions);
     let app_delegate: &ProtocolObject<dyn NSApplicationDelegate> =
         ProtocolObject::from_ref(delegate);
+    practice.fixture_focused.set(Some(false));
+    let notification = unsafe {
+        NSNotification::notificationWithName_object(
+            NSApplicationDidResignActiveNotification,
+            Some(&*app),
+        )
+    };
+    app_delegate.applicationDidResignActive(&notification);
+    idle();
+    assert!(status().contains(LOST_FOCUS));
+    focus_gained();
+    tap();
+    assert_phase(delegate, Phase::Permissions);
     assert_eq!(
         app_delegate.applicationShouldTerminate(&app),
         NSApplicationTerminateReply::TerminateNow
     );
-    assert!(!practice.is_armed() && !app.isActive() && !panel.window.isKeyWindow());
+    assert!(!practice.is_running() && !app.isActive() && !window.isKeyWindow());
     asr.assert_no_job();
     assert_eq!(backend.counts().2, backend.counts().3);
     println!(
-        "shortcut practice: toggle, hold, early release, readiness, cancellation, key-window loss, close, synthetic re-entry, quit and normal route passed"
+        "window practice: cancel, responder and window loss, close/re-entry, delayed native keys, fresh ordinary Toggle, menu and CLI entry, pending handoff rejection and capture release"
     );
+}
+
+#[track_caller]
+fn assert_phase(delegate: &Delegate, phase: Phase) {
+    let slot = delegate.ivars().controller.borrow();
+    assert_eq!(slot.as_ref().unwrap().state.phase, phase);
+}
+
+fn control(
+    delegate: &Delegate,
+    socket: &Path,
+    action: Action,
+    args: &[&str],
+    exit: i32,
+) -> Response {
+    let cli = std::env::var_os("VOICEPORT_FIRST_RUN_CLI");
+    let socket = socket.to_owned();
+    let args: Vec<_> = args.iter().map(|word| word.to_string()).collect();
+    let client = std::thread::spawn(move || {
+        if let Some(cli) = cli {
+            let output = std::process::Command::new(cli)
+                .args(["--json", "--socket"])
+                .arg(socket)
+                .args(args)
+                .output()
+                .unwrap();
+            assert_eq!(
+                output.status.code(),
+                Some(exit),
+                "{}",
+                String::from_utf8_lossy(&output.stdout)
+            );
+            assert!(output.stderr.is_empty());
+            serde_json::from_slice(&output.stdout).unwrap()
+        } else {
+            match transport::call(&socket, action) {
+                Ok(response) | Err(response) => response,
+            }
+        }
+    });
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while !client.is_finished() {
+        delegate.poll_control();
+        assert!(Instant::now() < deadline, "CLI fixture dispatch timed out");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    client.join().unwrap()
 }
 
 fn capture_layout(panel: &Panel, name: &NSAppearanceName, evidence: &str) {
@@ -643,15 +520,16 @@ fn capture_layout(panel: &Panel, name: &NSAppearanceName, evidence: &str) {
     let app = NSApplication::sharedApplication(window.mtm());
     let practice = &panel.practice;
     let button: &NSView = &practice.button;
+    let accessibility_button: &NSButton = &practice.button;
     assert!(!app.isActive() && !window.isKeyWindow() && !window.isVisible());
     assert_eq!(content.bounds().size.width, 560.);
     assert_eq!(button.window().as_deref(), Some(window.as_ref()));
     assert_eq!(
-        NSAccessibility::accessibilityRole(&*practice.button).as_deref(),
+        NSAccessibility::accessibilityRole(accessibility_button).as_deref(),
         Some(unsafe { NSAccessibilityButtonRole })
     );
     assert_eq!(
-        NSAccessibility::accessibilityTitle(&*practice.button),
+        NSAccessibility::accessibilityTitle(accessibility_button),
         Some(practice.button.title())
     );
     assert_eq!(
@@ -671,15 +549,25 @@ fn capture_layout(panel: &Panel, name: &NSAppearanceName, evidence: &str) {
         Some(button)
     );
     let result_view: &NSView = &panel.trial_text;
+    let cancel_view: &NSView = &practice.cancel;
     assert_eq!(
         unsafe { button.nextKeyView() }.as_deref(),
+        Some(cancel_view)
+    );
+    assert_eq!(
+        unsafe { cancel_view.nextKeyView() }.as_deref(),
         Some(result_view)
     );
-    if app.isFullKeyboardAccessEnabled() {
+    if app.isFullKeyboardAccessEnabled() && practice.cancel.isHidden() {
         assert!(window.makeFirstResponder(Some(&panel.trial_text)));
         window.selectPreviousKeyView(None);
         let button_responder: &NSResponder = button;
         assert_eq!(window.firstResponder().as_deref(), Some(button_responder));
+        window.selectNextKeyView(None);
+        assert_eq!(
+            window.firstResponder().as_deref(),
+            Some(&*panel.trial_text as &NSResponder)
+        );
     }
     window.setAppearance(NSAppearance::appearanceNamed(name).as_deref());
     let bounds = content.bounds();

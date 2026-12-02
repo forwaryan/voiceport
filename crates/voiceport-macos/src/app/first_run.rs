@@ -62,6 +62,18 @@ fn trial_action(c: &Controller, microphone: &str, unlocked: bool) -> TrialAction
     }
 }
 
+fn start_trial(c: &mut Controller) -> Result<(), &'static str> {
+    c.close_first_run_trial();
+    let Ok(SessionSource::Local(model)) = c.catalog.snapshot(&c.source_id) else {
+        return Err("当前来源不可用。");
+    };
+    if model.validate().is_err() {
+        return Err("本机模型不可用，请检查已安装的模型与引擎。");
+    }
+    c.start_first_run_trial(SessionSource::Local(model));
+    Ok(())
+}
+
 pub(super) struct Panel {
     window: Retained<NSWindow>,
     source: Retained<NSTextField>,
@@ -138,7 +150,11 @@ impl Panel {
             254.,
             sel!(firstRunAccessibility:),
         );
-        let (shortcut, repair_shortcut) = row("全局快捷键", 210., sel!(firstRunShortcut:));
+        let (shortcut, repair_shortcut) = row(
+            "全局快捷键 · 请在普通听写中验证",
+            210.,
+            sel!(firstRunShortcut:),
+        );
         repair_shortcut.setTitle(ns_string!("快捷键设置…"));
         repair_accessibility.setTitle(ns_string!("前往授权…"));
 
@@ -173,9 +189,10 @@ impl Panel {
         );
         let close = delegate.button(&view, "完成", sel!(closeFirstRunChecks:), 428., 13., 108.);
         close.setKeyEquivalent(ns_string!("\u{1b}"));
-        let key_views: [&NSView; 10] = [
+        let key_views: [&NSView; 11] = [
             &trial,
             &practice.button,
+            &practice.cancel,
             &trial_text,
             &repair_microphone,
             &repair_speech,
@@ -285,7 +302,7 @@ impl Panel {
             &self.source,
             &format!("当前来源 · {}", quick_panel::selected_title(c)),
         );
-        if self.practice.is_armed() {
+        if self.practice.is_running() {
             return;
         }
         let action = trial_action(c, microphone, unlocked);
@@ -342,6 +359,12 @@ impl Delegate {
         self.close_quick_panel();
         let panel = self.ivars().first_run.get_or_init(|| Panel::new(self));
         panel.updated.set(None);
+        #[cfg(debug_assertions)]
+        if NSApplication::sharedApplication(self.mtm()).activationPolicy()
+            == NSApplicationActivationPolicy::Prohibited
+        {
+            return;
+        }
         panel.window.makeKeyAndOrderFront(None);
         #[allow(deprecated)]
         NSApplication::sharedApplication(self.mtm()).activateIgnoringOtherApps(true);
@@ -363,7 +386,7 @@ impl Delegate {
         if !panel.is_own_window(notification) {
             return false;
         }
-        self.cancel_first_run_practice("");
+        self.first_run_practice_lost_focus("");
         panel.practice.notice.set(None);
         self.with_controller(Controller::close_first_run_trial);
         panel.set_trial_text("");
@@ -379,8 +402,8 @@ impl Delegate {
         else {
             return;
         };
-        let unlocked = self.can_prepare_permissions() && !self.ivars().control.borrow().preparing();
-        if panel.practice.is_armed() {
+        let unlocked = self.trial_unlocked();
+        if panel.practice.is_running() {
             return;
         }
         panel.practice.notice.set(None);
@@ -394,13 +417,8 @@ impl Delegate {
                 TrialAction::Wait(_) => {}
                 TrialAction::Stop => c.stop(),
                 TrialAction::Start => {
-                    c.close_first_run_trial();
-                    if let Ok(SessionSource::Local(model)) = c.catalog.snapshot(&c.source_id) {
-                        if model.validate().is_ok() {
-                            c.start_first_run_trial(SessionSource::Local(model));
-                        } else {
-                            repair = Some(TrialAction::Models("当前来源不可用。"));
-                        }
+                    if let Err(reason) = start_trial(c) {
+                        repair = Some(TrialAction::Models(reason));
                     }
                 }
                 _ => {
@@ -467,9 +485,13 @@ impl Delegate {
             &self.ivars().shortcut_binding.get().label(),
             self.can_prepare_permissions() && !c.busy(),
         );
-        let unlocked = self.can_prepare_permissions() && !self.ivars().control.borrow().preparing();
+        let unlocked = self.trial_unlocked();
         panel.render_trial(c, microphone, unlocked);
-        panel.render_practice(self, c);
+        panel.render_practice(self, c, microphone, unlocked);
+    }
+
+    fn trial_unlocked(&self) -> bool {
+        self.can_prepare_permissions() && !self.ivars().control.borrow().preparing()
     }
 
     fn can_prepare_permissions(&self) -> bool {
