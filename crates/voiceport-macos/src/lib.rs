@@ -18,6 +18,10 @@ mod dictation_workflows;
 #[cfg(target_os = "macos")]
 mod dictionary_exchange;
 #[cfg(target_os = "macos")]
+mod file_transcript;
+#[cfg(target_os = "macos")]
+pub use file_transcript::FileTranscript;
+#[cfg(target_os = "macos")]
 mod file_transcription;
 #[cfg(target_os = "macos")]
 pub use file_transcription::export as file_export;

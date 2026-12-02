@@ -63,6 +63,11 @@ impl ModelKind {
             Self::Paraformer | Self::ParakeetUnified | Self::Nemotron
         )
     }
+    #[cfg(target_os = "macos")]
+    pub(crate) fn supports_subtitles(self) -> bool {
+        matches!(self, Self::Whisper)
+    }
+
     pub fn supports_language(self, language: &str) -> bool {
         if language.is_empty() {
             return true;
@@ -360,6 +365,13 @@ impl Catalog {
     }
 }
 impl Model {
+    #[cfg(target_os = "macos")]
+    pub(crate) fn supports_subtitles(&self) -> bool {
+        // The legacy version can return endpoints outside the audio buffer.
+        self.kind.supports_subtitles()
+            && runtime_version(&self.runtime).is_ok_and(|version| version == RUNTIME_VERSION)
+    }
+
     pub(crate) fn discover(
         directory: PathBuf,
         runtime: &Path,

@@ -473,8 +473,12 @@ fn unit_device(node: &AVAudioInputNode) -> Result<u32, String> {
 // admitted callback; callbacks arriving after close cannot enter the sink.
 type Consumer = dyn Fn(&AVAudioPCMBuffer) + Send + Sync;
 #[derive(Default)]
-struct TapGate(Mutex<Option<Box<Consumer>>>, AtomicBool);
+pub(super) struct TapGate(Mutex<Option<Box<Consumer>>>, AtomicBool);
 impl TapGate {
+    pub(super) fn is_valid(&self) -> bool {
+        !self.1.load(Ordering::Acquire)
+    }
+
     fn consume(&self, buffer: &AVAudioPCMBuffer) {
         if self.1.load(Ordering::Acquire) {
             return;
@@ -937,6 +941,10 @@ impl OpenInput {
             input.attached();
         }
         Ok(())
+    }
+
+    pub(super) fn tap(&self) -> std::sync::Weak<TapGate> {
+        Arc::downgrade(&self.gate)
     }
 
     fn matches(&self, device: &Device) -> bool {

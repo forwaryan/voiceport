@@ -38,6 +38,7 @@ mod picker;
 mod preferences;
 mod quick_panel;
 mod recent_dictations;
+mod recording_ready_cue;
 mod shortcut_editor;
 mod source_manager;
 mod source_page;
@@ -216,6 +217,9 @@ struct Ivars {
     dictionary_fixture_defaults: OnceCell<Retained<NSUserDefaults>>,
     automatic: OnceCell<Retained<NSSwitch>>,
     recent_dictations_switch: OnceCell<Retained<NSSwitch>>,
+    recording_ready_cue_switch: OnceCell<Retained<NSSwitch>>,
+    #[cfg(debug_assertions)]
+    recording_ready_cue_fixture: OnceCell<recording_ready_cue::Fixture>,
     #[cfg(debug_assertions)]
     recent_dictations_fixture_defaults: OnceCell<Retained<NSUserDefaults>>,
     language: OnceCell<Retained<NSPopUpButton>>,
@@ -469,6 +473,10 @@ define_class!(
         fn export_file_markdown_action(&self, _sender: Option<&AnyObject>) {
             self.export_file_transcription(crate::file_transcription::ExportFormat::Markdown);
         }
+        #[unsafe(method(exportFileTranscriptionSrt:))]
+        fn export_file_srt_action(&self, _sender: Option<&AnyObject>) {
+            self.export_file_transcription(crate::file_transcription::ExportFormat::Srt);
+        }
         #[unsafe(method(exportFileBatch:))]
         fn export_file_batch_action(&self, _sender: Option<&AnyObject>) { self.export_file_batch(); }
         #[unsafe(method(showPreferences:))]
@@ -501,6 +509,16 @@ define_class!(
             if self.ivars().recent_dictations_switch.get().is_some_and(|control| std::ptr::eq(&**control, sender)) {
                 self.set_recent_dictations_enabled(sender.state() == NSControlStateValueOn);
             }
+        }
+        #[unsafe(method(setRecordingReadyCue:))]
+        fn recording_ready_cue_action(&self, sender: &NSSwitch) {
+            if self.ivars().quitting.get() || self.settings_locked() { return; }
+            self.with_controller(|c| {
+                if !c.busy() && !c.discovering() {
+                    self.set_recording_ready_cue(sender.state() == NSControlStateValueOn);
+                }
+            });
+            self.refresh();
         }
         #[unsafe(method(toggleAutomatic:))]
         fn automatic_action(&self, _sender: Option<&AnyObject>) {
@@ -607,6 +625,7 @@ define_class!(
                 self.manage_models_action(sel!(manageModels:), None);
             }
             self.poll_control();
+            self.poll_recording_ready_cue();
             if let Some(hotkey) = self.ivars().repaste_hotkey.borrow().as_ref() {
                 hotkey.active_stroke(crate::shortcut::Shortcut::REPASTE);
             }
@@ -1055,6 +1074,7 @@ impl Delegate {
             &settings,
             &[
                 iv.recent_dictations_switch.get().unwrap(),
+                iv.recording_ready_cue_switch.get().unwrap(),
                 iv.shortcut_mode_control.get().unwrap(),
                 iv.shortcut.get().unwrap(),
                 iv.language.get().unwrap(),
@@ -1369,6 +1389,9 @@ impl Delegate {
                 control.setState(state);
             }
             control.setEnabled(!self.ivars().quitting.get());
+        }
+        if let Some(control) = self.ivars().recording_ready_cue_switch.get() {
+            control.setEnabled(idle && !c.discovering());
         }
         if let Some(control) = self.ivars().language.get() {
             let selected = voiceport_core::language::index(&c.language) as isize;

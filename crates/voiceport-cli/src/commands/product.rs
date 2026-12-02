@@ -226,6 +226,9 @@ fn preferences(words: &[&str]) -> Result<PreferencesRequest, Response> {
         ["set", "status-overlay", enabled] => StatusOverlay {
             enabled: boolean(enabled)?,
         },
+        ["set", "recording-ready-cue", enabled] => RecordingReadyCue {
+            enabled: boolean(enabled)?,
+        },
         ["set", "recording-mode", "toggle"] => RecordingMode {
             mode: voiceport_control::RecordingMode::Toggle,
         },
@@ -496,8 +499,8 @@ fn file(words: &[&str]) -> Result<FileRequest, Response> {
             operation: (*operation).into(),
             path: absolute_path(path)?,
             format: match rest {
-                [] | ["--format", "text"] => FileFormat::Text,
-                ["--format", "markdown"] => FileFormat::Markdown,
+                [] => FileFormat::Text,
+                ["--format", format] => format.parse().map_err(|_| invalid())?,
                 _ => return Err(invalid()),
             },
         },

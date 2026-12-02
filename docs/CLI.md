@@ -40,6 +40,8 @@ Secret values are accepted only through dedicated stdin options (`sources secret
 
 The original portable `host`, `demo`, `doctor`, and `transcribe AUDIO` contracts still use their original arguments, including the host's own JSONL protocol, auth-path precedence and Ctrl-C cancellation. Keep `transcribe AUDIO` for the portable ChatGPT operation. The `file` command group uses the macOS App and supports its eligible local and configured sources. For existing files and an explicitly selected, already installed model, use `voiceport transcribe-local AUDIO [AUDIO ...] --model ID [--language CODE|auto]`. One path retains the single-file output; for a batch use `--json` and inspect `data.results` even if some files failed. It runs in the CLI process on Apple Silicon macOS, with no App, socket, recording, network, download, or upload. See the [standalone command and errors](../skills/voiceport/references/cli.md#standalone-local-file-transcription). Windows supports the portable commands and offline Skill/help; it does not support App commands or `transcribe-local`.
 
+For subtitle export, pass `--format srt` to standalone `transcribe-local --output-dir` or to the App’s `file export --output`. See [supported models and timestamp requirements](LOCAL_MODELS.md#文件字幕srt).
+
 ## 同一实例的文件转写与听写
 
 先用 `status --expect-bundle ABSOLUTE_APP` 核对 `data.readiness.instance`、`data.socket` 和 `data.pid`，再读 `app capabilities`。后续调用使用同一 `--socket`，用 `status --expect-bundle ABSOLUTE_APP --expect-pid PID` 复查。`mismatch` 也可能退出 0。PID 变化后，旧操作 ID 不能继续使用。

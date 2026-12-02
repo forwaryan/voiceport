@@ -38,6 +38,7 @@ struct State {
     release_gate: Mutex<Option<(mpsc::Receiver<bool>, mpsc::Sender<()>)>>,
     default_gate: QueryGate,
     final_id_gate: QueryGate,
+    sample_gate: QueryGate,
     default_admission: Mutex<Weak<DefaultAdmission>>,
     current_tap: Mutex<Weak<TapGate>>,
 }
@@ -78,6 +79,7 @@ impl Backend {
             release_gate: Mutex::default(),
             default_gate: Mutex::default(),
             final_id_gate: Mutex::default(),
+            sample_gate: Mutex::default(),
             default_admission: Mutex::default(),
             current_tap: Mutex::default(),
         }))
@@ -113,6 +115,10 @@ impl Backend {
         let (entered, observed) = mpsc::channel();
         *self.0.release_gate.lock().unwrap() = Some((rx, entered));
         (tx, observed)
+    }
+
+    pub(crate) fn block_next_samples(&self) -> (mpsc::SyncSender<()>, mpsc::Receiver<()>) {
+        block_query(&self.0.sample_gate)
     }
 
     pub(crate) fn block_next_default_query(&self) -> (mpsc::SyncSender<()>, mpsc::Receiver<()>) {
@@ -307,6 +313,7 @@ impl Input {
     }
 
     pub(super) fn pulse(&self, gate: &TapGate) {
+        pause_query(&self.backend.0.sample_gate);
         if self.healthy() {
             gate.consume(&self.pcm);
         }

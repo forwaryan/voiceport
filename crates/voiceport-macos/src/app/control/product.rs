@@ -131,6 +131,9 @@ impl Delegate {
             }
             PreferencesRequest::AutomaticInput { enabled } => self.set_automatic_input(c, enabled),
             PreferencesRequest::StatusOverlay { enabled } => status_overlay::set_enabled(enabled),
+            PreferencesRequest::RecordingReadyCue { enabled } => {
+                self.set_recording_ready_cue(enabled)
+            }
             PreferencesRequest::RecordingMode { mode } => self.set_shortcut_mode(match mode {
                 RecordingMode::Toggle => ShortcutMode::Toggle,
                 RecordingMode::Hold => ShortcutMode::Hold,
@@ -141,6 +144,7 @@ impl Delegate {
             "languages": voiceport_core::language::LANGUAGES.iter().map(|(code, label)| json!({"code": language_code(code), "label":label})).collect::<Vec<_>>(),
             "automatic_input": c.automatic, "status_overlay": status_overlay::enabled(),
             "recording_mode": self.ivars().shortcut_mode.get().preference(),
+            "recording_ready_cue": self.recording_ready_cue_enabled(),
             "shortcut": {"label": self.ivars().shortcut_binding.get().label(), "registration": self.hotkey_registration()},
         }))
     }

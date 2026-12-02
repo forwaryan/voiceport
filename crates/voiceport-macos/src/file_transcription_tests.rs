@@ -53,7 +53,12 @@ fn wait(jobs: &mut Jobs) {
     }
 }
 
-fn unexpected(_: &Plan, _: &Path, _: &CancellationToken, _: &Custody) -> Result<String, Error> {
+fn unexpected(
+    _: &Plan,
+    _: &Path,
+    _: &CancellationToken,
+    _: &Custody,
+) -> Result<FileTranscript, Error> {
     panic!("adapter dispatcher must remain unreachable");
 }
 
@@ -68,9 +73,9 @@ fn standalone_file_fixture_validates_then_disposes_its_snapshot_on_success_and_c
         assert_ne!(audio, selected);
         assert_eq!(fs::read(audio).unwrap(), crate::plugin_runtime::sample());
         staged = Some(audio.to_owned());
-        Ok(" fixture transcript \n".into())
+        Ok(FileTranscript::plain(" fixture transcript \n"))
     });
-    assert_eq!(text.unwrap(), "fixture transcript");
+    assert_eq!(text.unwrap().text, "fixture transcript");
     assert!(!staged.take().unwrap().exists());
     let result = transcribe_local_input(&selected, &cancel, |audio| {
         staged = Some(audio.to_owned());
@@ -126,8 +131,8 @@ fn standalone_file_validates_the_second_channel_in_the_last_pcm_buffer() {
     fs::write(&selected, &bytes).unwrap();
     let cancel = CancellationToken::new();
     assert_eq!(
-        transcribe_local_input(&selected, &cancel, |_| Ok("fixture".into())),
-        Ok("fixture".into())
+        transcribe_local_input(&selected, &cancel, |_| Ok(FileTranscript::plain("fixture"))),
+        Ok(FileTranscript::plain("fixture"))
     );
 
     bytes[size as usize - 4..].copy_from_slice(&f32::NAN.to_le_bytes());
@@ -162,8 +167,8 @@ fn standalone_batch_keeps_order_and_continues_after_a_bad_file() {
             assert!(snapshots.iter().all(|path| !path.exists()));
             snapshots.push(audio.to_owned());
             match fs::read(audio).unwrap() {
-                bytes if bytes == original => Ok(" first \n".into()),
-                bytes if bytes == distinct => Ok("next".into()),
+                bytes if bytes == original => Ok(FileTranscript::plain(" first \n")),
+                bytes if bytes == distinct => Ok(FileTranscript::plain("next")),
                 _ => panic!("invalid audio reached recognition"),
             }
         },
@@ -171,10 +176,10 @@ fn standalone_batch_keeps_order_and_continues_after_a_bad_file() {
     assert_eq!(
         results,
         Ok(vec![
-            Ok("first".into()),
+            Ok(FileTranscript::plain("first")),
             Err(INVALID_AUDIO),
-            Ok("next".into()),
-            Ok("first".into())
+            Ok(FileTranscript::plain("next")),
+            Ok(FileTranscript::plain("first"))
         ])
     );
     assert_eq!(snapshots.len(), 3);
@@ -357,16 +362,26 @@ fn live_and_file_are_exclusive_cancellation_discards_late_result_and_ids_do_not_
     use std::sync::{Mutex, OnceLock};
     type Channels = (mpsc::Sender<()>, mpsc::Receiver<()>);
     static GATE: OnceLock<Mutex<Option<Channels>>> = OnceLock::new();
-    fn slow(_: &Plan, _: &Path, cancel: &CancellationToken, _: &Custody) -> Result<String, Error> {
+    fn slow(
+        _: &Plan,
+        _: &Path,
+        cancel: &CancellationToken,
+        _: &Custody,
+    ) -> Result<FileTranscript, Error> {
         let (entered, released) = GATE.get().unwrap().lock().unwrap().take().unwrap();
         entered.send(()).unwrap();
         released.recv_timeout(Duration::from_secs(5)).unwrap();
         assert!(cancel.is_cancelled());
         // A decoder that doesn't honor the cancellation still returns a late result.
-        Ok("stale late completion".into())
+        Ok(FileTranscript::plain("stale late completion"))
     }
-    fn success(_: &Plan, _: &Path, _: &CancellationToken, _: &Custody) -> Result<String, Error> {
-        Ok("fresh result".into())
+    fn success(
+        _: &Plan,
+        _: &Path,
+        _: &CancellationToken,
+        _: &Custody,
+    ) -> Result<FileTranscript, Error> {
+        Ok(FileTranscript::plain("fresh result"))
     }
     let (entered, wait_for_entry) = mpsc::channel();
     let (release_worker, released) = mpsc::channel();
