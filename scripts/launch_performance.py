@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Measure a staged macOS release bundle in a reserved, disposable Aqua VM."""
+"""Measure one or two staged macOS bundles in a reserved, disposable Aqua VM."""
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 import ctypes
@@ -7,6 +7,8 @@ import json
 import os
 from pathlib import Path
 import platform
+import plistlib
+import re
 import signal
 import subprocess
 import sys
@@ -14,7 +16,7 @@ import tempfile
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from check_bundle import APP_NAME, CLI, MAIN, TEST_MAIN
+from check_bundle import APP_ID, APP_NAME, CLI, MAIN, TEST_MAIN
 from macos_artifacts import validate_identity_options, verify_app
 from performance_baseline import file_identity, percentiles
 from verification_run import (cleanup_group, deferred_termination, full_suite_lock,
@@ -24,6 +26,9 @@ ROOT = Path(__file__).resolve().parents[1]
 DEADLINE = 5
 IDLE_SECONDS = 60
 METRICS = ('ipc_ready_ms', 'menu_ready_ms', 'first_click_ms', 'warm_click_ms', 'idle')
+PAIRED_METRICS = {'menu_usable_ms': 'ms', 'idle': 'rss_bytes'}
+PAIR_PROFILE = {'didShowFirstRunChecks': True, 'automaticallyCheckForUpdates': False,
+                'automaticPaste': False}
 BUTTON, CLOSED, OPEN, DISMISS, CLICK = range(5)  # Matches the native operation enum.
 
 
@@ -106,9 +111,10 @@ def status(cli, bundle, sock, process, remaining, require_idle=False):
 
 def menu_samples(native, process, session, start, row):
     clicks = ('first_click_ms', 'warm_click_ms')
+    usable = 'menu_usable_ms' in row
     if not native.vp_can_observe():
-        row.update(dict.fromkeys(('menu_ready_ms', *clicks), observation(
-            'unavailable', reason='accessibility_observation_unavailable')))
+        missing = ('menu_ready_ms', *clicks, *(['menu_usable_ms'] if usable else []))
+        row.update(dict.fromkeys(missing, observation('unavailable', reason='accessibility_observation_unavailable')))
         return True
     def menu(action, deadline, posted=None):
         result = native.vp_menu(process.pid, session, action, deadline, posted)
@@ -118,9 +124,12 @@ def menu_samples(native, process, session, start, row):
 
     row['menu_ready_ms'] = observe(process, start, lambda deadline: menu(BUTTON, deadline))
     if not native.vp_can_click():
-        row.update(dict.fromkeys(clicks, observation('unavailable', reason='event_posting_unavailable')))
+        missing = (*clicks, *(['menu_usable_ms'] if usable else []))
+        row.update(dict.fromkeys(missing, observation('unavailable', reason='event_posting_unavailable')))
         return True
     if row['menu_ready_ms']['status'] != 'valid':
+        if usable:
+            row['menu_usable_ms'] = row['menu_ready_ms']
         return True
     for key in clicks:
         posted = ctypes.c_double()
@@ -131,8 +140,12 @@ def menu_samples(native, process, session, start, row):
             if check['status'] == 'valid' or check.get('reason') == 'condition_not_satisfied':
                 check = observation('unavailable', reason='closed_owned_status_item_unconfirmed')
             row[key] = {**check, 'phase': 'click_dispatch', 'posted': bool(posted.value)}
-            if not posted.value:
-                return False
+        if usable and key == 'first_click_ms':
+            first = row[key]
+            row['menu_usable_ms'] = ({**first, 'ms': (posted.value - start) * 1000 + first['ms']}
+                                     if first['status'] == 'valid' else first)
+        if not posted.value:
+            return False
         reset = now()
         dismissed = observe(process, reset, lambda deadline: menu(DISMISS, deadline), once=True)
         row['menu_reset'] = (observe(process, reset, lambda deadline: menu(CLOSED, deadline))
@@ -142,7 +155,7 @@ def menu_samples(native, process, session, start, row):
     return True
 
 
-def idle_sample(native, process, ready):
+def idle_sample(native, process, ready, seconds=IDLE_SECONDS):
     initial = observe(process, now(), ready)
     if initial['status'] != 'valid':
         return {**initial, 'phase': 'before_window'}
@@ -151,7 +164,7 @@ def idle_sample(native, process, ready):
     if not native.vp_usage(process.pid, before, ctypes.byref(started)):
         return observation('failed', reason='start_counters_unavailable')
     try:
-        process.wait(timeout=IDLE_SECONDS)
+        process.wait(timeout=seconds)
         return observation('failed', reason='process_exited_during_idle', exit_code=process.returncode)
     except subprocess.TimeoutExpired:
         pass
@@ -159,7 +172,7 @@ def idle_sample(native, process, ready):
         return observation('failed', reason='end_counters_unavailable')
     elapsed = ended.value - started.value
     cpu, package, interrupt = (after[i] - before[i] for i in range(3))
-    if elapsed < IDLE_SECONDS or min(cpu, package, interrupt) < 0:
+    if elapsed < seconds or min(cpu, package, interrupt) < 0:
         return observation('failed', reason='invalid_counter_window')
     final = observe(process, now(), ready, once=True)
     if final['status'] != 'valid':
@@ -175,7 +188,7 @@ def refuse_running_app():
         raise ValueError('another VoicePort process is running in the guest')
 
 
-def sample(native, session, bundle, binary, cli, out, row):
+def sample(native, session, bundle, binary, cli, out, row, *, idle_seconds=IDLE_SECONDS):
     label = f"launch-{row['iteration']:02}"
     if not native.vp_console(session):
         raise ValueError('authorized Aqua console is no longer current')
@@ -183,7 +196,8 @@ def sample(native, session, bundle, binary, cli, out, row):
     with tempfile.TemporaryDirectory(prefix='vp-launch.', dir='/private/tmp') as private, (
             out / f'{label}.stdout').open('xb') as stdout, (out / f'{label}.stderr').open('xb') as stderr:
         sock = Path(private) / 'control.sock'
-        env = dict(os.environ, VOICEPORT_CONTROL_SOCKET=str(sock), TMPDIR=private,
+        inherited = {'HOME': private, 'PATH': os.defpath} if 'side' in row else os.environ
+        env = dict(inherited, VOICEPORT_CONTROL_SOCKET=str(sock), TMPDIR=private,
                    VOICEPORT_SOURCES_PATH=str(Path(private) / 'sources.json'),
                    VOICEPORT_MODELS_PATH=str(Path(private) / 'models'),
                    CODEX_HOME=str(Path(private) / 'absent-codex'))
@@ -214,7 +228,7 @@ def sample(native, session, bundle, binary, cli, out, row):
                         raise ObservationError('app window observation failed', window)
                     return window == 1 and query(deadline, True)
 
-                row['idle'] = idle_sample(native, process, ready)
+                row['idle'] = idle_sample(native, process, ready, idle_seconds)
         finally:
             if process is not None:
                 settle_app(process, row)
@@ -240,14 +254,14 @@ def settle_app(process, row):
         raise KeyboardInterrupt
 
 
-def summarize(rows, requested):
+def summarize(rows, requested, metrics=None):
     summaries = {}
-    for key in METRICS:
+    for key, field in (metrics or dict.fromkeys(METRICS, 'ms')).items():
         observations = [row[key] for row in rows]
         counts = {state: sum(value['status'] == state for value in observations)
                   for state in ('valid', 'timeout', 'failed', 'unavailable', 'not_measured')}
         counts['not_measured'] += requested - len(rows)
-        values = [value['ms'] for value in observations if 'ms' in value]
+        values = [value[field] for value in observations if value['status'] == 'valid' and field in value]
         summaries[key] = {'counts': counts, **(percentiles(values) if values else {'n': counts['valid']})}
     return summaries
 
@@ -270,40 +284,173 @@ def native_probe(out, report):
     return native
 
 
-def release_bundle(app, version, build, team_id):
+def release_bundle(app, version, build, signer, *, preview=False):
     bundle = Path(os.path.abspath(app))
     if bundle.resolve(strict=True) != bundle or bundle.name != APP_NAME + '.app' or any(
             bundle.is_relative_to(path) for path in (Path('/Applications'), Path.home() / 'Applications')):
         raise ValueError('use an unlinked staged VoicePort.app outside the installation directories')
-    validate_identity_options(version, build, 'distribution', None, team_id)
-    verify_app(bundle, version=version, build=build, signature='distribution', team_id=team_id)
+    signature = 'preview' if preview else 'distribution'
+    identity = {'certificate': signer} if preview else {'team_id': signer}
+    validate_identity_options(version, build, signature, identity.get('certificate'), identity.get('team_id'))
+    verify_app(bundle, version=version, build=build, signature=signature, **identity)
     return bundle
+
+
+def bundle_identity(bundle):
+    contents = bundle / 'Contents'
+    return {path.name: file_identity(path) for path in (
+        contents / 'Info.plist', contents / 'MacOS' / MAIN, contents / 'MacOS' / CLI,
+        contents / '_CodeSignature/CodeResources')}
+
+
+def defaults(*args, **kwargs):
+    return subprocess.check_output(['/usr/bin/defaults', *args], timeout=5, **kwargs)
+
+
+def app_preferences():
+    preferences = plistlib.loads(defaults('export', APP_ID, '-'))
+    if not isinstance(preferences, dict):
+        raise ValueError('unexpected guest preference export')
+    return preferences
+
+
+def paired_sample(native, session, bundle, out, row, idle_seconds):
+    if not native.vp_console(session):
+        raise ValueError('authorized Aqua console is no longer current')
+    refuse_running_app()
+    if app_preferences():
+        raise ValueError('VoicePort preferences already exist; use a fresh disposable guest account')
+    row['profile_cleanup_confirmed'] = False
+    try:
+        defaults('import', APP_ID, '-', input=plistlib.dumps(PAIR_PROFILE))
+        if app_preferences() != PAIR_PROFILE:
+            raise ValueError('guest preferences did not match the paired launch profile')
+        binary, cli = (bundle / 'Contents/MacOS' / name for name in (MAIN, CLI))
+        sample(native, session, bundle, binary, cli, out, row, idle_seconds=idle_seconds)
+    finally:
+        if 'pid' not in row or row.get('cleanup_confirmed'):
+            with deferred_termination() as pending:
+                if app_preferences():
+                    defaults('delete', APP_ID)
+                row['profile_cleanup_confirmed'] = not app_preferences()
+            if pending:
+                raise KeyboardInterrupt
+
+
+def run_pair(native, session, args, out, report):
+    version, build, signer = args.release
+    inputs = zip(('base', 'candidate'), (args.app, args.candidate_app),
+                 ((version, build), args.candidate_release), args.pair_commits)
+    bundles = {}
+    for side, path, release, commit in inputs:
+        bundles[side] = bundle = release_bundle(path, *release, signer, preview=args.preview)
+        report['builds'][side] = dict(version=release[0], build=release[1], commit=commit,
+                                      bundle=bundle_identity(bundle))
+    if bundles['base'].samefile(bundles['candidate']):
+        raise ValueError('stage two separate VoicePort.app bundles, including for an A/A control')
+    base, candidate = (report['builds'][side]['bundle'] for side in ('base', 'candidate'))
+    report['control'] = 'A/A' if base == candidate else 'A/B'
+    for round_number in range(1, args.runs + 1):
+        for side, bundle in bundles.items():
+            row = {key: observation('not_measured') for key in (*METRICS, 'menu_usable_ms')}
+            identity = report['builds'][side]
+            row.update(iteration=len(report['rows']) + 1, round=round_number, side=side,
+                       cohort='first' if round_number == 1 else 'warm',
+                       **{key: identity[key] for key in ('version', 'build', 'commit')})
+            report['rows'].append(row)
+            write_report(out / 'report.json', report)
+            paired_sample(native, session, bundle, out, row, report['idle_seconds'])
+            if not row['cleanup_confirmed'] or not row['profile_cleanup_confirmed']:
+                raise ValueError('owned process or disposable preferences cleanup unconfirmed')
+    for side, bundle in bundles.items():
+        if bundle_identity(bundle) != report['builds'][side]['bundle']:
+            raise ValueError(f'{side} bundle inputs changed during measurement')
+
+
+def process_failed(row):
+    return (row.get('exit_before_cleanup') is not None or not row.get('cleanup_confirmed')
+            or row.get('exit_code') not in (-signal.SIGTERM, -signal.SIGKILL)
+            or ('menu_reset' in row and row['menu_reset']['status'] != 'valid'))
+
+
+def finish_pair(report):
+    rows = report['rows']
+    comparable = 'error' not in report and len(rows) == 2 * report['runs'] and all(
+        not process_failed(row) and row.get('profile_cleanup_confirmed') for row in rows)
+    complete = comparable
+    comparison = report['comparison'] = {}
+    for cohort, requested in (('first', 1), ('warm', report['runs'] - 1)):
+        if not requested:
+            continue
+        comparison[cohort] = {}
+        sides = {side: summarize([row for row in rows if row['side'] == side and row['cohort'] == cohort],
+                                 requested, PAIRED_METRICS) for side in ('base', 'candidate')}
+        for key in PAIRED_METRICS:
+            metric = comparison[cohort]['idle_rss_bytes' if key == 'idle' else key] = {
+                side: metrics[key] for side, metrics in sides.items()}
+            base, candidate = metric['base'], metric['candidate']
+            paired = comparable and base['n'] == candidate['n'] == requested
+            metric['delta'] = ({p: candidate[p] - base[p] for p in ('p50', 'p95')} if paired else None)
+            complete = complete and paired
+    report.update(status='completed' if complete else 'failed', exit_code=int(not complete))
 
 
 def finish_report(report):
     failed = 'error' in report or any(
-        row['exit_before_cleanup'] is not None or not row['cleanup_confirmed']
-        or row['exit_code'] not in (-signal.SIGTERM, -signal.SIGKILL)
-        or ('menu_reset' in row and row['menu_reset']['status'] != 'valid')
-        or any(row[key]['status'] in ('failed', 'timeout') for key in METRICS)
+        process_failed(row) or any(row[key]['status'] in ('failed', 'timeout') for key in METRICS)
         for row in report['rows'])
     report.update(status='failed' if failed else 'completed', exit_code=int(failed),
                   measurements=summarize(report['rows'], report['runs']))
+
+
+def run_single(native, session, args, out, report):
+    bundle = release_bundle(args.app, *args.release)
+    report['release'] = dict(zip(('version', 'build', 'team_id'), args.release))
+    binary, cli = (bundle / 'Contents/MacOS' / name for name in (MAIN, CLI))
+    report['bundle'] = bundle_identity(bundle)
+    for iteration in range(1, args.runs + 1):
+        row = {key: observation('not_measured') for key in METRICS}
+        row['iteration'] = iteration
+        report['rows'].append(row)
+        write_report(out / 'report.json', report)
+        sample(native, session, bundle, binary, cli, out, row)
+        if not row['cleanup_confirmed']:
+            raise ValueError('owned app process group cleanup unconfirmed')
+    if bundle_identity(bundle) != report['bundle']:
+        raise ValueError('release bundle inputs changed during measurement')
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--authorized-isolated-vm', nargs=2, required=True, metavar=('BOOT_UUID', 'AQUA_SESSION_ID'))
     parser.add_argument('--app', type=Path, required=True, help='prebuilt staged VoicePort.app release bundle')
-    parser.add_argument('--release', nargs=3, required=True, metavar=('VERSION', 'BUILD', 'TEAM_ID'))
+    parser.add_argument('--release', nargs=3, required=True, metavar=('VERSION', 'BUILD', 'SIGNER'),
+                        help='base version, build and Developer ID team (certificate SHA-1 with --preview)')
+    parser.add_argument('--candidate-app', type=Path, help='enable pairing with a second staged VoicePort.app')
+    parser.add_argument('--candidate-release', nargs=2, metavar=('VERSION', 'BUILD'), help='same signer as base')
+    parser.add_argument('--pair-commits', nargs=2, metavar=('BASE_SHA', 'CANDIDATE_SHA'))
+    parser.add_argument('--preview', action='store_true', help='measure two verified preview bundles')
     parser.add_argument('--evidence-dir', type=Path, required=True)
     parser.add_argument('--runs', type=int, default=30, choices=range(1, 31), metavar='1..30')
+    parser.add_argument('--idle-seconds', type=int, default=IDLE_SECONDS, choices=range(1, IDLE_SECONDS + 1),
+                        metavar='1..60', help='shorter paired windows for smoke only')
     args = parser.parse_args()
+    paired = args.candidate_app is not None
+    if paired:
+        if not args.candidate_release or not args.pair_commits or not all(
+                re.fullmatch(r'[0-9a-f]{40}', commit) for commit in args.pair_commits):
+            parser.error('pairing requires --candidate-release and two full lowercase SHAs in --pair-commits')
+    elif args.candidate_release or args.pair_commits or args.preview or args.idle_seconds != IDLE_SECONDS:
+        parser.error('paired options require --candidate-app')
     boot, session = args.authorized_isolated_vm
     out = args.evidence_dir.resolve()
-    report = dict(schema_version=1, mode='launch', status='running', checks=[], runs=args.runs,
-                  idle_seconds=IDLE_SECONDS, rows=[], machine={'platform': platform.platform(),
-                  'machine': platform.machine(), 'logical_cpus': os.cpu_count()})
+    report = dict(schema_version=1, mode='launch_pair' if paired else 'launch', status='running',
+                  checks=[], runs=args.runs, idle_seconds=args.idle_seconds, rows=[],
+                  machine={'platform': platform.platform(), 'machine': platform.machine(),
+                           'logical_cpus': os.cpu_count()})
+    if paired:
+        report.update(builds={}, profile=PAIR_PROFILE, signature='preview' if args.preview else 'distribution',
+                      signer=args.release[2], smoke=args.idle_seconds < IDLE_SECONDS)
     try:
         with termination_signals(), full_suite_lock(ROOT):
             out.mkdir(mode=0o700)
@@ -321,27 +468,16 @@ def main():
                 native = native_probe(out, report)
                 if not native.vp_console(session):
                     raise ValueError('current Aqua console does not match the authorized session')
-                bundle = release_bundle(args.app, *args.release)
-                report['release'] = dict(zip(('version', 'build', 'team_id'), args.release))
-                binary, cli = (bundle / 'Contents/MacOS' / name for name in (MAIN, CLI))
-                inputs = (bundle / 'Contents/Info.plist', binary, cli,
-                          bundle / 'Contents/_CodeSignature/CodeResources')
-                report['bundle'] = {path.name: file_identity(path) for path in inputs}
-                for iteration in range(1, args.runs + 1):
-                    row = {key: observation('not_measured') for key in METRICS}
-                    row['iteration'] = iteration
-                    report['rows'].append(row)
-                    write_report(out / 'report.json', report)
-                    sample(native, session, bundle, binary, cli, out, row)
-                    if not row['cleanup_confirmed']:
-                        raise ValueError('owned app process group cleanup unconfirmed')
-                if any(file_identity(path) != report['bundle'][path.name] for path in inputs):
-                    raise ValueError('release bundle inputs changed during measurement')
+                if paired:
+                    report['guest'] = dict(boot_uuid=boot, aqua_session_id=session)
+                    run_pair(native, session, args, out, report)
+                else:
+                    run_single(native, session, args, out, report)
             except (OSError, ValueError, AssertionError, KeyError, TypeError,
                     subprocess.SubprocessError, KeyboardInterrupt) as error:
                 report['error'] = str(error)
             finally:
-                finish_report(report)
+                (finish_pair if paired else finish_report)(report)
                 write_report(out / 'report.json', report)
     except (OSError, ValueError, KeyboardInterrupt) as error:
         print(str(error), file=sys.stderr)

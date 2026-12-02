@@ -149,6 +149,25 @@ python3 -I scripts/launch_performance.py \
 python3 -I -m unittest discover -s Tests/LoopTests -p test_launch_performance.py
 ```
 
+### 同机交替比较两份 App
+
+在同一获准的隔离 Aqua VM 及同一开机期，预先暂存两份真实 `VoicePort.app`，两份使用同一签名类型及签名身份。`--candidate-app` 启用配对，固定两侧版本、build 和来源提交。签名及文件摘要由探针检查，来源 SHA 由采样者按实际构建记录提供。Developer ID 包传 Team ID，使用本地签名的预览包时加 `--preview` 并传两份包共用的证书 SHA-1。两份包内容相同的 A/A 正控在报告中单列。保持 VM 配额、系统、供电、菜单栏和负载条件一致，不直接对比不同机器或不同开机期的报告。
+
+```sh
+python3 -I scripts/launch_performance.py \
+  --authorized-isolated-vm "$BOOT_UUID" "$AQUA_SESSION_ID" \
+  --app "$BASE_APP" --release "$BASE_VERSION" "$BASE_BUILD" "$TEAM_ID" \
+  --candidate-app "$CANDIDATE_APP" --candidate-release "$CANDIDATE_VERSION" "$CANDIDATE_BUILD" \
+  --pair-commits "$BASE_SHA" "$CANDIDATE_SHA" \
+  --evidence-dir .voiceport/launch-pair-01
+```
+
+使用没有已有 VoicePort 偏好或正式数据的新测试账户。每轮按基线、候选顺序各启动一次。每次从同样的测试设置开始，跳过上手窗口，关闭自动更新和自动粘贴。探针拒绝非空 VoicePort 偏好，在测试账户中导入并读回临时设置，结束自有进程组后清空偏好内容并读回核对。两侧每次各自使用独立空目录作为 HOME、临时目录、IPC 和来源/模型数据路径。运行前保持访客网络离线并留出独占桌面。若清理回执未知，应核对该次进程组和测试账户的偏好域后再运行。
+
+`menu_usable_ms` 从开始派生进程计到首个真实右键菜单中目标项可操作。它包括轮询和事件投递，沿用上表的 AX、PID、命中和目标菜单项检查。`idle_rss_bytes` 是同一轮进程的空闲窗口结束 RSS，默认 60 秒，`--idle-seconds` 缩短仅作 smoke。轮次一按每侧在该次命令中的首个进程报告，后续轮次按温态报告，每轮仍启动新进程，系统缓存和 VM 开机期保持连续。此处首次指配置完成后的首次采样，右键首点和同进程温点仍保存在各轮原始记录中。
+
+`report.json` 的 `launch_pair` 模式记录实际启动顺序、每轮包版本与测量状态，以及两侧各档最近秩 P50/P95、有效数 `n` 和状态计数。`delta` 为候选分位数减基线分位数。整轮缺失、输入变化或清理未确认时不算差值。AX 或事件投递不可用、菜单观测超时、首次引导窗口或空闲观测失败时，保留原因，对应档位的缺测指标不算差值。完整配对退出 `0`，指标缺测或证据不完整退出 `1`。默认 30 轮指每侧 30 个进程，`--runs 1` 只测首次。数值供同机观察，无性能提升或预算判决。入口供显式运行，默认 CI 不启动 App 采样。交替和固定测试配置的参考见 [TypeWhisper 启动对照](https://github.com/TypeWhisper/typewhisper-mac/blob/e5660a759e3086fe8b7d3d48763075f3ff379c3c/scripts/performance/launch_benchmark.py#L1-L32)。
+
 ## 中文和中英混合语音
 
 [样本清单](../fixtures/performance/samples.json) 固定四条原创拟制语句、顺序、分段、声音和语言。清单语句采用 CC0-1.0，可公开复用。#54 配对记录了清单摘要，合成听写的音频来自夹具，终稿为固定字符串。以下文件识别实验使用 eSpeak NG 1.52.0 在本地生成普通话和英语片段，留存合成器及各 WAV 的精确摘要。`cmn` 与 `en-us` 交替模拟中英混排，跨版本比较复用同一组实际 WAV。自然口音、真实环境和跨语种产品准确率需用各自的样本评估。
