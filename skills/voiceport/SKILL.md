@@ -15,6 +15,7 @@ Choose the command for the question:
 | --- | --- | --- |
 | Learn this installed version's commands | `--help`, `sources --help`, `skills get cli` | Offline, version-matched instructions |
 | Identify the running App and its configuration | `status`, `app capabilities`, `sources list`, `sources destination ID` | Instance, supported groups, and sanitized audio destination |
+| Practice recording and transcription | `app open first-run`, `status --expect-bundle ABSOLUTE_APP` | The user focuses the practice control and uses Space in their selected hold or toggle mode. Verify the global shortcut through ordinary dictation. |
 | Inspect App updates | `app update status`, `app update check` | Read the current snapshot first. Request a release lookup only when asked. The user confirms downloads and installations in the workbench’s Software Updates page. |
 | Inspect hardware and settings | `microphone list/status`, `models list`, `preferences get` | Selected and available devices/models, language, shortcut registration and delivery preferences |
 | Suggest a local model | `models recommend [--language CODE\|auto] [--preview any\|live\|after-stop]` | Read-only recommendation based on language, preview mode and download size. A null result means no compatible model. |

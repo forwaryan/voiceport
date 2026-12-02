@@ -98,9 +98,11 @@ impl Delegate {
     }
 
     pub(super) fn poll_dictation(&self, controller: &mut Controller) {
+        self.sync_first_run_practice(controller);
         controller.poll_with_start_gate(|generation| {
             self.hold_start_allowed(generation, || self.active_shortcut_stroke())
         });
+        self.sync_first_run_practice(controller);
     }
 
     fn poll_held_events(&self, active: Option<Stroke>) {

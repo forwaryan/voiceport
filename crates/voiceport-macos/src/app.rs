@@ -273,6 +273,14 @@ define_class!(
                 self.clear_workbench_history();
             }
         }
+        #[unsafe(method(windowDidBecomeKey:))]
+        fn window_did_become_key(&self, notification: &NSNotification) {
+            self.first_run_practice_focus_gained(Some(notification));
+        }
+        #[unsafe(method(windowDidResignKey:))]
+        fn window_did_resign_key(&self, notification: &NSNotification) {
+            self.first_run_window_did_resign_key(notification);
+        }
         #[unsafe(method(windowDidMiniaturize:))]
         fn workbench_did_miniaturize(&self, _notification: &NSNotification) {
             self.clear_workbench_history();
@@ -288,6 +296,14 @@ define_class!(
                 self.refresh();
                 self.show_first_run_if_new();
             }
+        }
+        #[unsafe(method(applicationDidBecomeActive:))]
+        fn application_did_become_active(&self, _notification: &NSNotification) {
+            self.first_run_practice_focus_gained(None);
+        }
+        #[unsafe(method(applicationDidResignActive:))]
+        fn application_did_resign_active(&self, _notification: &NSNotification) {
+            self.first_run_app_did_resign_active();
         }
         #[unsafe(method(applicationWillTerminate:))]
         fn will_terminate(&self, _notification: &NSNotification) {
@@ -308,6 +324,7 @@ define_class!(
         #[unsafe(method(applicationShouldTerminate:))]
         fn should_terminate(&self, _app: &NSApplication) -> NSApplicationTerminateReply {
             self.ivars().quitting.set(true);
+            self.cancel_first_run_practice("");
             self.close_quick_panel();
             self.close_file_sheet();
             if let Ok(mut overlay) = self.ivars().overlay.try_borrow_mut() { overlay.close(); }
@@ -348,6 +365,12 @@ define_class!(
         fn run_first_run_action(&self, _sender: Option<&AnyObject>) { self.run_first_run_check(); }
         #[unsafe(method(firstRunTrial:))]
         fn first_run_trial_action(&self, sender: &NSButton) { self.run_first_run_trial(sender); }
+        #[unsafe(method(firstRunPractice:))]
+        fn first_run_practice_action(&self, sender: &NSButton) { self.activate_first_run_practice(sender); }
+        #[unsafe(method(cancelFirstRunPractice:))]
+        fn cancel_first_run_practice_action(&self, sender: &NSButton) {
+            self.cancel_first_run_practice_by_button(sender);
+        }
         #[unsafe(method(firstRunMicrophone:))]
         fn first_run_microphone_action(&self, _sender: Option<&AnyObject>) {
             self.prepare_permission_check(first_run::PermissionCheck::Microphone);

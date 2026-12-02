@@ -12,6 +12,9 @@ use voiceport_control::{
 };
 
 mod field;
+mod practice;
+
+use practice::Practice;
 
 #[derive(Clone, Copy)]
 pub(super) enum PermissionCheck {
@@ -59,12 +62,25 @@ fn trial_action(c: &Controller, microphone: &str, unlocked: bool) -> TrialAction
     }
 }
 
+fn start_trial(c: &mut Controller) -> Result<(), &'static str> {
+    c.close_first_run_trial();
+    let Ok(SessionSource::Local(model)) = c.catalog.snapshot(&c.source_id) else {
+        return Err("当前来源不可用。");
+    };
+    if model.validate().is_err() {
+        return Err("本机模型不可用，请检查已安装的模型与引擎。");
+    }
+    c.start_first_run_trial(SessionSource::Local(model));
+    Ok(())
+}
+
 pub(super) struct Panel {
     window: Retained<NSWindow>,
     source: Retained<NSTextField>,
     trial: Retained<NSButton>,
     trial_text: Retained<NSTextView>,
     trial_action: Cell<TrialAction>,
+    practice: Practice,
     microphone: Retained<NSTextField>,
     speech: Retained<NSTextField>,
     accessibility: Retained<NSTextField>,
@@ -85,7 +101,7 @@ impl Panel {
         let window = unsafe {
             NSWindow::initWithContentRect_styleMask_backing_defer(
                 NSWindow::alloc(mtm),
-                rect(0., 0., 560., 593.),
+                rect(0., 0., 560., 651.),
                 NSWindowStyleMask::Titled | NSWindowStyleMask::Closable,
                 NSBackingStoreType::Buffered,
                 false,
@@ -98,14 +114,15 @@ impl Panel {
         window.setTitle(&NSString::from_str(&format!("{name} · 首次使用与自检")));
         let view = window.contentView().expect("first-run content view");
         window.setDelegate(Some(ProtocolObject::from_ref(delegate)));
-        let heading = delegate.label(&view, "听写就绪检查", rect(24., 542., 510., 28.), 21.);
+        let heading = delegate.label(&view, "听写就绪检查", rect(24., 600., 510., 28.), 21.);
         heading.setFont(Some(&NSFont::systemFontOfSize_weight(21., unsafe {
             NSFontWeightSemibold
         })));
-        let source = delegate.label(&view, "", rect(24., 488., 338., 42.), 13.);
-        let trial = delegate.button(&view, "检查中…", sel!(firstRunTrial:), 369., 494., 167.);
+        let source = delegate.label(&view, "", rect(24., 548., 338., 42.), 13.);
+        let trial = delegate.button(&view, "检查中…", sel!(firstRunTrial:), 369., 552., 167.);
         trial.setBezelColor(Some(&NSColor::controlAccentColor()));
         trial.setEnabled(false);
+        let practice = Practice::new(delegate, &view);
         let scroll = NSTextView::scrollableTextView(mtm);
         scroll.setFrame(rect(24., 388., 512., 94.));
         scroll.setBorderType(NSBorderType::BezelBorder);
@@ -133,7 +150,11 @@ impl Panel {
             254.,
             sel!(firstRunAccessibility:),
         );
-        let (shortcut, repair_shortcut) = row("全局快捷键", 210., sel!(firstRunShortcut:));
+        let (shortcut, repair_shortcut) = row(
+            "全局快捷键 · 请在普通听写中验证",
+            210.,
+            sel!(firstRunShortcut:),
+        );
         repair_shortcut.setTitle(ns_string!("快捷键设置…"));
         repair_accessibility.setTitle(ns_string!("前往授权…"));
 
@@ -148,7 +169,7 @@ impl Panel {
         field.setAccessibilityLabel(Some(ns_string!("原位输入专用测试框")));
         field.setAccessibilityIdentifier(Some(ns_string!("voiceport.first-run.fixture")));
         view.addSubview(&field);
-        delegate.button(
+        let run_check = delegate.button(
             &view,
             "运行输入自检",
             sel!(runFirstRunCheck:),
@@ -168,6 +189,33 @@ impl Panel {
         );
         let close = delegate.button(&view, "完成", sel!(closeFirstRunChecks:), 428., 13., 108.);
         close.setKeyEquivalent(ns_string!("\u{1b}"));
+        let key_views: [&NSView; 11] = [
+            &trial,
+            &practice.button,
+            &practice.cancel,
+            &trial_text,
+            &repair_microphone,
+            &repair_speech,
+            &repair_accessibility,
+            &repair_shortcut,
+            &field,
+            &run_check,
+            &transcribe_only,
+        ];
+        window.setAutorecalculatesKeyViewLoop(false);
+        let close_view: &NSView = &close;
+        for (view, next) in key_views
+            .iter()
+            .zip(key_views.iter().skip(1).copied().chain([close_view]))
+        {
+            unsafe {
+                view.setNextKeyView(Some(next));
+            }
+        }
+        unsafe {
+            close.setNextKeyView(Some(&trial));
+        }
+        window.setInitialFirstResponder(Some(&trial_text));
         window.center();
         Self {
             window,
@@ -175,6 +223,7 @@ impl Panel {
             trial,
             trial_text,
             trial_action: Cell::new(TrialAction::Wait("")),
+            practice,
             microphone,
             speech,
             accessibility,
@@ -253,6 +302,9 @@ impl Panel {
             &self.source,
             &format!("当前来源 · {}", quick_panel::selected_title(c)),
         );
+        if self.practice.is_running() {
+            return;
+        }
         let action = trial_action(c, microphone, unlocked);
         self.trial_action.set(action);
         let (title, guidance) = match action {
@@ -307,6 +359,12 @@ impl Delegate {
         self.close_quick_panel();
         let panel = self.ivars().first_run.get_or_init(|| Panel::new(self));
         panel.updated.set(None);
+        #[cfg(debug_assertions)]
+        if NSApplication::sharedApplication(self.mtm()).activationPolicy()
+            == NSApplicationActivationPolicy::Prohibited
+        {
+            return;
+        }
         panel.window.makeKeyAndOrderFront(None);
         #[allow(deprecated)]
         NSApplication::sharedApplication(self.mtm()).activateIgnoringOtherApps(true);
@@ -325,15 +383,11 @@ impl Delegate {
         let Some(panel) = self.ivars().first_run.get() else {
             return false;
         };
-        let window = notification
-            .object()
-            .and_then(|obj| obj.downcast::<NSWindow>().ok());
-        if !window
-            .as_deref()
-            .is_some_and(|window| std::ptr::eq(window, &*panel.window))
-        {
+        if !panel.is_own_window(notification) {
             return false;
         }
+        self.first_run_practice_lost_focus("");
+        panel.practice.notice.set(None);
         self.with_controller(Controller::close_first_run_trial);
         panel.set_trial_text("");
         true
@@ -348,7 +402,11 @@ impl Delegate {
         else {
             return;
         };
-        let unlocked = self.can_prepare_permissions() && !self.ivars().control.borrow().preparing();
+        let unlocked = self.trial_unlocked();
+        if panel.practice.is_running() {
+            return;
+        }
+        panel.practice.notice.set(None);
         let mut repair = None;
         self.with_controller(|c| {
             let action = trial_action(c, c.capture_permission_status().0, unlocked);
@@ -359,13 +417,8 @@ impl Delegate {
                 TrialAction::Wait(_) => {}
                 TrialAction::Stop => c.stop(),
                 TrialAction::Start => {
-                    c.close_first_run_trial();
-                    if let Ok(SessionSource::Local(model)) = c.catalog.snapshot(&c.source_id) {
-                        if model.validate().is_ok() {
-                            c.start_first_run_trial(SessionSource::Local(model));
-                        } else {
-                            repair = Some(TrialAction::Models("当前来源不可用。"));
-                        }
+                    if let Err(reason) = start_trial(c) {
+                        repair = Some(TrialAction::Models(reason));
                     }
                 }
                 _ => {
@@ -432,8 +485,13 @@ impl Delegate {
             &self.ivars().shortcut_binding.get().label(),
             self.can_prepare_permissions() && !c.busy(),
         );
-        let unlocked = self.can_prepare_permissions() && !self.ivars().control.borrow().preparing();
+        let unlocked = self.trial_unlocked();
         panel.render_trial(c, microphone, unlocked);
+        panel.render_practice(self, c, microphone, unlocked);
+    }
+
+    fn trial_unlocked(&self) -> bool {
+        self.can_prepare_permissions() && !self.ivars().control.borrow().preparing()
     }
 
     fn can_prepare_permissions(&self) -> bool {
@@ -895,6 +953,21 @@ fn trial_fixture(delegate: &Delegate, panel: Panel, close_phase: Phase) {
     assert!(!shown().contains("Late result"));
     asr.send_result(next, Ok(""));
     settled(Phase::Ready, Some(""));
+
+    if close_phase == Phase::Recording {
+        let practice_delegate = Delegate::new(delegate.mtm());
+        practice_delegate
+            .ivars()
+            .controller
+            .replace(delegate.ivars().controller.take());
+        practice_delegate
+            .ivars()
+            .first_run
+            .set(Panel::new(&practice_delegate))
+            .ok()
+            .unwrap();
+        practice::fixture(&practice_delegate, &backend, &asr);
+    }
 }
 
 #[cfg(test)]
