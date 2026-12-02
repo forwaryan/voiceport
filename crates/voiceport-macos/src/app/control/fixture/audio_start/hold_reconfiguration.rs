@@ -154,6 +154,10 @@ pub(super) fn stop_while_reopening(
         Preferred,
         Fallback,
         StopDuringFallback,
+        PreferredUidChanged,
+        FallbackUidChanged,
+        RetryUidChanged,
+        LateUidChanged,
         RouteChanged,
     }
     let owner = &fixture.owner;
@@ -163,11 +167,19 @@ pub(super) fn stop_while_reopening(
         Case::Preferred,
         Case::Fallback,
         Case::StopDuringFallback,
+        Case::FallbackUidChanged,
+        Case::RetryUidChanged,
+        Case::LateUidChanged,
+        Case::PreferredUidChanged,
         Case::RouteChanged,
     ] {
         let preferred = matches!(
             case,
-            Case::Preferred | Case::Fallback | Case::StopDuringFallback
+            Case::Preferred
+                | Case::Fallback
+                | Case::StopDuringFallback
+                | Case::FallbackUidChanged
+                | Case::PreferredUidChanged
         );
         backend.set_default(if preferred { 2 } else { 1 });
         owner.with_controller(|c| c.microphone_uid = preferred.then(|| "fixture-1".into()));
@@ -187,14 +199,27 @@ pub(super) fn stop_while_reopening(
             let reply = fixture.call(&["dictation", "stop", &operation], 0);
             assert_eq!(reply["data"]["state"], "transcribing");
         };
-        if !matches!(case, Case::Fallback | Case::StopDuringFallback) {
+        if !matches!(
+            case,
+            Case::Fallback | Case::StopDuringFallback | Case::FallbackUidChanged
+        ) {
             stop();
         }
-        if matches!(case, Case::Late | Case::RouteChanged) {
+        if matches!(
+            case,
+            Case::Late | Case::RouteChanged | Case::RetryUidChanged | Case::LateUidChanged
+        ) {
             let (resume, entered) = backend.block_next_final_default_id();
+            if matches!(case, Case::RetryUidChanged) {
+                backend.reconfigure_next_start(44_100);
+            }
             second_open.send(true).unwrap();
             until(|| entered.try_recv().is_ok());
-            backend.reconfigure_open_input(44_100);
+            if matches!(case, Case::RetryUidChanged | Case::LateUidChanged) {
+                backend.replace_device_uid(1);
+            } else {
+                backend.reconfigure_open_input(44_100);
+            }
             if matches!(case, Case::RouteChanged) {
                 backend.set_default(2);
                 assert!(backend.notify_default_changed());
@@ -202,12 +227,18 @@ pub(super) fn stop_while_reopening(
             }
             resume.send(()).unwrap();
         } else {
-            let fallback = matches!(case, Case::StopDuringFallback)
-                .then(|| backend.block_next_default_query());
+            let fallback = matches!(case, Case::StopDuringFallback | Case::FallbackUidChanged)
+                .then(|| backend.block_next_default_details());
+            if matches!(case, Case::PreferredUidChanged) {
+                backend.replace_device_uid(1);
+            }
             backend.reconfigure_next_start(44_100);
             second_open.send(true).unwrap();
             if let Some((resume, entered)) = fallback {
                 until(|| entered.try_recv().is_ok());
+                if matches!(case, Case::FallbackUidChanged) {
+                    backend.replace_device_uid(2);
+                }
                 stop();
                 resume.send(()).unwrap();
             }
@@ -217,7 +248,14 @@ pub(super) fn stop_while_reopening(
             phase(fixture, Phase::Failed);
             released(fixture);
             let result = fixture.call(&["dictation", "result", &operation], 1);
-            let fragment = !matches!(case, Case::RouteChanged);
+            let fragment = !matches!(
+                case,
+                Case::RouteChanged
+                    | Case::FallbackUidChanged
+                    | Case::RetryUidChanged
+                    | Case::LateUidChanged
+                    | Case::PreferredUidChanged
+            );
             assert_eq!(result["data"]["fragment_available"], fragment, "{case:?}");
             if fragment {
                 fixture.call(&["dictation", "fragment", &operation], 0);
@@ -248,6 +286,7 @@ pub(super) fn stop_while_reopening(
             );
         }
         asr.assert_no_job();
+        backend.replace_device_uid(0);
     }
     backend.set_default(1);
     owner.with_controller(|c| c.microphone_uid = None);

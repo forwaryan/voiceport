@@ -191,8 +191,12 @@ fn open_route<T>(
             }
         }
     }
+    // A verified reconfiguration can exhaust the retry budget without
+    // leaving the preferred device's identity uncertain at Stop.
+    let verified_reconfiguration = matches!(&rejected, Some((_, OpenError::Reconfigured)));
     let failed = |error: OpenError| {
-        if uncertain && !matches!(error, OpenError::AdmissionClosed) {
+        let verified_stop = verified_reconfiguration && matches!(error, OpenError::AdmissionClosed);
+        if uncertain && !verified_stop {
             OpenError::Unverified(error.message())
         } else {
             error
@@ -581,7 +585,7 @@ impl DefaultWatch {
     }
 }
 
-fn verify_reopen(
+fn verify_route_identity(
     inventory: &dyn Inventory,
     device: &Device,
     watch: Option<&DefaultWatch>,
@@ -602,11 +606,27 @@ fn verify_reopen(
             .any(|current| device.same_input(current))
     };
     check()?;
-    if !unchanged {
+    if !unchanged || watch.is_some_and(|watch| !watch.admission.pending()) {
         return Err(INPUT_CHANGED.into());
     }
+    Ok(())
+}
+
+fn verify_reopen(
+    inventory: &dyn Inventory,
+    device: &Device,
+    watch: Option<&DefaultWatch>,
+    check: &impl Fn() -> Result<(), String>,
+    can_reopen: &impl Fn() -> bool,
+) -> Result<(), OpenError> {
+    verify_route_identity(inventory, device, watch, check)?;
     if let Some(watch) = watch {
         watch.verify(inventory, check)?;
+    }
+    if !can_reopen() {
+        // The numeric ID can survive a UID change during the final ID read.
+        verify_route_identity(inventory, device, watch, check)?;
+        return Err(OpenError::AdmissionClosed);
     }
     Ok(())
 }
@@ -618,19 +638,13 @@ impl ReopenBudget {
     fn reopen<T>(
         &mut self,
         mut result: Result<T, OpenError>,
-        can_reopen: &impl Fn() -> bool,
         verify: impl Fn() -> Result<(), OpenError>,
         open: impl Fn() -> Result<T, OpenError>,
     ) -> Result<T, OpenError> {
         loop {
             match result {
                 Err(OpenError::Reconfigured) => {
-                    // Even after Stop, require a verified route before
-                    // treating this configuration change as closed admission.
                     verify()?;
-                    if !can_reopen() {
-                        return Err(OpenError::AdmissionClosed);
-                    }
                     if self.0 == 0 {
                         return Err(OpenError::Reconfigured);
                     }
@@ -692,8 +706,15 @@ impl<T> PreparedInput<T> {
                     (input, prepared) = with_inventory(|inventory| {
                         budget.reopen(
                             Err(error),
-                            &can_reopen,
-                            || verify_reopen(inventory, &route.device, watch.as_ref(), check),
+                            || {
+                                verify_reopen(
+                                    inventory,
+                                    &route.device,
+                                    watch.as_ref(),
+                                    check,
+                                    &can_reopen,
+                                )
+                            },
                             || {
                                 OpenInput::open_checked(
                                     inventory,
@@ -707,6 +728,19 @@ impl<T> PreparedInput<T> {
                         )
                     })?;
                     input.default_watch = watch;
+                }
+                Err(OpenError::AdmissionClosed) if !can_reopen() => {
+                    // Admission checked the default ID, but an unchanged ID
+                    // does not prove the same device is still there.
+                    with_inventory(|inventory| {
+                        verify_route_identity(
+                            inventory,
+                            &route.device,
+                            input.default_watch.as_ref(),
+                            check,
+                        )
+                    })?;
+                    return Err(OpenError::AdmissionClosed);
                 }
                 Err(error) => return Err(error),
             }
@@ -768,8 +802,7 @@ impl OpenInput {
                     };
                     budget.reopen(
                         attempt(),
-                        &can_reopen,
-                        || verify_reopen(inventory, device, watch, check),
+                        || verify_reopen(inventory, device, watch, check, &can_reopen),
                         attempt,
                     )
                 })?;
@@ -802,6 +835,9 @@ impl OpenInput {
             verify()?;
         }
         if !can_open() {
+            // With no native open to verify UID, re-read identity before
+            // treating this as a verified interruption.
+            verify_route_identity(inventory, device, watch, &verify)?;
             return Err(OpenError::AdmissionClosed);
         }
         #[cfg(debug_assertions)]
