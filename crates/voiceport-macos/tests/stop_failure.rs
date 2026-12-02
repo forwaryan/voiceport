@@ -26,6 +26,10 @@ mod dictation_output;
 #[path = "../src/dictation_workflows.rs"]
 mod dictation_workflows;
 #[cfg(target_os = "macos")]
+#[allow(dead_code, unused_imports)] // Its libtest-only imports are inert in this harness.
+#[path = "../src/file_transcript.rs"]
+mod file_transcript;
+#[cfg(target_os = "macos")]
 #[allow(dead_code)]
 #[path = "../src/hotkey.rs"]
 mod hotkey;
@@ -37,6 +41,8 @@ mod local_audio;
 #[allow(dead_code, unused_imports)]
 #[path = "../src/local_models.rs"]
 mod local_models;
+#[cfg(target_os = "macos")]
+use file_transcript::FileTranscript;
 #[cfg(target_os = "macos")]
 #[allow(dead_code, unused_imports)]
 #[path = "../src/local_runtime.rs"]

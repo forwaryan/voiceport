@@ -57,13 +57,19 @@ fn local_file_has_offline_help_and_never_accepts_app_or_cloud_options() {
         let text = help["data"]["text"].as_str().unwrap();
         assert!(text.contains(MODEL));
         assert!(text.contains("WAV, M4A and MP3"));
-        let help = invoke(binary, temp.path(), &["skills", "get", "cli"], 0);
-        assert!(
-            help["data"]["text"]
-                .as_str()
-                .unwrap()
-                .contains("transcribe-local")
-        );
+        for args in [
+            &["transcribe-local", "--help"][..],
+            &["file", "export", "--help"][..],
+            &["skills", "get", "cli"][..],
+            &["skills", "get", "workflows"][..],
+        ] {
+            let help = invoke(binary, temp.path(), args, 0);
+            let text = help["data"]["text"].as_str().unwrap();
+            assert!(text.contains(
+                "Whisper Tiny (`orca:whisper-tiny`) with sherpa-onnx 2.0.1 on Apple Silicon macOS"
+            ));
+            assert!(!text.contains("../../../docs/LOCAL_MODELS.md"));
+        }
         for args in [
             vec!["transcribe-local", "input.wav"],
             vec![
@@ -261,10 +267,11 @@ fn local_batch_export_options_at_normal_entry_point() {
         );
         for options in [
             vec!["--format", "text"],
+            vec!["--format", "srt"],
             vec!["--output-dir"],
             vec!["--output-dir", "relative"],
             vec!["--output-dir", directory, "--output-dir", directory],
-            vec!["--output-dir", directory, "--format", "srt"],
+            vec!["--output-dir", directory, "--format", "vtt"],
             vec![
                 "--output-dir",
                 directory,
@@ -295,6 +302,7 @@ fn local_batch_export_options_at_normal_entry_point() {
             vec![],
             vec!["--format", "text"],
             vec!["--format", "markdown"],
+            vec!["--format", "srt"],
         ] {
             let mut args = vec![
                 "transcribe-local",
@@ -309,6 +317,28 @@ fn local_batch_export_options_at_normal_entry_point() {
             assert_eq!(response["error"]["code"], code);
             assert!(response["data"].is_null());
         }
+        let (exit, code) = if native {
+            (1, "unsupported_format")
+        } else {
+            (7, "unsupported")
+        };
+        let response = invoke(
+            binary,
+            temp.path(),
+            &[
+                "transcribe-local",
+                "absent.wav",
+                "--model",
+                "orca:sensevoice",
+                "--output-dir",
+                directory,
+                "--format",
+                "srt",
+            ],
+            exit,
+        );
+        assert_eq!(response["error"]["code"], code);
+        assert!(response["data"].is_null());
     }
     assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 0);
 }

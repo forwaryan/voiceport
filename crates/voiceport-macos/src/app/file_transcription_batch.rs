@@ -60,13 +60,13 @@ fn state_label(state: Option<State>) -> &'static str {
 }
 
 impl Batch {
-    fn successful_results<'a>(
+    pub(super) fn successful_results<'a>(
         &'a self,
         jobs: &'a service::Jobs,
-    ) -> impl Iterator<Item = (&'a std::path::Path, &'a str)> {
+    ) -> impl Iterator<Item = (&'a std::path::Path, &'a crate::FileTranscript)> {
         self.rows.iter().filter_map(move |row| {
-            let (_, text) = jobs.result(row.operation()?).ok()?;
-            Some((row.path.as_path(), text?))
+            let result = jobs.export_result(row.operation()?)?;
+            Some((row.path.as_path(), result))
         })
     }
 
@@ -187,14 +187,7 @@ impl Page {
                 format,
                 batch.successful_results(&controller.file_jobs),
             );
-            let written = outcomes.iter().filter(|outcome| outcome.is_ok()).count();
-            let failed = outcomes.len() - written;
-            let message = if failed == 0 {
-                format!("已导出 {written} 项。")
-            } else {
-                format!("已导出 {written} 项，{failed} 项保存失败。请检查所选目录。")
-            };
-            set_label(&self.notice, &message);
+            set_label(&self.notice, &export::batch_export_message(&outcomes));
         });
     }
 
@@ -251,22 +244,31 @@ impl Page {
         let current = row
             .and_then(Row::operation)
             .and_then(|id| jobs.result(id).ok());
-        let text = current.and_then(|(_, text)| text);
+        let result =
+            current.and_then(|(status, text)| text.map(|text| (status.operation.as_str(), text)));
         if let Some(row) = row {
-            let error = match &row.state {
-                RowState::Failed(error) => Some(error),
-                _ => current.and_then(|(status, _)| status.error.as_ref()),
-            };
-            let label = state_label(row.display_state(jobs));
-            let key = format!("{}:{label}", self.queue.selectedRow());
-            let detail = text.unwrap_or_else(|| error.map_or(label, |error| error.message));
-            self.show_result(Some((&key, &row.name, detail)));
+            if let Some((id, text)) = result {
+                self.show_result(Some((id, &row.name, text)));
+            } else {
+                let error = match &row.state {
+                    RowState::Failed(error) => Some(error),
+                    _ => current.and_then(|(status, _)| status.error.as_ref()),
+                };
+                let label = state_label(row.display_state(jobs));
+                let key = format!("{}:{label}", self.queue.selectedRow());
+                let detail = error.map_or(label, |error| error.message);
+                self.show_result(Some((&key, &row.name, detail)));
+            }
         } else {
             self.show_result(None);
         }
-        self.save_text.setEnabled(can_choose && text.is_some());
-        self.save_markdown.setEnabled(can_choose && text.is_some());
-        self.save_batch.setEnabled(can_choose && completed > 0);
+        let can_export_result = can_choose && result.is_some();
+        self.save_text.setEnabled(can_export_result);
+        self.save_markdown.setEnabled(can_export_result);
+        self.refresh_subtitle_export(jobs, result.map(|(id, _)| id), can_choose);
+        self.save_batch.setEnabled(
+            can_choose && batch.started && batch.successful_results(jobs).next().is_some(),
+        );
         set_label(
             &self.activity,
             if cancelling {

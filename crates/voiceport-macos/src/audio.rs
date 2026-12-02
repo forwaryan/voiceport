@@ -25,7 +25,7 @@ use std::ptr::NonNull;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Instant;
 
 #[path = "audio_diagnostics.rs"]
@@ -286,6 +286,7 @@ impl Recorder {
             let speech_active = Arc::new(AtomicBool::new(live));
             let request = speech.as_ref().map(|s| s.request.clone());
             let sink = Arc::new(Sink {
+                first_frame: Default::default(),
                 state: Mutex::new(SinkState {
                     format: format.clone(),
                     maximum_frames: (unsafe { format.sampleRate() } * MAXIMUM_SECONDS as f64)
@@ -342,6 +343,13 @@ impl Recorder {
 
     pub(crate) fn route(&self) -> Option<&Route> {
         self.route.as_ref()
+    }
+
+    fn initial_frames(&self) -> Option<InitialFrames> {
+        Some(InitialFrames {
+            first_frame: self.sink.as_ref()?.first_frame.clone(),
+            tap: self.input.as_ref()?.tap(),
+        })
     }
 
     /// Replace only the engine and tap. Never restart a transcription job, reset
@@ -762,7 +770,21 @@ fn resolve_locale(language: &str, supported: &[String], preferred: &[String]) ->
     candidates.into_iter().next()
 }
 
+/// A one-shot signal from the sink, valid only while its original tap is live.
+pub(crate) struct InitialFrames {
+    first_frame: Arc<AtomicBool>,
+    tap: Weak<devices::TapGate>,
+}
+
+impl InitialFrames {
+    fn take(&self) -> bool {
+        self.first_frame.swap(false, Ordering::AcqRel)
+            && self.tap.upgrade().is_some_and(|tap| tap.is_valid())
+    }
+}
+
 struct Sink {
+    first_frame: Arc<AtomicBool>,
     state: Mutex<SinkState>,
     events: Arc<Events>,
     speech_active: Arc<AtomicBool>,
@@ -861,18 +883,28 @@ impl Sink {
             if observe {
                 state.diagnostics.callback();
             }
-            match state.consume(buffer, self.speech_active.load(Ordering::Acquire), observe) {
-                Ok(true) => Some(AudioEvent::LimitReached),
-                Ok(false) => state.local_error.take().map(AudioEvent::Failed),
-                Err(error) => {
-                    state.valid = false;
-                    state.accepting = false;
-                    state.diagnostics.unavailable();
-                    Some(AudioEvent::Failed(format!(
-                        "录音写入失败，请重新录音：{error}"
-                    )))
-                }
+            let first = state.frames == 0;
+            let event =
+                match state.consume(buffer, self.speech_active.load(Ordering::Acquire), observe) {
+                    Ok(false) if first && state.frames > 0 && state.local_error.is_none() => {
+                        self.first_frame.store(true, Ordering::Release);
+                        None
+                    }
+                    Ok(true) => Some(AudioEvent::LimitReached),
+                    Ok(false) => state.local_error.take().map(AudioEvent::Failed),
+                    Err(error) => {
+                        state.valid = false;
+                        state.accepting = false;
+                        state.diagnostics.unavailable();
+                        Some(AudioEvent::Failed(format!(
+                            "录音写入失败，请重新录音：{error}"
+                        )))
+                    }
+                };
+            if event.is_some() {
+                self.first_frame.store(false, Ordering::Release);
             }
+            event
         };
         if let Some(event) = event {
             self.events.send(event);
@@ -1579,6 +1611,7 @@ pub(crate) mod stop_failure_fixture {
             active: AtomicBool::new(true),
         });
         let sink = Arc::new(Sink {
+            first_frame: Default::default(),
             state: Mutex::new(SinkState {
                 format,
                 maximum_frames: 48_000 * MAXIMUM_SECONDS,
@@ -1762,6 +1795,7 @@ mod tests {
         recording.secure_audio_file().unwrap();
         let (sender, receiver) = std::sync::mpsc::channel();
         let sink = Arc::new(Sink {
+            first_frame: Default::default(),
             state: Mutex::new(SinkState {
                 format: format.clone(),
                 maximum_frames: 48000,
@@ -1831,6 +1865,11 @@ mod tests {
             }
             let (result, diagnostics) = sink.finish();
             let frames_observed = frames.unwrap_or(0);
+            assert_eq!(
+                sink.first_frame.load(Ordering::Acquire),
+                frames_observed > 0,
+                "{case}"
+            );
             assert_eq!(result.is_ok(), frames_observed > 0, "{case}");
             assert_eq!(diagnostics.signal, expected, "{case}");
             assert_eq!(
@@ -1853,6 +1892,50 @@ mod tests {
             assert_eq!(diagnostics.timings.delivery, None);
             assert!(events.try_recv().is_err(), "{case}");
         }
+    }
+
+    #[test]
+    fn recording_ready_cue_leaves_encoded_samples_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let store =
+            storage::Storage::at(dir.path().canonicalize().unwrap().join(storage::NAMESPACE));
+        let (format, buffer) = synthetic_buffer(48_000., 1, 4800);
+        unsafe {
+            let samples = (*buffer.floatChannelData()).as_ptr();
+            for frame in 0..4800 {
+                samples.add(frame).write((frame as f32 * 0.04).sin() * 0.25);
+            }
+        }
+        let encode = |read_readiness: bool| {
+            let recording = store.create_recording().unwrap();
+            let (sink, _) = diagnostic_sink(&recording, &format, 90);
+            let tap = Arc::new(devices::TapGate::default());
+            let readiness = InitialFrames {
+                first_frame: sink.first_frame.clone(),
+                tap: Arc::downgrade(&tap),
+            };
+            assert!(!readiness.take());
+            sink.consume(&buffer);
+            if read_readiness {
+                assert!(readiness.take());
+                assert!(!readiness.take());
+            }
+            sink.consume(&buffer);
+            if read_readiness {
+                assert!(!readiness.take());
+            }
+            sink.finish().0.unwrap();
+            let mut decoded = Vec::new();
+            read_pcm_buffers(recording.path(), |buffer| {
+                let pcm = pcm_samples(buffer, 4096)?;
+                decoded.extend((0..pcm.frames).map(|frame| (pcm.sample)(frame, 0)));
+                Ok(())
+            })
+            .unwrap();
+            assert!(decoded.iter().any(|sample| sample.abs() > 0.1));
+            decoded
+        };
+        assert_eq!(encode(true), encode(false));
     }
 
     #[test]
@@ -1991,6 +2074,7 @@ mod tests {
         let (sender, receiver) = std::sync::mpsc::channel();
         let (local, incoming) = crate::local_audio::channel();
         let sink = Sink {
+            first_frame: Default::default(),
             state: Mutex::new(SinkState {
                 format,
                 maximum_frames: 5001,
@@ -2070,6 +2154,7 @@ mod tests {
         }
         let (sender, events) = std::sync::mpsc::channel();
         let sink = Sink {
+            first_frame: Default::default(),
             state: Mutex::new(SinkState {
                 format,
                 maximum_frames: 48000,
@@ -2121,6 +2206,7 @@ mod tests {
         writer.file = None; // Inject an unavailable native writer, no device required.
         let (sender, receiver) = std::sync::mpsc::channel();
         let sink = Sink {
+            first_frame: Default::default(),
             state: Mutex::new(SinkState {
                 format,
                 maximum_frames: 48_000,

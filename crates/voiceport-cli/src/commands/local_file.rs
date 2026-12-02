@@ -45,8 +45,13 @@ pub(super) async fn execute(args: &[String]) -> Result<Response, Response> {
     let output_dir = output_dir.map(PathBuf::from);
     let output = match (output_dir.as_deref(), format.as_deref()) {
         (None, None) => None,
-        (Some(dir), None | Some("text")) if dir.is_absolute() => Some((dir, FileFormat::Text)),
-        (Some(dir), Some("markdown")) if dir.is_absolute() => Some((dir, FileFormat::Markdown)),
+        (Some(dir), format) if dir.is_absolute() => Some((
+            dir,
+            format
+                .unwrap_or("text")
+                .parse::<FileFormat>()
+                .map_err(|_| invalid())?,
+        )),
         _ => return Err(invalid()),
     };
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -58,11 +63,13 @@ pub(super) async fn execute(args: &[String]) -> Result<Response, Response> {
             "destination": {"kind": "on_device"},
             "delivery": "none",
         });
+        let subtitles = output.is_some_and(|(_, format)| format == FileFormat::Srt);
         let (paths, mut results) = run_cancellable(move |cancel, interrupted| {
             let results = if let [path] = paths.as_slice() {
-                let text =
-                    voiceport_macos::transcribe_local_file(path, &model, &language, &cancel)?;
-                vec![Ok(text)]
+                let result = voiceport_macos::transcribe_local_file(
+                    path, &model, &language, &cancel, subtitles,
+                )?;
+                vec![Ok(result)]
             } else {
                 voiceport_macos::transcribe_local_batch(
                     &paths,
@@ -70,16 +77,17 @@ pub(super) async fn execute(args: &[String]) -> Result<Response, Response> {
                     &language,
                     &cancel,
                     interrupted,
+                    subtitles,
                 )?
             };
             Ok((paths, results))
         })
         .await?;
         if paths.len() == 1 && output.is_none() {
-            let text = results
+            let result = results
                 .remove(0)
                 .expect("single-file recognition reports errors directly");
-            data["text"] = text.into();
+            data["text"] = result.text.into();
             return Ok(Response::ok(data));
         }
         batch_response(data, &paths, results, output)
@@ -102,22 +110,18 @@ fn is_value(value: &str) -> bool {
 fn batch_response(
     mut data: serde_json::Value,
     paths: &[PathBuf],
-    results: Vec<Result<String, voiceport_control::Failure>>,
+    results: Vec<Result<voiceport_macos::FileTranscript, voiceport_control::Failure>>,
     output: Option<(&std::path::Path, FileFormat)>,
 ) -> Result<Response, Response> {
     let failed = results.iter().any(Result::is_err);
     let mut export_failed = false;
     if let Some((directory, format)) = output {
         use serde_json::json;
-        use voiceport_macos::file_export::{ExportFormat, save_batch};
-        let format = match format {
-            FileFormat::Text => ExportFormat::Text,
-            FileFormat::Markdown => ExportFormat::Markdown,
-        };
+        use voiceport_macos::file_export::{ExportError, save_batch};
         let successes: Vec<_> = paths
             .iter()
             .zip(&results)
-            .filter_map(|(path, result)| Some((path.as_path(), result.as_deref().ok()?)))
+            .filter_map(|(path, result)| Some((path.as_path(), result.as_ref().ok()?)))
             .collect();
         let outcomes = save_batch(directory, format, successes.iter().copied());
         let written_count = outcomes.iter().filter(|result| result.is_ok()).count();
@@ -128,8 +132,13 @@ fn batch_response(
             .zip(outcomes)
             .map(|((path, _), result)| match result {
                 Ok(output) => json!({"path": path, "output": output}),
-                Err(_) => json!({"path": path, "error": {
-                    "code": "export_error", "message": "无法将结果保存到所选目录。"
+                Err(error) => json!({"path": path, "error": {
+                    "code": error.code(),
+                    "message": if matches!(error, ExportError::Write) {
+                        "无法将结果保存到所选目录。"
+                    } else {
+                        error.message()
+                    }
                 }}),
             })
             .collect();
@@ -142,7 +151,7 @@ fn batch_response(
         .iter()
         .zip(results)
         .map(|(path, result)| match result {
-            Ok(text) => serde_json::json!({"path": path, "text": text}),
+            Ok(result) => serde_json::json!({"path": path, "text": result.text}),
             Err(error) => serde_json::json!({"path": path, "error": error}),
         })
         .collect();
@@ -226,12 +235,12 @@ mod tests {
             base.clone(),
             &paths,
             vec![
-                Ok("one".into()),
+                Ok(voiceport_macos::FileTranscript::plain("one")),
                 Err(voiceport_control::Failure {
                     code: "invalid_audio".into(),
                     message: "bad fixture".into(),
                 }),
-                Ok("one".into()),
+                Ok(voiceport_macos::FileTranscript::plain("one")),
             ],
             None,
         )
@@ -246,8 +255,16 @@ mod tests {
                 {"path": "first.wav", "text": "one"},
             ]})
         );
-        let success =
-            batch_response(base, &paths, vec![Ok("ok".into()); paths.len()], None).unwrap();
+        let success = batch_response(
+            base,
+            &paths,
+            paths
+                .iter()
+                .map(|_| Ok(voiceport_macos::FileTranscript::plain("ok")))
+                .collect(),
+            None,
+        )
+        .unwrap();
         assert_eq!(success.exit_code(), 0);
         assert_eq!(
             success.data["results"].as_array().unwrap().len(),
@@ -270,9 +287,9 @@ mod tests {
             json!({}),
             &paths,
             vec![
-                Ok("[link](local)".into()),
+                Ok(voiceport_macos::FileTranscript::plain("[link](local)")),
                 Err(invalid_audio()),
-                Ok("last".into()),
+                Ok(voiceport_macos::FileTranscript::plain("last")),
             ],
             Some((directory, FileFormat::Markdown)),
         )
@@ -303,7 +320,10 @@ mod tests {
         let partial = batch_response(
             json!({}),
             &[PathBuf::from("invalid\0stem.wav"), paths[2].clone()],
-            vec![Ok("cannot save".into()), Ok("saved".into())],
+            vec![
+                Ok(voiceport_macos::FileTranscript::plain("cannot save")),
+                Ok(voiceport_macos::FileTranscript::plain("saved")),
+            ],
             Some((directory, FileFormat::Text)),
         )
         .unwrap_err();
@@ -321,7 +341,7 @@ mod tests {
         let empty = batch_response(
             json!({}),
             &paths,
-            vec![Err(invalid_audio()); paths.len()],
+            paths.iter().map(|_| Err(invalid_audio())).collect(),
             Some((directory, FileFormat::Text)),
         )
         .unwrap_err();
