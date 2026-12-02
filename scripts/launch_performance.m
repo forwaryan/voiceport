@@ -17,9 +17,9 @@ int vp_console(unsigned session) {
         return 0;
     @autoreleasepool {
         NSDictionary *info = CFBridgingRelease(CGSessionCopyCurrentDictionary());
-        return [info[@"kCGSSessionUserIDKey"] isEqual:@(getuid())] &&
-               [info[@"kCGSessionOnConsoleKey"] isEqual:@YES] &&
-               [info[@"kCGSessionLoginDoneKey"] isEqual:@YES] &&
+        return [info[(__bridge NSString *)kCGSessionUserIDKey] isEqual:@(getuid())] &&
+               [info[(__bridge NSString *)kCGSessionOnConsoleKey] isEqual:@YES] &&
+               [info[(__bridge NSString *)kCGSessionLoginDoneKey] isEqual:@YES] &&
                ![info[@"CGSSessionScreenIsLocked"] boolValue];
     }
 }
