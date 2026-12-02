@@ -162,6 +162,8 @@ pub fn isolated_audio_start_regression(
     mtm: MainThreadMarker,
     cli: &Path,
     quit_child_root: Option<&Path>,
+    alert_probe: *const (),
+    alert_count: fn() -> u32,
 ) {
     let app = NSApplication::sharedApplication(mtm);
     let folder = quit_child_root.is_none().then(|| {
@@ -1338,7 +1340,7 @@ pub fn isolated_audio_start_regression(
     backend.set_samples(1024, 0.125);
     println!("audio-start immediate stop: admitted input with zero frames did not submit ASR");
 
-    ready_cue::exercise(&fixture, &backend, &asr);
+    ready_cue::exercise(&fixture, &backend, &asr, alert_probe, alert_count);
 
     prepare();
     let first = backend.counts();

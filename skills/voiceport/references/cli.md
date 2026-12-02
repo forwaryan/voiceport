@@ -85,7 +85,7 @@ These actions use the eligible result still visible in the App, with a fallback 
 
 - `preferences get` reads `source`, `language`, `languages`, `automatic_input`, `status_overlay`, `recording_mode`, `recording_ready_cue`, and `shortcut` (`label`, `registration`).
 - `preferences set language CODE|auto`, `preferences set automatic-input on|off`, `preferences set status-overlay on|off`, and `preferences set recording-mode toggle|hold` persist through the running App. Make settings changes when idle. Speech language validation uses the selected source's supported hints. Changing automatic input applies to subsequent GUI dictation. Changing the recording mode discards old queued shortcut edges.
-- `preferences set recording-ready-cue on|off` changes the macOS App's [recording-ready sound](../../../docs/MICROPHONE.md#录音就绪提示音). It defaults to off and applies to ordinary dictation started in the App or by its shortcut.
+- `preferences set recording-ready-cue on|off` controls the macOS App's recording-ready sound (default off). Ordinary dictation started from the App or its shortcut requests the system alert once, after the first nonempty audio frame and only while the original recording is still active. No cue for CLI recordings, cancelled starts, or input recovery. Speakers can feed the cue back into the microphone; use headphones or disable it to avoid that. [More about microphone settings](https://github.com/forwaryan/voiceport/blob/main/docs/MICROPHONE.md).
 - `app open shortcut` requires a real keypress and explicit Save in the native recorder. Read `preferences get` after saving to verify the binding and registration.
 
 ## Microphone

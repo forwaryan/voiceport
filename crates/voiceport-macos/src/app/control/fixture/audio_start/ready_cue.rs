@@ -1,25 +1,18 @@
 use super::*;
 use crate::controller::AudioFixtureAsr;
 
-pub(super) fn exercise(fixture: &Fixture<'_>, backend: &Backend, asr: &AudioFixtureAsr) {
+pub(super) fn exercise(
+    fixture: &Fixture<'_>,
+    backend: &Backend,
+    asr: &AudioFixtureAsr,
+    probe: *const (),
+    plays: fn() -> u32,
+) {
     let owner = &fixture.owner;
     let defaults = Defaults::new();
-    assert!(
-        owner
-            .ivars()
-            .recording_ready_cue_fixture
-            .set(crate::app::recording_ready_cue::Fixture {
-                defaults: defaults.store.clone(),
-                plays: Cell::new(0),
-            })
-            .is_ok()
-    );
-    let plays = &owner
-        .ivars()
-        .recording_ready_cue_fixture
-        .get()
-        .unwrap()
-        .plays;
+    let cue = crate::app::recording_ready_cue::Fixture::new(defaults.store.clone(), probe);
+    assert!(owner.ivars().recording_ready_cue_fixture.set(cue).is_ok());
+    let poll_cue = || owner.poll_recording_ready_cue();
     let view = NSView::initWithFrame(NSView::alloc(owner.mtm()), rect(0., 0., 550., 450.));
     owner.build_settings_page(&view);
     let setting = owner.ivars().recording_ready_cue_switch.get().unwrap();
@@ -28,7 +21,8 @@ pub(super) fn exercise(fixture: &Fixture<'_>, backend: &Backend, asr: &AudioFixt
     assert_eq!(setting.state(), NSControlStateValueOff);
     owner.toggle_action(sel!(toggle:), None);
     sampled(fixture);
-    assert_eq!(plays.get(), 0);
+    poll_cue();
+    assert_eq!(plays(), 0, "disabled after the first admitted frame");
     let cancel = || {
         owner.cancel_action(sel!(cancel:), None);
         released(fixture);
@@ -80,32 +74,53 @@ pub(super) fn exercise(fixture: &Fixture<'_>, backend: &Backend, asr: &AudioFixt
         phase(fixture, Phase::Ready);
         released(fixture);
     };
+    let opens = backend.counts();
+    let resume_open = backend.block_next_open();
+    start(ShortcutMode::Hold);
+    until(|| backend.counts().0 > opens.0);
+    phase(fixture, Phase::Permissions);
+    release();
+    phase(fixture, Phase::Idle);
+    resume_open.send(true).unwrap();
+    released(fixture);
+    poll_cue();
+    assert_eq!(
+        (backend.counts().2, plays()),
+        (opens.2, 0),
+        "released before tap admission"
+    );
+
     for mode in [ShortcutMode::Hold, ShortcutMode::Toggle] {
-        let before = plays.get();
+        let before = plays();
         let (first_frame, entered) = backend.block_next_samples();
         start(mode);
         phase(fixture, Phase::Recording);
         until(|| entered.try_recv().is_ok());
         assert_eq!(fixture.call(&["status"], 0)["data"]["state"], "recording");
-        assert_eq!(plays.get(), before, "capture opened without any frames");
+        assert_eq!(plays(), before, "capture opened without any frames");
 
         let (next_frame, entered) = backend.block_next_samples();
         first_frame.send(()).unwrap();
         entered
             .recv_timeout(LIMIT)
             .expect("audio progresses without the AppKit run loop");
-        assert_eq!(plays.get(), before);
-        until(|| plays.get() == before + 1);
+        assert_eq!(plays(), before);
+        until(|| plays() == before + 1);
         assert_eq!(fixture.call(&["status"], 0)["data"]["state"], "recording");
         let (third_frame, entered) = backend.block_next_samples();
         next_frame.send(()).unwrap();
         until(|| entered.try_recv().is_ok());
-        assert_eq!(plays.get(), before + 1);
+        poll_cue();
+        assert_eq!(
+            plays(),
+            before + 1,
+            "additional admitted frame cannot replay"
+        );
         stop(mode);
         pump();
         third_frame.send(()).unwrap();
         finish();
-        assert_eq!(plays.get(), before + 1);
+        assert_eq!(plays(), before + 1);
 
         // The first frame is pending when the same tick sees the stop edge.
         let (first_frame, entered) = backend.block_next_samples();
@@ -119,10 +134,10 @@ pub(super) fn exercise(fixture: &Fixture<'_>, backend: &Backend, asr: &AudioFixt
         owner.tick(sel!(tick:), None);
         next_frame.send(()).unwrap();
         finish();
-        assert_eq!(plays.get(), before + 1);
+        assert_eq!(plays(), before + 1);
     }
 
-    let before = plays.get();
+    let before = plays();
     let (first_frame, entered) = backend.block_next_samples();
     start(ShortcutMode::Hold);
     phase(fixture, Phase::Recording);
@@ -131,16 +146,12 @@ pub(super) fn exercise(fixture: &Fixture<'_>, backend: &Backend, asr: &AudioFixt
     first_frame.send(()).unwrap();
     sampled(fixture);
     owner.tick(sel!(tick:), None);
-    assert_eq!(
-        plays.get(),
-        before,
-        "physical release ahead of Carbon key-up"
-    );
+    assert_eq!(plays(), before, "physical release ahead of Carbon key-up");
     release();
     pump();
     finish();
 
-    for invalidate in [false, true] {
+    let pending_first_frame = || {
         let (first_frame, entered) = backend.block_next_samples();
         start(ShortcutMode::Toggle);
         phase(fixture, Phase::Recording);
@@ -148,29 +159,70 @@ pub(super) fn exercise(fixture: &Fixture<'_>, backend: &Backend, asr: &AudioFixt
         let (next_frame, entered) = backend.block_next_samples();
         first_frame.send(()).unwrap();
         entered.recv_timeout(LIMIT).unwrap();
-        if invalidate {
-            backend.reconfigure_open_input(48_000);
-            owner.tick(sel!(tick:), None);
-            assert_eq!(
-                plays.get(),
-                before,
-                "an invalidated tap cannot signal readiness"
-            );
-        }
-        owner.cancel_action(sel!(cancel:), None);
-        next_frame.send(()).unwrap();
-        released(fixture);
-        assert_eq!(
-            plays.get(),
-            before,
-            "cancelled capture cannot signal readiness"
-        );
-    }
+        next_frame
+    };
+    let next_frame = pending_first_frame();
+    owner.cancel_action(sel!(cancel:), None);
+    poll_cue();
+    assert_eq!(plays(), before, "cancel with a pending first frame");
+    next_frame.send(()).unwrap();
+    released(fixture);
+
+    let next_frame = pending_first_frame();
+    owner.with_controller(|c| {
+        c.emit_fixture_audio_failure(c.state.generation(), "Synthetic writer failure")
+    });
+    owner.tick(sel!(tick:), None);
+    phase(fixture, Phase::Failed);
+    assert_eq!(
+        plays(),
+        before,
+        "capture failure takes precedence over the pending cue"
+    );
+    next_frame.send(()).unwrap();
+    released(fixture);
+
+    let next_frame = pending_first_frame();
+    backend.reconfigure_open_input(48_000);
+    poll_cue();
+    assert_eq!(
+        plays(),
+        before,
+        "an invalidated tap cannot signal readiness"
+    );
+    let opens = backend.counts().0;
+    let reopen = backend.block_next_open();
+    next_frame.send(()).unwrap();
+    until(|| backend.counts().0 > opens);
+    let (recovered_frame, entered) = backend.block_next_samples();
+    reopen.send(true).unwrap();
+    until(|| {
+        let mut recovered = false;
+        owner.with_controller(|c| {
+            recovered = c
+                .microphone_route()
+                .is_some_and(|r| r.contains("已恢复录音"))
+        });
+        recovered
+    });
+    until(|| entered.try_recv().is_ok());
+    let (next_frame, entered) = backend.block_next_samples();
+    recovered_frame.send(()).unwrap();
+    entered.recv_timeout(LIMIT).unwrap();
+    poll_cue();
+    assert_eq!(
+        plays(),
+        before,
+        "confirmed replacement and its new frames cannot replay"
+    );
+    owner.cancel_action(sel!(cancel:), None);
+    next_frame.send(()).unwrap();
+    released(fixture);
     backend.set_samples(0, 0.);
     start(ShortcutMode::Toggle);
     phase(fixture, Phase::Recording);
     assert_eq!(
-        plays.get(),
+        plays(),
         before,
         "cancelled tap and its successor have no cue"
     );
@@ -188,12 +240,20 @@ pub(super) fn exercise(fixture: &Fixture<'_>, backend: &Backend, asr: &AudioFixt
     fail.send(false).unwrap();
     phase(fixture, Phase::Failed);
     released(fixture);
+    poll_cue();
+    assert_eq!(
+        plays(),
+        before,
+        "permission and device failures did not submit an alert"
+    );
     let cli = cli_start(fixture);
     sampled(fixture);
+    poll_cue();
     fixture.call(&["dictation", "cancel", &cli], 0);
     released(fixture);
-    assert_eq!(plays.get(), before);
+    assert_eq!(plays(), before);
     println!(
-        "recording-ready-cue: isolated GUI/CLI settings, Hold/Toggle, first frame, repeat, stop, cancel, stale, denied, device failure and CLI exclusion passed"
+        "recording-ready-cue: {} AudioServicesPlayAlertSoundWithCompletion calls on main with ID 0x1000 and null completion; GUI/CLI, Hold/Toggle, early release, repeat, cancellation, failure and recovery passed",
+        plays()
     );
 }

@@ -313,6 +313,20 @@ class RealBundleTests(unittest.TestCase):
         self.assertTrue(validate(self.app, self.native)['main_signed_copy_matches'])
         self.assertFalse((self.app / 'Contents/Helpers').exists())
 
+    def test_installed_cli_recording_ready_help_is_self_contained(self):
+        cli = self.app / 'Contents/MacOS/voiceport'
+        reference = self.app / 'Contents/Resources/skills/voiceport/references/cli.md'
+        guide = json.loads(subprocess.check_output([cli, '--json', 'skills', 'get', 'cli'], timeout=15))
+        self.assertEqual(guide['data']['text'].encode(), reference.read_bytes())
+        ready = next(line for line in guide['data']['text'].splitlines()
+                     if line.startswith('- `preferences set recording-ready-cue '))
+        for text in ('default off', 'first nonempty audio frame', 'feed the cue back into the microphone'):
+            self.assertIn(text, ready)
+        self.assertIn('](https://github.com/forwaryan/voiceport/blob/main/docs/MICROPHONE.md)', ready)
+        self.assertNotIn('../../../docs/', ready)
+        self.assertIn('preferences set recording-ready-cue on|off',
+                      subprocess.check_output([cli, 'preferences', '--help'], text=True, timeout=15))
+
     def test_cli_and_skill_are_bound_to_current_source_and_build(self):
         result = validate(self.app, self.native)
         self.assertTrue(result['cli_signed_copy_matches'])
