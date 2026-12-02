@@ -1,0 +1,178 @@
+use super::*;
+use crate::{
+    delivery::model::ApplicationTarget, dictation_app_rules::AppRuleSelection,
+    dictation_workflows::Preset,
+};
+use std::borrow::Cow;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Action {
+    Start,
+    Stop,
+    Add,
+    Source,
+    Language,
+    Refresh,
+    AppRule,
+    Checks,
+}
+
+impl Action {
+    pub(super) fn title(self) -> &'static str {
+        match self {
+            Self::Start => "开始听写",
+            Self::Stop => "停止并转写",
+            Self::Add => "添加转写方式…",
+            Self::Source => "更换来源",
+            Self::Language => "调整语言",
+            Self::Refresh => "重新检查来源",
+            Self::AppRule => "检查应用规则…",
+            Self::Checks => "首次使用与自检…",
+        }
+    }
+}
+
+pub(super) struct Readiness<'a> {
+    pub state: &'static str,
+    pub action: Option<Action>,
+    pub reason: Option<Cow<'a, str>>,
+    pub local_preset: Option<&'a Preset>,
+}
+
+impl<'a> Readiness<'a> {
+    pub(super) fn read(c: &'a Controller, snapshot: &menu_surface::Snapshot) -> Self {
+        Self::project(
+            c,
+            snapshot,
+            || c.capture_permission_status().0,
+            || {
+                let app = NSWorkspace::sharedWorkspace().frontmostApplication();
+                let own_app = app
+                    .as_ref()
+                    .is_some_and(|app| app.processIdentifier() == std::process::id() as i32);
+                (
+                    own_app,
+                    app.as_deref().and_then(crate::hotkey::application_target),
+                )
+            },
+        )
+    }
+
+    pub(super) fn project(
+        c: &'a Controller,
+        snapshot: &menu_surface::Snapshot,
+        microphone: impl FnOnce() -> &'static str,
+        frontmost: impl FnOnce() -> (bool, Option<ApplicationTarget>),
+    ) -> Self {
+        let mut panel = Self {
+            state: "就绪",
+            action: Some(Action::Start),
+            reason: None,
+            local_preset: None,
+        };
+        if c.state.phase == Phase::Recording {
+            panel.state = snapshot.state;
+            panel.action = snapshot.can_toggle.then_some(Action::Stop);
+            panel.reason = c.active_app_rule().map(Cow::Borrowed);
+            return panel;
+        }
+        if !snapshot.idle || !snapshot.can_toggle {
+            let state = if snapshot.appearance == StatusAppearance::Working {
+                snapshot.state
+            } else {
+                "当前操作尚未结束"
+            };
+            return panel.with_state(state, None, c.active_app_rule().map(Cow::Borrowed));
+        }
+        if c.discovering() {
+            return panel.with_state("正在检查来源…", None, None);
+        }
+        if c.catalog_refresh_failed() {
+            return panel.with_state("来源检查未完成", Some(Action::Refresh), None);
+        }
+
+        let (own_app, target) = if c.automatic || c.workflows.app_rules.enabled {
+            frontmost()
+        } else {
+            (false, None)
+        };
+        // Match exactly the frontmost route used by the menu's Controller start.
+        // The catalog is the read-only snapshot. Startup still pins the source,
+        // validates local files and acquires the current input target.
+        match c.app_rule_for_target(target.as_ref()) {
+            AppRuleSelection::Application {
+                preset,
+                local_source: true,
+            } => {
+                panel.local_preset = Some(preset);
+                let issue = match preset.source(&c.catalog) {
+                    Ok(source) if source.is_local() => None,
+                    Ok(_) => Some("应用规则仅可选择 VoicePort 的本机模型。".into()),
+                    Err(error) => Some(error),
+                };
+                if let Some(issue) = issue {
+                    return panel.with_state(
+                        "应用规则来源不可用",
+                        Some(Action::AppRule),
+                        Some(issue.into()),
+                    );
+                }
+            }
+            AppRuleSelection::MissingLocalScene(name) => {
+                return panel.with_state(
+                    "应用规则来源不可用",
+                    Some(Action::AppRule),
+                    Some(format!("场景「{name}」已不存在。").into()),
+                );
+            }
+            _ if c.source_id.is_empty() || c.catalog.entries.is_empty() => {
+                return panel.with_state("待设置 · 请选择转写来源", Some(Action::Add), None);
+            }
+            _ => {
+                if let Some((action, reason)) = source_guidance(c) {
+                    return panel.with_state("当前来源不可用", Some(action), Some(reason));
+                }
+            }
+        }
+
+        let microphone_issue = match microphone() {
+            "notDetermined" => Some("VoicePort 尚未取得麦克风授权。"),
+            "denied" => Some("麦克风访问被拒绝，请在系统设置中授权。"),
+            "restricted" | "unavailable" => Some("当前系统无法提供麦克风访问。"),
+            _ => None,
+        };
+        if let Some(reason) = microphone_issue {
+            panel.with_state(
+                "权限待检查 · 麦克风",
+                Some(Action::Checks),
+                Some(reason.into()),
+            )
+        } else if c.automatic && !snapshot.trusted {
+            panel.with_state(
+                "权限待检查 · 辅助功能",
+                Some(Action::Checks),
+                Some("自动输入需要辅助功能授权。也可在自检中改为仅转写。".into()),
+            )
+        } else if c.automatic && own_app {
+            panel.with_state(
+                "待定位 · 请先回到输入应用",
+                Some(Action::Checks),
+                Some("当前前台是 VoicePort。可在自检中改为仅转写。".into()),
+            )
+        } else {
+            panel
+        }
+    }
+
+    fn with_state(
+        mut self,
+        state: &'static str,
+        action: Option<Action>,
+        reason: Option<Cow<'a, str>>,
+    ) -> Self {
+        self.state = state;
+        self.action = action;
+        self.reason = reason;
+        self
+    }
+}

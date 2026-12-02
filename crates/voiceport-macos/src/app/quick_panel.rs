@@ -7,8 +7,10 @@ use std::time::{Duration, Instant};
 #[cfg(debug_assertions)]
 pub(super) mod fixture;
 mod history;
+mod readiness;
 mod recovery;
 mod recovery_model;
+use readiness::{Action, Readiness};
 
 #[cfg(debug_assertions)]
 mod performance;
@@ -20,9 +22,8 @@ pub(super) use performance::{
 const WIDTH: f64 = 320.;
 const ROW_HEIGHT: f64 = 46.;
 const VISIBLE_ROWS: usize = 4;
-const HEADER_HEIGHT: f64 = 146.;
+const HEADER_HEIGHT: f64 = 196.;
 const UPDATE_REFRESH_INTERVAL: Duration = Duration::from_millis(250);
-const GUIDANCE_HEIGHT: f64 = 74.;
 const TOOLBAR_HEIGHT: f64 = 76.;
 const SCREEN_MARGIN: f64 = 24.; // popover arrow and screen-edge clearance
 
@@ -31,7 +32,6 @@ struct PanelLayout {
     document_height: f64,
     viewport_height: f64,
     toolbar_y: f64,
-    guidance_y: f64,
     history_y: f64,
     recovery_y: f64,
     header_y: f64,
@@ -40,24 +40,23 @@ struct PanelLayout {
 impl PanelLayout {
     fn new(
         rows: usize,
-        guidance: bool,
+        header_height: f64,
+        toolbar_height: f64,
         history: f64,
         recovery: f64,
         visible_screen_height: f64,
     ) -> Self {
         let toolbar_y = rows as f64 * ROW_HEIGHT;
-        let guidance_y = toolbar_y + TOOLBAR_HEIGHT;
-        let history_y = guidance_y + if guidance { GUIDANCE_HEIGHT } else { 0. };
+        let history_y = toolbar_y + toolbar_height;
         let recovery_y = history_y + history;
         let header_y = recovery_y + recovery;
-        let document_height = header_y + HEADER_HEIGHT;
+        let document_height = header_y + header_height;
         let preferred_height =
             document_height - rows.saturating_sub(VISIBLE_ROWS) as f64 * ROW_HEIGHT;
         Self {
             document_height,
             viewport_height: preferred_height.min((visible_screen_height - SCREEN_MARGIN).max(1.)),
             toolbar_y,
-            guidance_y,
             history_y,
             recovery_y,
             header_y,
@@ -83,6 +82,16 @@ define_class!(
         }
     }
     impl PanelActions {
+        #[unsafe(method(activateQuickPrimary:))]
+        fn activate_primary(&self, sender: &NSButton) {
+            if let Some(owner) = self.ivars().load()
+                && let Some(panel) = owner.ivars().quick_panel.get()
+                && panel.is_shown()
+            {
+                owner.activate_quick_primary(panel, sender);
+            }
+        }
+
         #[unsafe(method(toggleQuickSources:))]
         fn toggle_sources(&self, sender: &NSButton) {
             if let Some(owner) = self.ivars().load()
@@ -127,22 +136,7 @@ impl ScrollingButton {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Setting {
-    Source,
-    Language,
-}
-
-impl Setting {
-    fn action_title(self) -> &'static NSString {
-        match self {
-            Self::Source => ns_string!("更换来源"),
-            Self::Language => ns_string!("调整语言"),
-        }
-    }
-}
-
-fn source_guidance(c: &Controller) -> Option<(Setting, std::borrow::Cow<'_, str>)> {
+fn source_guidance(c: &Controller) -> Option<(Action, std::borrow::Cow<'_, str>)> {
     use crate::local_models::SessionSource;
     use voiceport_core::language::LANGUAGES;
 
@@ -152,17 +146,17 @@ fn source_guidance(c: &Controller) -> Option<(Setting, std::borrow::Cow<'_, str>
         .iter()
         .find(|entry| entry.id == c.source_id)
     else {
-        return Some((Setting::Source, "已保存的来源不在当前列表中。".into()));
+        return Some((Action::Source, "已保存的来源不在当前列表中。".into()));
     };
     match &entry.source {
-        Err(error) => Some((Setting::Source, error.as_str().into())),
+        Err(error) => Some((Action::Source, error.as_str().into())),
         Ok(SessionSource::Local(model)) if !model.kind.supports_language(&c.language) => {
             let example = LANGUAGES
                 .iter()
                 .find(|(code, _)| !code.is_empty() && model.kind.supports_language(code));
             let suggestion = example.map_or("自动检测", |(_, name)| name);
             Some((
-                Setting::Language,
+                Action::Language,
                 format!(
                     "当前模型不支持「{}」，可改选「{suggestion}」。",
                     language_name(&c.language)
@@ -188,23 +182,19 @@ pub(super) struct QuickPanel {
     layout: RefCell<Option<PanelLayout>>,
     screen_height: Cell<f64>,
     header: Retained<NSView>,
-    current_caption: Retained<NSTextField>,
+    chrome: Retained<NSView>,
     current: Retained<NSTextField>,
-    checkmark: Retained<NSImageView>,
     language: Retained<NSTextField>,
     status: Retained<NSTextField>,
+    reason: Retained<NSTextField>,
     shortcut: Retained<NSTextField>,
     device: Retained<NSTextField>,
     update: Retained<NSButton>,
     next_update_refresh: Cell<Option<Instant>>,
     open: Retained<NSButton>,
-    toggle: Retained<NSButton>,
+    primary: RefCell<Option<(Action, Retained<NSButton>)>>,
     cancel: Retained<NSButton>,
     files: Retained<NSButton>,
-    guidance: Retained<NSView>,
-    guidance_reason: Retained<NSTextField>,
-    guidance_button: Retained<NSButton>,
-    guidance_target: Cell<Option<Setting>>,
     source_lock: Cell<Option<&'static str>>,
     recovery_slot: Retained<NSView>,
     recovery: recovery::ResultCard,
@@ -214,7 +204,7 @@ pub(super) struct QuickPanel {
     disclosure: Retained<NSButton>,
     manage: Retained<NSButton>,
     expanded: Cell<bool>,
-    _actions: Retained<PanelActions>,
+    actions: Retained<PanelActions>,
     sources: Retained<NSView>,
     rows: RefCell<Vec<SourceRow>>,
 }
@@ -230,46 +220,122 @@ struct SourceRow {
 }
 
 impl QuickPanel {
-    fn update_guidance(&self, c: &Controller, configurable: bool) {
-        let guidance = if c.catalog.entries.is_empty() || c.active_app_source().is_some() {
-            None // The header already explains the active source or lack of one.
-        } else {
-            source_guidance(c)
-        };
-        if self.guidance.isHidden() != guidance.is_none() {
-            self.guidance.setHidden(guidance.is_none());
+    fn set_primary(&self, d: &Delegate, action: Option<Action>) -> bool {
+        if self.primary.borrow().as_ref().map(|(action, _)| *action) == action {
+            return false;
         }
-        let previous = self
-            .guidance_target
-            .replace(guidance.as_ref().map(|(setting, _)| *setting));
-        if let Some((setting, reason)) = guidance {
-            if previous != Some(setting) {
-                self.guidance_button.setTitle(setting.action_title());
+        // AppKit can track a press while the refresh timer changes readiness.
+        // A distinct sender keeps a press on the old action from invoking the new one.
+        let next = action.map(|action| {
+            let button = panel_button(
+                d,
+                &self.header,
+                action.title(),
+                sel!(activateQuickPrimary:),
+                rect(16., 71., 154., 30.),
+            );
+            unsafe { button.setTarget(Some(&*self.actions)) };
+            button.setControlSize(NSControlSize::Regular);
+            button.setFont(Some(&NSFont::boldSystemFontOfSize(13.)));
+            button.setBezelColor(Some(&NSColor::controlAccentColor()));
+            button.setAccessibilityElement(true);
+            button.setAccessibilityRole(Some(unsafe { NSAccessibilityButtonRole }));
+            button.setAccessibilityLabel(Some(&button.title()));
+            button.setAccessibilityIdentifier(Some(ns_string!("voiceport.quick.primary")));
+            (action, button)
+        });
+        if let Some((_, previous)) = self.primary.replace(next) {
+            self.move_focus(&previous, &self.open);
+            set_button_enabled(&previous, false);
+            previous.removeFromSuperview();
+        }
+        true
+    }
+
+    fn set_readiness(&self, d: &Delegate, readiness: &Readiness<'_>, can_cancel: bool) -> bool {
+        if set_label_text(&self.status, readiness.state) {
+            self.status
+                .setAccessibilityLabel(Some(&self.status.stringValue()));
+        }
+        if let Some(reason) = &readiness.reason
+            && set_label_text(&self.reason, reason)
+        {
+            self.reason.setToolTip(Some(&self.reason.stringValue()));
+        }
+        self.reason.setHidden(readiness.reason.is_none());
+        let changed = self.set_primary(d, readiness.action);
+        let cancel_changed = self.cancel.isHidden() == can_cancel;
+        if cancel_changed {
+            self.move_focus(&self.cancel, &self.open);
+            self.cancel.setHidden(!can_cancel);
+            set_button_enabled(&self.cancel, can_cancel);
+        }
+        let manage_hidden = readiness.action == Some(Action::Add);
+        let manage_changed = self.manage.isHidden() != manage_hidden;
+        if manage_changed {
+            if manage_hidden {
+                self.move_focus(&self.manage, &self.open);
             }
-            set_button_enabled(&self.guidance_button, configurable);
-            if set_label_text(&self.guidance_reason, &reason) {
-                self.guidance_reason
-                    .setToolTip(Some(&self.guidance_reason.stringValue()));
+            self.manage.setHidden(manage_hidden);
+        }
+        let action_row = readiness.action.is_some() || can_cancel;
+        let reason_y = if action_row { 102. } else { 68. };
+        let status_y = reason_y + if readiness.reason.is_some() { 30. } else { 0. };
+        let header_height = status_y + 64.;
+        if self.header.frame().size.height != header_height {
+            self.header.setFrameSize(NSSize::new(WIDTH, header_height));
+            self.reason.setFrameOrigin(NSPoint::new(16., reason_y));
+            self.status.setFrameOrigin(NSPoint::new(16., status_y));
+            self.chrome.setFrameOrigin(NSPoint::new(0., status_y + 23.));
+        }
+        if manage_changed {
+            let toolbar_height = if manage_hidden { 43. } else { TOOLBAR_HEIGHT };
+            self.toolbar
+                .setFrameSize(NSSize::new(WIDTH, toolbar_height));
+            for button in [&self.files, &self.disclosure] {
+                button.setFrameOrigin(NSPoint::new(button.frame().origin.x, toolbar_height - 35.));
             }
+        }
+        if cancel_changed || changed {
+            self.cancel.setFrameOrigin(NSPoint::new(
+                if readiness.action.is_some() {
+                    174.
+                } else {
+                    16.
+                },
+                71.,
+            ));
+        }
+        changed || cancel_changed || manage_changed
+    }
+
+    fn move_focus(&self, from: &NSButton, to: &NSButton) {
+        if let Some(window) = self.document.window()
+            && window.firstResponder().as_deref() == Some(&***from)
+        {
+            window.makeFirstResponder(Some(to));
         }
     }
 
     fn relink_key_views(&self) {
         let mut controls = Vec::new();
+        if let Some((_, button)) = self.primary.borrow().as_ref() {
+            controls.push(button.clone().into_super().into_super());
+        }
+        if !self.cancel.isHidden() {
+            controls.push(self.cancel.clone().into_super().into_super());
+        }
         if !self.update.isHidden() {
             controls.push(self.update.clone().into_super().into_super());
         }
         controls.push(self.open.clone().into_super().into_super());
         self.append_recovery_key_views(&mut controls);
         self.history.append_key_views(&mut controls);
-        if !self.guidance.isHidden() {
-            controls.push(self.guidance_button.clone().into_super().into_super());
+        for button in [&self.files, &self.manage, &self.disclosure] {
+            if !button.isHidden() {
+                controls.push(button.clone().into_super().into_super());
+            }
         }
-        controls.extend(
-            [&self.toggle, &self.cancel, &self.files, &self.manage]
-                .map(|button| button.clone().into_super().into_super()),
-        );
-        controls.push(self.disclosure.clone().into_super().into_super());
         if self.expanded.get() {
             controls.extend(
                 self.rows
@@ -290,12 +356,35 @@ impl QuickPanel {
         }
     }
 
+    fn layout_for(&self, rows: usize, history: f64, recovery: f64) -> PanelLayout {
+        PanelLayout::new(
+            rows,
+            self.header.frame().size.height,
+            self.toolbar.frame().size.height,
+            history,
+            recovery,
+            self.screen_height.get(),
+        )
+    }
+
     fn position(&self, layout: PanelLayout) {
         let mut cached = self.layout.borrow_mut();
         if cached.as_ref() == Some(&layout) {
             return;
         }
         let visible = self.scroll.documentVisibleRect();
+        let focused = self
+            .document
+            .window()
+            .and_then(|window| window.firstResponder())
+            .and_then(|responder| responder.downcast::<NSView>().ok())
+            .filter(|view| {
+                view.isDescendantOf(&self.document)
+                    && objc2_foundation::NSContainsRect(
+                        visible,
+                        view.convertRect_toView(view.bounds(), Some(&self.document)),
+                    )
+            });
         let from_top = cached.as_ref().map_or(0., |previous| {
             (previous.document_height - visible.origin.y - visible.size.height).max(0.)
         });
@@ -303,8 +392,6 @@ impl QuickPanel {
             .setFrameSize(NSSize::new(WIDTH, layout.toolbar_y));
         self.toolbar
             .setFrameOrigin(NSPoint::new(0., layout.toolbar_y));
-        self.guidance
-            .setFrameOrigin(NSPoint::new(0., layout.guidance_y));
         self.history.view.setFrame(rect(
             0.,
             layout.history_y,
@@ -327,6 +414,9 @@ impl QuickPanel {
         // The same scroll surface holds all sections, so even if the recovery
         // slot fills a very short screen the sources and Add remain reachable.
         self.scroll_from_top(from_top);
+        if let Some(view) = focused {
+            view.scrollRectToVisible(view.bounds());
+        }
         *cached = Some(layout);
     }
 
@@ -426,8 +516,11 @@ impl Delegate {
                 && let Some(window) = controller.view().window()
             {
                 window.makeKeyAndOrderFront(None);
-                // Opening with the pointer should not pre-focus the header button.
-                // Tab can still enter the normal native keyboard navigation chain.
+                // The foreground application may have changed during presentation.
+                if let Some(c) = self.ivars().controller.borrow().as_ref() {
+                    self.refresh_quick_panel(c, true);
+                }
+                // Pointer opening leaves focus clear while Tab can enter the key chain.
                 panel.relink_key_views();
                 window.makeFirstResponder(Some(&window));
                 panel.scroll_to_top();
@@ -481,30 +574,38 @@ impl Delegate {
         }
         self.refresh();
     }
-    pub(super) fn resolve_quick_source(&self) {
-        let Some(panel) = self.ivars().quick_panel.get() else {
-            return;
-        };
-        if !panel.popover.isShown() || !self.quick_actions_unlocked() {
-            return;
-        }
-        let target = self
-            .ivars()
-            .controller
+    fn activate_quick_primary(&self, panel: &QuickPanel, sender: &NSButton) {
+        let action = panel
+            .primary
             .borrow()
             .as_ref()
-            .filter(|c| !c.busy() && !c.discovering())
-            .and_then(source_guidance)
-            .map(|(setting, _)| setting);
-        let Some(target) = target.filter(|t| Some(*t) == panel.guidance_target.get()) else {
+            .filter(|(_, button)| std::ptr::eq(&**button, sender))
+            .map(|(action, _)| *action);
+        let Some(action) = action.filter(|_| sender.isEnabled()) else {
             return;
         };
-        self.show_window();
-        self.select_page(true);
-        let picker = match target {
-            Setting::Source => self.ivars().source.get(),
-            Setting::Language => self.ivars().language.get(),
-        };
+        let current = self.ivars().controller.borrow().as_ref().and_then(|c| {
+            let snapshot = menu_surface::Snapshot::read(self, c, c.accessibility_trusted());
+            Readiness::read(c, &snapshot).action
+        });
+        if current != Some(action) {
+            self.refresh();
+            return;
+        }
+        match action {
+            Action::Start | Action::Stop => unsafe { msg_send![self, toggle: sender] },
+            Action::Add => unsafe { msg_send![self, quickManageSources: sender] },
+            Action::Refresh => unsafe { msg_send![self, refreshModels: sender] },
+            Action::Source => self.open_quick_setting(&self.ivars().source),
+            Action::Language => self.open_quick_setting(&self.ivars().language),
+            Action::AppRule => self.show_app_rules(),
+            Action::Checks => self.show_first_run_checks(),
+        }
+    }
+
+    fn open_quick_setting(&self, picker: &OnceCell<Retained<NSPopUpButton>>) {
+        self.show_workbench_page(workbench::Page::Settings);
+        let picker = picker.get();
         if let (Some(window), Some(picker)) = (self.ivars().window.get(), picker) {
             window.makeFirstResponder(Some(picker));
             // The native pop-up owns its menu and targets the live settings delegate.
@@ -536,33 +637,32 @@ impl Delegate {
             document.addSubview(&view);
             view
         };
-        // In the default top-to-bottom reading order: overview, current result,
-        // source guidance, source actions, then alternatives when expanded.
         let header = section(TOOLBAR_HEIGHT, HEADER_HEIGHT);
+        let chrome = NSView::initWithFrame(NSView::alloc(mtm), rect(0., 155., WIDTH, 41.));
+        header.addSubview(&chrome);
         let recovery_slot = section(TOOLBAR_HEIGHT, 0.);
         let history = history::History::new(self, section(TOOLBAR_HEIGHT, 0.));
-        let guidance = section(TOOLBAR_HEIGHT, GUIDANCE_HEIGHT);
         let toolbar = section(0., TOOLBAR_HEIGHT);
         let sources = section(0., 0.);
-        guidance.setHidden(true);
         sources.setHidden(true);
+        let actions = PanelActions::new(self);
 
-        let icon = self.icon(&header, "waveform.circle.fill", rect(16., 111., 21., 21.));
+        let icon = self.icon(&chrome, "waveform.circle.fill", rect(16., 8., 21., 21.));
         icon.setContentTintColor(Some(&NSColor::controlAccentColor()));
         let brand_width = if test_build::active() { 135. } else { 74. };
         let brand = self.label(
-            &header,
+            &chrome,
             test_build::application_name(),
-            rect(45., 112., brand_width, 21.),
+            rect(45., 9., brand_width, 21.),
             14.,
         );
         brand.setFont(Some(&NSFont::boldSystemFontOfSize(14.)));
         let update = panel_button(
             self,
-            &header,
+            &chrome,
             "",
             sel!(updateVoicePort:),
-            rect(121., 112., 62., 21.),
+            rect(121., 9., 62., 21.),
         );
         update.setBezelStyle(NSBezelStyle::AccessoryBarAction);
         update.setFont(Some(&NSFont::systemFontOfSize(10.)));
@@ -571,74 +671,56 @@ impl Delegate {
         update.setAccessibilityIdentifier(Some(ns_string!("voiceport.quick.update")));
         let open = panel_button(
             self,
-            &header,
+            &chrome,
             "打开完整界面",
             sel!(showWindow:),
-            rect(WIDTH - 134., 108., 118., 29.),
+            rect(WIDTH - 134., 5., 118., 29.),
         );
         open.setAccessibilityLabel(Some(ns_string!("打开 VoicePort 完整界面")));
         open.setAccessibilityIdentifier(Some(ns_string!("voiceport.quick.open")));
 
-        let separator = NSBox::initWithFrame(NSBox::alloc(mtm), rect(16., 103., WIDTH - 32., 1.));
+        let separator = NSBox::initWithFrame(NSBox::alloc(mtm), rect(16., 0., WIDTH - 32., 1.));
         separator.setBoxType(NSBoxType::Separator);
-        header.addSubview(&separator);
-        let current_caption = self.caption(&header, "当前来源", rect(16., 86., 72., 17.));
-        let language = self.caption(&header, "", rect(94., 86., WIDTH - 110., 17.));
-        language.setAlignment(NSTextAlignment::Right);
-        single_line(&language);
-        let checkmark = self.icon(&header, "checkmark.circle.fill", rect(16., 63., 17., 17.));
-        checkmark.setContentTintColor(Some(&NSColor::controlAccentColor()));
-        checkmark.setAccessibilityElement(false);
-        let current = self.label(&header, "", rect(40., 60., WIDTH - 56., 24.), 15.);
-        single_line(&current);
-        current.setFont(Some(&NSFont::boldSystemFontOfSize(15.)));
-        current.setAccessibilityIdentifier(Some(ns_string!("voiceport.quick.current")));
-        let status = self.label(&header, "", rect(16., 40., WIDTH - 32., 19.), 13.);
+        chrome.addSubview(&separator);
+        let status = self.label(&header, "", rect(16., 132., WIDTH - 32., 22.), 16.);
         single_line(&status);
+        status.setFont(Some(&NSFont::boldSystemFontOfSize(16.)));
+        status.setAccessibilityElement(true);
+        status.setAccessibilityRole(Some(unsafe { NSAccessibilityStaticTextRole }));
         status.setAccessibilityIdentifier(Some(ns_string!("voiceport.quick.state")));
-        let shortcut = self.caption(&header, "", rect(16., 20., WIDTH - 32., 17.));
-        single_line(&shortcut);
-        shortcut.setAccessibilityIdentifier(Some(ns_string!("voiceport.quick.shortcut")));
-        let device = self.caption(&header, "", rect(16., 2., WIDTH - 32., 17.));
-        single_line(&device);
-        device.setAccessibilityIdentifier(Some(ns_string!("voiceport.quick.device")));
-
-        let guidance_reason = self.label(&guidance, "", rect(16., 33., WIDTH - 32., 36.), 12.);
-        guidance_reason.setMaximumNumberOfLines(2);
-        let guidance_button = panel_button(
-            self,
-            &guidance,
-            "",
-            sel!(resolveQuickSource:),
-            rect(16., 2., 102., 28.),
-        );
-        guidance_button
-            .setAccessibilityIdentifier(Some(ns_string!("voiceport.quick.resolve-source")));
-        let toggle = panel_button(
-            self,
-            &toolbar,
-            "开始听写",
-            sel!(toggle:),
-            rect(16., 41., 107., 28.),
-        );
-        toggle.setAccessibilityIdentifier(Some(ns_string!("voiceport.quick.toggle")));
-        toggle.setEnabled(false);
+        let reason = self.label(&header, "", rect(16., 100., WIDTH - 32., 30.), 12.);
+        reason.setMaximumNumberOfLines(2);
+        reason.setAccessibilityIdentifier(Some(ns_string!("voiceport.quick.reason")));
         let cancel = panel_button(
             self,
-            &toolbar,
+            &header,
             "取消",
             sel!(cancel:),
-            rect(123., 41., 58., 28.),
+            rect(174., 71., 64., 30.),
         );
         cancel.setAccessibilityLabel(Some(ns_string!("取消听写")));
         cancel.setAccessibilityIdentifier(Some(ns_string!("voiceport.quick.cancel")));
+        cancel.setHidden(true);
         cancel.setEnabled(false);
+
+        let current = self.caption(&header, "", rect(16., 46., 180., 19.));
+        single_line(&current);
+        current.setAccessibilityIdentifier(Some(ns_string!("voiceport.quick.current")));
+        let language = self.caption(&header, "", rect(200., 46., 104., 19.));
+        language.setAlignment(NSTextAlignment::Right);
+        single_line(&language);
+        let shortcut = self.caption(&header, "", rect(16., 25., WIDTH - 32., 18.));
+        single_line(&shortcut);
+        shortcut.setAccessibilityIdentifier(Some(ns_string!("voiceport.quick.shortcut")));
+        let device = self.caption(&header, "", rect(16., 4., WIDTH - 32., 18.));
+        single_line(&device);
+        device.setAccessibilityIdentifier(Some(ns_string!("voiceport.quick.device")));
         let files = panel_button(
             self,
             &toolbar,
             "转写音频文件…",
             sel!(showFileTranscription:),
-            rect(181., 41., 123., 28.),
+            rect(16., 41., 123., 28.),
         );
         files.setAccessibilityIdentifier(Some(ns_string!("voiceport.quick.files")));
         let manage = panel_button(
@@ -654,11 +736,10 @@ impl Delegate {
             &toolbar,
             "",
             sel!(toggleQuickSources:),
-            rect(WIDTH - 164., 8., 148., 28.),
+            rect(WIDTH - 164., 41., 148., 28.),
         );
         disclosure.setAccessibilityIdentifier(Some(ns_string!("voiceport.quick.more-sources")));
         disclosure.setAccessibilityHelp(Some(ns_string!("展开后用 Tab 或滚动查看其他来源")));
-        let actions = PanelActions::new(self);
         unsafe { disclosure.setTarget(Some(&*actions)) };
 
         let controller =
@@ -678,23 +759,19 @@ impl Delegate {
             layout: RefCell::new(None),
             screen_height: Cell::new(f64::INFINITY),
             header,
-            current_caption,
+            chrome,
             current,
-            checkmark,
             language,
             status,
+            reason,
             shortcut,
             device,
             update,
             next_update_refresh: Cell::new(None),
             open,
-            toggle,
+            primary: RefCell::new(None),
             cancel,
             files,
-            guidance,
-            guidance_reason,
-            guidance_button,
-            guidance_target: Cell::new(None),
             source_lock: Cell::new(None),
             recovery_slot,
             recovery: recovery::ResultCard::default(),
@@ -704,7 +781,7 @@ impl Delegate {
             disclosure,
             manage,
             expanded: Cell::new(false),
-            _actions: actions,
+            actions,
             sources,
             rows: RefCell::new(Vec::new()),
         }
@@ -712,22 +789,21 @@ impl Delegate {
 
     pub(super) fn refresh_quick_panel(&self, c: &Controller, opening: bool) {
         let iv = self.ivars();
-        if let Some(panel) = iv
+        let Some(panel) = iv
             .quick_panel
             .get()
             .filter(|panel| opening || panel.is_shown())
-            && let Some(snapshot) = iv.menu_snapshot.borrow().as_ref()
-        {
+        else {
+            return;
+        };
+        let fresh =
+            opening.then(|| menu_surface::Snapshot::read(self, c, c.accessibility_trusted()));
+        let cached = iv.menu_snapshot.borrow();
+        if let Some(snapshot) = fresh.as_ref().or(cached.as_ref()) {
             let device = iv.menu_device.borrow().label(c.microphone_uid.as_deref());
-            let title = NSString::from_str(snapshot.toggle_title);
-            if !panel.toggle.title().isEqualToString(&title) {
-                panel.toggle.setTitle(&title);
-            }
-            set_button_enabled(&panel.toggle, snapshot.can_toggle);
-            set_button_enabled(&panel.cancel, snapshot.can_cancel);
             set_label_text(&panel.device, &format!("麦克风：{device}"));
             panel.refresh_update(self, opening, Instant::now());
-            panel.refresh_contents(self, c, snapshot.state, &snapshot.shortcut, snapshot.idle);
+            panel.refresh_contents(self, c, snapshot, &Readiness::read(c, snapshot));
         }
     }
 }
@@ -774,107 +850,81 @@ impl QuickPanel {
         &self,
         d: &Delegate,
         c: &Controller,
-        state: &str,
-        shortcut: &str,
-        idle: bool,
+        snapshot: &menu_surface::Snapshot,
+        readiness: &Readiness<'_>,
     ) {
         #[cfg(debug_assertions)]
         if !self.is_shown() {
             performance::count_hidden_refresh();
         }
-        let recovery_height = self.update_recovery(d, c, idle);
-        let (history_height, history_changed) =
-            self.history
-                .update(d, c, idle && d.quick_actions_unlocked());
-        let configurable = idle && !c.discovering() && !d.ivars().quitting.get();
-        self.update_guidance(c, configurable);
-        let (caption, title, language, available, tooltip) =
-            if let Some((title, language)) = c.active_app_source() {
-                (
-                    "本轮来源",
-                    title,
-                    language,
-                    true,
-                    c.gui_result_context().source.clone(),
-                )
-            } else {
-                let current = c
-                    .catalog
-                    .entries
-                    .iter()
-                    .find(|entry| entry.id == c.source_id);
-                let title = current.map_or_else(
-                    || {
-                        if c.catalog.entries.is_empty() {
-                            "未配置来源"
-                        } else {
-                            "当前来源已不可用"
-                        }
+        let controls_changed = self.set_readiness(d, readiness, snapshot.can_cancel);
+        let recovery_height = self.update_recovery(d, c, snapshot.idle);
+        let (history_height, history_changed) = self.history.update(d, c, snapshot.idle);
+        let (caption, title, language) = if let Some((title, language)) = c.active_app_source() {
+            ("本轮来源", title, language)
+        } else if c.discovering() {
+            ("当前来源", "检查中", c.language.as_str())
+        } else if c.catalog_refresh_failed() {
+            ("当前来源", "待重新检查", c.language.as_str())
+        } else {
+            let (caption, id, language) = readiness.local_preset.map_or(
+                ("当前来源", c.source_id.as_str(), c.language.as_str()),
+                |preset| {
+                    (
+                        "应用规则来源",
+                        preset.source_id.as_str(),
+                        preset.language.as_str(),
+                    )
+                },
+            );
+            let title = c
+                .catalog
+                .entries
+                .iter()
+                .find(|entry| entry.id == id)
+                .map_or(
+                    if readiness.action == Some(Action::Add) {
+                        "未配置来源"
+                    } else {
+                        "不可用"
                     },
                     |entry| entry.title.as_str(),
                 );
-                (
-                    "当前来源",
-                    title,
-                    c.language.as_str(),
-                    current.is_some_and(|entry| entry.source.is_ok()),
-                    current.map(|entry| format!("{}\n{}", entry.title, entry.detail)),
-                )
-            };
-        if self.checkmark.isHidden() == available {
-            self.checkmark.setHidden(!available);
-        }
-        let caption_changed = set_label_text(&self.current_caption, caption);
-        if set_label_text(&self.current, title) || caption_changed {
-            self.current
-                .setAccessibilityLabel(Some(&NSString::from_str(&format!("{caption}：{title}"))));
-        }
-        let tooltip = Some(NSString::from_str(tooltip.as_deref().unwrap_or(title)));
-        if self.current.toolTip() != tooltip {
-            self.current.setToolTip(tooltip.as_deref());
+            (caption, title, language)
+        };
+        if set_label_text(&self.current, &format!("{caption}：{title}")) {
+            let text = self.current.stringValue();
+            self.current.setAccessibilityLabel(Some(&text));
+            self.current.setToolTip(Some(&text));
         }
         set_label_text(
             &self.language,
-            &format!("识别语言：{}", language_name(language)),
+            &format!("语言：{}", language_name(language)),
         );
-        let issue = c.app_source_issue();
-        let message = if let Some((title, _)) = issue {
-            title
-        } else if idle && c.discovering() {
-            "正在检查来源…"
-        } else {
-            state
+        use voiceport_control::readiness::Hotkey;
+        let shortcut_help = match d.hotkey_registration() {
+            Hotkey::Registered => d.ivars().shortcut_mode.get().instruction(),
+            Hotkey::Conflict | Hotkey::RegistrationFailed => "未注册，请在设置中更换",
+            Hotkey::Suspended => "正在编辑，已暂停",
+            Hotkey::Unknown => "注册状态待确认",
         };
-        let active_rule = c.active_app_rule();
-        let status = match active_rule {
-            Some(rule) => format!("听写状态：{message} · {rule}"),
-            None => format!("听写状态：{message}"),
-        };
-        set_label_text(&self.status, &status);
-        let tooltip = issue
-            .map(|(_, detail)| NSString::from_str(detail))
-            .or_else(|| active_rule.map(|_| self.status.stringValue()));
-        if self.status.toolTip() != tooltip {
-            self.status.setToolTip(tooltip.as_deref());
-        }
-        let has_shortcut = d.ivars().hotkey_error.borrow().is_none();
-        let shortcut_help = if has_shortcut {
-            d.ivars().shortcut_mode.get().instruction()
-        } else {
-            "未注册，请在设置中更换"
-        };
-        let shortcut_text = format!("快捷键：{shortcut} · {shortcut_help}");
+        let shortcut_text = format!("快捷键：{} · {shortcut_help}", snapshot.shortcut);
         if set_label_text(&self.shortcut, &shortcut_text) {
             self.shortcut.setToolTip(Some(&self.shortcut.stringValue()));
         }
         let lock_reason = if c.discovering() {
             Some("正在检查来源，请稍候")
-        } else if !configurable {
+        } else if c.catalog_refresh_failed() {
+            Some("来源检查未完成，请重新检查")
+        } else if !snapshot.idle {
             Some("当前有任务或设置操作，请完成后再更换来源")
         } else {
             None
         };
-        set_button_enabled(&self.manage, configurable);
+        if lock_reason.is_some() && self.manage.isEnabled() {
+            self.move_focus(&self.manage, &self.open);
+        }
+        set_button_enabled(&self.manage, lock_reason.is_none());
         if self.source_lock.replace(lock_reason) != lock_reason {
             let disabled = lock_reason.map(NSString::from_str);
             self.manage.setToolTip(disabled.as_deref());
@@ -887,18 +937,19 @@ impl QuickPanel {
             .iter()
             .filter(|entry| entry.id != c.source_id)
             .count();
-        if self.expanded.get()
-            && row_count == 0
-            && let Some(window) = self.document.window()
-            && window.firstResponder().is_some_and(|responder| {
-                self.rows
-                    .borrow()
-                    .iter()
-                    .any(|row| std::ptr::eq(&*responder, &****row.button))
-                    || std::ptr::eq(&*responder, &****self.disclosure)
-            })
-        {
-            window.makeFirstResponder(Some(&self.manage));
+        let disclosure_changed = self.disclosure.isHidden() != (row_count == 0);
+        if row_count == 0 {
+            let fallback = if self.manage.isHidden() || !self.manage.isEnabled() {
+                &self.open
+            } else {
+                &self.manage
+            };
+            self.move_focus(&self.disclosure, fallback);
+            if self.expanded.get() {
+                for row in self.rows.borrow().iter() {
+                    self.move_focus(&row.button, fallback);
+                }
+            }
         }
         if row_count == 0 {
             self.expanded.set(false);
@@ -908,7 +959,7 @@ impl QuickPanel {
         if self.sources.isHidden() == expanded {
             self.sources.setHidden(!expanded);
         }
-        if self.disclosure.isHidden() != (row_count == 0) {
+        if disclosure_changed {
             self.disclosure.setHidden(row_count == 0);
         }
         let disclosure_title = if expanded {
@@ -925,14 +976,17 @@ impl QuickPanel {
             self.disclosure.setAccessibilityExpanded(expanded);
         }
 
-        let layout = PanelLayout::new(
+        let layout = self.layout_for(
             if expanded { row_count } else { 0 },
-            !self.guidance.isHidden(),
             history_height,
             recovery_height,
-            self.screen_height.get(),
         );
-        if self.layout.borrow().as_ref() != Some(&layout) || changed || history_changed {
+        if controls_changed
+            || disclosure_changed
+            || changed
+            || history_changed
+            || self.layout.borrow().as_ref() != Some(&layout)
+        {
             self.position(layout);
             self.relink_key_views();
         }
@@ -982,6 +1036,9 @@ impl QuickPanel {
             }
         }
         for (index, (row, entry)) in rows.iter_mut().zip(alternatives).enumerate() {
+            if row.button.isEnabled() && (lock_reason.is_some() || entry.source.is_err()) {
+                self.move_focus(&row.button, &self.disclosure);
+            }
             row.update(entry, (count - index - 1) as f64 * ROW_HEIGHT, lock_reason);
         }
         reordered
@@ -1109,6 +1166,7 @@ fn set_button_enabled(button: &NSButton, enabled: bool) {
 fn can_select(c: &Controller, id: &str, preparing: bool, managing: bool, quitting: bool) -> bool {
     !c.busy()
         && !c.discovering()
+        && !c.catalog_refresh_failed()
         && !preparing
         && !managing
         && !quitting
@@ -1124,9 +1182,9 @@ mod tests {
 
     #[test]
     fn viewport_caps_long_lists_and_keeps_recovery_above_source_actions() {
-        let compact = PanelLayout::new(0, false, 0., 0., 720.);
+        let compact = PanelLayout::new(0, HEADER_HEIGHT, TOOLBAR_HEIGHT, 0., 0., 720.);
         assert_eq!(compact.document_height, compact.viewport_height);
-        let long = PanelLayout::new(40, false, 0., 0., 720.);
+        let long = PanelLayout::new(40, HEADER_HEIGHT, TOOLBAR_HEIGHT, 0., 0., 720.);
         assert_eq!(
             long.viewport_height,
             compact.viewport_height + 4. * ROW_HEIGHT
@@ -1136,11 +1194,10 @@ mod tests {
             compact.document_height + 40. * ROW_HEIGHT
         );
 
-        let small = PanelLayout::new(40, true, 0., 104., 260.);
+        let small = PanelLayout::new(40, HEADER_HEIGHT, TOOLBAR_HEIGHT, 0., 104., 260.);
         assert_eq!(small.viewport_height, 260. - SCREEN_MARGIN);
         assert_eq!(small.header_y, small.recovery_y + 104.);
-        assert_eq!(small.recovery_y, small.guidance_y + GUIDANCE_HEIGHT);
-        assert_eq!(small.guidance_y, small.toolbar_y + TOOLBAR_HEIGHT);
+        assert_eq!(small.recovery_y, small.toolbar_y + TOOLBAR_HEIGHT);
         assert!(small.viewport_height >= HEADER_HEIGHT);
     }
 
@@ -1155,12 +1212,12 @@ mod tests {
         c.source_id = "unavailable".into();
         assert_eq!(
             source_guidance(&c),
-            Some((Setting::Source, "未找到模型文件。".into()))
+            Some((Action::Source, "未找到模型文件。".into()))
         );
         c.catalog.entries.pop();
         assert_eq!(
             source_guidance(&c),
-            Some((Setting::Source, "已保存的来源不在当前列表中。".into()))
+            Some((Action::Source, "已保存的来源不在当前列表中。".into()))
         );
         assert_eq!(c.source_id, "unavailable");
     }
@@ -1184,7 +1241,7 @@ mod tests {
         assert_eq!(
             source_guidance(&c),
             Some((
-                Setting::Language,
+                Action::Language,
                 "当前模型不支持「中文」，可改选「English」。".into()
             ))
         );

@@ -53,7 +53,11 @@ pub(super) fn run(mtm: MainThreadMarker, cli: &Path) {
     d.configure_update_fixture(dir.path().to_owned(), bundle, requests);
     d.ivars().control.borrow_mut().server =
         Some(voiceport_control::transport::Server::bind(&socket).unwrap());
-    d.ivars().controller.replace(Some(Controller::new()));
+    let mut controller = Controller::new();
+    let _asr = controller.install_audio_fixture(crate::audio::devices::fixture::Backend::new(
+        crate::storage::Storage::at(dir.path().join(crate::storage::NAMESPACE)),
+    ));
+    d.ivars().controller.replace(Some(controller));
     d.build_context_menu();
     let panel = d.ivars().quick_panel.get_or_init(|| d.build_quick_panel());
     d.with_controller(|c| {
@@ -65,7 +69,7 @@ pub(super) fn run(mtm: MainThreadMarker, cli: &Path) {
     d.with_controller(|c| d.refresh_quick_panel(c, false));
     assert!(panel.device.stringValue().is_empty());
     d.prepare_quick_panel(panel);
-    assert!(panel.toggle.isEnabled());
+    assert_eq!(primary(panel).0, Action::Start);
     assert_eq!(panel.device.stringValue().to_string(), "麦克风：指定输入");
     assert!(panel.update.isHidden());
     assert!(!panel.is_shown());
@@ -107,7 +111,7 @@ pub(super) fn run(mtm: MainThreadMarker, cli: &Path) {
     for _ in 0..24 {
         let start = Instant::now();
         d.prepare_quick_panel(panel);
-        assert!(panel.toggle.isEnabled());
+        assert_eq!(primary(panel).0, Action::Start);
         assert!(panel.files.isEnabled());
         open.push(start.elapsed());
     }

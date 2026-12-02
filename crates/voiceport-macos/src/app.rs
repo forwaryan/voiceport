@@ -439,8 +439,6 @@ define_class!(
         fn quick_panel_action(&self, _sender: Option<&AnyObject>) { self.toggle_quick_panel(); }
         #[unsafe(method(selectQuickSource:))]
         fn quick_source_action(&self, sender: &NSButton) { self.select_quick_source(sender); }
-        #[unsafe(method(resolveQuickSource:))]
-        fn quick_source_guidance_action(&self, _sender: Option<&AnyObject>) { self.resolve_quick_source(); }
         #[unsafe(method(quickManageSources:))]
         fn quick_manage_action(&self, _sender: Option<&AnyObject>) {
             self.show_workbench_page(workbench::Page::Settings);
@@ -1471,7 +1469,10 @@ pub fn run() {
     }
     #[cfg(debug_assertions)]
     if let [flag, directory, rest @ ..] = arguments.as_slice()
-        && flag == "--quick-panel-fixture"
+        && matches!(
+            flag.as_str(),
+            "--quick-panel-fixture" | "--quick-panel-readiness-fixture"
+        )
         && rest.len() <= 1
     {
         let mtm = MainThreadMarker::new().expect("fixture starts on the main thread");
@@ -1480,6 +1481,7 @@ pub fn run() {
                 mtm,
                 std::path::Path::new(directory),
                 rest.first().map(std::path::Path::new),
+                flag == "--quick-panel-readiness-fixture",
             )
         });
         return;
