@@ -1,4 +1,5 @@
 import ctypes
+import errno
 import json
 from pathlib import Path
 from types import SimpleNamespace
@@ -47,7 +48,7 @@ class LaunchPerformanceTests(unittest.TestCase):
                 epochs = iter([100.0, 200.0])
                 calls = []
 
-                def menu(pid, session, action, deadline, posted):
+                def menu(pid, session, action, deadline, posted, operation, size):
                     self.assertEqual((pid, session), (22, 7))
                     calls.append((action, deadline))
                     if action == probe.CLICK:
@@ -55,11 +56,11 @@ class LaunchPerformanceTests(unittest.TestCase):
                     return int(action != probe.CLOSED or can_close)
 
                 def observe(process, start, condition, **options):
-                    return {'status': 'valid' if condition(start + probe.DEADLINE) else 'timeout'}
+                    return {'status': 'valid', 'ms': 2} if condition(start + probe.DEADLINE) else {'status': 'timeout'}
 
                 native.vp_menu.side_effect = menu
                 with patch.object(probe, 'observe', side_effect=observe):
-                    row = {'warm_click_ms': {'status': 'not_measured'}}
+                    row = {'warm_click_ms': {'status': 'not_measured'}, 'menu_usable_ms': {'status': 'not_measured'}}
                     self.assertEqual(probe.menu_samples(native, app, 7, 9.0, row), can_close)
                 self.assertEqual([op for op, _ in calls[:5]], [probe.BUTTON, probe.CLICK, probe.OPEN,
                                                               probe.DISMISS, probe.CLOSED])
@@ -67,6 +68,7 @@ class LaunchPerformanceTests(unittest.TestCase):
                 self.assertEqual([deadline for op, deadline in calls if op == probe.OPEN],
                                  [105, 205] if can_close else [105])
                 self.assertEqual(row['warm_click_ms']['status'], 'valid' if can_close else 'not_measured')
+                self.assertEqual(row['menu_usable_ms'], {'status': 'valid', 'ms': 91002})
 
     def test_posted_click_must_finish_within_its_dispatch_deadline(self):
         app = SimpleNamespace(pid=22, poll=lambda: None)
@@ -76,7 +78,7 @@ class LaunchPerformanceTests(unittest.TestCase):
                 clock = [10.0]
                 calls = []
 
-                def menu(pid, session, action, deadline, posted):
+                def menu(pid, session, action, deadline, posted, operation, size):
                     calls.append((action, deadline))
                     if action == probe.CLICK:
                         click = sum(op == probe.CLICK for op, _ in calls)
@@ -162,12 +164,49 @@ class LaunchPerformanceTests(unittest.TestCase):
     def test_late_ax_error_preserves_native_code_as_timeout(self):
         app = SimpleNamespace(pid=22, poll=lambda: None)
         native = Mock()
-        native.vp_menu.return_value = -25204
+        def failed(pid, session, action, deadline, posted, operation, size):
+            self.assertEqual(size, len(operation))
+            operation.value = b'AXHitAtPosition'
+            return -25204
+
+        native.vp_menu.side_effect = failed
         with patch.object(probe, 'now', side_effect=[10, 16]):
             row = {}
             self.assertTrue(probe.menu_samples(native, app, 7, 10, row))
         self.assertEqual(row['menu_ready_ms']['status'], 'timeout')
         self.assertEqual(row['menu_ready_ms']['error_code'], -25204)
+        self.assertEqual(row['menu_ready_ms']['error_operation'], 'AXHitAtPosition')
+        self.assertEqual([call.args[2] for call in native.vp_menu.call_args_list], [probe.BUTTON])
+
+    def test_process_check_refuses_before_profile_and_spawn_with_safe_receipt(self):
+        native = Mock()
+
+        def denied(main, test, raw, operation):
+            self.assertEqual((main, test, raw), (b'voiceport-app', b'voiceport-test-app', b'voiceport-macos'))
+            ctypes.cast(operation, ctypes.POINTER(ctypes.c_int))[0] = 3
+            return -errno.EPERM
+
+        native.vp_running_app.side_effect = denied
+        with (patch.object(probe, 'app_preferences') as preferences,
+              patch.object(probe.subprocess, 'Popen') as spawn):
+            for stage, call in (
+                ('before_profile', lambda: probe.paired_sample(native, 7, None, None, {}, 60)),
+                ('before_spawn', lambda: probe.sample(native, 7, None, None, None, None, {'iteration': 1})),
+            ):
+                with self.subTest(stage=stage), self.assertRaises(probe.ProcessCheckError) as denied_check:
+                    call()
+                self.assertEqual(denied_check.exception.receipt,
+                                 {'stage': stage, 'status': 'unavailable', 'operation': 'table_read', 'errno': errno.EPERM})
+            preferences.assert_not_called()
+            spawn.assert_not_called()
+
+    def test_guest_process_presence_is_rejected_and_clear_snapshot_is_accepted(self):
+        native = Mock()
+        native.vp_running_app.side_effect = [1, 0]
+        with self.assertRaises(probe.ProcessCheckError) as occupied:
+            probe.refuse_running_app(native, 'synthetic_preflight')
+        self.assertEqual(occupied.exception.receipt, {'stage': 'synthetic_preflight', 'status': 'occupied'})
+        probe.refuse_running_app(native, 'synthetic_preflight')
 
     def test_idle_end_is_checked_once_even_if_state_recovers(self):
         native = Mock()
@@ -252,8 +291,8 @@ class LaunchPerformanceTests(unittest.TestCase):
             self.assertEqual(probe.release_bundle(bundle, '0.3.19', '25', 'A1B2C3D4E5'), bundle)
             verify.assert_called_once_with(bundle, version='0.3.19', build='25',
                                            signature='distribution', team_id='A1B2C3D4E5')
-        with patch.object(probe.subprocess, 'check_output', return_value=' /old/VoicePort.app/Contents/MacOS/voiceport-app\n'), patch.object(
-                probe.subprocess, 'Popen') as spawn:
+        native.vp_running_app.return_value = 1
+        with patch.object(probe.subprocess, 'Popen') as spawn:
             with self.assertRaisesRegex(ValueError, 'another VoicePort process'):
                 probe.sample(native, 7, None, None, None, None, {'iteration': 1})
             spawn.assert_not_called()
@@ -278,3 +317,86 @@ class LaunchPerformanceTests(unittest.TestCase):
         row['ipc_ready_ms'] = {'status': 'timeout'}
         probe.finish_report(report)
         self.assertEqual((report['status'], report['exit_code']), ('failed', 1))
+
+    def test_pair_alternates_pinned_builds_and_compares_first_and_warm_separately(self):
+        args = SimpleNamespace(app=Path('/base/VoicePort.app'), candidate_app=Path('/candidate/VoicePort.app'),
+                               release=('0.3.21', '27', 'A1B2C3D4E5'), candidate_release=('0.3.22', '28'),
+                               pair_commits=('a' * 40, 'b' * 40), runs=3, preview=False)
+        report = {'rows': [], 'builds': {}, 'runs': args.runs, 'idle_seconds': 60}
+
+        def launch(native, session, bundle, out, row, seconds):
+            self.assertEqual(seconds, 60)
+            row.update(cleanup_confirmed=True, profile_cleanup_confirmed=True, exit_code=-15,
+                       menu_usable_ms=probe.observation('valid', ms=row['iteration'] * 10),
+                       idle=probe.observation('valid', rss_bytes=row['iteration'] * 100))
+
+        with (patch.object(probe, 'release_bundle', side_effect=lambda path, *a, **k: path) as verify,
+              patch.object(Path, 'samefile', return_value=False),
+              patch.object(probe, 'bundle_identity', side_effect=str), patch.object(probe, 'write_report'),
+              patch.object(probe, 'paired_sample', side_effect=launch) as sample):
+            probe.run_pair(Mock(), 7, args, Path('/out'), report)
+            self.assertEqual([call.args[0] for call in verify.call_args_list], [args.app, args.candidate_app] * 2)
+            self.assertTrue(all(build['verified_after'] for build in report['builds'].values()))
+        self.assertEqual([call.args[2] for call in sample.call_args_list], [args.app, args.candidate_app] * 3)
+        self.assertEqual([(row['round'], row['side'], row['build'], row['commit']) for row in report['rows']],
+                         [(i, side, build, sha) for i in range(1, 4) for side, build, sha in
+                          (('base', '27', 'a' * 40), ('candidate', '28', 'b' * 40))])
+        probe.finish_pair(report)
+        self.assertEqual(report['exit_code'], 0)
+        self.assertEqual(report['comparison']['first']['menu_usable_ms']['base']['n'], 1)
+        warm = report['comparison']['warm']['menu_usable_ms']
+        self.assertEqual((warm['base']['n'], warm['base']['p50'], warm['base']['p95']), (2, 30, 50))
+        self.assertEqual(warm['delta'], {'p50': 10, 'p95': 10})
+        self.assertEqual(report['comparison']['warm']['idle_rss_bytes']['delta'], {'p50': 100, 'p95': 100})
+        report['rows'][-1]['menu_usable_ms'] = probe.observation('unavailable')
+        probe.finish_pair(report)
+        self.assertEqual(report['exit_code'], 1)
+        warm = report['comparison']['warm']
+        self.assertIsNone(warm['menu_usable_ms']['delta'])
+        self.assertEqual(warm['menu_usable_ms']['candidate']['counts']['unavailable'], 1)
+        self.assertIsNotNone(warm['idle_rss_bytes']['delta'])
+        report['rows'][-1]['profile_cleanup_confirmed'] = False
+        probe.finish_pair(report)
+        self.assertIsNone(report['comparison']['warm']['idle_rss_bytes']['delta'])
+
+    def test_pair_never_writes_an_existing_preferences_domain(self):
+        with (patch.object(probe, 'refuse_running_app'),
+              patch.object(probe, 'app_preferences', return_value={'existing': True}),
+              patch.object(probe, 'defaults') as defaults, patch.object(probe, 'sample') as launch):
+            with self.assertRaisesRegex(ValueError, 'preferences already exist'):
+                probe.paired_sample(Mock(), 7, Path('/app'), Path('/out'), {}, 60)
+        defaults.assert_not_called()
+        launch.assert_not_called()
+
+    def test_pair_removes_owned_preferences_after_failed_launch(self):
+        row = {}
+        with (patch.object(probe, 'refuse_running_app'), patch.object(probe, 'app_preferences',
+              side_effect=[{}, probe.PAIR_PROFILE, probe.PAIR_PROFILE, {}]), patch.object(
+              probe, 'defaults') as defaults, patch.object(probe, 'sample', side_effect=OSError('launch failure'))):
+            with self.assertRaisesRegex(OSError, 'launch failure'):
+                probe.paired_sample(Mock(), 7, Path('/app'), Path('/out'), row, 60)
+        self.assertTrue(row['profile_cleanup_confirmed'])
+        self.assertEqual([call.args[0] for call in defaults.call_args_list], ['import', 'delete'])
+
+    def test_pair_cleans_owned_preferences_despite_pre_delete_read_timeout(self):
+        timeout = subprocess.TimeoutExpired(['defaults', 'export'], 5)
+        row = {}
+        with (patch.object(probe, 'refuse_running_app'), patch.object(probe, 'app_preferences',
+              side_effect=[{}, probe.PAIR_PROFILE, timeout, {}]), patch.object(probe, 'defaults') as defaults,
+              patch.object(probe, 'sample', side_effect=OSError('launch failure'))):
+            with self.assertRaisesRegex(OSError, 'launch failure'):
+                probe.paired_sample(Mock(), 7, Path('/app'), Path('/out'), row, 60)
+        self.assertEqual([call.args[0] for call in defaults.call_args_list], ['import', 'delete'])
+        self.assertTrue(row['profile_cleanup_confirmed'])
+        self.assertEqual(row['profile_cleanup_errors'], {'before_delete': str(timeout)})
+
+    def test_pair_does_not_delete_preferences_after_unconfirmed_import(self):
+        row = {}
+        with (patch.object(probe, 'refuse_running_app'), patch.object(probe, 'app_preferences', return_value={}),
+              patch.object(probe, 'defaults', side_effect=subprocess.TimeoutExpired('import', 5)) as defaults,
+              patch.object(probe, 'sample') as launch):
+            with self.assertRaises(subprocess.TimeoutExpired):
+                probe.paired_sample(Mock(), 7, Path('/app'), Path('/out'), row, 60)
+        self.assertEqual([call.args[0] for call in defaults.call_args_list], ['import'])
+        self.assertFalse(row['profile_cleanup_confirmed'])
+        launch.assert_not_called()
