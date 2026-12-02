@@ -173,7 +173,7 @@ pub(crate) fn stage_app_model(
     inputs.verify()?;
     let staged = Model::discover(weights, stage.path(), model.kind).map_err(attribute)?;
     // Use the same recognizer creation and compatibility checks as the worker.
-    drop(Native::open(&staged, language).map_err(attribute)?);
+    drop(Native::open(&staged, language, false).map_err(attribute)?);
     inputs.verify()?;
     let mut files = Vec::new();
     for directory in [stage.path(), staged.directory.as_path()] {
@@ -297,15 +297,27 @@ pub(crate) fn install_fixture_sherpa(
 pub(crate) fn fixture_catalog(
     root: &Path,
 ) -> (crate::local_models::Catalog, [std::path::PathBuf; 2]) {
+    fixture_catalog_with_runtime(root, crate::local_models::LEGACY_RUNTIME_VERSION)
+}
+
+#[cfg(all(debug_assertions, target_arch = "aarch64"))]
+pub(crate) fn fixture_catalog_with_runtime(
+    root: &Path,
+    version: &str,
+) -> (crate::local_models::Catalog, [std::path::PathBuf; 2]) {
     use crate::{
-        local_models::{CHATGPT, Catalog, LEGACY_RUNTIME_VERSION, PARAFORMER, local_entry},
+        local_models::{CHATGPT, Catalog, PARAFORMER, local_entry},
         model_library::Paths,
     };
 
-    let runtime = root.join(format!("runtime-{LEGACY_RUNTIME_VERSION}"));
+    let runtime = root.join(format!("runtime-{version}"));
     fs::create_dir(&runtime).unwrap();
-    fs::write(runtime.join("package.json"), br#"{"version":"1.12.37"}"#).unwrap();
-    let [ort, sherpa] = runtime_libraries(LEGACY_RUNTIME_VERSION)
+    fs::write(
+        runtime.join("package.json"),
+        serde_json::json!({"version":version}).to_string(),
+    )
+    .unwrap();
+    let [ort, sherpa] = runtime_libraries(version)
         .unwrap()
         .map(|library| runtime.join(library));
     let ort_source = root.join("ort_fixture.cc");
@@ -323,7 +335,7 @@ pub(crate) fn fixture_catalog(
         include_bytes!("engine_fixture.cc"),
     )
     .unwrap();
-    install_fixture_sherpa(root, &ort, &sherpa, LEGACY_RUNTIME_VERSION, false);
+    install_fixture_sherpa(root, &ort, &sherpa, version, false);
     let paths = Paths { root: root.into() };
     let definition = MODELS.iter().find(|entry| entry.id == PARAFORMER).unwrap();
     write_fixture_weights(&paths.model(definition), 1);

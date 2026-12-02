@@ -1,4 +1,28 @@
 #[cfg(all(target_os = "macos", debug_assertions))]
+mod alert_probe {
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    static PLAYS: AtomicU32 = AtomicU32::new(0);
+
+    pub fn plays() -> u32 {
+        PLAYS.load(Ordering::Relaxed)
+    }
+
+    // Resolve the exact native symbol from the signed test executable itself.
+    // The production App does not link this probe and no sound is emitted here.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn AudioServicesPlayAlertSoundWithCompletion(
+        id: u32,
+        completion: Option<&block2::DynBlock<dyn Fn()>>,
+    ) {
+        assert!(objc2::MainThreadMarker::new().is_some());
+        assert_eq!(id, 0x1000); // kSystemSoundID_UserPreferredAlert in AudioServices.h
+        assert!(completion.is_none());
+        PLAYS.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+#[cfg(all(target_os = "macos", debug_assertions))]
 fn main() {
     let mut args = std::env::args_os().skip(1);
     let cli =
@@ -13,12 +37,24 @@ fn main() {
         }
         Some(mode) if mode == "--audio-start" => {
             assert!(args.next().is_none());
-            voiceport_macos::isolated_audio_start_regression(mtm, &cli, None);
+            voiceport_macos::isolated_audio_start_regression(
+                mtm,
+                &cli,
+                None,
+                alert_probe::AudioServicesPlayAlertSoundWithCompletion as *const (),
+                alert_probe::plays,
+            );
         }
         Some(mode) if mode == "--audio-start-quit-child" => {
             let root = std::path::PathBuf::from(args.next().expect("parent fixture directory"));
             assert!(root.is_absolute() && args.next().is_none());
-            voiceport_macos::isolated_audio_start_regression(mtm, &cli, Some(&root));
+            voiceport_macos::isolated_audio_start_regression(
+                mtm,
+                &cli,
+                Some(&root),
+                alert_probe::AudioServicesPlayAlertSoundWithCompletion as *const (),
+                alert_probe::plays,
+            );
         }
         _ => panic!("unknown fixture mode"),
     }
