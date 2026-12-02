@@ -457,8 +457,6 @@ define_class!(
         fn choose_file_action(&self, _sender: Option<&AnyObject>) { self.choose_file_transcription(); }
         #[unsafe(method(selectFileTranscriptionSource:))]
         fn select_file_source_action(&self, _sender: Option<&AnyObject>) { self.select_file_transcription_source(); }
-        #[unsafe(method(selectFileBatchRow:))]
-        fn select_file_batch_row(&self, _sender: Option<&AnyObject>) { self.select_file_batch_result(); }
         #[unsafe(method(startFileTranscription:))]
         fn start_file_action(&self, _sender: Option<&AnyObject>) { self.start_file_transcription(); }
         #[unsafe(method(cancelFileTranscription:))]
