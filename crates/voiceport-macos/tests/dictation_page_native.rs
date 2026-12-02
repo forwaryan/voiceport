@@ -47,9 +47,20 @@ fn main() {
         {
             unsafe { from.setNextKeyView(Some(to)) };
         }
-        assert!(std::ptr::eq(keys[0], &***page.disclosure));
-        assert!(std::ptr::eq(keys[5], &***page.copy));
-        assert!(std::ptr::eq(keys[6], &***page.result));
+        assert_eq!(
+            keys[..9],
+            [
+                &***page.open_file,
+                &***page.recovery,
+                &***page.disclosure,
+                &***page.retry,
+                &***page.raw_original,
+                &***page.edit,
+                &***page.copy,
+                &***page.result,
+                &***page.diagnostic,
+            ]
+        );
         assert_eq!(
             page.disclosure.action(),
             Some(sel!(toggleDictationDiagnostics:))
@@ -223,7 +234,7 @@ fn main() {
         assert!(page.raw_original.isHidden() && !page.raw_original.isEnabled());
         assert_eq!(
             page.result.accessibilityLabel().unwrap().to_string(),
-            "其他尝试的保留正文（只读）"
+            "保留正文（只读）"
         );
         page.toggle_details();
         assert!(!page.disclosure.isAccessibilityExpanded());
@@ -319,11 +330,20 @@ fn main() {
             target: Some("切换后的应用夹具"),
         };
         show(Some(latest), Some(attempt), Some(18), &original);
-        let old_detail = page.diagnostic.string().to_string();
-        assert!(old_detail.contains("原目标应用：原目标夹具"));
-        assert!(old_detail.contains("来源设置：合成来源"));
-        assert!(old_detail.contains("最近一次尝试：本轮未开始"));
-        assert!(!old_detail.contains("切换后的应用夹具") && !old_detail.contains("新来源夹具"));
+        assert_eq!(
+            page.result.accessibilityLabel().unwrap().to_string(),
+            "上一轮正文（只读）"
+        );
+        let detail = page.diagnostic.string().to_string();
+        let (previous, latest) = detail
+            .split_once("\n\n最近一次尝试 · 本轮未开始\n")
+            .unwrap();
+        assert!(previous.contains("原目标应用：原目标夹具"));
+        assert!(previous.contains("来源设置：合成来源"));
+        assert!(!previous.contains("切换后的应用夹具") && !previous.contains("新来源夹具"));
+        assert!(latest.contains("原目标应用：切换后的应用夹具"));
+        assert!(latest.contains("来源设置：新来源夹具"));
+        assert!(!latest.contains("原目标夹具") && !latest.contains("来源设置：合成来源"));
         page.copy(|copied| {
             assert_eq!(copied, original);
             true
