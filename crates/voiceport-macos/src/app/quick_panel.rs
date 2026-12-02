@@ -23,6 +23,8 @@ const WIDTH: f64 = 320.;
 const ROW_HEIGHT: f64 = 46.;
 const VISIBLE_ROWS: usize = 4;
 const HEADER_HEIGHT: f64 = 196.;
+const REASON_HEIGHT: f64 = 30.;
+const MAX_REASON_HEIGHT: f64 = 60.;
 const UPDATE_REFRESH_INTERVAL: Duration = Duration::from_millis(250);
 const TOOLBAR_HEIGHT: f64 = 76.;
 const SCREEN_MARGIN: f64 = 24.; // popover arrow and screen-edge clearance
@@ -88,7 +90,9 @@ define_class!(
                 && let Some(panel) = owner.ivars().quick_panel.get()
                 && panel.is_shown()
             {
-                owner.activate_quick_primary(panel, sender);
+                owner.activate_quick_primary(panel, sender, |c, snapshot| {
+                    Readiness::read(c, snapshot).action
+                });
             }
         }
 
@@ -260,7 +264,17 @@ impl QuickPanel {
         if let Some(reason) = &readiness.reason
             && set_label_text(&self.reason, reason)
         {
-            self.reason.setToolTip(Some(&self.reason.stringValue()));
+            let text = self.reason.stringValue();
+            self.reason.setAccessibilityLabel(Some(&text));
+            self.reason.setToolTip(Some(&text));
+            let width = self.reason.frame().size.width;
+            let height = self.reason.cell().map_or(REASON_HEIGHT, |cell| {
+                cell.cellSizeForBounds(rect(0., 0., width, MAX_REASON_HEIGHT))
+                    .height
+                    .ceil()
+                    .clamp(REASON_HEIGHT, MAX_REASON_HEIGHT)
+            });
+            self.reason.setFrameSize(NSSize::new(width, height));
         }
         self.reason.setHidden(readiness.reason.is_none());
         let changed = self.set_primary(d, readiness.action);
@@ -280,11 +294,18 @@ impl QuickPanel {
         }
         let action_row = readiness.action.is_some() || can_cancel;
         let reason_y = if action_row { 102. } else { 68. };
-        let status_y = reason_y + if readiness.reason.is_some() { 30. } else { 0. };
+        let reason_height = if readiness.reason.is_some() {
+            self.reason.frame().size.height
+        } else {
+            0.
+        };
+        let status_y = reason_y + reason_height;
         let header_height = status_y + 64.;
+        if self.reason.frame().origin.y != reason_y {
+            self.reason.setFrameOrigin(NSPoint::new(16., reason_y));
+        }
         if self.header.frame().size.height != header_height {
             self.header.setFrameSize(NSSize::new(WIDTH, header_height));
-            self.reason.setFrameOrigin(NSPoint::new(16., reason_y));
             self.status.setFrameOrigin(NSPoint::new(16., status_y));
             self.chrome.setFrameOrigin(NSPoint::new(0., status_y + 23.));
         }
@@ -574,7 +595,12 @@ impl Delegate {
         }
         self.refresh();
     }
-    fn activate_quick_primary(&self, panel: &QuickPanel, sender: &NSButton) {
+    fn activate_quick_primary(
+        &self,
+        panel: &QuickPanel,
+        sender: &NSButton,
+        read_action: impl FnOnce(&Controller, &menu_surface::Snapshot) -> Option<Action>,
+    ) {
         let action = panel
             .primary
             .borrow()
@@ -586,7 +612,7 @@ impl Delegate {
         };
         let current = self.ivars().controller.borrow().as_ref().and_then(|c| {
             let snapshot = menu_surface::Snapshot::read(self, c, c.accessibility_trusted());
-            Readiness::read(c, &snapshot).action
+            read_action(c, &snapshot)
         });
         if current != Some(action) {
             self.refresh();
@@ -688,8 +714,13 @@ impl Delegate {
         status.setAccessibilityElement(true);
         status.setAccessibilityRole(Some(unsafe { NSAccessibilityStaticTextRole }));
         status.setAccessibilityIdentifier(Some(ns_string!("voiceport.quick.state")));
-        let reason = self.label(&header, "", rect(16., 100., WIDTH - 32., 30.), 12.);
-        reason.setMaximumNumberOfLines(2);
+        let reason = self.label(
+            &header,
+            "",
+            rect(16., 100., WIDTH - 32., REASON_HEIGHT),
+            12.,
+        );
+        reason.setMaximumNumberOfLines(4);
         reason.setAccessibilityIdentifier(Some(ns_string!("voiceport.quick.reason")));
         let cancel = panel_button(
             self,

@@ -1,5 +1,4 @@
 use super::*;
-use crate::delivery::model::ApplicationTarget;
 use voiceport_control::readiness::Hotkey;
 
 pub(super) fn run(panel: &QuickPanel, d: &Delegate, window: &NSWindow) {
@@ -9,42 +8,45 @@ pub(super) fn run(panel: &QuickPanel, d: &Delegate, window: &NSWindow) {
     c.catalog.entries[0].title = "合成来源".into();
     panel.screen_height.set(f64::INFINITY);
     set_label_text(&panel.device, "麦克风：跟随系统输入");
-    let check = |c: &Controller, frame: &str, status, action: Option<Action>, trusted, target| {
-        let snapshot = menu_surface::Snapshot::read(d, c, trusted);
-        let readiness = Readiness::project(c, &snapshot, || "authorized", || (false, target));
-        panel.refresh_contents(d, c, &snapshot, &readiness);
-        assert_eq!(panel.status.stringValue().to_string(), status);
-        assert_eq!(
-            panel.status.accessibilityLabel().unwrap().to_string(),
-            status
-        );
-        assert!(panel.status.isAccessibilityElement());
-        let shown = panel.primary.borrow().clone();
-        assert_eq!(shown.as_ref().map(|(action, _)| *action), action);
-        if let Some((action, button)) = shown {
-            assert!(button.isEnabled() && !button.isHidden() && button.isAccessibilityElement());
-            assert_eq!(button.title().to_string(), action.title());
+    let check =
+        |c: &Controller, frame: &str, status: &str, action: Option<Action>, trusted, target| {
+            let snapshot = menu_surface::Snapshot::read(d, c, trusted);
+            let readiness = Readiness::project(c, &snapshot, || "authorized", || (false, target));
+            panel.refresh_contents(d, c, &snapshot, &readiness);
+            assert_eq!(panel.status.stringValue().to_string(), status);
             assert_eq!(
-                NSAccessibility::accessibilityLabel(&*button)
-                    .unwrap()
-                    .to_string(),
-                action.title()
+                panel.status.accessibilityLabel().unwrap().to_string(),
+                status
             );
-            assert_eq!(button.action(), Some(sel!(activateQuickPrimary:)));
-            assert_eq!(
-                NSAccessibility::accessibilityRole(&*button)
-                    .unwrap()
-                    .to_string(),
-                "AXButton"
-            );
-            assert!(button.cell().unwrap().cellSize().width <= button.frame().size.width);
-            assert_eq!(window.initialFirstResponder().as_deref(), Some(&***button));
-        }
-        if let Some(path) = &evidence {
-            panel.scroll_to_top();
-            capture(panel, window, Path::new(path), &format!("{frame}.png"));
-        }
-    };
+            assert!(panel.status.isAccessibilityElement());
+            let shown = panel.primary.borrow().clone();
+            assert_eq!(shown.as_ref().map(|(action, _)| *action), action);
+            if let Some((action, button)) = shown {
+                assert!(
+                    button.isEnabled() && !button.isHidden() && button.isAccessibilityElement()
+                );
+                assert_eq!(button.title().to_string(), action.title());
+                assert_eq!(
+                    NSAccessibility::accessibilityLabel(&*button)
+                        .unwrap()
+                        .to_string(),
+                    action.title()
+                );
+                assert_eq!(button.action(), Some(sel!(activateQuickPrimary:)));
+                assert_eq!(
+                    NSAccessibility::accessibilityRole(&*button)
+                        .unwrap()
+                        .to_string(),
+                    "AXButton"
+                );
+                assert!(button.cell().unwrap().cellSize().width <= button.frame().size.width);
+                assert_eq!(window.initialFirstResponder().as_deref(), Some(&***button));
+            }
+            if let Some(path) = &evidence {
+                panel.scroll_to_top();
+                capture(panel, window, Path::new(path), &format!("{frame}.png"));
+            }
+        };
     let selected = c.catalog.entries.pop().unwrap();
     check(
         &c,
@@ -155,32 +157,55 @@ pub(super) fn run(panel: &QuickPanel, d: &Delegate, window: &NSWindow) {
 
     #[cfg(target_arch = "aarch64")]
     {
+        use crate::{
+            audio::devices::fixture::Backend, delivery::model::ApplicationTarget,
+            local_models::PARAFORMER, storage::Storage,
+        };
+        use voiceport_control::{DictationBlockReason, TranscriptionState};
+
         let root = tempfile::tempdir().unwrap();
+        let (catalog, [_, engine]) = crate::local_runtime::fixture_catalog(root.path());
         c.state.phase = Phase::Idle;
-        c.catalog = crate::local_runtime::fixture_catalog(root.path()).0;
+        c.catalog = catalog;
         c.catalog.entries[0].source = Err("合成全局来源已停用。".into());
         c.workflows = crate::dictation_workflows::Workflows::load(Some(
-            r#"{"presets":[{"name":"写作","source_id":"orca:paraformer-bilingual-zh-en","language":"zh","dictionary_enabled":false}],"app_rules":{"enabled":true,"bindings":{"com.example.Editor":"写作"},"local_sources":["com.example.Editor"]}}"#,
-        )).unwrap();
+            r#"{
+                "presets":[
+                    {"name":"写作","source_id":"orca:paraformer-bilingual-zh-en","language":"zh","dictionary_enabled":false},
+                    {"name":"笔记","source_id":"fixture:notes-model","language":"en","dictionary_enabled":false}
+                ],
+                "app_rules":{
+                    "enabled":true,
+                    "bindings":{"com.example.Editor":"写作","com.example.Notes":"笔记"},
+                    "local_sources":["com.example.Editor","com.example.Notes"]
+                }
+            }"#,
+        ))
+        .unwrap();
         let target = ApplicationTarget {
-            pid: 42,
+            pid: i32::MAX,
             bundle: "com.example.Editor".into(),
         };
-        check(
-            &c,
-            "app-local",
-            "就绪",
-            Some(Action::Start),
-            true,
-            Some(target.clone()),
-        );
-        assert!(
-            panel
-                .current
-                .stringValue()
-                .to_string()
-                .starts_with("应用规则来源：")
-        );
+        let notes = ApplicationTarget {
+            pid: i32::MAX - 1,
+            bundle: "com.example.Notes".into(),
+        };
+        let frontmost = || (false, Some(target.clone()));
+        let project = |c: &Controller, snapshot: &menu_surface::Snapshot| {
+            Readiness::project(c, snapshot, || "authorized", frontmost).action
+        };
+        let check_local = |c: &Controller, frame: &str, status: &str, action: Action| {
+            check(c, frame, status, Some(action), true, Some(target.clone()));
+        };
+        let start_from_shortcut = |c: &mut Controller| {
+            c.start_from_shortcut(Some(&target));
+            assert_eq!(c.state.phase, Phase::Permissions);
+            assert_eq!(
+                c.active_app_source(),
+                Some((crate::local_models::title(PARAFORMER), "zh"))
+            );
+            c.cancel();
+        };
         check(
             &c,
             "global-unavailable",
@@ -189,11 +214,119 @@ pub(super) fn run(panel: &QuickPanel, d: &Delegate, window: &NSWindow) {
             true,
             None,
         );
+        let local_source = c.catalog.entries[1].source.clone();
         c.catalog.entries[1].source = Err("合成本机模型不可用".into());
-        let snapshot = menu_surface::Snapshot::read(d, &c, true);
-        let readiness =
-            Readiness::project(&c, &snapshot, || "authorized", || (false, Some(target)));
-        assert_eq!(readiness.action, Some(Action::AppRule));
+        assert_eq!(
+            project(&c, &menu_surface::Snapshot::read(d, &c, true)),
+            Some(Action::AppRule)
+        );
+        c.catalog.entries[1].source = local_source;
+        check_local(&c, "app-local", "就绪", Action::Start);
+        assert!(
+            panel
+                .current
+                .stringValue()
+                .to_string()
+                .starts_with("应用规则来源：")
+        );
+        let start = primary(panel).1;
+        assert!(window.makeFirstResponder(Some(&start)));
+
+        let backend = Backend::new(Storage::at(root.path().join("support")));
+        let asr = c.install_audio_fixture(backend.clone());
+        start_from_shortcut(&mut c);
+
+        let removed_engine = engine.with_extension("fixture-disabled");
+        std::fs::rename(&engine, &removed_engine).unwrap();
+        assert!(c.catalog.snapshot(PARAFORMER).is_ok() && !c.discovering());
+        c.start_from_shortcut(Some(&target));
+        let receipt = c.gui_dictation_receipt().unwrap();
+        assert_eq!(c.state.phase, Phase::Failed);
+        assert_eq!(receipt.transcription, TranscriptionState::NotStarted);
+        assert_eq!(
+            receipt.block_reason,
+            Some(DictationBlockReason::SourceUnavailable)
+        );
+        let failure = c.failed_app_rule().unwrap();
+        assert_eq!(
+            (failure.bundle_id.as_str(), failure.scene.as_str()),
+            (target.bundle.as_str(), "写作")
+        );
+        let generation = c.state.generation();
+        assert!(d.ivars().controller.replace(Some(c)).is_none());
+        d.ivars().audio_fixture_stroke.set(Some(None));
+
+        // AppKit can dispatch the old Start before it has painted the failure.
+        assert!(start.isEnabled());
+        d.activate_quick_primary(panel, &start, project);
+        d.with_controller(|c| {
+            assert_eq!(
+                c.state.generation(),
+                generation,
+                "known unavailable local route accepted a stale Start callback"
+            );
+            for (appearance, frame) in [
+                (
+                    unsafe { NSAppearanceNameAqua },
+                    "app-local-unavailable-light",
+                ),
+                (
+                    unsafe { NSAppearanceNameDarkAqua },
+                    "app-local-unavailable-dark",
+                ),
+            ] {
+                let appearance = NSAppearance::appearanceNamed(appearance).unwrap();
+                window.setAppearance(Some(&appearance));
+                check_local(c, frame, "应用规则来源不可用", Action::AppRule);
+                assert_eq!(panel.reason.effectiveAppearance().name(), appearance.name());
+                assert!(panel.reason.bounds().size.height > REASON_HEIGHT);
+                assert_eq!(panel.reason.stringValue().to_string(), failure.issue);
+                assert_eq!(panel.reason.toolTip().unwrap().to_string(), failure.issue);
+                assert_eq!(
+                    panel.reason.accessibilityLabel().unwrap().to_string(),
+                    failure.issue
+                );
+                check_viewport(panel, &panel.reason);
+            }
+            assert_eq!(window.firstResponder().as_deref(), Some(&****panel.open));
+            assert!(!start.isEnabled());
+
+            let snapshot = menu_surface::Snapshot::read(d, c, true);
+            assert_eq!(snapshot.state, "场景本机来源不可用 · 未录音");
+            let other = Readiness::project(c, &snapshot, || "authorized", || (false, Some(notes)));
+            assert_eq!(other.action, Some(Action::AppRule));
+            assert_eq!(other.local_preset.unwrap().name, "笔记");
+            assert_eq!(
+                other.reason.as_deref(),
+                Some("所选转写来源不可用，请在设置中重新选择或刷新模型。")
+            );
+            let unmatched = Readiness::project(c, &snapshot, || "authorized", || (false, None));
+            assert_eq!(unmatched.action, Some(Action::Source));
+
+            let rules = c.workflows.app_rules.clone();
+            assert!(c.workflows.app_rules.remove(&target.bundle));
+            assert!(c.failed_app_rule().is_none());
+            assert_eq!(project(c, &snapshot), Some(Action::Source));
+            c.workflows.app_rules = rules;
+        });
+        d.activate_quick_primary(panel, &start, project);
+        d.with_controller(|c| {
+            assert_eq!(c.state.generation(), generation);
+            assert_eq!(c.gui_dictation_receipt().as_ref(), Some(&receipt));
+            assert_eq!(backend.counts(), (0, 0, 0, 0));
+            asr.assert_no_job();
+            std::fs::rename(&removed_engine, &engine).unwrap();
+            assert!(c.failed_app_rule().is_none());
+            check_local(c, "app-local-recovered", "就绪", Action::Start);
+            assert!(panel.reason.isHidden());
+        });
+        d.activate_quick_primary(panel, &start, project);
+        let mut c = d.ivars().controller.take().unwrap();
+        assert_eq!(c.state.generation(), generation);
+        start_from_shortcut(&mut c);
+        println!(
+            "quick-panel local rule: stale catalog, scoped diagnosis, old sender and focus, runtime restoration and synthetic shortcut passed"
+        );
     }
     guarded_dispatch(panel, d);
     println!(
@@ -216,8 +349,10 @@ fn guarded_dispatch(panel: &QuickPanel, d: &Delegate) {
     assert!(d.ivars().controller.replace(Some(c)).is_none());
     d.ivars().audio_fixture_stroke.set(Some(None));
 
+    let project =
+        |c: &Controller, snapshot: &menu_surface::Snapshot| Readiness::read(c, snapshot).action;
     // The visible button has not been repainted since discovery started.
-    d.activate_quick_primary(panel, &start);
+    d.activate_quick_primary(panel, &start, project);
     d.with_controller(|c| {
         assert_eq!(c.state.generation(), generation);
         render(panel, d, c);
@@ -228,9 +363,9 @@ fn guarded_dispatch(panel: &QuickPanel, d: &Delegate) {
     let (action, current) = primary(panel);
     assert_eq!(action, Action::Start);
     assert!(!std::ptr::eq(&*start, &*current));
-    d.activate_quick_primary(panel, &start);
+    d.activate_quick_primary(panel, &start, project);
     d.with_controller(|c| assert_eq!(c.state.generation(), generation));
-    d.activate_quick_primary(panel, &current);
+    d.activate_quick_primary(panel, &current, project);
     let c = d.ivars().controller.take().unwrap();
     assert_ne!(c.state.generation(), generation);
     assert_eq!(c.state.phase, Phase::Permissions);

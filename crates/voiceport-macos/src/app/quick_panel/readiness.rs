@@ -105,11 +105,21 @@ impl<'a> Readiness<'a> {
                 local_source: true,
             } => {
                 panel.local_preset = Some(preset);
-                let issue = match preset.source(&c.catalog) {
-                    Ok(source) if source.is_local() => None,
-                    Ok(_) => Some("应用规则仅可选择 VoicePort 的本机模型。".into()),
-                    Err(error) => Some(error),
-                };
+                // A rejected start can know about resource changes before discovery.
+                // The Controller revalidates the binding and its resources on read.
+                let issue = c
+                    .failed_app_rule()
+                    .filter(|rule| {
+                        target
+                            .as_ref()
+                            .is_some_and(|app| app.bundle == rule.bundle_id)
+                    })
+                    .map(|rule| rule.issue)
+                    .or_else(|| match preset.source(&c.catalog) {
+                        Ok(source) if source.is_local() => None,
+                        Ok(_) => Some("应用规则仅可选择 VoicePort 的本机模型。".into()),
+                        Err(error) => Some(error),
+                    });
                 if let Some(issue) = issue {
                     return panel.with_state(
                         "应用规则来源不可用",
