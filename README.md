@@ -4,7 +4,7 @@
 
 VoicePort 是一个插件化的语音能力转接器。为已有 App 接好适配器后，你可以选用它的转写能力，在编辑器、终端或聊天窗口中听写。VoicePort 负责录音、快捷键、结果查看和文字输入。也可以直接选用本机模型或兼容的转写 API。
 
-[下载 macOS 开发预览版 v0.3.20](https://github.com/forwaryan/voiceport/releases/tag/v0.3.20) · [快速开始](#快速开始) · [插件接入](#通过插件接入-app) · [命令行与集成](#命令行与集成)
+[下载最新版 macOS 开发预览](https://github.com/forwaryan/voiceport/releases/latest) · [快速开始](#快速开始) · [插件接入](#通过插件接入-app) · [命令行与集成](#命令行与集成)
 
 | 菜单栏快捷面板 | 偏好设置 |
 | :---: | :---: |
@@ -15,7 +15,7 @@ VoicePort 是一个插件化的语音能力转接器。为已有 App 接好适�
 
 ## 快速开始
 
-1. **下载并打开。** 在 **macOS 13+ / Apple Silicon** 上，从 v0.3.20 发布页下载 arm64 ZIP、`SHA256SUMS.txt` 和 [安装说明](https://github.com/forwaryan/voiceport/releases/download/v0.3.20/INSTALL.zh-CN.md)。按说明校验并验签，用 Python 3.11+ 安装，再打开 `~/Applications/VoicePort.app`。此开发预览使用 VoicePort Local Signing 自签名，未经 Apple 公证。
+1. **下载并打开。** 在 **macOS 13+ / Apple Silicon** 上，打开 [GitHub 最新发行页](https://github.com/forwaryan/voiceport/releases/latest)，从该页的 Assets 下载 macOS arm64 ZIP、中文安装说明（`INSTALL.zh-CN.md`）和 `SHA256SUMS.txt`。按说明校验并验签，用 Python 3.11+ 安装，再打开 `~/Applications/VoicePort.app`。此开发预览使用 VoicePort Local Signing 自签名，未经 Apple 公证。
 2. **选择转写来源。** 右键点击 VoicePort 的菜单栏图标，打开「语音模型…」。下载一个支持你所用语言的本机模型，再点「使用」。首次下载会安装共用识别引擎，之后可离线识别。也可改用 [已有 App 的插件](#通过插件接入-app)、默认的 ChatGPT 来源或兼容 HTTP 服务。
 3. **试一次听写。** 在「首次使用与自检」中准备麦克风权限。开启自动输入时还需辅助功能权限。回到目标输入框点好光标，按 **Control + Option + Space** 开始，再按一次结束。检查结果后自行发送。想先试本机识别，可以在自检里点「试一次仅转写」，在窗口内查看文字。
 
@@ -63,7 +63,7 @@ VoicePort 是一个插件化的语音能力转接器。为已有 App 接好适�
 | **Intel Mac** | 尚未完成构建与运行验证。 |
 | **Windows x64** | 源码已接通托盘与全局快捷键的听写入口，CI 覆盖编译、链接和离线测试。真实桌面、麦克风和跨 App 投递仍待验证，暂无下载包。见 [Windows 的实现与 CI 范围](docs/WINDOWS.md#native-windows-ci)。 |
 
-**下载版与源码的差异。** v0.3.20（build 26）由 `4885181` 构建，已包含本机批量文件转写、逐行配置应用规则、首次本机听写试用和按应用筛选最近听写。此页核对的 `main`（`6980291`）还调整了工作台侧栏和可滚动的偏好设置，新增「词典、场景与输出」等分组入口，并用小标提示软件更新。设置路径以各版本界面为准。[v0.3.20 发布说明](https://github.com/forwaryan/voiceport/releases/tag/v0.3.20) · [布局变更](https://github.com/forwaryan/voiceport/pull/102)
+最新下载版的功能变更、构建号和对应源码提交见 [发布说明](https://github.com/forwaryan/voiceport/releases/latest)。设置路径以所用版本的界面为准。
 
 ## 命令行与集成
 
