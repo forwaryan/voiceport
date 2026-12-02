@@ -313,6 +313,11 @@ fn real_binaries_and_transport_carry_product_requests_and_mock_receipts() {
             json!({"action":"status_overlay", "enabled":true}),
         ),
         example(
+            &["preferences", "set", "recording-ready-cue", "on"],
+            "preferences",
+            json!({"action":"recording_ready_cue", "enabled":true}),
+        ),
+        example(
             &["preferences", "set", "recording-mode", "hold"],
             "preferences",
             json!({"action":"recording_mode", "mode":"hold"}),

@@ -135,6 +135,7 @@ pub(crate) enum Reply {
         preview: bool,
         lease: Arc<Recording>,
         route: String,
+        initial_frames: Option<super::InitialFrames>,
     },
     Recovering,
     Route(String),
@@ -190,6 +191,7 @@ pub(crate) struct Capture {
     pub generation: u64,
     pub deadline: Instant,
     pub replies: Receiver<Reply>,
+    pub initial_frames: Option<super::InitialFrames>,
     commands: SyncSender<Command>,
     activity: Activity,
     // Only a validated Stop or interrupted reply can transfer this path.
@@ -231,6 +233,7 @@ impl Capture {
             generation,
             deadline,
             replies,
+            initial_frames: None,
             commands,
             activity,
             pending_recording,
@@ -279,6 +282,12 @@ impl Capture {
     pub fn checking(&self) -> Option<u64> {
         let check = self.checking.load(Ordering::Acquire);
         (check % 2 == 1).then_some(check)
+    }
+
+    pub fn take_first_frame(&self) -> bool {
+        self.initial_frames
+            .as_ref()
+            .is_some_and(|frames| frames.take() && self.activity.accepting() && !self.input_lost())
     }
 
     pub fn level(&self) -> Option<u8> {
@@ -401,6 +410,7 @@ impl Worker {
             preview,
             lease: recorder.lease().expect("started recorder owns its lease"),
             route: recorder.route().unwrap().summary(),
+            initial_frames: recorder.initial_frames(),
         })?;
         loop {
             match self.commands.recv_timeout(AUDIO_POLL) {

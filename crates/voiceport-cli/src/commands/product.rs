@@ -226,6 +226,9 @@ fn preferences(words: &[&str]) -> Result<PreferencesRequest, Response> {
         ["set", "status-overlay", enabled] => StatusOverlay {
             enabled: boolean(enabled)?,
         },
+        ["set", "recording-ready-cue", enabled] => RecordingReadyCue {
+            enabled: boolean(enabled)?,
+        },
         ["set", "recording-mode", "toggle"] => RecordingMode {
             mode: voiceport_control::RecordingMode::Toggle,
         },
