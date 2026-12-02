@@ -1,0 +1,44 @@
+name: Item 211 isolated launch pair
+run-name: Item 211 isolated launch pair (${{ github.sha }})
+
+on:
+  push:
+    branches: [ci/item211-launch-pair-984d67fbdabd]
+
+permissions:
+  contents: read
+
+jobs:
+  launch-pair:
+    if: github.event.created && !github.event.deleted && github.run_attempt == '1'
+    runs-on: macos-15
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Verify the guest console and actual event delivery to a synthetic App
+        run: python3 -I -B scripts/hosted_launch_pair.py preflight
+      - name: Fetch the two fixed public preview packages
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          for version in 0.3.21 0.3.22; do
+            stage="$RUNNER_TEMP/voiceport-launch-pair/$version"
+            mkdir -m 700 "$stage"
+            gh release download "v$version" -R forwaryan/voiceport \
+              --pattern "VoicePort-v$version-macos-arm64.zip" --dir "$stage"
+          done
+      - name: Measure two alternated pairs with 60-second idle windows
+        run: python3 -I -B scripts/hosted_launch_pair.py measure
+      - name: Keep the fixed-schema preflight and measurement receipt
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: voiceport-launch-pair-receipt-${{ github.run_id }}
+          path: ${{ runner.temp }}/voiceport-launch-pair-receipt/receipt.json
+          retention-days: 3
+          if-no-files-found: ignore
