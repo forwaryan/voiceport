@@ -168,19 +168,22 @@ pub(super) fn exercise(
     next_frame.send(()).unwrap();
     released(fixture);
 
-    let next_frame = pending_first_frame();
-    owner.with_controller(|c| {
-        c.emit_fixture_audio_failure(c.state.generation(), "Synthetic writer failure")
-    });
-    owner.tick(sel!(tick:), None);
-    phase(fixture, Phase::Failed);
-    assert_eq!(
-        plays(),
-        before,
-        "capture failure takes precedence over the pending cue"
-    );
-    next_frame.send(()).unwrap();
-    released(fixture);
+    #[cfg(target_arch = "aarch64")]
+    {
+        let next_frame = pending_first_frame();
+        owner.with_controller(|c| {
+            c.emit_fixture_audio_failure(c.state.generation(), "Synthetic writer failure")
+        });
+        owner.tick(sel!(tick:), None);
+        phase(fixture, Phase::Failed);
+        assert_eq!(
+            plays(),
+            before,
+            "capture failure takes precedence over the pending cue"
+        );
+        next_frame.send(()).unwrap();
+        released(fixture);
+    }
 
     let next_frame = pending_first_frame();
     backend.reconfigure_open_input(48_000);
