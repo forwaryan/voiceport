@@ -656,6 +656,11 @@ impl<T: Target> ChunkedInput<T> {
     }
 
     pub fn submit(&mut self, raw: &str) -> Result<(), Failure> {
+        self.enqueue(raw)?;
+        self.poll().map(|_| ())
+    }
+
+    pub(super) fn enqueue(&mut self, raw: &str) -> Result<(), Failure> {
         if self.submitted || self.ended {
             return Err(self.failure.unwrap_or(Failure::Ended));
         }
@@ -679,7 +684,8 @@ impl<T: Target> ChunkedInput<T> {
             self.queue
                 .extend(self.pacing.chunks(&text).into_iter().map(str::to_owned));
             self.submitted = true;
-            self.poll_inner().map(|_| ())
+            self.receipt.waiting();
+            Ok(())
         })();
         if let Err(failure) = result {
             self.fail(failure);

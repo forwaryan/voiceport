@@ -134,6 +134,7 @@ fn main() {
             "acceptance-window-changed",
             "acceptance-start-stop",
             "gui-delivery",
+            "final-delivery-fast",
         ],
         [flag, case] if flag == "--case" => vec![case],
         _ => panic!("expected no arguments or --case followed by a fixture name"),

@@ -8,8 +8,9 @@ use objc2::{
 };
 use objc2_app_kit::*;
 use objc2_foundation::{
-    MainThreadMarker, NSBundle, NSNotification, NSObject, NSObjectProtocol, NSPoint, NSRect,
-    NSRunLoop, NSRunLoopCommonModes, NSSize, NSString, NSTimer, NSUserDefaults, ns_string,
+    MainThreadMarker, NSBundle, NSDefaultRunLoopMode, NSNotification, NSObject, NSObjectProtocol,
+    NSPoint, NSRect, NSRunLoop, NSRunLoopCommonModes, NSSize, NSString, NSTimer, NSUserDefaults,
+    ns_string,
 };
 use std::cell::{Cell, OnceCell, RefCell};
 use voiceport_core::test_build;
@@ -601,16 +602,18 @@ define_class!(
         #[unsafe(method(toggleAutoUpdate:))]
         fn toggle_auto_update_action(&self, _sender: Option<&AnyObject>) { self.toggle_auto_update(); }
         #[unsafe(method(pollKeyboardDelivery:))]
-        fn poll_keyboard_delivery(&self, timer: &NSTimer) {
-            let mut pending = true;
-            if !self.ivars().quitting.get() {
-                self.with_controller(|c| pending = c.poll_keyboard_delivery());
-            } else {
-                pending = false;
+        fn poll_keyboard_delivery(&self, _timer: &NSTimer) {
+            self.ivars().keyboard_delivery_timer.borrow_mut().take();
+            if self.ivars().quitting.get() {
+                return;
             }
-            if !pending {
-                timer.invalidate();
-                self.ivars().keyboard_delivery_timer.borrow_mut().take();
+            // A nested run loop can fire while the controller is borrowed.
+            // Leave the queue untouched and arrange a later turn in that case.
+            let pending = self.ivars().controller.try_borrow_mut().map_or(true, |mut slot| {
+                slot.as_mut().is_some_and(Controller::poll_keyboard_delivery)
+            });
+            if pending {
+                self.ensure_keyboard_delivery_timer();
             }
         }
         #[unsafe(method(tick:))]
@@ -630,6 +633,7 @@ define_class!(
                     c.file_jobs.cancel_for_shutdown();
                     c.cancel(); self.ivars().shutdown_started.set(true);
                 }
+                c.use_keyboard_delivery_timer();
                 self.poll_dictation(c);
                 if c.keyboard_delivery_pending() && !self.ivars().quitting.get() {
                     self.ensure_keyboard_delivery_timer();
@@ -956,17 +960,29 @@ impl Delegate {
     fn ensure_keyboard_delivery_timer(&self) {
         let mut slot = self.ivars().keyboard_delivery_timer.borrow_mut();
         if slot.is_none() {
-            // Let the main run loop process native input and readback between
-            // chunks without running the rest of tick at keyboard cadence.
-            *slot = Some(unsafe {
-                NSTimer::scheduledTimerWithTimeInterval_target_selector_userInfo_repeats(
-                    crate::delivery::KEYBOARD_POLL_INTERVAL.as_secs_f64(),
+            // One timer owns the queue, including the first write. Re-arm
+            // after returning from each poll so no ordinary tick can advance it.
+            let run_loop = NSRunLoop::currentRunLoop();
+            let timer = unsafe {
+                let interval = if run_loop.currentMode().as_deref() == Some(NSDefaultRunLoopMode) {
+                    crate::delivery::KEYBOARD_POLL_INTERVAL.as_secs_f64()
+                } else {
+                    0.1
+                };
+                let timer = NSTimer::timerWithTimeInterval_target_selector_userInfo_repeats(
+                    interval,
                     self,
                     sel!(pollKeyboardDelivery:),
                     None,
-                    true,
-                )
-            });
+                    false,
+                );
+                run_loop.addTimer_forMode(&timer, NSDefaultRunLoopMode);
+                run_loop.addTimer_forMode(&timer, NSRunLoopCommonModes);
+                run_loop.addTimer_forMode(&timer, NSModalPanelRunLoopMode);
+                run_loop.addTimer_forMode(&timer, NSEventTrackingRunLoopMode);
+                timer
+            };
+            *slot = Some(timer);
         }
     }
 

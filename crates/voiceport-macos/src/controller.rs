@@ -2676,7 +2676,9 @@ impl Controller {
             }
         }
         self.wait_for_delivery();
-        self.poll_delivery();
+        if !self.delivery.keyboard_timer_pending() {
+            self.poll_delivery();
+        }
         if self.first_run_trial().is_some() && self.state.can_start() {
             self.state.retry_available = false;
             self.discard_recording();
@@ -2685,8 +2687,12 @@ impl Controller {
         self.poll_repaste();
     }
 
+    pub(crate) fn use_keyboard_delivery_timer(&mut self) {
+        self.delivery.use_keyboard_timer();
+    }
+
     pub(crate) fn keyboard_delivery_pending(&self) -> bool {
-        self.state.phase == Phase::Delivering && self.delivery.has_pending_keyboard()
+        self.state.phase == Phase::Delivering && self.delivery.keyboard_timer_pending()
     }
 
     pub(crate) fn poll_keyboard_delivery(&mut self) -> bool {
@@ -3857,10 +3863,15 @@ pub(crate) mod stop_failure_regression {
         assert!(fixture.released("acceptance-start-stop", "complete"));
     }
 
-    fn final_delivery_timing(interval: Duration, advance: impl Fn(&mut Controller)) {
+    fn final_delivery_timing(fast: bool) {
         use crate::delivery::{compatibility_matrix::Surface, model::TextRange};
         use voiceport_control::DeliveryState;
 
+        let interval = if fast {
+            crate::delivery::KEYBOARD_POLL_INTERVAL
+        } else {
+            Duration::from_millis(100)
+        };
         let short = "今天天气很好。";
         let long = "请把这段听写原样写回光标：先确认中文标点，再核对 VoicePort 0.3.24，保留笑脸 🙂、组合字符 e\u{301} 和手势 👍🏽。最后检查前后文字以及光标。";
         for surface in [
@@ -3881,6 +3892,9 @@ pub(crate) mod stop_failure_regression {
                 });
                 let field = field.unwrap();
                 let c = &mut fixture.controller;
+                if fast {
+                    c.use_keyboard_delivery_timer();
+                }
                 let generation = c.state.generation();
                 let worker = controlled_worker(c, 1);
                 let stopped = Instant::now();
@@ -3905,6 +3919,10 @@ pub(crate) mod stop_failure_regression {
                     (stopped + Duration::from_millis(100)).saturating_duration_since(result),
                 );
                 c.poll();
+                if fast && !matches!(surface, Surface::NativeField) {
+                    assert!(c.keyboard_delivery_pending());
+                    assert!(field.borrow().writes.is_empty());
+                }
                 // Probe duplicate final and late preview while a keyboard queue
                 // is in flight, then repeat after the receipt settles.
                 c.delivery.deliver("重复最终", true);
@@ -3915,7 +3933,17 @@ pub(crate) mod stop_failure_regression {
                         "{surface:?} {sample}"
                     );
                     std::thread::sleep(interval);
-                    advance(c);
+                    if fast {
+                        assert!(c.keyboard_delivery_pending());
+                        let expected_writes = field.borrow().writes.len();
+                        // Simulate a regular tick also being due before the
+                        // keyboard timer. It must not advance the queue.
+                        c.poll();
+                        assert_eq!(field.borrow().writes.len(), expected_writes);
+                        c.poll_keyboard_delivery();
+                    } else {
+                        c.poll();
+                    }
                 }
                 let confirmed = Instant::now();
                 let receipt = c.gui_dictation_receipt().unwrap().delivery;
@@ -3965,14 +3993,8 @@ pub(crate) mod stop_failure_regression {
             "local-stop-failure" => local_stop_failure_waits_for_worker(),
             "cli-session" => cli_start_stop_uses_pinned_policy_without_devices(),
             "acceptance-start-stop" => acceptance_start_stop_without_os_permissions(),
-            "final-delivery-baseline" => {
-                final_delivery_timing(Duration::from_millis(100), Controller::poll);
-            }
-            "final-delivery-fast" => {
-                final_delivery_timing(crate::delivery::KEYBOARD_POLL_INTERVAL, |c| {
-                    c.poll_keyboard_delivery();
-                });
-            }
+            "final-delivery-baseline" => final_delivery_timing(false),
+            "final-delivery-fast" => final_delivery_timing(true),
             "acceptance-draft" | "acceptance-other-window" | "acceptance-window-changed" => {
                 let prefs = Box::leak(Box::new(crate::acceptance::tests::preferences()));
                 crate::delivery::reject_acceptance_fixture(case, prefs);

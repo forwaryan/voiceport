@@ -79,6 +79,7 @@ pub struct Delivery {
     method: Option<&'static str>,
     receipt: model::DeliveryReceipt,
     final_accepted: bool,
+    keyboard_timer_owned: bool,
     stop_shortcut: Option<model::StopShortcut>,
 }
 
@@ -98,6 +99,7 @@ impl Delivery {
             method: None,
             receipt: model::DeliveryReceipt::default(),
             final_accepted: false,
+            keyboard_timer_owned: false,
             stop_shortcut: None,
         }
     }
@@ -479,7 +481,11 @@ impl Delivery {
                 }
             }
             Session::Keyboard(input) => {
-                let result = input.submit(text);
+                let result = if self.keyboard_timer_owned {
+                    input.enqueue(text)
+                } else {
+                    input.submit(text)
+                };
                 self.receipt = input.receipt();
                 if result.is_ok() && input.has_pending() {
                     self.session = Some(session);
@@ -543,8 +549,13 @@ impl Delivery {
             }
     }
 
-    pub(crate) fn has_pending_keyboard(&self) -> bool {
-        matches!(&self.session, Some(Session::Keyboard(input)) if input.has_pending())
+    pub(crate) fn use_keyboard_timer(&mut self) {
+        self.keyboard_timer_owned = true;
+    }
+
+    pub(crate) fn keyboard_timer_pending(&self) -> bool {
+        self.keyboard_timer_owned
+            && matches!(&self.session, Some(Session::Keyboard(input)) if input.has_pending())
     }
 
     /// Call once from each main run-loop timer turn. One bounded chunk gives
