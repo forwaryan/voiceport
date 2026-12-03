@@ -3,6 +3,10 @@
 //! state; all Stop/poll, native writer and storage methods remain the real ones.
 #[cfg(target_os = "macos")]
 #[allow(dead_code)]
+#[path = "../src/acceptance.rs"]
+mod acceptance;
+#[cfg(target_os = "macos")]
+#[allow(dead_code)]
 #[path = "../src/audio.rs"]
 mod audio;
 #[cfg(target_os = "macos")]
@@ -125,12 +129,14 @@ fn main() {
             "cancel",
             "local-stop-failure",
             "cli-session",
+            "acceptance-draft",
+            "acceptance-other-window",
+            "acceptance-window-changed",
+            "acceptance-start-stop",
             "gui-delivery",
         ],
         [flag, case] if flag == "--case" => vec![case],
-        _ => panic!(
-            "expected no arguments or --case zero|stop-first|poll-first|retry|cancel|local-stop-failure|cli-session|gui-delivery"
-        ),
+        _ => panic!("expected no arguments or --case followed by a fixture name"),
     };
     for case in cases {
         objc2::rc::autoreleasepool(|_| {

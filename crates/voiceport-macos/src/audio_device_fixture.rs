@@ -40,7 +40,12 @@ struct State {
     default_gate: QueryGate,
     default_details_gate: QueryGate,
     final_id_gate: QueryGate,
+    explicit_attach_gate: QueryGate,
+    #[cfg(test)]
+    matches_gate: QueryGate,
     sample_gate: QueryGate,
+    tap_clock_ms: AtomicU32,
+    valid_host_time: AtomicBool,
     default_admission: Mutex<Weak<DefaultAdmission>>,
     current_tap: Mutex<Weak<TapGate>>,
 }
@@ -83,7 +88,12 @@ impl Backend {
             default_gate: Mutex::default(),
             default_details_gate: Mutex::default(),
             final_id_gate: Mutex::default(),
+            explicit_attach_gate: Mutex::default(),
+            #[cfg(test)]
+            matches_gate: Mutex::default(),
             sample_gate: Mutex::default(),
+            tap_clock_ms: AtomicU32::new(0),
+            valid_host_time: AtomicBool::new(true),
             default_admission: Mutex::default(),
             current_tap: Mutex::default(),
         }))
@@ -122,6 +132,21 @@ impl Backend {
             .invalidate();
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_first_input_rate(&self, rate: u32) {
+        self.0.first_input_rate.store(rate, Ordering::Release);
+    }
+
+    pub(crate) fn notify_engine_configuration(&self) {
+        self.0
+            .current_tap
+            .lock()
+            .unwrap()
+            .upgrade()
+            .unwrap()
+            .configuration_changed();
+    }
+
     pub(crate) fn block_next_release(&self) -> (mpsc::SyncSender<bool>, mpsc::Receiver<()>) {
         let (tx, rx) = mpsc::sync_channel(1);
         let (entered, observed) = mpsc::channel();
@@ -143,6 +168,31 @@ impl Backend {
 
     pub(crate) fn block_next_final_default_id(&self) -> (mpsc::SyncSender<()>, mpsc::Receiver<()>) {
         block_query(&self.0.final_id_gate)
+    }
+
+    pub(crate) fn block_next_explicit_attach(&self) -> (mpsc::SyncSender<()>, mpsc::Receiver<()>) {
+        block_query(&self.0.explicit_attach_gate)
+    }
+
+    pub(super) fn before_explicit_attach(&self) {
+        pause_query(&self.0.explicit_attach_gate);
+    }
+
+    #[cfg(test)]
+    pub(super) fn block_next_matches(&self) -> (mpsc::SyncSender<()>, mpsc::Receiver<()>) {
+        block_query(&self.0.matches_gate)
+    }
+
+    pub(crate) fn set_tap_clock_ms(&self, offset: u32) {
+        self.0.tap_clock_ms.store(offset, Ordering::Release);
+    }
+
+    pub(super) fn tap_clock_offset(&self) -> Duration {
+        Duration::from_millis(self.0.tap_clock_ms.load(Ordering::Acquire).into())
+    }
+
+    pub(crate) fn set_valid_host_time(&self, valid: bool) {
+        self.0.valid_host_time.store(valid, Ordering::Release);
     }
 
     pub(super) fn watch_default(&self, admission: &Arc<DefaultAdmission>) {
@@ -319,7 +369,10 @@ impl Inventory for Backend {
     }
 
     fn default_id(&self) -> Result<u32, String> {
-        Ok(self.final_default_input_id())
+        match self.final_default_input_id() {
+            0 => Err("Synthetic default input readback failed.".into()),
+            id => Ok(id),
+        }
     }
 
     fn observe_default(
@@ -344,14 +397,32 @@ impl Input {
             .is_some_and(|current| current.same_input(&self.device))
     }
 
+    pub(super) fn matches(&self) -> bool {
+        #[cfg(test)]
+        pause_query(&self.backend.0.matches_gate);
+        self.healthy()
+    }
+
+    pub(super) fn format_unchanged(&self) -> bool {
+        self.device.id != 1
+            || unsafe { self.pcm.format().sampleRate() }
+                == self.backend.0.first_input_rate.load(Ordering::Acquire) as f64
+    }
+
     pub(super) fn attached(&self) {
         self.backend.0.attached.fetch_add(1, Ordering::Release);
     }
 
-    pub(super) fn pulse(&self, gate: &TapGate) {
+    pub(super) fn pulse(&self, gate: &TapGate, format: &AVAudioFormat) {
         pause_query(&self.backend.0.sample_gate);
         if self.healthy() {
-            gate.consume(&self.pcm);
+            gate.consume(&self.pcm, format, || {
+                self.backend
+                    .0
+                    .valid_host_time
+                    .load(Ordering::Acquire)
+                    .then(audio_host_time)
+            });
         }
     }
 }

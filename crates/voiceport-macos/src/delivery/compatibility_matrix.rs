@@ -131,6 +131,7 @@ impl TerminalTarget for Receiver {
 
 impl Surface {
     fn start(self) -> (Delivery, Rc<RefCell<Field>>) {
+        let mut delivery = Delivery::new();
         let field = Rc::new(RefCell::new(Field {
             snapshot: Snapshot {
                 text: BASELINE.into(),
@@ -167,7 +168,6 @@ impl Surface {
             Self::Terminal => native::Captured::Terminal(Box::new(receiver)),
             Self::ClipboardFallback => native::Captured::ClipboardPaste(Box::new(receiver)),
         };
-        let mut delivery = Delivery::new();
         delivery.accept_capture(capture).unwrap();
         assert!(field.borrow().writes.is_empty());
         (delivery, field)
@@ -217,6 +217,10 @@ fn compatibility_matrix_caret_emoji_and_exactly_one_logical_final() {
             (state, operations, operations),
             "{surface:?}"
         );
+        if matches!(surface, Surface::OrcaComposer) {
+            assert!(field.borrow().clipboard.is_none());
+            assert_eq!(receipt.submitted_operations, receipt.confirmed_operations);
+        }
         if state == DeliveryState::Submitted {
             assert_eq!(receipt.confirmed_operations, 0, "{surface:?}");
         }

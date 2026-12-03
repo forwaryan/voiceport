@@ -373,6 +373,13 @@ impl Delegate {
                 }
             }
             StartRoute::RestoreCapturedApplication => {
+                if crate::acceptance::current().is_some() {
+                    self.reject_hotkey(
+                        "acceptance_target_changed",
+                        "Acceptance requires the designated composer to remain frontmost.",
+                    );
+                    return;
+                }
                 if first {
                     self.close_quick_panel();
                     if let Some(window) = self.ivars().window.get() {

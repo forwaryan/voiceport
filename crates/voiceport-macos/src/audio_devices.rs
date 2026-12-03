@@ -24,8 +24,8 @@ use objc2_foundation::{NSNotification, NSNotificationCenter, NSObjectProtocol};
 use std::{
     ptr::{self, NonNull},
     sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicBool, AtomicU8, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -143,6 +143,28 @@ impl OpenError {
             Self::AdmissionClosed => "音频操作已停止或取消。".into(),
         }
     }
+}
+
+fn verify_acceptance_input(device: &Device) -> Result<(), OpenError> {
+    if let Some(config) = crate::acceptance::current() {
+        require_built_in_input(device, &config.preferences.microphone_uid, |id| {
+            read_property(id, kAudioDevicePropertyTransportType, 0_u32)
+        })?;
+    }
+    Ok(())
+}
+
+fn require_built_in_input(
+    device: &Device,
+    pinned_uid: &str,
+    transport: impl FnOnce(u32) -> Result<u32, String>,
+) -> Result<(), OpenError> {
+    if device.uid != pinned_uid || transport(device.id)? != kAudioDeviceTransportTypeBuiltIn {
+        return Err(OpenError::Unavailable(
+            "Acceptance requires the pinned built-in input.".into(),
+        ));
+    }
+    Ok(())
 }
 
 // No speculative "actual" route: only a successful, verified open can publish it.
@@ -474,33 +496,169 @@ fn unit_device(node: &AVAudioInputNode) -> Result<u32, String> {
     Ok(id)
 }
 
-// Each tap has its own one-shot membership. Closing waits for an already
-// admitted callback; callbacks arriving after close cannot enter the sink.
 type Consumer = dyn Fn(&AVAudioPCMBuffer) + Send + Sync;
+
+// The first configuration notification can suspend a tap that has yet to
+// deliver a frame. Revalidation is one-shot; other invalidations are permanent.
 #[derive(Default)]
-pub(super) struct TapGate(Mutex<Option<Box<Consumer>>>, AtomicBool);
+pub(super) struct TapGate {
+    consumer: Mutex<Option<Box<Consumer>>>,
+    state: AtomicU8,
+    verified: OnceLock<VerifiedTap>,
+}
+
+struct VerifiedTap {
+    host_time: u64,
+    first_frame_deadline: Instant,
+}
+
 impl TapGate {
+    const STARTING: u8 = 0;
+    const SUSPENDED: u8 = 1;
+    const VERIFIED: u8 = 2;
+    const ADMITTING: u8 = 3;
+    const STREAMING: u8 = 4;
+    const CLOSED: u8 = 5;
+
     pub(super) fn is_valid(&self) -> bool {
-        !self.1.load(Ordering::Acquire)
+        matches!(
+            self.state_at(tap_now),
+            Self::STARTING | Self::VERIFIED | Self::ADMITTING | Self::STREAMING
+        )
     }
 
-    fn consume(&self, buffer: &AVAudioPCMBuffer) {
-        if self.1.load(Ordering::Acquire) {
+    fn awaiting_first_frame(state: u8) -> bool {
+        matches!(state, Self::VERIFIED | Self::ADMITTING)
+    }
+
+    fn state_at(&self, now: impl FnOnce() -> Instant) -> u8 {
+        let state = self.state.load(Ordering::Acquire);
+        if !Self::awaiting_first_frame(state)
+            || now() < self.verified.get().unwrap().first_frame_deadline
+        {
+            return state;
+        }
+        // Expiry can revoke a pending claim even if the callback acquired it
+        // while the clock was being read. A published first frame survives.
+        match self
+            .state
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+                Self::awaiting_first_frame(current).then_some(Self::CLOSED)
+            }) {
+            Ok(_) => Self::CLOSED,
+            Err(current) => current,
+        }
+    }
+
+    fn suspended(&self) -> bool {
+        self.state.load(Ordering::Acquire) == Self::SUSPENDED
+    }
+
+    fn configuration_changed(&self) {
+        let _ = self
+            .state
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |state| {
+                Some(if state == Self::STARTING {
+                    Self::SUSPENDED
+                } else {
+                    Self::CLOSED
+                })
+            });
+    }
+
+    fn resume(&self, host_time: u64, now: Instant) -> bool {
+        if self
+            .verified
+            .set(VerifiedTap {
+                host_time,
+                first_frame_deadline: now + super::worker::WAIT,
+            })
+            .is_err()
+        {
+            return false;
+        }
+        self.state
+            .compare_exchange(
+                Self::SUSPENDED,
+                Self::VERIFIED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+    }
+
+    fn consume(
+        &self,
+        buffer: &AVAudioPCMBuffer,
+        expected_format: &AVAudioFormat,
+        host_time: impl FnOnce() -> Option<u64>,
+    ) {
+        self.consume_at(buffer, expected_format, host_time, tap_now);
+    }
+
+    fn consume_at(
+        &self,
+        buffer: &AVAudioPCMBuffer,
+        expected_format: &AVAudioFormat,
+        host_time: impl FnOnce() -> Option<u64>,
+        now: impl FnOnce() -> Instant,
+    ) {
+        let mut state = self.state.load(Ordering::Acquire);
+        if matches!(state, Self::SUSPENDED | Self::ADMITTING | Self::CLOSED) {
             return;
         }
-        if let Ok(slot) = self.0.lock()
-            && !self.1.load(Ordering::Acquire)
+        // A native callback can deliver buffered PCM captured while admission
+        // was suspended. Require a fresh timestamp and the verified format.
+        if state != Self::STARTING
+            && let Some(verified) = self.verified.get()
+            && (host_time().is_none_or(|time| time <= verified.host_time)
+                || *unsafe { buffer.format() } != *expected_format)
+        {
+            return;
+        }
+        if let Ok(slot) = self.consumer.lock()
             && let Some(consume) = slot.as_ref()
         {
-            consume(buffer);
+            let nonempty = unsafe { buffer.frameLength() } != 0;
+            if state == Self::VERIFIED && nonempty {
+                // Claim admission after qualifying the buffer. A subsequent
+                // pre-deadline sample proves the claim was timely. Until it
+                // is published, expiry and invalidation can still revoke it.
+                if self
+                    .state
+                    .compare_exchange(state, Self::ADMITTING, Ordering::AcqRel, Ordering::Acquire)
+                    .is_err()
+                {
+                    return;
+                }
+                state = Self::ADMITTING;
+            }
+            if Self::awaiting_first_frame(state) && self.state_at(now) != state {
+                return;
+            }
+            let next = if nonempty { Self::STREAMING } else { state };
+            // A notification or a later verification cannot re-admit a
+            // callback that entered with an earlier state.
+            if self
+                .state
+                .compare_exchange(state, next, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                consume(buffer);
+            }
         }
     }
+
     fn invalidate(&self) {
-        self.1.store(true, Ordering::Release);
+        self.state.store(Self::CLOSED, Ordering::Release);
     }
+
     fn close(&self) {
         self.invalidate();
-        self.0.lock().unwrap_or_else(|e| e.into_inner()).take();
+        self.consumer
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
     }
 }
 
@@ -675,9 +833,14 @@ impl PreparedInput<()> {
     pub fn admit<T>(
         self,
         check: &impl Fn() -> Result<(), String>,
-        mut attach: impl FnMut(&OpenInput) -> Result<T, OpenError>,
+        mut attach: impl FnMut(&Route, &OpenInput) -> Result<T, OpenError>,
     ) -> Result<(Route, OpenInput, T), OpenError> {
-        self.admit_prepared(check, validate_initial, || true, |input, ()| attach(input))
+        self.admit_prepared(
+            check,
+            validate_initial,
+            || true,
+            |route, input, ()| attach(route, input),
+        )
     }
 }
 
@@ -687,7 +850,7 @@ impl<T> PreparedInput<T> {
         check: &impl Fn() -> Result<(), String>,
         prepare: impl Fn(&AVAudioFormat) -> Result<T, String>,
         can_reopen: impl Fn() -> bool,
-        mut attach: impl FnMut(&OpenInput, T) -> Result<U, OpenError>,
+        mut attach: impl FnMut(&Route, &OpenInput, T) -> Result<U, OpenError>,
     ) -> Result<(Route, OpenInput, U), OpenError> {
         let Self {
             route,
@@ -698,7 +861,7 @@ impl<T> PreparedInput<T> {
         loop {
             let admitted = input
                 .verify_start(&route, check)
-                .and_then(|()| attach(&input, prepared));
+                .and_then(|()| attach(&route, &input, prepared));
             match admitted {
                 Ok(output) => return Ok((route, input, output)),
                 Err(error @ OpenError::Reconfigured) => {
@@ -749,9 +912,25 @@ impl<T> PreparedInput<T> {
     }
 }
 
+fn tap_now() -> Instant {
+    let now = Instant::now();
+    #[cfg(debug_assertions)]
+    if let Some(backend) = fixture::current() {
+        return now + backend.tap_clock_offset();
+    }
+    now
+}
+
+// AVAudioTime host ticks use the system's Mach clock.
+#[allow(deprecated)]
+fn audio_host_time() -> u64 {
+    unsafe { libc::mach_absolute_time() }
+}
+
 struct NativeInput {
     engine: Retained<AVAudioEngine>,
     node: Retained<AVAudioInputNode>,
+    input_format: Retained<AVAudioFormat>,
     observer: Retained<ProtocolObject<dyn NSObjectProtocol>>,
 }
 
@@ -830,16 +1009,27 @@ impl OpenInput {
             super::Recorder::check_microphone()?;
             check()
         };
-        if let Some(watch) = watch {
-            watch.verify(inventory, &verify)?;
-        } else {
-            verify()?;
-        }
-        if !can_open() {
-            // With no native open to verify UID, re-read identity before
-            // treating this as a verified interruption.
-            verify_route_identity(inventory, device, watch, &verify)?;
-            return Err(OpenError::AdmissionClosed);
+        let check_admission = || -> Result<(), OpenError> {
+            if let Some(watch) = watch {
+                watch.verify(inventory, &verify)?;
+            } else {
+                verify()?;
+            }
+            if !can_open() {
+                // With no native open to verify UID, re-read identity before
+                // treating this as a verified interruption.
+                verify_route_identity(inventory, device, watch, &verify)?;
+                return Err(OpenError::AdmissionClosed);
+            }
+            Ok(())
+        };
+        check_admission()?;
+        if crate::acceptance::current().is_some() {
+            let pinned = verify_acceptance_input(device);
+            // The HAL transport read can block. Recheck authorization,
+            // deadlines, the default route and Stop before native open.
+            check_admission()?;
+            pinned?;
         }
         #[cfg(debug_assertions)]
         if let Some(fixture) = fixture::current() {
@@ -881,18 +1071,27 @@ impl OpenInput {
         }
         check()?;
         let format = unsafe { node.outputFormatForBus(0) };
+        let input_format = unsafe { node.inputFormatForBus(0) };
         let prepared = prepare(&format)?;
         check()?;
         let gate = Arc::new(TapGate::default());
         let sink = gate.clone();
+        let tap_format = format.clone();
         let tap = block2::RcBlock::new(
-            move |buffer: NonNull<AVAudioPCMBuffer>, _time: NonNull<AVAudioTime>| {
-                autoreleasepool(|_| sink.consume(unsafe { buffer.as_ref() }));
+            move |buffer: NonNull<AVAudioPCMBuffer>, time: NonNull<AVAudioTime>| {
+                autoreleasepool(|_| unsafe {
+                    let buffer = buffer.as_ref();
+                    let time = time.as_ref();
+                    sink.consume(buffer, &tap_format, || {
+                        time.isHostTimeValid().then(|| time.hostTime())
+                    });
+                });
             },
         );
         let observed = gate.clone();
-        let notification =
-            block2::RcBlock::new(move |_: NonNull<NSNotification>| observed.invalidate());
+        let notification = block2::RcBlock::new(move |_: NonNull<NSNotification>| {
+            observed.configuration_changed();
+        });
         let observer = unsafe {
             NSNotificationCenter::defaultCenter().addObserverForName_object_queue_usingBlock(
                 Some(AVAudioEngineConfigurationChangeNotification),
@@ -912,6 +1111,7 @@ impl OpenInput {
         let native = NativeInput {
             engine,
             node,
+            input_format,
             observer,
         };
         // Construct the owner before prepare/start so failures also close the tap.
@@ -945,7 +1145,10 @@ impl OpenInput {
         check()?;
         let matches = started.map(|()| self.matches(device));
         check()?;
-        if self.gate.1.load(Ordering::Acquire) {
+        // A started engine can be provisionally prepared with its tap closed.
+        // The route (including the default listener) is checked before admission.
+        if !(self.gate.is_valid() || self.gate.suspended() && matches!(matches.as_ref(), Ok(true)))
+        {
             return Err(OpenError::Reconfigured);
         }
         if !matches? {
@@ -976,17 +1179,19 @@ impl OpenInput {
                 return Err(INPUT_CHANGED.into());
             }
         }
-        if self.gate.1.load(Ordering::Acquire) {
-            return Err(OpenError::Reconfigured);
+        // SUSPENDED is provisional until attach has completed its last
+        // device readback. A permanently closed tap still needs a reopen.
+        match self.gate.state.load(Ordering::Acquire) {
+            TapGate::CLOSED => Err(OpenError::Reconfigured),
+            TapGate::SUSPENDED => Ok(()),
+            _ if same_input => Ok(()),
+            _ => Err(INPUT_CHANGED.into()),
         }
-        if !same_input {
-            return Err(INPUT_CHANGED.into());
-        }
-        Ok(())
     }
 
     pub fn attach(
         &self,
+        route: &Route,
         check: &impl Fn() -> Result<(), String>,
         accepting: impl Fn() -> bool + Send + Sync + 'static,
         consume: impl Fn(&AVAudioPCMBuffer) + Send + Sync + 'static,
@@ -996,20 +1201,32 @@ impl OpenInput {
             // Details/UID and Speech setup can block. Read only the default ID
             // here, outside the tap lock, with no further route lookup.
             with_inventory(|inventory| watch.verify(inventory, check))?;
+        } else {
+            #[cfg(debug_assertions)]
+            if let Some(backend) = fixture::current() {
+                backend.before_explicit_attach();
+            }
         }
-        let mut slot = self.gate.0.lock().expect("newly opened tap gate");
-        // Both invalidation flags are sticky. If both reads succeed, neither
-        // had invalidated the route when we made the first read under the lock.
-        if self
-            .default_watch
-            .as_ref()
-            .is_some_and(|watch| !watch.admission.pending())
-        {
-            return Err(INPUT_CHANGED.into());
-        }
-        if self.gate.1.load(Ordering::Acquire) {
-            return Err(OpenError::Reconfigured);
-        }
+        let mut slot = loop {
+            let slot = self.gate.consumer.lock().expect("newly opened tap gate");
+            if self
+                .default_watch
+                .as_ref()
+                .is_some_and(|watch| !watch.admission.pending())
+            {
+                return Err(INPUT_CHANGED.into());
+            }
+            if self.gate.is_valid() {
+                break slot;
+            }
+            // A notice can arrive during the final default read, or after the
+            // explicit route was checked. Keep the prepared consumer, but do
+            // native readbacks without the tap lock. Resume is one-shot.
+            drop(slot);
+            if !self.resume_startup(route, check, &accepting)? {
+                return Err(OpenError::Reconfigured);
+            }
+        };
         if !accepting() {
             return Err(OpenError::AdmissionClosed);
         }
@@ -1041,14 +1258,61 @@ impl OpenInput {
                     && unsafe { input.node.outputFormatForBus(0) } == self.format
             }
             #[cfg(debug_assertions)]
-            InputEngine::Synthetic(input) => input.healthy(),
+            InputEngine::Synthetic(input) => input.matches(),
+        }
+    }
+
+    pub(super) fn resume_startup(
+        &self,
+        route: &Route,
+        check: &impl Fn() -> Result<(), String>,
+        accepting: impl FnOnce() -> bool,
+    ) -> Result<bool, OpenError> {
+        if !self.gate.suspended() {
+            return Ok(false);
+        }
+        check()?;
+        super::Recorder::check_microphone()?;
+        // The transport read can block. Read it before the engine's identity
+        // and formats. These ordered reads are not an atomic HAL snapshot.
+        let same_input = verify_acceptance_input(&route.device).is_ok()
+            && self.matches(&route.device)
+            && self.input_format_unchanged();
+        check()?;
+        if !same_input {
+            return Ok(false);
+        }
+        // HAL notification delivery can lag a default change during the
+        // device/format queries. Read the numeric default last.
+        let same_default = self
+            .default_watch
+            .as_ref()
+            .is_none_or(|watch| with_inventory(|inventory| inventory.default_id()) == Ok(watch.id));
+        super::Recorder::check_microphone()?;
+        check()?;
+        Ok(same_default
+            && accepting()
+            && self
+                .default_watch
+                .as_ref()
+                .is_none_or(|watch| watch.admission.pending())
+            && self.gate.resume(audio_host_time(), tap_now()))
+    }
+
+    fn input_format_unchanged(&self) -> bool {
+        match &self.native {
+            InputEngine::Native(input) => {
+                (unsafe { input.node.inputFormatForBus(0) }) == input.input_format
+            }
+            #[cfg(debug_assertions)]
+            InputEngine::Synthetic(input) => input.format_unchanged(),
         }
     }
 
     /// A previously admitted tap can be salvaged only after positive loss
     /// evidence, not after an unexplained device/UID/format readback failure.
     pub fn revoke_and_confirm_loss(&self, route: &Route) -> bool {
-        let invalidated = self.gate.1.load(Ordering::Acquire);
+        let invalidated = !self.gate.is_valid();
         self.gate.close();
         if invalidated {
             return true;
@@ -1066,12 +1330,12 @@ impl OpenInput {
     }
 
     pub fn healthy(&mut self, route: &Route, force: bool) -> bool {
-        if self.gate.1.load(Ordering::Acquire) {
+        if !self.gate.is_valid() {
             return false;
         }
         #[cfg(debug_assertions)]
         if let InputEngine::Synthetic(input) = &self.native {
-            input.pulse(&self.gate);
+            input.pulse(&self.gate, &self.format);
         }
         let now = Instant::now();
         if !force && now < self.next_check {
@@ -1102,31 +1366,427 @@ mod tests {
     use super::*;
 
     #[test]
+    fn acceptance_pin_requires_both_uid_and_readable_built_in_transport() {
+        let input = device(7, "pinned");
+        assert!(
+            require_built_in_input(&input, "pinned", |id| {
+                assert_eq!(id, 7);
+                Ok(kAudioDeviceTransportTypeBuiltIn)
+            })
+            .is_ok()
+        );
+        assert!(matches!(
+            require_built_in_input(&input, "other", |_| panic!("wrong UID")),
+            Err(OpenError::Unavailable(_))
+        ));
+        assert!(matches!(
+            require_built_in_input(&input, "pinned", |_| Ok(kAudioDeviceTransportTypeUSB)),
+            Err(OpenError::Unavailable(_))
+        ));
+        assert!(matches!(
+            require_built_in_input(&input, "pinned", |_| Err("unreadable transport".into())),
+            Err(OpenError::Unverified(_))
+        ));
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn first_configuration_notice_keeps_the_verified_unfed_engine() {
+        autoreleasepool(|_| {
+            let folder = tempfile::tempdir().unwrap();
+            let backend =
+                fixture::Backend::new(crate::storage::Storage::at(folder.path().join("capture")));
+            fixture::set_current(Some(backend.clone()));
+            let initial = OpenInput::select(Some("fixture-1"), &|| Ok(())).unwrap();
+            backend.notify_engine_configuration();
+            let (_, input, ()) = initial
+                .admit(&|| Ok(()), |route, input| {
+                    input.attach(route, &|| Ok(()), || true, |_| {})
+                })
+                .unwrap();
+            assert_eq!(backend.counts(), (1, 1, 1, 0));
+            drop(input);
+            fixture::set_current(None);
+        });
+    }
+
+    #[test]
+    fn resumed_tap_rejects_suspended_stale_and_wrong_format_frames() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let (format, buffer) = super::super::tests::synthetic_buffer(48_000., 1, 32);
+        let (_, wrong_format) = super::super::tests::synthetic_buffer(44_100., 1, 32);
+        let gate = TapGate::default();
+        let callbacks = Arc::new(AtomicUsize::new(0));
+        let observed = callbacks.clone();
+        *gate.consumer.lock().unwrap() = Some(Box::new(move |_| {
+            observed.fetch_add(1, Ordering::Relaxed);
+        }));
+
+        gate.configuration_changed();
+        gate.consume(&buffer, &format, || Some(11));
+        assert_eq!(callbacks.load(Ordering::Relaxed), 0);
+        assert!(gate.resume(10, tap_now()));
+        gate.consume(&buffer, &format, || None);
+        gate.consume(&buffer, &format, || Some(9));
+        gate.consume(&buffer, &format, || Some(10));
+        gate.consume(&wrong_format, &format, || Some(11));
+        assert_eq!(callbacks.load(Ordering::Relaxed), 0);
+        gate.consume(&buffer, &format, || Some(11));
+        assert_eq!(callbacks.load(Ordering::Relaxed), 1);
+
+        gate.configuration_changed();
+        assert!(!gate.resume(12, tap_now()));
+        gate.consume(&buffer, &format, || Some(13));
+        assert_eq!(callbacks.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn only_a_qualifying_first_block_can_win_before_the_resume_deadline() {
+        use std::sync::atomic::AtomicUsize;
+        let (format, buffer) = super::super::tests::synthetic_buffer(48_000., 1, 32);
+        let (_, empty) = super::super::tests::synthetic_buffer(48_000., 1, 1);
+        unsafe { empty.setFrameLength(0) };
+        let (_, wrong_format) = super::super::tests::synthetic_buffer(44_100., 1, 32);
+        let start = Instant::now();
+        let deadline = start + super::super::worker::WAIT;
+        let before = || deadline - Duration::from_nanos(1);
+        for (first_at, expires_in_flight, admitted) in [
+            (before(), false, 1),
+            (deadline, false, 0),
+            (deadline + Duration::from_millis(1), false, 0),
+            (before(), true, 0),
+        ] {
+            let gate = TapGate::default();
+            let frames = Arc::new(AtomicUsize::new(0));
+            let observed = frames.clone();
+            *gate.consumer.lock().unwrap() = Some(Box::new(move |buffer| {
+                observed.fetch_add(unsafe { buffer.frameLength() } as usize, Ordering::Relaxed);
+            }));
+            gate.configuration_changed();
+            assert!(gate.resume(10, start));
+            gate.consume_at(&buffer, &format, || None, before);
+            gate.consume_at(&buffer, &format, || Some(9), before);
+            gate.consume_at(&buffer, &format, || Some(10), before);
+            gate.consume_at(&wrong_format, &format, || Some(11), before);
+            gate.consume_at(&empty, &format, || Some(11), before);
+            assert_eq!(gate.state_at(before), TapGate::VERIFIED);
+            assert_eq!(frames.load(Ordering::Relaxed), 0);
+            gate.consume_at(
+                &buffer,
+                &format,
+                || {
+                    if expires_in_flight {
+                        assert_eq!(gate.state_at(|| deadline), TapGate::CLOSED);
+                    }
+                    Some(11)
+                },
+                || first_at,
+            );
+            assert_eq!(frames.load(Ordering::Relaxed), admitted * 32);
+            assert_eq!(
+                gate.state_at(|| deadline + Duration::from_secs(1)),
+                if admitted != 0 {
+                    TapGate::STREAMING
+                } else {
+                    TapGate::CLOSED
+                },
+            );
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn pending_first_frame_is_revocable_and_cannot_admit_a_second_callback() {
+        use std::sync::{atomic::AtomicUsize, mpsc};
+
+        #[derive(Clone, Copy, Debug)]
+        enum Outcome {
+            Publish,
+            Expire,
+            Reconfigure,
+            Cancel,
+        }
+
+        autoreleasepool(|_| {
+            for outcome in [
+                Outcome::Publish,
+                Outcome::Expire,
+                Outcome::Reconfigure,
+                Outcome::Cancel,
+            ] {
+                let folder = tempfile::tempdir().unwrap();
+                let backend = fixture::Backend::new(crate::storage::Storage::at(folder.path()));
+                fixture::set_current(Some(backend));
+                let initial = OpenInput::select(Some("fixture-1"), &|| Ok(())).unwrap();
+                fixture::set_current(None);
+                let accepting = Arc::new(AtomicBool::new(true));
+                let frames = Arc::new(AtomicUsize::new(0));
+                let (_, input, ()) = initial
+                    .admit(&|| Ok(()), |route, input| {
+                        let accepting = accepting.clone();
+                        let frames = frames.clone();
+                        input.attach(
+                            route,
+                            &|| Ok(()),
+                            move || accepting.load(Ordering::Acquire),
+                            move |buffer| {
+                                frames.fetch_add(
+                                    unsafe { buffer.frameLength() } as usize,
+                                    Ordering::Relaxed,
+                                );
+                            },
+                        )
+                    })
+                    .unwrap();
+                let gate = input.gate.as_ref();
+                let start = Instant::now();
+                let deadline = start + super::super::worker::WAIT;
+                let before = deadline - Duration::from_nanos(1);
+                gate.configuration_changed();
+                assert!(gate.resume(10, start));
+
+                let deadline_reached = AtomicBool::new(false);
+                let deadline_reached = &deadline_reached;
+                std::thread::scope(|scope| {
+                    let (start_first, wait_to_start) = mpsc::channel();
+                    let (sampled, wait_for_sample) = mpsc::channel();
+                    let (release_first, wait_for_release) = mpsc::channel();
+                    scope.spawn(move || {
+                        if wait_to_start.recv().is_ok() {
+                            autoreleasepool(|_| {
+                                let (format, buffer) =
+                                    super::super::tests::synthetic_buffer(48_000., 1, 32);
+                                gate.consume_at(
+                                    &buffer,
+                                    &format,
+                                    || Some(11),
+                                    || {
+                                        let observed = if deadline_reached.load(Ordering::Acquire) {
+                                            deadline
+                                        } else {
+                                            before
+                                        };
+                                        sampled.send(()).unwrap();
+                                        let _ = wait_for_release.recv();
+                                        observed
+                                    },
+                                );
+                            });
+                        }
+                    });
+                    let at_deadline = || {
+                        start_first.send(()).unwrap();
+                        wait_for_sample
+                            .recv_timeout(Duration::from_secs(5))
+                            .unwrap();
+                        assert_eq!(gate.state.load(Ordering::Acquire), TapGate::ADMITTING);
+                        deadline_reached.store(true, Ordering::Release);
+                        let (second_finished, wait_for_second) = mpsc::channel();
+                        scope.spawn(move || {
+                            autoreleasepool(|_| {
+                                let (format, buffer) =
+                                    super::super::tests::synthetic_buffer(48_000., 1, 64);
+                                gate.consume_at(&buffer, &format, || Some(12), || deadline);
+                            });
+                            let _ = second_finished.send(());
+                        });
+                        wait_for_second
+                            .recv_timeout(Duration::from_secs(5))
+                            .unwrap();
+                        assert_eq!(frames.load(Ordering::Relaxed), 0);
+                        deadline
+                    };
+                    if matches!(outcome, Outcome::Expire) {
+                        // Health loaded VERIFIED before the claimant entered, and
+                        // observes the deadline while the claim is still pending.
+                        assert_eq!(gate.state_at(at_deadline), TapGate::CLOSED);
+                    } else {
+                        // The witness was sampled before the deadline. Keep the
+                        // claimant paused across it without a health poll.
+                        at_deadline();
+                        match outcome {
+                            Outcome::Reconfigure => gate.configuration_changed(),
+                            Outcome::Cancel => accepting.store(false, Ordering::Release),
+                            _ => {}
+                        }
+                    }
+                    release_first.send(()).unwrap();
+                });
+
+                assert_eq!(
+                    frames.load(Ordering::Relaxed),
+                    if matches!(outcome, Outcome::Publish) {
+                        32
+                    } else {
+                        0
+                    },
+                    "{outcome:?}"
+                );
+                match outcome {
+                    Outcome::Publish => assert_eq!(gate.state_at(|| deadline), TapGate::STREAMING),
+                    Outcome::Expire | Outcome::Reconfigure => {
+                        assert_eq!(gate.state_at(|| deadline), TapGate::CLOSED);
+                    }
+                    Outcome::Cancel => {}
+                }
+            }
+        });
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn resume_refuses_default_changed_during_matches_without_notification() {
+        autoreleasepool(|_| {
+            let folder = tempfile::tempdir().unwrap();
+            let backend = fixture::Backend::new(crate::storage::Storage::at(folder.path()));
+            fixture::set_current(Some(backend.clone()));
+            let initial = OpenInput::select(None, &|| Ok(())).unwrap();
+            let (route, input, ()) = initial
+                .admit(&|| Ok(()), |route, input| {
+                    input.attach(
+                        route,
+                        &|| Ok(()),
+                        || true,
+                        |_| panic!("stale route admitted"),
+                    )
+                })
+                .unwrap();
+            backend.notify_engine_configuration();
+            let (continue_matches, entered) = backend.block_next_matches();
+            std::thread::scope(|scope| {
+                let backend = &backend;
+                scope.spawn(move || {
+                    entered.recv_timeout(Duration::from_secs(2)).unwrap();
+                    backend.set_default(2); // Both devices live, no listener callback.
+                    continue_matches.send(()).unwrap();
+                });
+                assert!(!input.resume_startup(&route, &|| Ok(()), || true).unwrap());
+            });
+            let (format, buffer) = super::super::tests::synthetic_buffer(48_000., 1, 32);
+            input
+                .gate
+                .consume(&buffer, &format, || Some(audio_host_time()));
+            assert_eq!(backend.counts(), (1, 1, 1, 0));
+            assert!(!input.gate.is_valid());
+            drop(input);
+            fixture::set_current(None);
+        });
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn suspended_tap_stays_closed_when_revalidation_fails() {
+        #[derive(Debug, Clone, Copy)]
+        enum Change {
+            DeviceUid,
+            Disconnected,
+            InputFormat,
+            DefaultId,
+            DefaultReadbackError,
+            DefaultNotice,
+            Permission,
+            Deadline,
+            Stop,
+            EngineNotice,
+        }
+        autoreleasepool(|_| {
+            for change in [
+                Change::DeviceUid,
+                Change::Disconnected,
+                Change::InputFormat,
+                Change::DefaultId,
+                Change::DefaultReadbackError,
+                Change::DefaultNotice,
+                Change::Permission,
+                Change::Deadline,
+                Change::Stop,
+                Change::EngineNotice,
+            ] {
+                let folder = tempfile::tempdir().unwrap();
+                let backend = fixture::Backend::new(crate::storage::Storage::at(folder.path()));
+                fixture::set_current(Some(backend.clone()));
+                let initial = OpenInput::select(None, &|| Ok(())).unwrap();
+                let (route, input, ()) = initial
+                    .admit(&|| Ok(()), |route, input| {
+                        input.attach(route, &|| Ok(()), || true, |_| panic!("unverified frame"))
+                    })
+                    .unwrap();
+                backend.notify_engine_configuration();
+                match change {
+                    Change::DeviceUid => backend.replace_device_uid(1),
+                    Change::Disconnected => backend.disconnect(1),
+                    Change::InputFormat => backend.set_first_input_rate(44_100),
+                    Change::DefaultId => backend.set_default(2),
+                    Change::DefaultReadbackError => backend.set_default(0),
+                    _ => {}
+                }
+                let checks = std::cell::Cell::new(0);
+                let result = input.resume_startup(
+                    &route,
+                    &|| {
+                        checks.set(checks.get() + 1);
+                        if matches!(change, Change::Permission) && checks.get() == 2 {
+                            backend.set_authorized(false);
+                        }
+                        if matches!(change, Change::Deadline) && checks.get() == 3 {
+                            return Err("original deadline expired".into());
+                        }
+                        Ok(())
+                    },
+                    || {
+                        match change {
+                            Change::DefaultNotice => assert!(backend.notify_default_changed()),
+                            Change::EngineNotice => backend.notify_engine_configuration(),
+                            _ => {}
+                        }
+                        !matches!(change, Change::Stop)
+                    },
+                );
+                match change {
+                    Change::Permission => assert!(result.unwrap_err().message().contains("权限")),
+                    Change::Deadline => {
+                        assert_eq!(result.unwrap_err().message(), "original deadline expired")
+                    }
+                    _ => assert!(!result.unwrap(), "{change:?}"),
+                }
+                let (format, buffer) = super::super::tests::synthetic_buffer(48_000., 1, 32);
+                input
+                    .gate
+                    .consume(&buffer, &format, || Some(audio_host_time()));
+                assert!(!input.gate.is_valid(), "{change:?}");
+                assert_eq!(backend.counts(), (1, 1, 1, 0), "{change:?}");
+                drop(input);
+                fixture::set_current(None);
+            }
+        });
+    }
+
+    #[test]
     fn detached_taps_cannot_feed_new_source_or_next_session() {
         use std::sync::atomic::{AtomicUsize, Ordering};
-        let (_, buffer) = super::super::tests::synthetic_buffer(48_000., 1, 32);
+        let (format, buffer) = super::super::tests::synthetic_buffer(48_000., 1, 32);
         let frames = Arc::new(AtomicUsize::new(0));
         let monitor = |gate: &TapGate| {
             let frames = frames.clone();
-            *gate.0.lock().unwrap() = Some(Box::new(move |_| {
+            *gate.consumer.lock().unwrap() = Some(Box::new(move |_| {
                 frames.fetch_add(1, Ordering::Relaxed);
             }));
         };
         let old = TapGate::default();
         monitor(&old);
-        old.consume(&buffer);
+        old.consume(&buffer, &format, || None);
         old.close();
         let replacement = TapGate::default();
-        old.consume(&buffer);
-        replacement.consume(&buffer); // Unverified source is not attached yet.
+        old.consume(&buffer, &format, || None);
+        replacement.consume(&buffer, &format, || None); // Unverified source is not attached yet.
         monitor(&replacement);
-        old.consume(&buffer);
-        replacement.consume(&buffer);
+        old.consume(&buffer, &format, || None);
+        replacement.consume(&buffer, &format, || None);
         assert_eq!(frames.load(Ordering::Relaxed), 2);
         replacement.invalidate(); // Engine configuration notification closes access immediately.
-        replacement.consume(&buffer);
+        replacement.consume(&buffer, &format, || None);
         replacement.close();
-        replacement.consume(&buffer);
+        replacement.consume(&buffer, &format, || None);
         assert_eq!(frames.load(Ordering::Relaxed), 2);
     }
 
@@ -1236,9 +1896,9 @@ mod tests {
             assert_eq!(backend.counts(), (2, 2, 0, 1));
             backend.reconfigure_open_input(16_000);
             let (route, input, ()) = initial
-                .admit(&|| Ok(()), |input| {
+                .admit(&|| Ok(()), |route, input| {
                     assert_eq!(unsafe { input.format.sampleRate() }, 16_000.);
-                    input.attach(&|| Ok(()), || true, |_| {})
+                    input.attach(route, &|| Ok(()), || true, |_| {})
                 })
                 .expect("second startup reconfiguration should reopen the same input");
             assert_eq!(route.device.uid, "fixture-1");

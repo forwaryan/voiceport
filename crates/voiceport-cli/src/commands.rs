@@ -259,6 +259,57 @@ async fn execute(mut args: Vec<String>) -> Result<Response, Response> {
         ))
     }
 }
+/// The acceptance CLI has one read-only entry and never resolves other paths.
+#[cfg(target_os = "macos")]
+pub fn acceptance_status(run_id: &str, raw: &[OsString]) -> u8 {
+    use voiceport_control::{readiness, transport};
+    let words: Option<Vec<_>> = raw.iter().map(|word| word.to_str()).collect();
+    let response = (|| {
+        let Some(
+            [
+                "--json",
+                "status",
+                "--expect-bundle",
+                bundle,
+                "--expect-pid",
+                pid,
+            ],
+        ) = words.as_deref()
+        else {
+            return Err(invalid());
+        };
+        let bundle = std::path::Path::new(bundle);
+        let pid = pid.parse::<u32>().ok().filter(|pid| *pid > 0);
+        let Some(pid) = pid.filter(|_| bundle.is_absolute()) else {
+            return Err(invalid());
+        };
+        let path = transport::acceptance_path();
+        let mut response = transport::call(
+            &path,
+            Action::AcceptanceStatus {
+                run_id: run_id.into(),
+                pid,
+            },
+        )?;
+        if response.error.is_some() {
+            return Err(response);
+        }
+        let receipt = readiness::assess(bundle, Some(pid), &response);
+        if receipt.instance != readiness::Instance::Matched
+            || response.data["acceptance"]["run_id"].as_str() != Some(run_id)
+            || response.data["socket"].as_str() != path.to_str()
+        {
+            return Err(Response::error(
+                "instance_mismatch",
+                "Acceptance status identity did not match.",
+            ));
+        }
+        response.data["readiness"] = json!(receipt);
+        Ok(response)
+    })();
+    print_result(response.unwrap_or_else(|err| err), true)
+}
+
 pub fn help() -> &'static str {
     HELP
 }

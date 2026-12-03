@@ -42,6 +42,49 @@ fn actual_same_uid_round_trip_and_owned_socket_cleanup() {
     assert!(!path.exists());
 }
 #[test]
+fn acceptance_only_dispatches_status_for_its_current_identity() {
+    const RUN: &str = "0123456789abcdef0123456789abcdef";
+    const NEXT: &str = "1123456789abcdef0123456789abcdef";
+    let (_temp, path) = socket();
+    let acceptance = |run: &str, pid| Action::AcceptanceStatus {
+        run_id: run.into(),
+        pid,
+    };
+    let pid = std::process::id();
+    let reject = |action| {
+        let reply = call(&path, action).unwrap();
+        assert_eq!(reply.error.unwrap().code, "instance_mismatch");
+    };
+    let server = Server::bind(&path).unwrap();
+    reject(acceptance(RUN, pid));
+    assert!(server.next().is_none());
+    drop(server);
+
+    let server = Server::bind_acceptance(&path, RUN).unwrap();
+    assert!(Server::bind_acceptance(&path, NEXT).is_err());
+    for action in [
+        Action::Status,
+        Action::Quit,
+        acceptance(NEXT, pid),
+        acceptance(RUN, pid + 1),
+    ] {
+        reject(action);
+    }
+    assert!(server.next().is_none());
+    let address = path.clone();
+    let client = std::thread::spawn(move || call(&address, acceptance(RUN, pid)).unwrap());
+    let pending = next(&server);
+    assert!(matches!(pending.request.action, Action::Status));
+    pending.respond(Response::ok(serde_json::json!({"state":"idle"})));
+    assert_eq!(client.join().unwrap().data["state"], "idle");
+    drop(server);
+
+    let restarted = Server::bind_acceptance(&path, NEXT).unwrap();
+    reject(acceptance(RUN, pid));
+    assert!(restarted.next().is_none());
+}
+
+#[test]
 fn unsafe_modes_links_unknown_files_and_replacements_are_not_removed() {
     let (_temp, path) = socket();
     assert!(Server::bind(&_temp.path().join("x".repeat(101))).is_err());
