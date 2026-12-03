@@ -307,6 +307,7 @@ struct GuiProfile {
 }
 
 pub struct Controller {
+    pub(crate) acceptance: Option<&'static crate::acceptance::Preferences>,
     pub state: Lifecycle,
     pub transcript: String,
     pub(crate) visible_transcript: Option<VisibleTranscript>,
@@ -473,6 +474,7 @@ impl Controller {
     pub fn new() -> Self {
         let (events_tx, events) = mpsc::channel();
         Self {
+            acceptance: None,
             state: Lifecycle::default(),
             transcript: String::new(),
             visible_transcript: None,
@@ -998,6 +1000,33 @@ impl Controller {
         self.start_gui(GuiStartOrigin::Shortcut(target));
     }
     fn start_gui(&mut self, start: GuiStartOrigin<'_>) {
+        let acceptance = self.acceptance;
+        self.start_gui_with(
+            start,
+            |c| {
+                (
+                    c.capture_permission_status().0 == "authorized",
+                    c.accessibility_trusted(),
+                )
+            },
+            |delivery, expected, original| {
+                delivery.begin_in_application_reporting(expected, Some(original), acceptance)
+            },
+            Recorder::request_permissions_for_source,
+        );
+    }
+
+    fn start_gui_with(
+        &mut self,
+        start: GuiStartOrigin<'_>,
+        existing_grants: impl Fn(&Self) -> (bool, bool),
+        capture_target: impl FnOnce(
+            &mut Delivery,
+            Option<&ApplicationTarget>,
+            &mut crate::delivery::OriginalApplication,
+        ) -> Result<(), String>,
+        request_permissions: impl FnOnce(u64, Sender<(u64, AudioEvent)>, bool),
+    ) {
         if self.busy() {
             return;
         }
@@ -1009,6 +1038,25 @@ impl Controller {
             GuiStartOrigin::Shortcut(target) if self.automatic => target,
             _ => None,
         };
+        let acceptance = self.acceptance;
+        if let Some(prefs) = acceptance {
+            if shortcut_target.is_none_or(|target| !prefs.matches_orca(target)) {
+                self.reject_gui_start(
+                    "Acceptance requires the designated Orca composer.",
+                    BlockReason::StartRejected,
+                    true,
+                );
+                return;
+            }
+            if existing_grants(self) != (true, true) {
+                self.reject_gui_start(
+                    "Acceptance requires existing microphone and Accessibility grants.",
+                    BlockReason::StartRejected,
+                    true,
+                );
+                return;
+            }
+        }
         #[cfg(debug_assertions)]
         let fixture = self.audio_lane.fixture.is_some();
         #[cfg(not(debug_assertions))]
@@ -1029,22 +1077,20 @@ impl Controller {
             } else {
                 None
             };
-        let start = self.prepare_gui_start(
-            start,
-            panel_target.as_ref(),
-            |delivery, expected, original| {
-                delivery.begin_in_application_reporting(expected, Some(original))
-            },
-            |target| {
+        let start =
+            self.prepare_gui_start(start, panel_target.as_ref(), capture_target, |target| {
                 if fixture {
                     None
                 } else {
                     Delivery::history_focus(target)
                 }
-            },
-        );
+            });
         if let Some((generation, use_speech)) = start {
             self.overlay_origin_pid = origin;
+            if acceptance.is_some() {
+                self.enqueue_permissions(generation, existing_grants(self) == (true, true), false);
+                return;
+            }
             #[cfg(debug_assertions)]
             if self.audio_lane.fixture.is_some() {
                 let _ = self.events_tx.send((
@@ -1056,11 +1102,7 @@ impl Controller {
                 ));
                 return;
             }
-            Recorder::request_permissions_for_source(
-                generation,
-                self.events_tx.clone(),
-                use_speech,
-            );
+            request_permissions(generation, self.events_tx.clone(), use_speech);
         }
     }
     /// Use the pinned local capture path and keep the result off delivery/history surfaces.
@@ -1122,6 +1164,9 @@ impl Controller {
                 "denied",
             );
         }
+        if self.acceptance.is_some() {
+            return (Recorder::microphone_permission_status(), "notRequired");
+        }
         Recorder::permission_status()
     }
 
@@ -1136,15 +1181,20 @@ impl Controller {
         // CLI operations consume existing grants only. Speech is optional;
         // an undecided grant must not open an authorization dialog.
         let (microphone, speech) = permissions();
-        let _ = self.events_tx.send((
+        self.enqueue_permissions(
             generation,
-            AudioEvent::Permissions {
-                microphone: microphone == "authorized",
-                speech: use_speech && speech == "authorized",
-            },
-        ));
+            microphone == "authorized",
+            use_speech && speech == "authorized",
+        );
         Some(generation)
     }
+
+    fn enqueue_permissions(&self, generation: u64, microphone: bool, speech: bool) {
+        let _ = self
+            .events_tx
+            .send((generation, AudioEvent::Permissions { microphone, speech }));
+    }
+
     fn prepare_start(
         &mut self,
         source: SessionSource,
@@ -1154,7 +1204,7 @@ impl Controller {
         self.prepare_start_with(
             StartProfile::Pinned(source, language),
             automatic,
-            |delivery| delivery.begin_in_application_reporting(None, None),
+            |delivery| delivery.begin_in_application_reporting(None, None, None),
         )
     }
     pub(crate) fn app_rule_for_target(
@@ -1188,6 +1238,18 @@ impl Controller {
             self.workflows.dictionary_enabled,
             self.workflows.output_rules,
         );
+        if self.acceptance.is_some()
+            && !matches!(self.catalog.snapshot(&self.source_id), Ok(SessionSource::Local(model))
+                if self.source_id == crate::local_models::WHISPER
+                    && model.kind == crate::local_models::ModelKind::Whisper)
+        {
+            self.reject_gui_start(
+                "Acceptance requires the verified local Whisper source.",
+                BlockReason::SourceUnavailable,
+                automatic,
+            );
+            return None;
+        }
         let (dictionary, output, label, local_preset) = match self.app_rule_for_target(target) {
             AppRuleSelection::Global => (
                 dictionary,
@@ -1384,7 +1446,7 @@ impl Controller {
             }
             if let Err(message) = target {
                 self.delivery_status = message.clone();
-                if self.delivery.blocks_recording() {
+                if self.acceptance.is_some() || self.delivery.blocks_recording() {
                     self.report_gui_transcription(TranscriptionState::NotStarted, None);
                     self.mark_start_rejected(&message);
                     return None;
@@ -3619,6 +3681,166 @@ pub(crate) mod stop_failure_regression {
         }
     }
 
+    fn acceptance_start_stop_without_os_permissions() {
+        use crate::local_models::{Model, ModelKind, WHISPER, local_entry};
+        use std::cell::Cell;
+
+        let prefs: &'static crate::acceptance::Preferences =
+            Box::leak(Box::new(crate::acceptance::tests::preferences()));
+        let target = ApplicationTarget {
+            pid: prefs.orca_pid,
+            bundle: crate::acceptance::ORCA.into(),
+        };
+        let model = Model {
+            managed: false,
+            kind: ModelKind::Whisper,
+            directory: "/synthetic/model".into(),
+            runtime: "/synthetic/runtime".into(),
+            encoder: "/synthetic/encoder".into(),
+            decoder: "/synthetic/decoder".into(),
+            tokens: "/synthetic/tokens".into(),
+            joiner: None,
+        };
+        let prepare = |c: &mut Controller| {
+            c.acceptance = Some(prefs);
+            c.automatic = true;
+            c.language = "en".into();
+            c.source_id = WHISPER.into();
+            c.catalog = Catalog {
+                entries: vec![local_entry(WHISPER, model.clone())],
+            };
+        };
+        let mut denied = Controller::new();
+        prepare(&mut denied);
+        for grants in [(false, true), (true, false), (false, false)] {
+            denied.start_gui_with(
+                GuiStartOrigin::Shortcut(Some(&target)),
+                |_| grants,
+                |_, _, _| panic!("attempted AX capture without grants"),
+                |_, _, _| panic!("attempted TCC prompt"),
+            );
+            assert_eq!(denied.state.phase, Phase::Failed);
+            assert!(denied.events.try_recv().is_err());
+        }
+        let foreign = ApplicationTarget {
+            pid: target.pid + 1,
+            ..target.clone()
+        };
+        denied.start_gui_with(
+            GuiStartOrigin::Shortcut(Some(&foreign)),
+            |_| panic!("looked up grants for another application"),
+            |_, _, _| panic!("attempted to capture another application"),
+            |_, _, _| panic!("attempted TCC prompt"),
+        );
+        assert!(denied.events.try_recv().is_err());
+        denied.catalog = Catalog::pending(CHATGPT);
+        denied.source_id = CHATGPT.into();
+        denied.start_gui_with(
+            GuiStartOrigin::Shortcut(Some(&target)),
+            |_| (true, true),
+            |_, _, _| panic!("attempted target capture for a cloud source"),
+            |_, _, _| panic!("attempted TCC prompt"),
+        );
+        assert!(denied.events.try_recv().is_err());
+        assert_eq!(
+            denied.gui_dictation_receipt().unwrap().block_reason,
+            Some(BlockReason::SourceUnavailable)
+        );
+
+        let mut revoked = Controller::new();
+        prepare(&mut revoked);
+        let first = Cell::new(true);
+        revoked.start_gui_with(
+            GuiStartOrigin::Shortcut(Some(&target)),
+            |_| (first.replace(false), true),
+            |_, expected, _| {
+                assert_eq!(expected, Some(&target));
+                Ok(())
+            },
+            |_, _, _| panic!("attempted TCC prompt"),
+        );
+        revoked.poll_inner(
+            |_| true,
+            |_, _, _, _| panic!("attempted capture after revocation"),
+        );
+        assert_eq!(revoked.state.phase, Phase::Failed);
+        assert_eq!(
+            revoked.gui_dictation_receipt().unwrap().block_reason,
+            Some(BlockReason::MicrophoneDenied)
+        );
+
+        let composer = crate::delivery::AcceptanceFixture::new(prefs);
+        let (initial, posts, clipboard) = composer.readback();
+        assert!(initial.is_empty());
+        assert_eq!(posts, 0);
+        let mut fixture = Fixture::with_start(Input::Valid, |c| {
+            prepare(c);
+            c.start_gui_with(
+                GuiStartOrigin::Shortcut(Some(&target)),
+                |_| (true, true),
+                |delivery, expected, original| {
+                    assert_eq!(expected, Some(&target));
+                    delivery.begin_in_application_reporting(expected, Some(original), Some(prefs))
+                },
+                |_, _, _| panic!("attempted TCC prompt"),
+            );
+            let (generation, event) = c.events.try_recv().unwrap();
+            assert_eq!(generation, c.state.generation());
+            assert_eq!(
+                event,
+                AudioEvent::Permissions {
+                    microphone: true,
+                    speech: false
+                }
+            );
+            assert_eq!(c.recorded_source, SessionSource::Local(model.clone()));
+            assert!(c.allow_delivery);
+            assert_eq!(c.delivery.method(), Some("keyboard_final"));
+            assert!(c.delivery.failure_stage().is_none());
+            generation
+        });
+        let c = &mut fixture.controller;
+        let generation = c.state.generation();
+        let worker = controlled_worker(c, 1);
+        c.stop();
+        assert_eq!(
+            worker.started.recv_timeout(Duration::from_secs(5)).unwrap(),
+            generation
+        );
+        worker
+            .reply
+            .send(Ok("Synthetic acceptance result".into()))
+            .unwrap();
+        worker
+            .published
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap();
+        for _ in 0..64 {
+            c.poll();
+            if c.state.phase == Phase::Ready {
+                break;
+            }
+        }
+        let receipt = c.gui_dictation_receipt().unwrap();
+        assert_eq!(c.transcript, "Synthetic acceptance result");
+        assert_eq!(receipt.transcription, TranscriptionState::Completed);
+        assert_eq!(
+            receipt.delivery.state,
+            voiceport_control::DeliveryState::Confirmed
+        );
+        assert_eq!(
+            receipt.delivery.submitted_operations,
+            receipt.delivery.confirmed_operations
+        );
+        let (final_text, posts, final_clipboard) = composer.readback();
+        assert_eq!(final_text, "Synthetic acceptance result");
+        assert_eq!(posts, final_text.chars().count());
+        assert_eq!(final_clipboard, clipboard);
+        println!("acceptance: one local job, {posts} confirmed scalar posts, clipboard unchanged");
+        worker.thread.join().unwrap();
+        assert!(fixture.released("acceptance-start-stop", "complete"));
+    }
+
     pub(crate) fn run(case: &str, _main_thread: MainThreadMarker) {
         assert!(MainThreadMarker::new().is_some());
         match case {
@@ -3627,6 +3849,11 @@ pub(crate) mod stop_failure_regression {
             "cancel" => cancellation_waits_for_recording_release(),
             "local-stop-failure" => local_stop_failure_waits_for_worker(),
             "cli-session" => cli_start_stop_uses_pinned_policy_without_devices(),
+            "acceptance-start-stop" => acceptance_start_stop_without_os_permissions(),
+            "acceptance-draft" | "acceptance-other-window" | "acceptance-window-changed" => {
+                let prefs = Box::leak(Box::new(crate::acceptance::tests::preferences()));
+                crate::delivery::reject_acceptance_fixture(case, prefs);
+            }
             "gui-delivery" => {
                 gui_delivery_without_devices();
                 #[cfg(debug_assertions)]

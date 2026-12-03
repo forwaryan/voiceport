@@ -90,6 +90,153 @@ pub(super) fn exercise(
         "released before tap admission"
     );
 
+    for (explicit, repeat, opens) in [(false, false, 1), (true, false, 1), (false, true, 2)] {
+        owner.with_controller(|c| c.microphone_uid = explicit.then(|| "fixture-1".into()));
+        let before = backend.counts();
+        let alert_before = plays();
+        let continue_open = backend.block_next_open();
+        start(ShortcutMode::Hold);
+        until(|| backend.counts().0 == before.0 + 1);
+        let (continue_attach, entered) = if explicit {
+            backend.block_next_explicit_attach()
+        } else {
+            backend.block_next_final_default_id()
+        };
+        continue_open.send(true).unwrap();
+        until(|| entered.try_recv().is_ok());
+        assert_eq!(backend.counts().2, before.2);
+        backend.notify_engine_configuration();
+        if repeat {
+            backend.notify_engine_configuration();
+        }
+        continue_attach.send(()).unwrap();
+        phase(fixture, Phase::Recording);
+        sampled(fixture);
+        until(|| plays() == alert_before + 1);
+        asr.assert_no_job();
+        release();
+        finish();
+        asr.assert_no_job();
+        assert_eq!(plays(), alert_before + 1);
+        assert_eq!(
+            backend.counts(),
+            (
+                before.0 + opens,
+                before.1 + opens,
+                before.2 + 1,
+                before.3 + opens
+            )
+        );
+        println!(
+            "audio-start late native notice: explicit={explicit}, repeat={repeat}, opens={opens}, one attachment and ASR"
+        );
+    }
+    owner.with_controller(|c| c.microphone_uid = None);
+
+    owner.with_controller(|c| {
+        assert!(c.microphone_uid.is_none());
+        c.microphone_uid = Some("fixture-1".into());
+    });
+    let before = backend.counts();
+    let alert_before = plays();
+    let (suspended_frame, entered) = backend.block_next_samples();
+    start(ShortcutMode::Hold);
+    phase(fixture, Phase::Recording);
+    until(|| entered.try_recv().is_ok());
+    assert_eq!(backend.counts().2, before.2 + 1);
+    backend.notify_engine_configuration();
+    let (fresh_frame, entered) = backend.block_next_samples();
+    suspended_frame.send(()).unwrap();
+    until(|| entered.try_recv().is_ok());
+    owner.with_controller(|c| assert!(c.capture_level().is_none()));
+    assert_eq!(plays(), alert_before);
+    assert_eq!(
+        backend.counts(),
+        (before.0 + 1, before.1 + 1, before.2 + 1, before.3)
+    );
+    asr.assert_no_job();
+    fresh_frame.send(()).unwrap();
+    sampled(fixture);
+    until(|| plays() == alert_before + 1);
+    release();
+    finish();
+    asr.assert_no_job();
+    assert_eq!(plays(), alert_before + 1);
+    assert_eq!(
+        backend.counts(),
+        (before.0 + 1, before.1 + 1, before.2 + 1, before.3 + 1)
+    );
+    owner.with_controller(|c| c.microphone_uid = None);
+    println!("audio-start configuration before first frame: one engine, cue and submission");
+
+    let before = backend.counts();
+    let alert_before = plays();
+    let (suspended_frame, entered) = backend.block_next_samples();
+    start(ShortcutMode::Hold);
+    phase(fixture, Phase::Recording);
+    until(|| entered.try_recv().is_ok());
+    backend.notify_engine_configuration();
+    let (resume_check, entered) = backend.block_next_final_default_id();
+    suspended_frame.send(()).unwrap();
+    until(|| entered.try_recv().is_ok());
+    release();
+    phase(fixture, Phase::Transcribing);
+    resume_check.send(()).unwrap();
+    phase(fixture, Phase::Failed);
+    released(fixture);
+    asr.assert_no_job();
+    assert_eq!(plays(), alert_before);
+    assert_eq!(
+        backend.counts(),
+        (before.0 + 1, before.1 + 1, before.2 + 1, before.3 + 1)
+    );
+    println!("audio-start Stop during same-engine check: no frames, reopen, cue or submission");
+
+    for stop_at_expiry in [false, true] {
+        let before = backend.counts();
+        let alert_before = plays();
+        backend.set_valid_host_time(false);
+        let (first, entered) = backend.block_next_samples();
+        start(ShortcutMode::Hold);
+        phase(fixture, Phase::Recording);
+        until(|| entered.try_recv().is_ok());
+        backend.notify_engine_configuration();
+        let (invalid, entered) = backend.block_next_samples();
+        first.send(()).unwrap();
+        until(|| entered.try_recv().is_ok());
+        let (pending, entered) = backend.block_next_samples();
+        invalid.send(()).unwrap();
+        until(|| entered.try_recv().is_ok());
+        owner.with_controller(|c| assert!(c.capture_level().is_none()));
+        assert_eq!(backend.counts().0, before.0 + 1);
+        assert_eq!(plays(), alert_before);
+        asr.assert_no_job();
+        backend.set_tap_clock_ms(5_100);
+        if stop_at_expiry {
+            release();
+            phase(fixture, Phase::Transcribing);
+        } else {
+            backend.block_next_open().send(false).unwrap();
+        }
+        pending.send(()).unwrap();
+        phase(fixture, Phase::Failed);
+        released(fixture);
+        asr.assert_no_job();
+        assert_eq!(plays(), alert_before);
+        assert_eq!(
+            backend.counts().0,
+            before.0 + if stop_at_expiry { 1 } else { 2 }
+        );
+        assert_eq!(backend.counts().2, before.2 + 1);
+        backend.set_tap_clock_ms(0);
+        backend.set_valid_host_time(true);
+        if !stop_at_expiry {
+            release();
+            pump();
+        }
+        println!("audio-start resumed first-frame deadline: stop={stop_at_expiry}, no cue or ASR");
+    }
+
     for mode in [ShortcutMode::Hold, ShortcutMode::Toggle] {
         let before = plays();
         let (first_frame, entered) = backend.block_next_samples();

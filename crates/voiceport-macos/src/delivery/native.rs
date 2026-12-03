@@ -3,6 +3,9 @@ use super::model::{
     self, Failure, KeyboardPacing, PasteTarget, ReplacementFailure, Snapshot, Target,
     TerminalTarget, TextRange,
 };
+#[cfg(test)]
+pub(super) mod acceptance_fixture;
+mod acceptance_target;
 mod clipboard;
 mod focus;
 mod modifiers;
@@ -69,7 +72,7 @@ unsafe extern "C" {
 const AX_CF_RANGE: u32 = 4;
 const AX_UNSUPPORTED: i32 = -25205;
 const AX_NO_VALUE: i32 = -25212;
-const ORCA: &str = "com.stablyai.orca";
+const ORCA: &str = crate::acceptance::ORCA;
 const CODEX: &str = "com.openai.codex";
 const WECHAT: &str = "com.tencent.xinWeChat";
 
@@ -173,6 +176,10 @@ fn frontmost() -> Result<(libc::pid_t, String), Failure> {
 }
 
 fn attribute(element: CFTypeRef, name: &str) -> Result<OwnedCf, i32> {
+    #[cfg(test)]
+    if let Some(value) = acceptance_fixture::attribute(element, name) {
+        return value;
+    }
     let key = CFString::new(name);
     let mut value = ptr::null();
     let result = unsafe { AXUIElementCopyAttributeValue(element, key.as_CFTypeRef(), &mut value) };
@@ -185,6 +192,10 @@ fn attribute(element: CFTypeRef, name: &str) -> Result<OwnedCf, i32> {
 }
 
 fn settable(element: CFTypeRef, name: &str) -> Result<bool, Failure> {
+    #[cfg(test)]
+    if acceptance_fixture::active() {
+        return Ok(acceptance_fixture::owned_handle(element));
+    }
     let key = CFString::new(name);
     let mut value = 0;
     let status = unsafe { AXUIElementIsAttributeSettable(element, key.as_CFTypeRef(), &mut value) };
@@ -402,20 +413,28 @@ struct FocusPreparation {
 }
 
 fn application_window(pid: libc::pid_t) -> Result<OwnedCf, Failure> {
+    application_element(pid, "AXFocusedWindow")
+}
+
+fn application_element(pid: libc::pid_t, key: &str) -> Result<OwnedCf, Failure> {
+    #[cfg(test)]
+    if let Some(element) = acceptance_fixture::application_element(pid, key) {
+        return element;
+    }
     let app = OwnedCf::new(unsafe { AXUIElementCreateApplication(pid) }).ok_or(Failure::Focus)?;
     // Messaging timeouts belong to each AX object, including fresh receivers
     // created during validation; equal focus-resolver objects do not share them.
     if unsafe { AXUIElementSetMessagingTimeout(app.0, 0.25) } != 0 {
         return Err(Failure::Focus);
     }
-    let window = attribute(app.0, "AXFocusedWindow").map_err(Failure::FocusRead)?;
-    if unsafe { CFGetTypeID(window.0) != AXUIElementGetTypeID() } {
+    let element = attribute(app.0, key).map_err(Failure::FocusRead)?;
+    if unsafe { CFGetTypeID(element.0) != AXUIElementGetTypeID() } {
         return Err(Failure::Focus);
     }
-    if unsafe { AXUIElementSetMessagingTimeout(window.0, 0.25) } != 0 {
+    if unsafe { AXUIElementSetMessagingTimeout(element.0, 0.25) } != 0 {
         return Err(Failure::Focus);
     }
-    Ok(window)
+    Ok(element)
 }
 
 impl FocusPreparation {
@@ -579,15 +598,23 @@ pub(super) fn capture(
     expected: Option<&crate::delivery::model::ApplicationTarget>,
     stop_shortcut: Option<model::StopShortcut>,
     mut original_application: Option<&mut super::OriginalApplication>,
+    acceptance: Option<&'static crate::acceptance::Preferences>,
 ) -> Result<Captured, Failure> {
     if !main_thread() {
         return Err(Failure::MainThread);
+    }
+    #[cfg(test)]
+    if let Some(prefs) = acceptance.filter(|_| acceptance_fixture::active()) {
+        return acceptance_target::capture(expected, stop_shortcut, prefs);
     }
     if !trusted() {
         return Err(Failure::Accessibility);
     }
     if secure_input() {
         return Err(Failure::SecureInput);
+    }
+    if let Some(prefs) = acceptance {
+        return acceptance_target::capture(expected, stop_shortcut, prefs);
     }
     let app = frontmost_application()?;
     let pid = app.processIdentifier();
@@ -688,6 +715,7 @@ fn captured_target(
         // All targets are monitored before the first snapshot. Reuse the
         // preparation monitor without restarting it or losing invalidation.
         monitor: Some(monitor),
+        acceptance: None,
         pending: None,
         _main_only: std::marker::PhantomData,
     };
@@ -710,16 +738,14 @@ fn captured_target(
         };
         match pacing {
             Some(pacing) => Ok(Captured::Keyboard(
-                Box::new(KeyboardTarget {
-                    inner: target,
-                    pending: None,
-                    modifiers: modifiers::ReleaseWait::default(),
-                    placeholder: if pacing == KeyboardPacing::Scalar {
+                Box::new(KeyboardTarget::new(
+                    target,
+                    if pacing == KeyboardPacing::Scalar {
                         description
                     } else {
                         None
                     },
-                }),
+                )),
                 pacing,
             )),
             None => Ok(Captured::Ordinary(Box::new(target))),
@@ -734,18 +760,72 @@ struct KeyboardTarget {
     placeholder: Option<String>,
 }
 
-impl Target for KeyboardTarget {
-    fn ready(&mut self) -> Result<bool, Failure> {
-        self.inner.validate()?;
-        self.modifiers.ready(Instant::now(), modifiers::physical())
+impl KeyboardTarget {
+    fn new(inner: NativeTarget, placeholder: Option<String>) -> Self {
+        Self {
+            inner,
+            pending: None,
+            modifiers: modifiers::ReleaseWait::default(),
+            placeholder,
+        }
     }
 
-    fn read(&mut self) -> Result<Snapshot, Failure> {
-        let snapshot = self.inner.read()?;
+    fn physical_modifiers() -> u64 {
+        #[cfg(test)]
+        if acceptance_fixture::active() {
+            return 0;
+        }
+        modifiers::physical()
+    }
+
+    fn post(&self, text: &str, expected: &Snapshot) -> Result<(), Failure> {
+        #[cfg(test)]
+        if acceptance_fixture::active() {
+            self.check_before_post(expected)?;
+            return acceptance_fixture::post(self.inner.pid, text);
+        }
+        let (_source, down, up) = unicode_events(text)?;
+        self.check_before_post(expected)?;
+        unsafe {
+            CGEventPostToPid(self.inner.pid, down.0);
+            CGEventPostToPid(self.inner.pid, up.0);
+        }
+        Ok(())
+    }
+
+    fn check_before_post(&self, expected: &Snapshot) -> Result<(), Failure> {
+        if self.snapshot()? != *expected {
+            return Err(Failure::Ownership);
+        }
+        if modifiers::held(Self::physical_modifiers()) {
+            return Err(Failure::ModifiersHeld);
+        }
+        // CGEventPostToPid accepts a process, so recheck the bound objects as
+        // the final guard. AppKit can still change focus after the check.
+        if let Some(binding) = &self.inner.acceptance {
+            binding.validate(&self.inner.element)?;
+        }
+        Ok(())
+    }
+
+    fn snapshot(&self) -> Result<Snapshot, Failure> {
+        let snapshot = self.inner.snapshot()?;
         Ok(match self.placeholder.as_deref() {
             Some(placeholder) => normalize_composer_placeholder(snapshot, placeholder),
             None => snapshot,
         })
+    }
+}
+
+impl Target for KeyboardTarget {
+    fn ready(&mut self) -> Result<bool, Failure> {
+        self.inner.validate()?;
+        self.modifiers
+            .ready(Instant::now(), Self::physical_modifiers())
+    }
+
+    fn read(&mut self) -> Result<Snapshot, Failure> {
+        self.snapshot()
     }
 
     fn replace(
@@ -769,18 +849,10 @@ impl Target for KeyboardTarget {
             location: range.location + text.encode_utf16().count(),
             length: 0,
         };
-        let (_source, down, up) = unicode_events(text).map_err(BeforeWrite)?;
-        // Recheck immediately before the paired key events. No AX text setter,
-        // clipboard, Delete or Return is used for this known application.
-        if self.read().map_err(BeforeWrite)? != *expected {
-            return Err(BeforeWrite(Failure::Ownership));
-        }
-        if modifiers::held(modifiers::physical()) {
-            return Err(BeforeWrite(Failure::ModifiersHeld));
-        }
-        unsafe {
-            CGEventPostToPid(self.inner.pid, down.0);
-            CGEventPostToPid(self.inner.pid, up.0);
+        // No AX text setter, clipboard, Delete or Return is used for Orca.
+        self.post(text, expected).map_err(BeforeWrite)?;
+        if let Some(binding) = &mut self.inner.acceptance {
+            binding.needs_empty = false;
         }
         self.pending = Some(PendingWrite {
             step: WriteStep::Text {
@@ -823,6 +895,7 @@ struct NativeTarget {
     element: OwnedCf,
     terminal: bool,
     monitor: Option<UserMonitor>,
+    acceptance: Option<acceptance_target::Binding>,
     pending: Option<PendingWrite>,
     // AX/AppKit work and destruction stay on the main thread.
     _main_only: std::marker::PhantomData<Rc<()>>,
@@ -899,22 +972,30 @@ impl NativeTarget {
         if !main_thread() {
             return Err(Failure::MainThread);
         }
-        if !trusted() {
+        #[cfg(test)]
+        let fixture = self.acceptance.is_some() && acceptance_fixture::active();
+        #[cfg(not(test))]
+        let fixture = false;
+        if !fixture && !trusted() {
             return Err(Failure::Accessibility);
         }
-        if secure_input() {
+        if !fixture && secure_input() {
             return Err(Failure::SecureInput);
         }
         if let Some(monitor) = &self.monitor {
             monitor.check()?;
         }
-        let (pid, bundle) = frontmost()?;
-        if pid != self.pid || bundle != self.bundle {
-            return Err(Failure::FocusApplicationChanged);
-        }
-        let current = focused(pid)?;
-        if unsafe { CFEqual(current.0, self.element.0) } == 0 {
-            return Err(Failure::FocusElementChanged);
+        if let Some(binding) = &self.acceptance {
+            binding.validate(&self.element)?;
+        } else {
+            let (pid, bundle) = frontmost()?;
+            if pid != self.pid || bundle != self.bundle {
+                return Err(Failure::FocusApplicationChanged);
+            }
+            let current = focused(pid)?;
+            if unsafe { CFEqual(current.0, self.element.0) } == 0 {
+                return Err(Failure::FocusElementChanged);
+            }
         }
         if self.bundle == ORCA {
             let description = attribute(self.element.0, "AXDescription")
@@ -972,9 +1053,16 @@ impl NativeTarget {
     }
 }
 
-impl Target for NativeTarget {
-    fn read(&mut self) -> Result<Snapshot, Failure> {
+impl NativeTarget {
+    fn snapshot(&self) -> Result<Snapshot, Failure> {
         self.validate()?;
+        let require_empty = self
+            .acceptance
+            .as_ref()
+            .is_some_and(|binding| binding.needs_empty);
+        if require_empty {
+            acceptance_target::require_zero_characters(&self.element)?;
+        }
         let text = attribute(self.element.0, "AXValue")
             .ok()
             .and_then(|v| v.string(model::MAX_FIELD))
@@ -997,8 +1085,17 @@ impl Target for NativeTarget {
             location: usize::try_from(raw.location).map_err(|_| Failure::Selection)?,
             length: usize::try_from(raw.length).map_err(|_| Failure::Selection)?,
         };
+        if require_empty && (!text.is_empty() || selection.location != 0 || selection.length != 0) {
+            return Err(Failure::AcceptanceEmpty);
+        }
         model::byte_range(&text, selection).ok_or(Failure::Selection)?;
         Ok(Snapshot { text, selection })
+    }
+}
+
+impl Target for NativeTarget {
+    fn read(&mut self) -> Result<Snapshot, Failure> {
+        self.snapshot()
     }
 
     fn replace(

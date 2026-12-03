@@ -28,6 +28,9 @@ fn failure(code: &str) -> Response {
             "app_not_running" => {
                 "App is not running at this socket. Explicitly launch the intended bundle."
             }
+            "instance_mismatch" => {
+                "The request does not match the control server's launch identity."
+            }
             "unsafe_socket" => "Socket or private directory failed ownership/type/mode checks.",
             "busy" => "Control connection or queue limit reached.",
             "timeout" => "Control deadline elapsed. Inspect state before retrying any mutation.",
@@ -41,6 +44,10 @@ pub fn default_path() -> PathBuf {
 
 pub fn test_path() -> PathBuf {
     instance_path("voiceport-test-control")
+}
+
+pub fn acceptance_path() -> PathBuf {
+    instance_path("voiceport-accept-control")
 }
 
 fn instance_path(namespace: &str) -> PathBuf {
@@ -462,6 +469,17 @@ fn lock_startup(path: &Path, require_owned_endpoint: bool) -> Result<fs::File, R
 
 impl Server {
     pub fn bind(path: &Path) -> Result<Self, Response> {
+        Self::bind_inner(path, None)
+    }
+
+    pub fn bind_acceptance(path: &Path, run_id: &str) -> Result<Self, Response> {
+        if !crate::acceptance::valid_run_id(run_id) {
+            return Err(failure("protocol_error"));
+        }
+        Self::bind_inner(path, Some(run_id.into()))
+    }
+
+    fn bind_inner(path: &Path, acceptance_run: Option<Arc<str>>) -> Result<Self, Response> {
         let ownership = lock_quiet(path)?;
         let owned = owned_socket_names(path)
             .find(|candidate| {
@@ -505,15 +523,32 @@ impl Server {
                             let active = active.clone();
                             let tx = tx.clone();
                             let count = active.clone();
+                            let acceptance_run = acceptance_run.clone();
                             if std::thread::Builder::new()
                                 .name("voiceport-control-connection".into())
                                 .spawn(move || {
                                     let deadline = Instant::now() + TIMEOUT;
                                     let result = (|| {
                                         peer(&stream)?;
-                                        let request: Request = read_frame(&mut stream, deadline)?;
+                                        let mut request: Request =
+                                            read_frame(&mut stream, deadline)?;
                                         if request.schema_version != VERSION {
                                             return Err(failure("version_mismatch"));
+                                        }
+                                        match (acceptance_run.as_deref(), &request.action) {
+                                            (
+                                                Some(expected),
+                                                crate::Action::AcceptanceStatus { run_id, pid },
+                                            ) if run_id == expected
+                                                && *pid == std::process::id() =>
+                                            {
+                                                request.action = crate::Action::Status;
+                                            }
+                                            (Some(_), _)
+                                            | (None, crate::Action::AcceptanceStatus { .. }) => {
+                                                return Err(failure("instance_mismatch"));
+                                            }
+                                            (None, _) => {}
                                         }
                                         let (reply, response) = mpsc::sync_channel(1);
                                         tx.try_send(Pending {
