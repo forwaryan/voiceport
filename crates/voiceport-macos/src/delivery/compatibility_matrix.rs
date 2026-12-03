@@ -2,13 +2,13 @@
 //! Only the OS focus, readback, clipboard and key-event boundaries are faked.
 use super::*;
 use model::{DeliveryState, KeyboardPacing, Snapshot, TextRange, byte_range};
-use std::{cell::RefCell, rc::Rc};
+use std::{cell::RefCell, rc::Rc, time::Instant};
 
 const TEXT: &str = "中🙂";
 const BASELINE: &str = "AB";
 
 #[derive(Debug, Clone, Copy)]
-enum Surface {
+pub(crate) enum Surface {
     NativeField,
     WebRichText,
     OrcaComposer,
@@ -24,12 +24,13 @@ const SURFACES: [Surface; 5] = [
     Surface::ClipboardFallback,
 ];
 
-struct Field {
-    snapshot: Snapshot,
+pub(crate) struct Field {
+    pub(crate) snapshot: Snapshot,
     focused: bool,
     ambiguous: bool,
-    clipboard: Option<String>,
-    writes: Vec<String>,
+    pub(crate) clipboard: Option<String>,
+    pub(crate) writes: Vec<String>,
+    pub(crate) first_write: Option<Instant>,
 }
 
 impl Field {
@@ -41,6 +42,7 @@ impl Field {
             length: 0,
         };
         self.writes.push(text.into());
+        self.first_write.get_or_insert_with(Instant::now);
     }
 }
 
@@ -132,18 +134,36 @@ impl TerminalTarget for Receiver {
 impl Surface {
     fn start(self) -> (Delivery, Rc<RefCell<Field>>) {
         let mut delivery = Delivery::new();
+        let (capture, field) = self.capture(BASELINE, 0);
+        delivery.accept_capture(capture).unwrap();
+        (delivery, field)
+    }
+
+    pub(crate) fn bind(
+        self,
+        delivery: &mut Delivery,
+        text: &str,
+        length: usize,
+    ) -> Rc<RefCell<Field>> {
+        let (capture, field) = self.capture(text, length);
+        delivery.begin_with_capture(|| Ok(capture)).unwrap();
+        field
+    }
+
+    fn capture(self, text: &str, length: usize) -> (native::Captured, Rc<RefCell<Field>>) {
         let field = Rc::new(RefCell::new(Field {
             snapshot: Snapshot {
-                text: BASELINE.into(),
+                text: text.into(),
                 selection: TextRange {
                     location: 1,
-                    length: 0,
+                    length,
                 },
             },
             focused: true,
             ambiguous: false,
             clipboard: None,
             writes: Vec::new(),
+            first_write: None,
         }));
         let receiver = Receiver(field.clone());
         let capture = match self {
@@ -168,9 +188,7 @@ impl Surface {
             Self::Terminal => native::Captured::Terminal(Box::new(receiver)),
             Self::ClipboardFallback => native::Captured::ClipboardPaste(Box::new(receiver)),
         };
-        delivery.accept_capture(capture).unwrap();
-        assert!(field.borrow().writes.is_empty());
-        (delivery, field)
+        (capture, field)
     }
 }
 
