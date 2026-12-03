@@ -400,12 +400,13 @@ impl Recorder {
         let Some(sink) = self.sink.clone() else {
             return Err("录音输入已关闭，请重新开始。".into());
         };
-        let format = sink
-            .state
-            .lock()
-            .map_err(|_| "录音写入锁失效。")?
-            .format
-            .clone();
+        let format = {
+            let mut state = sink.state.lock().map_err(|_| "录音写入锁失效。")?;
+            // The old tap has drained and no replacement can deliver yet.
+            // Keep the capture diagnostics, but don't smooth across inputs.
+            state.diagnostics.clear_live_level();
+            state.format.clone()
+        };
         let verify_recovery = || {
             check()?;
             Self::check_microphone()?;
@@ -971,6 +972,7 @@ impl SinkState {
             Ok(pcm) => self.diagnostics.observe(
                 count.min(pcm.frames),
                 pcm.channels,
+                unsafe { buffer.format().sampleRate() },
                 pcm.sample,
                 Instant::now,
             ),
@@ -1986,6 +1988,105 @@ mod tests {
         );
     }
 
+    #[cfg(debug_assertions)]
+    #[test]
+    fn status_overlay_meter_starts_fresh_on_replacement_input() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage =
+            storage::Storage::at(dir.path().canonicalize().unwrap().join(storage::NAMESPACE));
+        let mut levels = Vec::new();
+        for original_rate in [16_000, 48_000] {
+            let backend = devices::fixture::Backend::new(storage.clone());
+            backend.set_first_input_rate(original_rate);
+            backend.set_samples(original_rate / 50, 0.85);
+            devices::fixture::set_current(Some(backend.clone()));
+            let check = || Ok(());
+            let mut recorder = Recorder::new();
+            let (events, _receiver) = std::sync::mpsc::channel();
+            recorder
+                .start_prepared(
+                    PreparedCapture {
+                        input: Recorder::prepare_input(None, &check).unwrap(),
+                        started: StageTimer::start(Instant::now),
+                    },
+                    worker::Start {
+                        generation: 1,
+                        events,
+                        speech: false,
+                        language: String::new(),
+                        preferred_uid: None,
+                        local: None,
+                    },
+                    worker::Activity::default(),
+                    &check,
+                    || Ok(()),
+                    || {
+                        storage
+                            .create_recording()
+                            .map(Arc::new)
+                            .map_err(|e| e.to_string())
+                    },
+                )
+                .unwrap();
+            let sink = recorder.sink.as_ref().unwrap().clone();
+            let old_tap = recorder.input.as_ref().unwrap().tap().upgrade().unwrap();
+            for _ in 0..5 {
+                assert!(
+                    recorder
+                        .input
+                        .as_mut()
+                        .unwrap()
+                        .healthy(recorder.route.as_ref().unwrap(), true)
+                );
+            }
+            let snapshot = || sink.state.lock().unwrap().diagnostics.snapshot();
+            let before = snapshot();
+            let sampled = Instant::now();
+            assert_eq!(recorder.live_level(), Some(4));
+
+            backend.set_default(2);
+            backend.disconnect(1);
+            backend.notify_engine_configuration();
+            backend.set_samples(320, 0.0);
+            assert!(matches!(
+                recorder
+                    .recover_input(None, &check, || Ok(()), || false)
+                    .unwrap(),
+                Recovery::Recovered
+            ));
+            assert!(!old_tap.is_valid());
+            assert_eq!(backend.counts(), (2, 2, 2, 1));
+            assert_eq!(snapshot(), before);
+            // Read at the last known fresh instant so clock delays cannot hide
+            // leftover state. The synthetic replacement has not pulsed yet.
+            let before_first = sink.state.lock().unwrap().diagnostics.live_level(sampled);
+            assert!(
+                recorder
+                    .input
+                    .as_mut()
+                    .unwrap()
+                    .healthy(recorder.route.as_ref().unwrap(), true)
+            );
+            let first = recorder.live_level();
+            println!(
+                "replacement {original_rate} -> 16000: before first frame={before_first:?}, with silent first frame={first:?}"
+            );
+            levels.push((before_first, first));
+
+            let after = snapshot();
+            assert_eq!(after.signal, InputSignal::Signal);
+            assert_eq!(after.timings, before.timings);
+            assert_eq!(after.callbacks, Some(6));
+            assert_eq!(
+                after.observed_frames,
+                Some(u64::from(original_rate / 10 + 320))
+            );
+            recorder.finalize_capture().unwrap();
+            devices::fixture::set_current(None);
+        }
+        assert_eq!(levels, [(None, Some(0)); 2]);
+    }
+
     #[test]
     fn replacement_diagnostics_are_raw_single_callback_and_limited_by_remaining_time() {
         let dir = tempfile::tempdir().unwrap();
@@ -2035,7 +2136,7 @@ mod tests {
         let pcm = pcm_samples(&buffer, 1).unwrap();
         let mut diagnostics = CaptureObservation::new(StageTimer::start(Instant::now));
         diagnostics.callback();
-        diagnostics.observe(pcm.frames, pcm.channels, pcm.sample, Instant::now);
+        diagnostics.observe(pcm.frames, pcm.channels, 48_000., pcm.sample, Instant::now);
         assert_eq!(diagnostics.snapshot().signal, InputSignal::LowEnergy);
     }
 

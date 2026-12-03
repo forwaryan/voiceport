@@ -447,18 +447,30 @@ pub fn isolated_audio_start_regression(
         generation
     );
     sampled(&fixture);
+    owner.with_controller(|c| assert!(c.capture_level().is_some_and(|level| level > 0)));
     let resume = backend.block_next_open();
+    backend.set_samples(320, 0.0);
     backend.set_default(2);
     backend.disconnect(1);
     assert_eq!(
         stage(Some(Stage::Capture(CaptureStage::Recovering))),
         generation
     );
+    owner.with_controller(|c| assert_eq!(c.capture_level(), None, "stale level during recovery"));
     resume.send(true).unwrap();
     assert_eq!(
         stage(Some(Stage::Capture(CaptureStage::Resumed))),
         generation
     );
+    owner.with_controller(|c| {
+        assert!(
+            c.capture_level().is_none_or(|level| level == 0),
+            "stale level after recovery"
+        );
+    });
+    sampled(&fixture);
+    owner.with_controller(|c| assert_eq!(c.capture_level(), Some(0)));
+    backend.set_samples(1024, 0.125);
     let (resume, entered) = backend.block_next_release();
     owner.toggle_action(sel!(toggle:), None);
     assert_eq!(
