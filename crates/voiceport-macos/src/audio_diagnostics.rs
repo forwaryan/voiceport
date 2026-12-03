@@ -126,6 +126,10 @@ impl CaptureObservation {
 
     pub(super) fn unavailable(&mut self) {
         self.signal = InputSignal::Unknown;
+        self.clear_live_level();
+    }
+
+    pub(super) fn clear_live_level(&mut self) {
         self.live_level = None;
     }
 

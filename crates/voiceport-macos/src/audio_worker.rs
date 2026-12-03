@@ -467,6 +467,8 @@ impl Worker {
                     preferred_uid.as_deref(),
                     &recover,
                     || {
+                        // The UI may see the new route before the next level publication.
+                        self.level.store(0, Ordering::Relaxed);
                         self.input_lost.store(true, Ordering::Release);
                         push(Reply::Recovering)
                     },
