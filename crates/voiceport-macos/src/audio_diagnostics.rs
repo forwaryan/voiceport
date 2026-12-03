@@ -56,13 +56,55 @@ pub(crate) struct CaptureDiagnostics {
 /// Even a single nonzero sample below the boundary is distinct from digital zero.
 pub(super) const SIGNAL_PEAK: f64 = 0.001;
 
+const LEVEL_FRESHNESS: Duration = Duration::from_millis(300);
+const METER_FLOOR_DB: f64 = -60.0;
+const METER_THRESHOLDS_DB: [f64; 4] = [-44.0, -36.0, -30.0, -16.0];
+
+#[derive(Clone, Copy)]
+struct DisplayLevel {
+    observed: Instant,
+    db: f64,
+    bars: u8,
+}
+
+impl DisplayLevel {
+    fn is_fresh(self, now: Instant) -> bool {
+        now.checked_duration_since(self.observed)
+            .is_some_and(|age| age < LEVEL_FRESHNESS)
+    }
+
+    fn update(previous: Option<Self>, observed: Instant, mean_square: f64, seconds: f64) -> Self {
+        let previous = previous.filter(|level| level.is_fresh(observed));
+        let db = previous.map_or(METER_FLOOR_DB, |level| level.db);
+        let target = (10.0 * mean_square.log10()).clamp(METER_FLOOR_DB, 0.0);
+        // Rise quickly, then release slowly across syllable gaps. Use PCM
+        // duration so scheduling jitter does not change the meter response.
+        let time_constant = if target > db { 0.035 } else { 0.170 };
+        let db = target + (db - target) * (-seconds / time_constant).exp();
+        let previous_bars = previous.map_or(0, |level| usize::from(level.bars));
+        let bars = METER_THRESHOLDS_DB
+            .into_iter()
+            .enumerate()
+            .take_while(|(i, threshold)| {
+                let threshold = if *i < previous_bars {
+                    threshold - 2.0 // Release an existing bar 2 dB below its entry threshold.
+                } else {
+                    *threshold
+                };
+                db >= threshold
+            })
+            .count() as u8;
+        Self { observed, db, bars }
+    }
+}
+
 pub(super) struct CaptureObservation {
     started: StageTimer,
     first_frame: Option<Duration>,
     callbacks: u64,
     observed_frames: u64,
     signal: InputSignal,
-    live_level: Option<(Instant, u8)>,
+    live_level: Option<DisplayLevel>,
 }
 
 impl CaptureObservation {
@@ -88,9 +130,9 @@ impl CaptureObservation {
     }
 
     pub(super) fn live_level(&self, now: Instant) -> Option<u8> {
-        self.live_level.and_then(|(observed, level)| {
-            (now.checked_duration_since(observed)? < Duration::from_millis(300)).then_some(level)
-        })
+        self.live_level
+            .filter(|level| level.is_fresh(now))
+            .map(|level| level.bars)
     }
 
     /// Observe the bounds-checked PCM prefix once. Only a short-lived, coarse
@@ -99,29 +141,37 @@ impl CaptureObservation {
         &mut self,
         frames: usize,
         channels: usize,
+        rate: f64,
         sample: impl Fn(usize, usize) -> f64,
         now: impl FnOnce() -> Instant,
     ) {
         let observed = now();
         let mut peak = 0.0_f64;
-        for frame in 0..frames {
-            for channel in 0..channels {
+        let mut max_energy = 0.0_f64;
+        for channel in 0..channels {
+            let mut energy = 0.0;
+            for frame in 0..frames {
                 let sample = sample(frame, channel);
                 if !sample.is_finite() {
                     self.unavailable();
                     return;
                 }
                 peak = peak.max(sample.abs());
+                energy += sample * sample;
             }
+            max_energy = max_energy.max(energy);
         }
         if self.observed_frames == 0 {
             self.first_frame = self.started.finish(|| observed);
         }
-        let level = [0.005, 0.02, 0.08, 0.32]
-            .into_iter()
-            .take_while(|threshold| peak >= *threshold)
-            .count() as u8;
-        self.live_level = Some((observed, level));
+        // Use the strongest channel so silent or opposite-phase channels do
+        // not attenuate the display. Signal diagnostics still use the peak.
+        self.live_level = Some(DisplayLevel::update(
+            self.live_level,
+            observed,
+            max_energy / frames as f64,
+            frames as f64 / rate,
+        ));
         self.observed_frames += frames as u64;
         let signal = if peak >= SIGNAL_PEAK {
             InputSignal::Signal
@@ -148,22 +198,89 @@ impl CaptureObservation {
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn status_overlay_meter_is_coarse_recent_and_pre_mix() {
-        use super::{CaptureObservation, Duration, Instant, StageTimer};
-        let now = Instant::now();
-        let mut observation = CaptureObservation::new(StageTimer::start(|| now));
-        assert_eq!(observation.live_level(now), None);
-        observation.observe(8, 2, |_, ch| if ch == 0 { 0.1 } else { -0.1 }, || now);
-        assert_eq!(observation.live_level(now), Some(3));
-        assert_eq!(
-            observation.live_level(now + Duration::from_millis(300)),
-            None
+    use super::{CaptureObservation, Instant};
+
+    fn observe_tone(meter: &mut CaptureObservation, rms: f64, ms: usize, now: Instant) {
+        meter.observe(
+            ms * 48,
+            2,
+            48_000.0,
+            |frame, channel| {
+                let phase = std::f64::consts::TAU * (frame % 48) as f64 / 48.0;
+                let sample = rms * std::f64::consts::SQRT_2 * phase.sin();
+                if channel == 0 { sample } else { -sample }
+            },
+            || now,
         );
-        observation.observe(8, 2, |_, _| 0., || now);
-        assert_eq!(observation.live_level(now), Some(0));
-        observation.observe(8, 2, |_, _| f64::NAN, || now);
-        assert_eq!(observation.live_level(now), None);
+    }
+
+    #[test]
+    fn status_overlay_meter_distinguishes_steady_levels_before_channel_mixing() {
+        use super::{Duration, StageTimer};
+
+        let epoch = Instant::now();
+        for (rms, bars) in [
+            (0.0, 0),
+            (0.0035, 0),
+            (0.008, 1),
+            (0.018, 2),
+            (0.045, 3),
+            (0.100, 3),
+            (std::f64::consts::FRAC_1_SQRT_2, 4),
+        ] {
+            let mut meter = CaptureObservation::new(StageTimer::start(|| epoch));
+            assert_eq!(meter.live_level(epoch), None);
+            for ms in (20..=600).step_by(20) {
+                let now = epoch + Duration::from_millis(ms);
+                observe_tone(&mut meter, rms, 20, now);
+                if ms >= 200 && ms % 100 == 0 {
+                    assert_eq!(meter.live_level(now), Some(bars), "RMS {rms} at {ms} ms");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn status_overlay_meter_holds_through_short_dips_and_releases_into_silence() {
+        use super::{Duration, StageTimer};
+
+        let epoch = Instant::now();
+        let at = |ms| epoch + Duration::from_millis(ms);
+        let mut meter = CaptureObservation::new(StageTimer::start(|| epoch));
+        observe_tone(&mut meter, 0.045, 200, at(200));
+        assert_eq!(meter.live_level(at(200)), Some(3));
+        observe_tone(&mut meter, 0.0, 20, at(220));
+        assert_eq!(meter.live_level(at(220)), Some(3));
+        observe_tone(&mut meter, 0.0, 80, at(300));
+        assert_eq!(meter.live_level(at(300)), Some(1));
+        observe_tone(&mut meter, 0.0, 100, at(400));
+        assert_eq!(meter.live_level(at(400)), Some(0));
+
+        observe_tone(&mut meter, 0.018, 200, at(600));
+        assert_eq!(meter.live_level(at(600)), Some(2));
+        for ms in (620..=1000).step_by(20) {
+            let rms = if ms % 40 == 0 { 0.014 } else { 0.017 };
+            observe_tone(&mut meter, rms, 20, at(ms));
+            assert_eq!(meter.live_level(at(ms)), Some(2));
+        }
+    }
+
+    #[test]
+    fn status_overlay_meter_rejects_stale_or_invalid_levels_and_ignores_brief_saturation() {
+        use super::{Duration, StageTimer};
+
+        let epoch = Instant::now();
+        let at = |ms| epoch + Duration::from_millis(ms);
+        let mut meter = CaptureObservation::new(StageTimer::start(|| epoch));
+        observe_tone(&mut meter, 0.045, 200, at(200));
+        observe_tone(&mut meter, std::f64::consts::FRAC_1_SQRT_2, 20, at(220));
+        assert_eq!(meter.live_level(at(220)), Some(3));
+        assert_eq!(meter.live_level(at(519)), Some(3));
+        assert_eq!(meter.live_level(at(520)), None);
+        observe_tone(&mut meter, 0.0, 20, at(520));
+        assert_eq!(meter.live_level(at(520)), Some(0));
+        meter.observe(960, 1, 48_000.0, |_, _| f64::NAN, || at(540));
+        assert_eq!(meter.live_level(at(540)), None);
     }
 
     #[test]
@@ -194,15 +311,24 @@ mod tests {
         let mut observation = CaptureObservation::new(StageTimer::start(|| started));
         observation.callback(); // Empty buffer.
         observation.callback();
-        observation.observe(2, 1, |_, _| f64::NAN, || started);
+        observation.observe(2, 1, 48_000.0, |_, _| f64::NAN, || started);
         assert_eq!(observation.snapshot().timings.capture_first_frame, None);
         observation.callback();
-        observation.observe(2, 1, |_, _| 0.0, || started + Duration::from_millis(5));
-        let later = started + Duration::from_millis(310);
-        assert_eq!(observation.live_level(later), None);
+        observation.observe(
+            2,
+            1,
+            48_000.0,
+            |_, _| 0.0,
+            || started + Duration::from_millis(5),
+        );
         observation.callback();
-        observation.observe(2, 1, |_, _| 0.04, || later);
-        assert_eq!(observation.live_level(later), Some(2));
+        observation.observe(
+            2,
+            1,
+            48_000.0,
+            |_, _| 0.04,
+            || started + Duration::from_millis(310),
+        );
         let snapshot = observation.snapshot();
         assert_eq!(snapshot.signal, InputSignal::Unknown);
         assert_eq!(snapshot.callbacks, Some(4));

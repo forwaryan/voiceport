@@ -971,6 +971,7 @@ impl SinkState {
             Ok(pcm) => self.diagnostics.observe(
                 count.min(pcm.frames),
                 pcm.channels,
+                unsafe { buffer.format().sampleRate() },
                 pcm.sample,
                 Instant::now,
             ),
@@ -2035,7 +2036,7 @@ mod tests {
         let pcm = pcm_samples(&buffer, 1).unwrap();
         let mut diagnostics = CaptureObservation::new(StageTimer::start(Instant::now));
         diagnostics.callback();
-        diagnostics.observe(pcm.frames, pcm.channels, pcm.sample, Instant::now);
+        diagnostics.observe(pcm.frames, pcm.channels, 48_000., pcm.sample, Instant::now);
         assert_eq!(diagnostics.snapshot().signal, InputSignal::LowEnergy);
     }
 
