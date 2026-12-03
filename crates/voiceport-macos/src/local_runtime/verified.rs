@@ -1,7 +1,7 @@
 use crate::local_models::{LEGACY_RUNTIME_VERSION, RUNTIME_VERSION, model_file, runtime_version};
 use ring::digest::{Context, SHA256};
 use std::{
-    fs::{self, OpenOptions},
+    fs::{self, File, OpenOptions},
     io::{self, Read, Write},
     path::Path,
 };
@@ -63,18 +63,26 @@ pub(crate) fn stage_verified_runtime(directory: &Path) -> Result<TempDir, String
 }
 
 fn copy_verified(directory: &Path, stage: &Path, library: &Library) -> io::Result<()> {
-    let source = model_file(&directory.join(library.name))?;
-    let mismatch = || io::Error::other("library does not match the pinned release");
-    if source.metadata()?.len() != library.bytes {
+    copy_pinned(
+        model_file(&directory.join(library.name))?,
+        &stage.join(library.name),
+        library.bytes,
+        library.sha256,
+    )
+}
+
+pub(super) fn copy_pinned(source: File, target: &Path, size: u64, sha256: &str) -> io::Result<()> {
+    let mismatch = || io::Error::other("asset does not match the pinned release");
+    if source.metadata()?.len() != size {
         return Err(mismatch());
     }
     // Copy and hash the same stream from one open descriptor. The private copy
-    // is the one passed to dyld, even if the installation changes during use.
-    let mut input = source.take(library.bytes + 1);
+    // is the one passed to the recognizer, even if the installation changes.
+    let mut input = source.take(size + 1);
     let mut output = OpenOptions::new()
         .write(true)
         .create_new(true)
-        .open(stage.join(library.name))?;
+        .open(target)?;
     let mut hash = Context::new(&SHA256);
     let mut buffer = [0u8; 64 * 1024];
     let mut bytes = 0;
@@ -88,10 +96,26 @@ fn copy_verified(directory: &Path, stage: &Path, library: &Library) -> io::Resul
         bytes += count as u64;
     }
     let digest = hash.finish();
-    if bytes != library.bytes || crate::model_library::hex(digest.as_ref()) != library.sha256 {
+    if bytes != size || crate::model_library::hex(digest.as_ref()) != sha256 {
         return Err(mismatch());
     }
     Ok(())
+}
+
+pub(super) fn copy_acceptance_runtime(input: &Path, stage: &Path) -> io::Result<()> {
+    for library in &CURRENT {
+        let source = crate::acceptance::asset(&input.join(library.name))?;
+        copy_pinned(
+            source,
+            &stage.join(library.name),
+            library.bytes,
+            library.sha256,
+        )?;
+    }
+    fs::write(
+        stage.join("package.json"),
+        serde_json::json!({"version": RUNTIME_VERSION}).to_string(),
+    )
 }
 
 #[cfg(test)]

@@ -287,7 +287,9 @@ impl Delegate {
 
     fn control_path() -> Result<std::path::PathBuf, Response> {
         use voiceport_control::transport;
-        if voiceport_core::test_build::active() {
+        if crate::acceptance::current().is_some() {
+            Ok(transport::acceptance_path())
+        } else if voiceport_core::test_build::active() {
             Ok(transport::test_path())
         } else {
             transport::path_from_env()
@@ -428,7 +430,7 @@ impl Delegate {
             Action::Status => {
                 let (microphone, speech) = c.capture_permission_status();
                 let hotkey = self.hotkey_registration();
-                Response::ok(json!({
+                let mut status = json!({
                     "state": phase(c.state.phase),
                     "busy": c.busy() || locked,
                     "pending": c.state.phase == Phase::Stopping,
@@ -463,7 +465,26 @@ impl Delegate {
                         "busy": c.source_tests.busy(),
                         "cleanup_pending": c.source_tests.cleanup_pending(),
                     },
-                }))
+                });
+                if let Some(config) = crate::acceptance::current() {
+                    status["acceptance"] = json!({
+                        "profile": "acceptance_v1",
+                        "run_id": config.run_id(),
+                        "preference_domain": crate::acceptance::DOMAIN,
+                        "data_root": config.run_root(),
+                        "recordings": config.run_root().join("recordings"),
+                        "bundle_id": NSBundle::mainBundle().bundleIdentifier().map(|id| id.to_string()),
+                        "destination": {"kind": "on_device", "external_audio_possible": false},
+                        "updates": "disabled",
+                        "shortcut_mode": self.ivars().shortcut_mode.get().preference(),
+                        "shortcut": self.ivars().shortcut_binding.get().label(),
+                        "built_in_route_active": c.microphone_route().is_some(),
+                    });
+                }
+                Response::ok(status)
+            }
+            Action::AcceptanceStatus { .. } => {
+                err("instance_mismatch", "Invalid control launch identity.")
             }
             Action::SourcesProbeResult { operation } => match &mut control.probe {
                 Some(probe) if probe.id == operation => probe.result(c),

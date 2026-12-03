@@ -135,6 +135,19 @@ fn doctor(path: Option<PathBuf>) {
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> ExitCode {
     let arguments: Vec<_> = std::env::args_os().skip(1).collect();
+    match voiceport_control::acceptance::parse(&arguments, voiceport_core::test_build::active()) {
+        #[cfg(target_os = "macos")]
+        Ok(Some((run_id, rest))) => {
+            return ExitCode::from(commands::acceptance_status(run_id, rest));
+        }
+        #[cfg(not(target_os = "macos"))]
+        Ok(Some(_)) => unreachable!("acceptance is macOS-only"),
+        Ok(None) => {}
+        Err(message) => {
+            eprintln!("VoicePort: {message}");
+            return ExitCode::from(2);
+        }
+    }
     if let Some(code) = commands::run(&arguments).await {
         return ExitCode::from(code);
     }

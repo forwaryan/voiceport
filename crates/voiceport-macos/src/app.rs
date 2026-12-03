@@ -13,6 +13,7 @@ use objc2_foundation::{
 };
 use std::cell::{Cell, OnceCell, RefCell};
 use voiceport_core::test_build;
+mod acceptance;
 mod control;
 #[cfg(debug_assertions)]
 pub use control::{
@@ -199,6 +200,7 @@ struct Ivars {
     update_refresh_item: OnceCell<Retained<NSMenuItem>>,
     update_auto_item: OnceCell<Retained<NSMenuItem>>,
     update_commit: RefCell<Option<std::process::ChildStdin>>,
+    acceptance_stage: RefCell<Option<tempfile::TempDir>>,
     status_appearance: Cell<Option<StatusAppearance>>,
     workbench: OnceCell<Retained<workbench::Workbench>>,
     dictation_result: OnceCell<dictation_page::Page>,
@@ -289,6 +291,7 @@ define_class!(
     unsafe impl NSApplicationDelegate for Delegate {
         #[unsafe(method(applicationDidFinishLaunching:))]
         fn launched(&self, _notification: &NSNotification) {
+            if crate::acceptance::current().is_some() { return; }
             self.build_menu();
             if self.ivars().show_window_on_launch.get() {
                 self.show_window();
@@ -307,6 +310,7 @@ define_class!(
         }
         #[unsafe(method(applicationWillTerminate:))]
         fn will_terminate(&self, _notification: &NSNotification) {
+            self.ivars().acceptance_stage.borrow_mut().take();
             if let Some(mut commit) = self.ivars().update_commit.borrow_mut().take() {
                 use std::io::Write;
                 let _ = commit.write_all(&crate::app_update::QUIT_ACK);
@@ -314,7 +318,7 @@ define_class!(
         }
         #[unsafe(method(applicationShouldHandleReopen:hasVisibleWindows:))]
         fn reopen(&self, _app: &NSApplication, _visible: bool) -> bool {
-            self.show_quick_panel();
+            if crate::acceptance::current().is_none() { self.show_quick_panel(); }
             false
         }
         #[unsafe(method(applicationShouldTerminateAfterLastWindowClosed:))]
@@ -601,6 +605,11 @@ define_class!(
                 self.poll_dictation(c);
             });
             if !opening_at_entry { self.poll_toggle_shortcut(); }
+            if crate::acceptance::current().is_some() {
+                self.poll_control();
+                self.finish_shutdown_if_ready();
+                return;
+            }
             if self.ivars().show_models_on_launch.get()
                 && self.ivars().controller.borrow().as_ref().is_some_and(|c| !c.busy() && !c.discovering()) {
                 self.ivars().show_models_on_launch.set(false);
@@ -631,17 +640,26 @@ define_class!(
                 if self.ivars().editing_shortcut.get() { NSApplication::sharedApplication(self.mtm()).abortModal(); }
                 let manager = self.ivars().source_manager.borrow().clone();
                 if let Some(manager) = manager { manager.close_for_shutdown(); }
-                let stopped = self.ivars().shutdown_started.get()
-                    && self.ivars().controller.try_borrow().is_ok_and(|slot| slot.as_ref().is_none_or(|c| !c.busy()));
-                if stopped && !self.settings_locked() && self.ivars().cli_quit_at.get().is_none() {
-                    self.ivars().control.borrow_mut().server.take();
-                    NSApplication::sharedApplication(self.mtm()).replyToApplicationShouldTerminate(true);
-                }
+                self.finish_shutdown_if_ready();
             }
         }
     }
 );
 impl Delegate {
+    fn finish_shutdown_if_ready(&self) {
+        let stopped = self.ivars().quitting.get()
+            && self.ivars().shutdown_started.get()
+            && self
+                .ivars()
+                .controller
+                .try_borrow()
+                .is_ok_and(|slot| slot.as_ref().is_none_or(|c| !c.busy()));
+        if stopped && !self.settings_locked() && self.ivars().cli_quit_at.get().is_none() {
+            self.ivars().control.borrow_mut().server.take();
+            NSApplication::sharedApplication(self.mtm()).replyToApplicationShouldTerminate(true);
+        }
+    }
+
     fn new(mtm: MainThreadMarker) -> Retained<Self> {
         let this = Self::alloc(mtm).set_ivars(Ivars::default());
         unsafe { msg_send![super(this), init] }
@@ -1459,6 +1477,32 @@ fn rect(x: f64, y: f64, w: f64, h: f64) -> NSRect {
 }
 
 pub fn run() {
+    let raw: Vec<_> = std::env::args_os().skip(1).collect();
+    match voiceport_control::acceptance::parse(&raw, test_build::active()) {
+        Ok(Some((run_id, []))) => {
+            if let Err(error) = acceptance::run(run_id) {
+                eprintln!("VoicePort Acceptance: {error}");
+                std::process::exit(1);
+            }
+            return;
+        }
+        Ok(None)
+            if raw
+                .first()
+                .is_some_and(|arg| arg == "--apply-staged-update")
+                && raw[1..]
+                    .iter()
+                    .any(|arg| arg == voiceport_control::acceptance::FLAG) =>
+        {
+            eprintln!("VoicePort: invalid acceptance startup arguments.");
+            std::process::exit(2);
+        }
+        Ok(None) => {}
+        _ => {
+            eprintln!("VoicePort: invalid acceptance startup arguments.");
+            std::process::exit(2);
+        }
+    }
     let arguments: Vec<_> = std::env::args().skip(1).collect();
     if let Some((mode, args)) = arguments.split_first()
         && mode == "--apply-staged-update"

@@ -117,7 +117,7 @@ impl Recorder {
     }
 
     /// Read-only status; never creates a recorder engine or requests access.
-    fn microphone_permission_status() -> &'static str {
+    pub(crate) fn microphone_permission_status() -> &'static str {
         #[cfg(debug_assertions)]
         if let Some(fixture) = devices::fixture::current() {
             return if fixture.authorized() {
@@ -319,11 +319,11 @@ impl Recorder {
             }
             // Keep the same commit, private file and speech request. A replacement
             // input is converted to the writer's existing format before use.
-            let (route, input, ()) = input.admit(check, |input| {
+            let (route, input, ()) = input.admit(check, |route, input| {
                 verify()?;
                 let bridge = recovery_pcm::FormatBridge::new(&input.format, &format)?;
                 let activity = activity.clone();
-                sink.attach(input, &verify, move || activity.accepting(), bridge)
+                sink.attach(route, input, &verify, move || activity.accepting(), bridge)
             })?;
             self.input = Some(input);
             self.route = Some(route);
@@ -361,6 +361,9 @@ impl Recorder {
             return Ok(Recovery::Unchanged);
         }
         check()?;
+        if !stopping() && input.resume_startup(route, check, || !stopping())? {
+            return Ok(Recovery::Unchanged);
+        }
         on_disconnect()?;
         let confirmed_loss = input.revoke_and_confirm_loss(route);
         self.fragment_ownership_verified &= confirmed_loss;
@@ -432,16 +435,21 @@ impl Recorder {
             .activity
             .clone()
             .expect("recording owns its tap admission");
-        let attached =
-            prepared.admit_prepared(&verify_recovery, prepare, can_reopen, |input, bridge| {
+        let attached = prepared.admit_prepared(
+            &verify_recovery,
+            prepare,
+            can_reopen,
+            |route, input, bridge| {
                 let activity = activity.clone();
                 sink.attach(
+                    route,
                     input,
                     &verify_recovery,
                     move || activity.accepting(),
                     bridge,
                 )
-            });
+            },
+        );
         if matches!(attached, Err(devices::OpenError::AdmissionClosed)) && stopping() {
             verify_recovery()?;
             return stop_during_loss();
@@ -802,6 +810,7 @@ unsafe impl Send for SinkState {}
 impl Sink {
     fn attach(
         self: &Arc<Self>,
+        route: &Route,
         input: &OpenInput,
         check: &impl Fn() -> Result<(), String>,
         accepting: impl Fn() -> bool + Send + Sync + 'static,
@@ -810,7 +819,7 @@ impl Sink {
         let sink = self.clone();
         if let Some(bridge) = bridge {
             let bridge = Mutex::new(bridge);
-            input.attach(check, accepting, move |buffer| {
+            input.attach(route, check, accepting, move |buffer| {
                 if !sink.observe_replacement(buffer) {
                     return;
                 }
@@ -825,7 +834,7 @@ impl Sink {
                 }
             })
         } else {
-            input.attach(check, accepting, move |buffer| sink.consume(buffer))
+            input.attach(route, check, accepting, move |buffer| sink.consume(buffer))
         }
     }
 

@@ -1,5 +1,7 @@
 //! Native Rust macOS application components.
 #[cfg(target_os = "macos")]
+mod acceptance;
+#[cfg(target_os = "macos")]
 mod app;
 #[cfg(target_os = "macos")]
 mod app_update;

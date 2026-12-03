@@ -6,6 +6,10 @@
 mod callback_tests;
 #[cfg(test)]
 mod compatibility_matrix;
+#[cfg(test)]
+pub(crate) use native::acceptance_fixture::{
+    Fixture as AcceptanceFixture, reject as reject_acceptance_fixture,
+};
 #[doc(hidden)]
 pub mod model;
 mod native;
@@ -123,16 +127,19 @@ impl Delivery {
         &mut self,
         target: Option<&crate::delivery::model::ApplicationTarget>,
     ) -> Result<(), String> {
-        self.begin_in_application_reporting(target, None)
+        self.begin_in_application_reporting(target, None, None)
     }
 
     pub(crate) fn begin_in_application_reporting(
         &mut self,
         target: Option<&model::ApplicationTarget>,
         original_application: Option<&mut OriginalApplication>,
+        acceptance: Option<&'static crate::acceptance::Preferences>,
     ) -> Result<(), String> {
         let shortcut = self.stop_shortcut;
-        self.begin_with_capture(|| native::capture(target, shortcut, original_application))
+        self.begin_with_capture(|| {
+            native::capture(target, shortcut, original_application, acceptance)
+        })
     }
 
     pub(crate) fn begin_repaste(

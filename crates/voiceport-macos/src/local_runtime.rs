@@ -35,6 +35,37 @@ mod verified;
 #[cfg(target_arch = "aarch64")]
 pub(crate) use verified::stage_verified_runtime;
 
+#[cfg(target_arch = "aarch64")]
+pub(crate) fn acceptance_whisper(input: &Path, stage: &Path) -> Result<Model, String> {
+    use crate::local_models::{RUNTIME_VERSION, WHISPER};
+    use std::fs;
+    let definition = crate::model_library::MODELS
+        .iter()
+        .find(|d| d.id == WHISPER)
+        .expect("Whisper Tiny definition");
+    let weights = stage.join(definition.directory);
+    let runtime = stage.join(format!("runtime-{RUNTIME_VERSION}"));
+    let prepare = || -> std::io::Result<()> {
+        fs::create_dir(&weights)?;
+        fs::create_dir(&runtime)?;
+        for asset in definition.assets {
+            let source =
+                crate::acceptance::asset(&input.join(definition.directory).join(asset.name))?;
+            verified::copy_pinned(source, &weights.join(asset.name), asset.bytes, asset.sha256)?;
+        }
+        verified::copy_acceptance_runtime(
+            &input.join(format!("runtime-{RUNTIME_VERSION}")),
+            &runtime,
+        )
+    };
+    prepare().map_err(|err| format!("Acceptance assets: {err}"))?;
+    let model = Model::discover(weights, &runtime, definition.kind)?;
+    // Demonstrate that the pinned runtime can really initialize the production
+    // non-streaming recognizer before registering the Carbon shortcut.
+    drop(Native::open(&model, "en")?);
+    Ok(model)
+}
+
 #[cfg(debug_assertions)]
 #[path = "local_runtime/performance.rs"]
 mod performance;
