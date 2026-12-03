@@ -72,10 +72,11 @@ impl LevelTest {
         }
         let initial = OpenInput::select(preferred, check)?;
         let level = Arc::new(Mutex::new(Level::default()));
-        let (route, input, ()) = initial.admit(check, |input| {
+        let (route, input, ()) = initial.admit(check, |route, input| {
             let output = level.clone();
             let cancelled = cancelled.clone();
             input.attach(
+                route,
                 &|| {
                     Recorder::check_microphone()?;
                     check()

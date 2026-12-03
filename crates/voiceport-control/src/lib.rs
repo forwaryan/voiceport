@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
 
+pub mod acceptance;
 mod dictation;
 pub use dictation::{
     CaptureSignal, CaptureSummary, DeliveryReceipt, DeliveryState, DictationBlockReason,
@@ -30,6 +31,10 @@ pub struct Request {
 #[serde(tag = "command", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Action {
     Status,
+    AcceptanceStatus {
+        run_id: String,
+        pid: u32,
+    },
     Show,
     ShowSettings,
     Quit,

@@ -17,6 +17,8 @@ pub enum Failure {
     FocusRead(i32),
     FocusApplicationChanged,
     FocusElementChanged,
+    AcceptanceTarget,
+    AcceptanceEmpty,
     Role,
     Sensitive,
     Disabled,
@@ -49,6 +51,8 @@ impl Failure {
             | Self::FocusRead(_)
             | Self::FocusApplicationChanged
             | Self::FocusElementChanged => "focus",
+            Self::AcceptanceTarget => "acceptanceTarget",
+            Self::AcceptanceEmpty => "acceptanceEmpty",
             Self::Role => "role",
             Self::Sensitive => "sensitive",
             Self::Disabled => "disabled",
@@ -100,6 +104,8 @@ impl Failure {
                 "前台应用已改变，已停止自动输入；请回到目标输入框后重新开始。"
             }
             Self::FocusElementChanged => "焦点输入框已改变，已停止自动输入；请重新开始听写。",
+            Self::AcceptanceTarget => "无法验证专用验收窗口和输入框的 AX 实例标识。",
+            Self::AcceptanceEmpty => "验收要求输入框返回零字符、空正文和零选区。",
             Self::Role | Self::Disabled | Self::Writable => {
                 "原控件未确认支持文字输入；结果保留在面板。"
             }

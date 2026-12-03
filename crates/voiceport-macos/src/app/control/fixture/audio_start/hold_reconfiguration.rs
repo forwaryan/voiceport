@@ -6,7 +6,7 @@ pub(super) fn regression(fixture: &Fixture<'_>, backend: &Backend, asr: &AudioFi
     owner.ivars().shortcut_mode.set(ShortcutMode::Hold);
     let (edges, incoming) = std::sync::mpsc::channel();
     owner.ivars().hotkey_rx.replace(Some(incoming));
-    let press = |sequence| {
+    let begin = |sequence| {
         let stroke = Stroke::fixture_stroke(sequence);
         owner.ivars().audio_fixture_stroke.set(Some(Some(stroke)));
         edges
@@ -17,6 +17,10 @@ pub(super) fn regression(fixture: &Fixture<'_>, backend: &Backend, asr: &AudioFi
                 target: None,
             }))
             .unwrap();
+        stroke
+    };
+    let press = |sequence| {
+        let stroke = begin(sequence);
         phase(fixture, Phase::Recording);
         stroke
     };
@@ -62,6 +66,145 @@ pub(super) fn regression(fixture: &Fixture<'_>, backend: &Backend, asr: &AudioFi
     owner.toggle_action(sel!(toggle:), None);
     finish();
     println!("audio-start Hold: matched release, explicit cancel and panel control checked");
+
+    // Notifications during final admission keep an unchanged input once.
+    for (sequence, explicit, repeat, opens) in [
+        (16, false, false, 1),
+        (17, true, false, 1),
+        (18, false, true, 2),
+    ] {
+        owner.with_controller(|c| c.microphone_uid = explicit.then(|| "fixture-1".into()));
+        let before = backend.counts();
+        let continue_open = backend.block_next_open();
+        let stroke = begin(sequence);
+        until(|| backend.counts().0 == before.0 + 1);
+        let (continue_attach, entered) = if explicit {
+            backend.block_next_explicit_attach()
+        } else {
+            backend.block_next_final_default_id()
+        };
+        continue_open.send(true).unwrap();
+        until(|| entered.try_recv().is_ok());
+        assert_eq!(backend.counts().2, before.2);
+        backend.notify_engine_configuration();
+        if repeat {
+            backend.notify_engine_configuration();
+        }
+        continue_attach.send(()).unwrap();
+        phase(fixture, Phase::Recording);
+        sampled(fixture);
+        asr.assert_no_job();
+        release(stroke);
+        finish();
+        assert_eq!(
+            backend.counts(),
+            (
+                before.0 + opens,
+                before.1 + opens,
+                before.2 + 1,
+                before.3 + opens
+            )
+        );
+        println!(
+            "audio-start late native notice: explicit={explicit}, repeat={repeat}, opens={opens}, one attachment and ASR"
+        );
+    }
+
+    owner.with_controller(|c| c.microphone_uid = Some("fixture-1".into()));
+    let before = backend.counts();
+    let (suspended_frame, entered) = backend.block_next_samples();
+    let stroke = press(19);
+    until(|| entered.try_recv().is_ok());
+    assert_eq!(backend.counts().2, before.2 + 1);
+    backend.notify_engine_configuration();
+    let (fresh_frame, entered) = backend.block_next_samples();
+    suspended_frame.send(()).unwrap();
+    until(|| entered.try_recv().is_ok());
+    owner.with_controller(|c| {
+        // The maintenance overlay enters Recording on tap attachment.
+        assert_eq!(c.capture_stage(), Some(CaptureStage::Recording));
+        assert!(c.capture_level().is_none());
+    });
+    assert_eq!(
+        backend.counts(),
+        (before.0 + 1, before.1 + 1, before.2 + 1, before.3)
+    );
+    asr.assert_no_job();
+    fresh_frame.send(()).unwrap();
+    sampled(fixture);
+    release(stroke);
+    finish();
+    assert_eq!(
+        backend.counts(),
+        (before.0 + 1, before.1 + 1, before.2 + 1, before.3 + 1)
+    );
+    owner.with_controller(|c| c.microphone_uid = None);
+    println!("audio-start configuration before first frame: one engine and submission");
+
+    let before = backend.counts();
+    let (suspended_frame, entered) = backend.block_next_samples();
+    let stroke = press(20);
+    until(|| entered.try_recv().is_ok());
+    backend.notify_engine_configuration();
+    let (resume_check, entered) = backend.block_next_final_default_id();
+    suspended_frame.send(()).unwrap();
+    until(|| entered.try_recv().is_ok());
+    release(stroke);
+    phase(fixture, Phase::Transcribing);
+    resume_check.send(()).unwrap();
+    phase(fixture, Phase::Failed);
+    released(fixture);
+    asr.assert_no_job();
+    assert_eq!(
+        backend.counts(),
+        (before.0 + 1, before.1 + 1, before.2 + 1, before.3 + 1)
+    );
+    println!("audio-start Stop during same-engine check: no reopen or submission");
+
+    for (sequence, stop_at_expiry) in [(21, false), (22, true)] {
+        let before = backend.counts();
+        backend.set_valid_host_time(false);
+        let (first, entered) = backend.block_next_samples();
+        let stroke = press(sequence);
+        until(|| entered.try_recv().is_ok());
+        backend.notify_engine_configuration();
+        let (invalid, entered) = backend.block_next_samples();
+        first.send(()).unwrap();
+        until(|| entered.try_recv().is_ok());
+        let (pending, entered) = backend.block_next_samples();
+        invalid.send(()).unwrap();
+        until(|| entered.try_recv().is_ok());
+        owner.with_controller(|c| assert!(c.capture_level().is_none()));
+        assert_eq!(backend.counts().0, before.0 + 1);
+        asr.assert_no_job();
+        backend.set_tap_clock_ms(5_100);
+        if stop_at_expiry {
+            release(stroke);
+            phase(fixture, Phase::Transcribing);
+        } else {
+            backend.block_next_open().send(false).unwrap();
+        }
+        pending.send(()).unwrap();
+        phase(fixture, Phase::Failed);
+        released(fixture);
+        asr.assert_no_job();
+        assert_eq!(
+            backend.counts(),
+            (
+                before.0 + if stop_at_expiry { 1 } else { 2 },
+                before.1 + 1,
+                before.2 + 1,
+                before.3 + 1
+            )
+        );
+        backend.set_tap_clock_ms(0);
+        backend.set_valid_host_time(true);
+        if !stop_at_expiry {
+            release(stroke);
+            pump();
+        }
+        println!("audio-start resumed first-frame deadline: stop={stop_at_expiry}, no ASR");
+    }
 
     for (sequence, replacement_change, expected_opens) in [
         (12, "none", 1),

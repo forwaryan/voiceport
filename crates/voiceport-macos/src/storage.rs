@@ -457,6 +457,9 @@ impl Drop for Recording {
 
 /// Resolve the native user home only when an explicit operation requests it.
 pub fn default_storage() -> io::Result<Storage> {
+    if let Some(config) = crate::acceptance::current() {
+        return Ok(Storage::at(config.run_root().join("recordings")));
+    }
     let home = objc2_foundation::NSHomeDirectory().to_string();
     require(!home.is_empty())?;
     let namespace = if voiceport_core::test_build::active() {
