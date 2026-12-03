@@ -2676,6 +2676,28 @@ impl Controller {
             }
         }
         self.wait_for_delivery();
+        self.poll_delivery();
+        if self.first_run_trial().is_some() && self.state.can_start() {
+            self.state.retry_available = false;
+            self.discard_recording();
+        }
+        self.observe_recent_dictation();
+        self.poll_repaste();
+    }
+
+    pub(crate) fn keyboard_delivery_pending(&self) -> bool {
+        self.state.phase == Phase::Delivering && self.delivery.has_pending_keyboard()
+    }
+
+    pub(crate) fn poll_keyboard_delivery(&mut self) -> bool {
+        if self.keyboard_delivery_pending() {
+            self.poll_delivery();
+            self.observe_recent_dictation();
+        }
+        self.keyboard_delivery_pending()
+    }
+
+    fn poll_delivery(&mut self) {
         let status = if self.capture_suspends_preview() && !self.opening_microphone() {
             None
         } else {
@@ -2693,12 +2715,6 @@ impl Controller {
         if self.state.phase == Phase::Delivering && !self.delivery.has_pending() {
             self.state.phase = self.delivery_settle.take().unwrap_or(Phase::Ready);
         }
-        if self.first_run_trial().is_some() && self.state.can_start() {
-            self.state.retry_available = false;
-            self.discard_recording();
-        }
-        self.observe_recent_dictation();
-        self.poll_repaste();
     }
 }
 
@@ -3841,6 +3857,105 @@ pub(crate) mod stop_failure_regression {
         assert!(fixture.released("acceptance-start-stop", "complete"));
     }
 
+    fn final_delivery_timing(interval: Duration, advance: impl Fn(&mut Controller)) {
+        use crate::delivery::{compatibility_matrix::Surface, model::TextRange};
+        use voiceport_control::DeliveryState;
+
+        let short = "今天天气很好。";
+        let long = "请把这段听写原样写回光标：先确认中文标点，再核对 VoicePort 0.3.24，保留笑脸 🙂、组合字符 e\u{301} 和手势 👍🏽。最后检查前后文字以及光标。";
+        for surface in [
+            Surface::NativeField,
+            Surface::WebRichText,
+            Surface::OrcaComposer,
+        ] {
+            for (sample, text) in [("short", short), ("long", long)] {
+                let mut field = None;
+                let mut fixture = Fixture::with_start(Input::Valid, |c| {
+                    c.language = "zh".into();
+                    c.prepare_start_with(StartProfile::Gui(None), true, |delivery| {
+                        field = Some(surface.bind(delivery, "A|B", 1));
+                        Ok(())
+                    })
+                    .unwrap()
+                    .0
+                });
+                let field = field.unwrap();
+                let c = &mut fixture.controller;
+                let generation = c.state.generation();
+                let worker = controlled_worker(c, 1);
+                let stopped = Instant::now();
+                c.stop();
+                assert_eq!(
+                    worker.started.recv_timeout(Duration::from_secs(5)).unwrap(),
+                    generation
+                );
+                // Keep the source latency fixed at the same point in the app's
+                // 100 ms turn on both sides. No recognizer or audio device runs.
+                std::thread::sleep(
+                    (stopped + Duration::from_millis(20)).saturating_duration_since(Instant::now()),
+                );
+                worker.reply.send(Ok(text.into())).unwrap();
+                worker
+                    .published
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap();
+                let result = Instant::now();
+                assert!(field.borrow().writes.is_empty());
+                std::thread::sleep(
+                    (stopped + Duration::from_millis(100)).saturating_duration_since(result),
+                );
+                c.poll();
+                // Probe duplicate final and late preview while a keyboard queue
+                // is in flight, then repeat after the receipt settles.
+                c.delivery.deliver("重复最终", true);
+                c.delivery.preview("迟到预览");
+                while c.delivery.has_pending() {
+                    assert!(
+                        result.elapsed() < Duration::from_secs(20),
+                        "{surface:?} {sample}"
+                    );
+                    std::thread::sleep(interval);
+                    advance(c);
+                }
+                let confirmed = Instant::now();
+                let receipt = c.gui_dictation_receipt().unwrap().delivery;
+                c.delivery.deliver("完成后重复", true);
+                c.delivery.preview("完成后迟到预览");
+                c.poll();
+                assert_eq!(c.gui_dictation_receipt().unwrap().delivery, receipt);
+                assert_eq!(receipt.state, DeliveryState::Confirmed);
+                let field = field.borrow();
+                let writes = &field.writes;
+                assert_eq!(field.snapshot.text, format!("A{text}B"));
+                assert_eq!(
+                    field.snapshot.selection,
+                    TextRange {
+                        location: 1 + text.encode_utf16().count(),
+                        length: 0
+                    }
+                );
+                assert_eq!(writes.concat(), text);
+                assert_eq!(receipt.submitted_operations, writes.len());
+                assert_eq!(receipt.confirmed_operations, writes.len());
+                assert!(field.clipboard.is_none());
+                let ms = |duration: Duration| duration.as_secs_f64() * 1_000.0;
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "surface": format!("{surface:?}"), "sample": sample,
+                        "poll_ms": ms(interval), "stop_to_result_ms": ms(result.duration_since(stopped)),
+                        "result_to_first_ms": ms(field.first_write.unwrap().duration_since(result)),
+                        "result_to_confirmed_ms": ms(confirmed.duration_since(result)),
+                        "operations": writes.len(), "chunks_utf16": writes.iter().map(|s| s.encode_utf16().count()).collect::<Vec<_>>(),
+                        "duplicate_writes": 0,
+                    })
+                );
+                worker.thread.join().unwrap();
+                assert!(fixture.released("final-delivery-timing", sample));
+            }
+        }
+    }
+
     pub(crate) fn run(case: &str, _main_thread: MainThreadMarker) {
         assert!(MainThreadMarker::new().is_some());
         match case {
@@ -3850,6 +3965,14 @@ pub(crate) mod stop_failure_regression {
             "local-stop-failure" => local_stop_failure_waits_for_worker(),
             "cli-session" => cli_start_stop_uses_pinned_policy_without_devices(),
             "acceptance-start-stop" => acceptance_start_stop_without_os_permissions(),
+            "final-delivery-baseline" => {
+                final_delivery_timing(Duration::from_millis(100), Controller::poll);
+            }
+            "final-delivery-fast" => {
+                final_delivery_timing(crate::delivery::KEYBOARD_POLL_INTERVAL, |c| {
+                    c.poll_keyboard_delivery();
+                });
+            }
             "acceptance-draft" | "acceptance-other-window" | "acceptance-window-changed" => {
                 let prefs = Box::leak(Box::new(crate::acceptance::tests::preferences()));
                 crate::delivery::reject_acceptance_fixture(case, prefs);

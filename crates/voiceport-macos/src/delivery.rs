@@ -5,7 +5,7 @@
 #[cfg(test)]
 mod callback_tests;
 #[cfg(test)]
-mod compatibility_matrix;
+pub(crate) mod compatibility_matrix;
 #[cfg(test)]
 pub(crate) use native::acceptance_fixture::{
     Fixture as AcceptanceFixture, reject as reject_acceptance_fixture,
@@ -22,6 +22,8 @@ use model::{
 const RETAINED: &str = "无法确认原输入框支持安全写入，文字保留在面板。";
 const PASTE_REQUESTED: &str = "已请求原输入位置粘贴，请检查输入框；最终文字已复制。";
 const PREPARING: &str = "正在准备原输入框，请保持当前输入位置。";
+
+pub(crate) const KEYBOARD_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(15);
 
 #[derive(Default)]
 pub(crate) struct OriginalApplication {
@@ -539,6 +541,10 @@ impl Delivery {
                 Some(Session::MenuPaste(paste)) => paste.has_pending(),
                 None => false,
             }
+    }
+
+    pub(crate) fn has_pending_keyboard(&self) -> bool {
+        matches!(&self.session, Some(Session::Keyboard(input)) if input.has_pending())
     }
 
     /// Call once from each main run-loop timer turn. One bounded chunk gives

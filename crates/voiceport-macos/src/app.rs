@@ -244,6 +244,7 @@ struct Ivars {
     shortcut_feedback: OnceCell<Retained<NSTextField>>,
     shortcut_notice: RefCell<Option<String>>,
     timer: OnceCell<Retained<NSTimer>>,
+    keyboard_delivery_timer: RefCell<Option<Retained<NSTimer>>>,
     quitting: Cell<bool>,
     cli_quit_at: Cell<Option<std::time::Instant>>,
     shutdown_started: Cell<bool>,
@@ -599,6 +600,19 @@ define_class!(
         fn refresh_voiceport_action(&self, _sender: Option<&AnyObject>) { self.start_update_check(true); }
         #[unsafe(method(toggleAutoUpdate:))]
         fn toggle_auto_update_action(&self, _sender: Option<&AnyObject>) { self.toggle_auto_update(); }
+        #[unsafe(method(pollKeyboardDelivery:))]
+        fn poll_keyboard_delivery(&self, timer: &NSTimer) {
+            let mut pending = true;
+            if !self.ivars().quitting.get() {
+                self.with_controller(|c| pending = c.poll_keyboard_delivery());
+            } else {
+                pending = false;
+            }
+            if !pending {
+                timer.invalidate();
+                self.ivars().keyboard_delivery_timer.borrow_mut().take();
+            }
+        }
         #[unsafe(method(tick:))]
         fn tick(&self, _sender: Option<&AnyObject>) {
             self.poll_shortcut();
@@ -617,6 +631,9 @@ define_class!(
                     c.cancel(); self.ivars().shutdown_started.set(true);
                 }
                 self.poll_dictation(c);
+                if c.keyboard_delivery_pending() && !self.ivars().quitting.get() {
+                    self.ensure_keyboard_delivery_timer();
+                }
             });
             if !opening_at_entry { self.poll_toggle_shortcut(); }
             if crate::acceptance::current().is_some() {
@@ -936,6 +953,23 @@ impl Delegate {
         self.install_repaste_shortcut();
         self.install_timer();
     }
+    fn ensure_keyboard_delivery_timer(&self) {
+        let mut slot = self.ivars().keyboard_delivery_timer.borrow_mut();
+        if slot.is_none() {
+            // Let the main run loop process native input and readback between
+            // chunks without running the rest of tick at keyboard cadence.
+            *slot = Some(unsafe {
+                NSTimer::scheduledTimerWithTimeInterval_target_selector_userInfo_repeats(
+                    crate::delivery::KEYBOARD_POLL_INTERVAL.as_secs_f64(),
+                    self,
+                    sel!(pollKeyboardDelivery:),
+                    None,
+                    true,
+                )
+            });
+        }
+    }
+
     fn install_timer(&self) {
         let timer = unsafe {
             NSTimer::scheduledTimerWithTimeInterval_target_selector_userInfo_repeats(
