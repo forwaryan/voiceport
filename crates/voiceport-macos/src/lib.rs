@@ -33,6 +33,8 @@ pub use file_transcription::{transcribe_local_batch, transcribe_local_file};
 mod hotkey;
 #[cfg(target_os = "macos")]
 mod input_target;
+#[cfg(target_os = "macos")]
+mod keyboard_delivery_timer;
 pub mod lifecycle;
 pub mod local_audio;
 pub mod local_models;

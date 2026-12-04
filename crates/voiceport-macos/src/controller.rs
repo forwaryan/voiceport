@@ -2751,6 +2751,8 @@ pub(crate) mod stop_failure_regression {
         fs::File, os::fd::AsRawFd, path::PathBuf, sync::Weak, thread::JoinHandle, time::Duration,
     };
 
+    include!("controller/keyboard_timer_fixture.rs");
+
     const STOP_ERROR: &str = "无法写入完整录音，请重新录音。";
     const WRITE_ERROR: &str = "录音写入失败，请重新录音：录音文件已关闭。";
     const PREVIEW: &str = "synthetic local preview";
@@ -4058,7 +4060,7 @@ pub(crate) mod stop_failure_regression {
         }
     }
 
-    pub(crate) fn run(case: &str, _main_thread: MainThreadMarker) {
+    pub(crate) fn run(case: &str, main_thread: MainThreadMarker) {
         assert!(MainThreadMarker::new().is_some());
         match case {
             "zero" | "stop-first" | "poll-first" => local_failure(case),
@@ -4080,6 +4082,7 @@ pub(crate) mod stop_failure_regression {
             }
             "final-delivery-baseline" => final_delivery_timing(false),
             "final-delivery-fast" => final_delivery_timing(true),
+            "keyboard-timer-input-activity" => keyboard_timer_input_activity(main_thread),
             "acceptance-draft" | "acceptance-other-window" | "acceptance-window-changed" => {
                 let prefs = Box::leak(Box::new(crate::acceptance::tests::preferences()));
                 crate::delivery::reject_acceptance_fixture(case, prefs);

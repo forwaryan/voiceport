@@ -1,5 +1,8 @@
 //! Native AppKit shell. Diagnostic paths precede controller and device creation.
-use crate::{controller::Controller, delivery::Delivery, lifecycle::Phase};
+use crate::{
+    controller::Controller, delivery::Delivery, keyboard_delivery_timer::KeyboardDeliveryTimer,
+    lifecycle::Phase,
+};
 use objc2::{
     DefinedClass, MainThreadOnly, define_class, msg_send,
     rc::Retained,
@@ -8,9 +11,8 @@ use objc2::{
 };
 use objc2_app_kit::*;
 use objc2_foundation::{
-    MainThreadMarker, NSBundle, NSDefaultRunLoopMode, NSNotification, NSObject, NSObjectProtocol,
-    NSPoint, NSRect, NSRunLoop, NSRunLoopCommonModes, NSSize, NSString, NSTimer, NSUserDefaults,
-    ns_string,
+    MainThreadMarker, NSBundle, NSNotification, NSObject, NSObjectProtocol, NSPoint, NSRect,
+    NSRunLoop, NSRunLoopCommonModes, NSSize, NSString, NSTimer, NSUserDefaults, ns_string,
 };
 use std::cell::{Cell, OnceCell, RefCell};
 use voiceport_core::test_build;
@@ -176,12 +178,6 @@ enum StatusAppearance {
     Working,
     Attention,
 }
-struct KeyboardDeliveryTimer {
-    timer: Retained<NSTimer>,
-    generation: u64,
-    expedited: bool,
-}
-
 #[derive(Default)]
 struct Ivars {
     controller: RefCell<Option<Controller>>,
@@ -251,7 +247,7 @@ struct Ivars {
     shortcut_feedback: OnceCell<Retained<NSTextField>>,
     shortcut_notice: RefCell<Option<String>>,
     timer: OnceCell<Retained<NSTimer>>,
-    keyboard_delivery_timer: RefCell<Option<KeyboardDeliveryTimer>>,
+    keyboard_delivery_timer: KeyboardDeliveryTimer,
     quitting: Cell<bool>,
     cli_quit_at: Cell<Option<std::time::Instant>>,
     shutdown_started: Cell<bool>,
@@ -609,28 +605,9 @@ define_class!(
         fn toggle_auto_update_action(&self, _sender: Option<&AnyObject>) { self.toggle_auto_update(); }
         #[unsafe(method(pollKeyboardDelivery:))]
         fn poll_keyboard_delivery(&self, timer: &NSTimer) {
-            use crate::controller::KeyboardDeliveryPoll;
-
-            let scheduled = self.ivars().keyboard_delivery_timer.borrow_mut()
-                .take_if(|s| std::ptr::eq(&*s.timer, timer));
-            let Some(KeyboardDeliveryTimer { generation, expedited, .. }) = scheduled else { return };
-            if self.ivars().quitting.get() {
-                return;
-            }
-            // If the mode changes or a nested run loop fires while the
-            // controller is borrowed, leave the queue for a paced turn.
-            let poll = if expedited && !Self::in_default_run_loop_mode() {
-                KeyboardDeliveryPoll::Pending
-            } else {
-                self.ivars().controller.try_borrow_mut().map_or(KeyboardDeliveryPoll::Pending, |mut slot| {
-                    slot.as_mut().filter(|c| c.state.generation() == generation)
-                        .map_or(KeyboardDeliveryPoll::Settled, Controller::poll_keyboard_delivery)
-                })
-            };
-            match poll {
-                KeyboardDeliveryPoll::Settled => {}
-                KeyboardDeliveryPoll::Pending => self.ensure_keyboard_delivery_timer(generation, false),
-                KeyboardDeliveryPoll::ConfirmSingleChunk => self.ensure_keyboard_delivery_timer(generation, true),
+            let iv = self.ivars();
+            if let Some((generation, early)) = iv.keyboard_delivery_timer.fire(timer, &iv.controller, iv.quitting.get()) {
+                self.ensure_keyboard_delivery_timer(generation, early);
             }
         }
         #[unsafe(method(tick:))]
@@ -977,55 +954,17 @@ impl Delegate {
         self.install_repaste_shortcut();
         self.install_timer();
     }
-    fn in_default_run_loop_mode() -> bool {
-        NSRunLoop::currentRunLoop().currentMode().as_deref()
-            == Some(unsafe { NSDefaultRunLoopMode })
-    }
-
     fn ensure_keyboard_delivery_timer(&self, generation: u64, confirm_single_chunk_early: bool) {
-        let mut slot = self.ivars().keyboard_delivery_timer.borrow_mut();
-        if self.ivars().quitting.get()
-            || slot
-                .as_ref()
-                .is_some_and(|timer| timer.generation == generation)
-        {
-            return;
+        if !self.ivars().quitting.get() {
+            // SAFETY: The selector points to the main-thread Delegate callback above.
+            unsafe {
+                self.ivars().keyboard_delivery_timer.arm(
+                    (self, sel!(pollKeyboardDelivery:)),
+                    generation,
+                    confirm_single_chunk_early,
+                );
+            }
         }
-        if let Some(previous) = slot.take() {
-            previous.timer.invalidate();
-        }
-        // Preserve the first-write delay: input monitors can report an event
-        // asynchronously even when the target snapshot is unchanged. Only
-        // the readback-only turn after a single submission may run earlier.
-        let default_mode = Self::in_default_run_loop_mode();
-        let expedited = default_mode && confirm_single_chunk_early;
-        let interval = if expedited {
-            0.002
-        } else if default_mode {
-            crate::delivery::KEYBOARD_POLL_INTERVAL.as_secs_f64()
-        } else {
-            0.1
-        };
-        let timer = unsafe {
-            let run_loop = NSRunLoop::currentRunLoop();
-            let timer = NSTimer::timerWithTimeInterval_target_selector_userInfo_repeats(
-                interval,
-                self,
-                sel!(pollKeyboardDelivery:),
-                None,
-                false,
-            );
-            run_loop.addTimer_forMode(&timer, NSDefaultRunLoopMode);
-            run_loop.addTimer_forMode(&timer, NSRunLoopCommonModes);
-            run_loop.addTimer_forMode(&timer, NSModalPanelRunLoopMode);
-            run_loop.addTimer_forMode(&timer, NSEventTrackingRunLoopMode);
-            timer
-        };
-        *slot = Some(KeyboardDeliveryTimer {
-            timer,
-            generation,
-            expedited,
-        });
     }
 
     fn install_timer(&self) {
