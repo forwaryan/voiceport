@@ -89,19 +89,13 @@ pub(super) fn capture(
     let launch = launch_time(pid)?;
     let window = application_window(pid)?;
     let element = application_element(pid, "AXFocusedUIElement")?;
-    #[cfg(test)]
-    let fixture = super::acceptance_fixture::active();
-    #[cfg(not(test))]
-    let fixture = false;
-    let monitor = (!fixture)
-        .then(|| UserMonitor::start(stop_shortcut))
-        .transpose()?;
+    let monitor = UserMonitor::start(stop_shortcut)?;
     let inner = NativeTarget {
         pid,
         bundle: ORCA.into(),
         element,
         terminal: false,
-        monitor,
+        monitor: Some(monitor),
         acceptance: Some(Binding {
             launch,
             window,
