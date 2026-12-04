@@ -3,6 +3,7 @@ from contextlib import nullcontext
 import io
 import json
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -13,6 +14,7 @@ import zipfile
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'scripts'))
 import preview_macos as preview
+from product_inventory import FILES, FOLDERS
 
 IDENTITY = 'A' * 40
 
@@ -120,6 +122,82 @@ class PreviewTests(unittest.TestCase):
             (directory / preview.INSTALL).write_text(str(directory))
             with self.assertRaisesRegex(ValueError, 'host path'):
                 preview.scan_attachments(directory, data, [directory])
+
+    def test_both_zip_checks_use_frozen_verifier_and_adjacent_dependency(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            live, frozen = root / 'live', root / 'frozen'
+            for tree, marker in ((live, 'live checkout'), (frozen, 'frozen source')):
+                tree.mkdir()
+                for name in FOLDERS:
+                    (tree / name).mkdir()
+                for name in FILES:
+                    (tree / name).touch()
+                (tree / 'scripts/fixture_dependency.py').write_text(f'MARKER = {marker!r}\n')
+                (tree / 'scripts/macos_artifacts.py').write_text(
+                    'import sys\nfrom pathlib import Path\n'
+                    'sys.path.insert(0, str(Path(__file__).resolve().parent))\n'
+                    'import json\nfrom fixture_dependency import MARKER\n'
+                    'print(json.dumps({"marker": MARKER}))\n')
+            pin = preview.source_inventory(frozen)
+            cases = [('verify-previous', '1.0.1', '1'), ('verify-preview', '1.0.2', '2')]
+
+            def check(name, argv, *, cwd, env, read_stdout):
+                self.assertEqual(cwd, frozen)
+                self.assertEqual(argv[2], frozen / 'scripts/macos_artifacts.py')
+                return subprocess.check_output(argv, cwd=cwd, env=env)
+
+            with patch.object(preview, 'ROOT', live):
+                for name, version, build in cases:
+                    attachments = root / name
+                    attachments.mkdir()
+                    archive = f'VoicePort-v{version}-macos-arm64.zip'
+                    (attachments / archive).write_bytes(b'synthetic archive')
+                    result = preview.verify_zip(attachments, archive, [], {'version': version, 'build': build},
+                                                IDENTITY, check, name, {}, source=frozen, source_pin=pin)
+                    self.assertEqual(result, {'marker': 'frozen source'})
+                    self.assertFalse((attachments / preview.artifacts.MANIFEST).exists())
+                (frozen / 'scripts/fixture_dependency.py').write_text('MARKER = "changed"\n')
+                with self.assertRaisesRegex(ValueError, 'frozen source changed'):
+                    preview.verify_zip(attachments, archive, [], {'version': version, 'build': build},
+                                       IDENTITY, check, name, {}, source=frozen, source_pin=pin)
+
+    @unittest.skipUnless(sys.platform == 'darwin', 'preview uses macOS private staging')
+    def test_cargo_metadata_ignores_caller_and_output_ancestor_configs(self):
+        if shutil.which('rustup'):
+            rust_bin = Path(subprocess.check_output(['rustup', 'which', 'rustc'], text=True).strip()).parent
+        else:
+            rust_bin = Path(shutil.which('cargo')).parent
+        with tempfile.TemporaryDirectory() as temp, preview.build_directory() as stage:
+            caller = Path(temp).resolve()
+            output = caller / 'output'
+            output.mkdir()
+            cargo_env = preview.build_env(stage, rust_bin, caller)
+            # Observe the config-selected path rather than overriding it in this probe.
+            del cargo_env['CARGO_TARGET_DIR']
+
+            def actual_target(directory):
+                directory.mkdir()
+                (directory / 'Cargo.toml').write_text('[package]\nname = "preview-fixture"\nversion = "0.0.0"\n')
+                (directory / 'src').mkdir()
+                (directory / 'src/lib.rs').touch()
+                metadata = subprocess.check_output(['cargo', 'metadata', '--offline', '--no-deps', '--format-version', '1'],
+                                                   cwd=directory, env=cargo_env, timeout=30)
+                return Path(json.loads(metadata)['target_directory'])
+
+            for parent, filename in ((caller, 'config'), (output, 'config.toml')):
+                (parent / '.cargo').mkdir()
+                marker = parent / 'inherited-target'
+                (parent / '.cargo' / filename).write_text(f'[build]\ntarget-dir = {json.dumps(str(marker))}\n')
+                self.assertEqual(actual_target(parent / 'control'), marker)
+                self.assertFalse(marker.exists())
+            for name in ('source', 'previous-source'):
+                source = stage / name
+                self.assertEqual(actual_target(source), source / 'target')
+            (stage / '.cargo').mkdir()
+            (stage / '.cargo/config.toml').write_text('[build]\ntarget-dir = "synthetic"\n')
+            with self.assertRaisesRegex(ValueError, 'unfrozen ancestor Cargo configuration'):
+                preview.check_cargo_ancestors(stage)
 
     def test_packager_preview_cannot_build_or_default_to_a_destination(self):
         for args in (['--preview'], ['--preview', '--skip-build']):

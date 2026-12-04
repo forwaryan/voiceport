@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Build and verify an unpublished, locally certificate-signed macOS preview."""
 import argparse
+from contextlib import contextmanager
 import io
 import json
 import os
@@ -30,7 +31,34 @@ INSTALL = 'INSTALL.zh-CN.md'
 SUMS = 'SHA256SUMS.txt'
 UPDATE_TEST = 'app_update::install::tests::signed_update_stages_privately_and_replaces_only_the_current_bundle'
 SYSTEM_PATH = '/usr/bin:/bin:/usr/sbin:/sbin'
+CARGO_CONFIGS = ('.cargo/config', '.cargo/config.toml')
 HOST_PATH = re.compile(rb'/(?:Users|home)/[A-Za-z0-9_.-]+/|/(?:private/)?var/folders/[A-Za-z0-9_.-]{2}/[A-Za-z0-9_.-]{10,}/')
+
+
+def source_inventory(directory):
+    return {'inventory_sha256': inventory(directory)['sha256'],
+            'cargo_configs': {name: artifacts.read_file(directory / name) for name in CARGO_CONFIGS
+                              if os.path.lexists(directory / name)}}
+
+
+def check_frozen(directory, pin):
+    for key, actual in source_inventory(directory).items():
+        require(actual == pin[key], f'frozen source changed during preview: {key}')
+
+
+def check_cargo_ancestors(directory):
+    # HOME and CARGO_HOME do not constrain Cargo's working-directory search.
+    for parent in (directory, *directory.parents):
+        for name in CARGO_CONFIGS:
+            require(not os.path.lexists(parent / name), f'unfrozen ancestor Cargo configuration: {parent / name}')
+
+
+@contextmanager
+def build_directory():
+    with tempfile.TemporaryDirectory(prefix='voiceport-preview-', dir='/private/tmp') as temp:
+        stage = Path(temp)
+        check_cargo_ancestors(stage)
+        yield stage
 
 
 def freeze(ref, directory, env):
@@ -53,7 +81,7 @@ def freeze(ref, directory, env):
     workspace = tomllib.loads((directory / 'Cargo.toml').read_text(encoding='utf-8'))
     require(workspace['workspace']['package']['version'] == version, 'source App/Cargo version mismatch')
     return {'commit': commit, 'tree': tree, 'archive': artifacts.read_file(archive),
-            'inventory_sha256': inventory(directory)['sha256'], 'version': version, 'build': build}
+            'version': version, 'build': build, **source_inventory(directory)}
 
 
 def build_env(stage, rust_bin, login_home):
@@ -90,11 +118,12 @@ def signing_probe(stage, source, env, login_home, identity, check):
     return signing_env, {'architecture': architecture, 'before_sha256': before, 'signed_sha256': after}
 
 
-def verify_zip(directory, archive, attachment_names, info, identity, check, name, env):
+def verify_zip(directory, archive, attachment_names, info, identity, check, name, env, *, source, source_pin):
+    check_frozen(source, source_pin)
     manifest = artifacts.write_manifest(directory, archive, attachment_names)
-    output = check(name, [sys.executable, '-I', ROOT / 'scripts/macos_artifacts.py', 'verify', directory,
+    output = check(name, [sys.executable, '-I', source / 'scripts/macos_artifacts.py', 'verify', directory,
                           '--manifest-sha256', manifest, '--version', info['version'], '--build', info['build'],
-                          '--signature', 'preview', '--certificate-sha1', identity], env=env, read_stdout=True)
+                          '--signature', 'preview', '--certificate-sha1', identity], cwd=source, env=env, read_stdout=True)
     (directory / artifacts.MANIFEST).unlink()
     return json.loads(output)
 
@@ -164,8 +193,7 @@ def prepare(args):
 
         try:
             write_report(receipt_path, receipt)
-            with tempfile.TemporaryDirectory(prefix='.build-', dir=output) as temp:
-                stage = Path(temp)
+            with build_directory() as stage, tempfile.TemporaryDirectory(prefix='.publish-', dir=output) as publish:
                 env = build_env(stage, rust_bin, login_home)
                 source, previous_source = stage / 'source', stage / 'previous-source'
                 release = receipt['source'] = freeze(args.source, source, env)
@@ -185,14 +213,18 @@ def prepare(args):
                 old_attachments.mkdir()
                 old_zip = old_attachments / f"VoicePort-v{previous['version']}-macos-arm64.zip"
                 old_zip.write_bytes(old_data)
-                verify_zip(old_attachments, old_zip.name, [], previous, identity, check, 'verify-previous', env)
+                verify_zip(old_attachments, old_zip.name, [], previous, identity, check, 'verify-previous', env,
+                           source=source, source_pin=release)
                 receipt['previous_archive_sha256'] = args.previous_sha256
 
                 check('private-registry', ['/bin/cp', '-cR', registry, Path(env['CARGO_HOME']) / 'registry'], env=env)
                 require(not any(path.is_symlink() for path in Path(env['CARGO_HOME']).rglob('*')),
                         'private Cargo registry contains a symlink')
+                check_cargo_ancestors(stage)
                 check('cold-build', ['cargo', 'build', '--workspace', '--release', '--locked', '--offline'],
                       cwd=source, env=env, timeout=1200)
+                check_cargo_ancestors(stage)
+                check_frozen(source, release)
                 app = stage / APP
                 packaged = check('package', ['/bin/bash', 'scripts/package_app.sh', '--skip-build', '--preview'],
                                  cwd=source, env=dict(signing_env, VOICEPORT_APP_DIRECTORY=str(app)),
@@ -201,7 +233,8 @@ def prepare(args):
                 require(len(correspondence) == 1, 'packager did not return one bundle correspondence receipt')
                 receipt['package_correspondence'] = json.loads(correspondence[0])
 
-                attachments = stage / 'attachments'
+                # Keep the final rename on the output filesystem, even if /private/tmp is elsewhere.
+                attachments = Path(publish) / 'attachments'
                 attachments.mkdir(mode=0o700)
                 archive = f'VoicePort-v{version}-macos-arm64.zip'
                 candidate = attachments / archive
@@ -213,8 +246,9 @@ def prepare(args):
                 extracted.mkdir()
                 final_app = artifacts.extract_zip(data, extracted, APP)
                 make_attachments(attachments, archive, version)
-                scan_attachments(attachments, data, (ROOT, login_home, stage, rust_bin, registry))
-                verified = verify_zip(attachments, archive, [INSTALL, SUMS], release, identity, check, 'verify-preview', env)
+                scan_attachments(attachments, data, (ROOT, login_home, stage, output, rust_bin, registry))
+                verified = verify_zip(attachments, archive, [INSTALL, SUMS], release, identity, check, 'verify-preview', env,
+                                      source=source, source_pin=release)
                 require(verified['files'][archive]['sha256'] == candidate_sha, 'ZIP differs from the verified archive')
                 for name, key in [('voiceport-app', 'main_sha256'), ('voiceport', 'cli_sha256')]:
                     require(artifacts.read_file(final_app / 'Contents/MacOS' / name)['sha256']
@@ -228,6 +262,8 @@ def prepare(args):
                 update_env = dict(env, CARGO_TARGET_DIR=str(stage / 'previous-target'), CARGO_PROFILE_TEST_DEBUG='0',
                                   VOICEPORT_TEST_RELEASE_ZIP=str(old_zip), VOICEPORT_TEST_UPDATE_ZIP=str(candidate))
                 require(artifacts.read_file(candidate)['sha256'] == candidate_sha, 'preview ZIP changed before upgrade test')
+                check_cargo_ancestors(stage)
+                check_frozen(previous_source, previous)
                 result = check('upgrade-rollback', ['cargo', 'test', '--offline', '--locked', '-p', 'voiceport-macos',
                                '--lib', UPDATE_TEST, '--', '--exact', '--ignored'], cwd=previous_source,
                                env=update_env, timeout=900, marker=f'test {UPDATE_TEST} ... ok', read_stdout=True)
@@ -235,7 +271,7 @@ def prepare(args):
                 require(artifacts.read_file(old_zip)['sha256'] == args.previous_sha256
                         and artifacts.read_file(candidate)['sha256'] == candidate_sha, 'upgrade fixture ZIP changed')
                 for directory, pin in ((source, release), (previous_source, previous)):
-                    require(inventory(directory)['sha256'] == pin['inventory_sha256'], 'frozen source changed during preview')
+                    check_frozen(directory, pin)
 
                 artifacts.exact_directory(attachments, [archive, INSTALL, SUMS])
                 receipt['attachments'] = {name: artifacts.read_file(attachments / name) for name in (archive, INSTALL, SUMS)}

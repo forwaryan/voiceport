@@ -40,7 +40,7 @@ bash scripts/package_app.sh
 
 [本机预览入口](PACKAGING.md#local-certificate-signed-preview) 使用已有证书的固定指纹。它仅在原生身份枚举和该指纹的签名调用中使用显式登录 HOME。冷构建前先签一份一次性 Mach-O，再验证其严格签名与叶证书。枚举、签名或验签失败时，查看私有 `preview.json` 对应阶段及原始日志。若 macOS 要求人工授权，待有权限的操作者确认后，再从新目录运行。
 
-成功产物仍标记为本机预览，公证状态为 `not_performed`，Gatekeeper 可能拦截。先核对 ZIP、安装说明与 SHA-256，已有安装还须检查签名要求连续性。旧版升级和回退用上一个提交编译的 updater 测试在隔离目录中执行，候选生成过程无需调用日常 App。
+本机预览的公证状态为 `not_performed`，Gatekeeper 可能拦截。以 `preview.json` 的 `ready` 状态及同一回执中三件附件的 SHA-256 复验作为交付条件。已有安装还须检查签名要求连续性。隔离升级和回退使用旧 ZIP 对应的明确提交或 tag 编译 updater 测试，候选生成过程无需调用日常 App。
 
 ## 成熟项目的实际做法
 
