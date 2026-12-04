@@ -655,11 +655,13 @@ define_class!(
                 }
                 c.use_keyboard_delivery_timer();
                 self.poll_dictation(c);
+                if c.keyboard_delivery_pending() {
+                    self.ensure_keyboard_delivery_timer(c.state.generation(), false);
+                }
             });
             if !opening_at_entry { self.poll_toggle_shortcut(); }
             if crate::acceptance::current().is_some() {
                 self.poll_control();
-                self.schedule_keyboard_delivery();
                 self.finish_shutdown_if_ready();
                 return;
             }
@@ -696,9 +698,6 @@ define_class!(
                 if let Some(manager) = manager { manager.close_for_shutdown(); }
                 self.finish_shutdown_if_ready();
             }
-            // Do not arm an expedited first write inside the controller poll
-            // or before this turn handles queued commands and AppKit work.
-            self.schedule_keyboard_delivery();
         }
     }
 );
@@ -978,20 +977,12 @@ impl Delegate {
         self.install_repaste_shortcut();
         self.install_timer();
     }
-    fn schedule_keyboard_delivery(&self) {
-        self.with_controller(|c| {
-            if c.keyboard_delivery_pending() {
-                self.ensure_keyboard_delivery_timer(c.state.generation(), true);
-            }
-        });
-    }
-
     fn in_default_run_loop_mode() -> bool {
         NSRunLoop::currentRunLoop().currentMode().as_deref()
             == Some(unsafe { NSDefaultRunLoopMode })
     }
 
-    fn ensure_keyboard_delivery_timer(&self, generation: u64, expedite: bool) {
+    fn ensure_keyboard_delivery_timer(&self, generation: u64, confirm_single_chunk_early: bool) {
         let mut slot = self.ivars().keyboard_delivery_timer.borrow_mut();
         if self.ivars().quitting.get()
             || slot
@@ -1003,10 +994,11 @@ impl Delegate {
         if let Some(previous) = slot.take() {
             previous.timer.invalidate();
         }
-        // Even the expedited turns yield to the run loop. Only the first
-        // write and one confirmation-only turn can use the shorter interval.
+        // Preserve the first-write delay: input monitors can report an event
+        // asynchronously even when the target snapshot is unchanged. Only
+        // the readback-only turn after a single submission may run earlier.
         let default_mode = Self::in_default_run_loop_mode();
-        let expedited = default_mode && expedite;
+        let expedited = default_mode && confirm_single_chunk_early;
         let interval = if expedited {
             0.002
         } else if default_mode {
