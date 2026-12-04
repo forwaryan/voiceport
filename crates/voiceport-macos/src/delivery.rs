@@ -558,6 +558,10 @@ impl Delivery {
             && matches!(&self.session, Some(Session::Keyboard(input)) if input.has_pending())
     }
 
+    pub(crate) fn single_keyboard_chunk_readback_pending(&self) -> bool {
+        matches!(&self.session, Some(Session::Keyboard(input)) if input.single_chunk_readback_pending())
+    }
+
     /// Call once from each main run-loop timer turn. One bounded chunk gives
     /// AppKit a turn to deliver real user-input monitor callbacks before more
     /// Unicode events are posted. The returned status replaces delivery UI text.

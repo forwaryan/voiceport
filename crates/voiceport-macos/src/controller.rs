@@ -306,6 +306,12 @@ struct GuiProfile {
     output: OutputPipeline,
 }
 
+pub(crate) enum KeyboardDeliveryPoll {
+    Settled,
+    Pending,
+    ConfirmSingleChunk,
+}
+
 pub struct Controller {
     pub(crate) acceptance: Option<&'static crate::acceptance::Preferences>,
     pub state: Lifecycle,
@@ -2695,12 +2701,20 @@ impl Controller {
         self.state.phase == Phase::Delivering && self.delivery.keyboard_timer_pending()
     }
 
-    pub(crate) fn poll_keyboard_delivery(&mut self) -> bool {
-        if self.keyboard_delivery_pending() {
-            self.poll_delivery();
-            self.observe_recent_dictation();
+    pub(crate) fn poll_keyboard_delivery(&mut self) -> KeyboardDeliveryPoll {
+        if !self.keyboard_delivery_pending() {
+            return KeyboardDeliveryPoll::Settled;
         }
-        self.keyboard_delivery_pending()
+        let was_awaiting_readback = self.delivery.single_keyboard_chunk_readback_pending();
+        self.poll_delivery();
+        self.observe_recent_dictation();
+        if !self.keyboard_delivery_pending() {
+            KeyboardDeliveryPoll::Settled
+        } else if !was_awaiting_readback && self.delivery.single_keyboard_chunk_readback_pending() {
+            KeyboardDeliveryPoll::ConfirmSingleChunk
+        } else {
+            KeyboardDeliveryPoll::Pending
+        }
     }
 
     fn poll_delivery(&mut self) {
@@ -2736,6 +2750,8 @@ pub(crate) mod stop_failure_regression {
     use std::{
         fs::File, os::fd::AsRawFd, path::PathBuf, sync::Weak, thread::JoinHandle, time::Duration,
     };
+
+    include!("controller/keyboard_timer_fixture.rs");
 
     const STOP_ERROR: &str = "无法写入完整录音，请重新录音。";
     const WRITE_ERROR: &str = "录音写入失败，请重新录音：录音文件已关闭。";
@@ -3991,7 +4007,16 @@ pub(crate) mod stop_failure_regression {
                         // keyboard timer. It must not advance the queue.
                         c.poll();
                         assert_eq!(field.borrow().writes.len(), expected_writes);
-                        c.poll_keyboard_delivery();
+                        let next = c.poll_keyboard_delivery();
+                        if matches!(surface, Surface::WebRichText) && sample == "short" {
+                            if expected_writes == 0 {
+                                assert!(matches!(next, KeyboardDeliveryPoll::ConfirmSingleChunk));
+                            } else {
+                                assert!(matches!(next, KeyboardDeliveryPoll::Settled));
+                            }
+                        } else {
+                            assert!(!matches!(next, KeyboardDeliveryPoll::ConfirmSingleChunk));
+                        }
                     } else {
                         c.poll();
                     }
@@ -4035,7 +4060,7 @@ pub(crate) mod stop_failure_regression {
         }
     }
 
-    pub(crate) fn run(case: &str, _main_thread: MainThreadMarker) {
+    pub(crate) fn run(case: &str, main_thread: MainThreadMarker) {
         assert!(MainThreadMarker::new().is_some());
         match case {
             "zero" | "stop-first" | "poll-first" => local_failure(case),
@@ -4057,6 +4082,7 @@ pub(crate) mod stop_failure_regression {
             }
             "final-delivery-baseline" => final_delivery_timing(false),
             "final-delivery-fast" => final_delivery_timing(true),
+            "keyboard-timer-input-activity" => keyboard_timer_input_activity(main_thread),
             "acceptance-draft" | "acceptance-other-window" | "acceptance-window-changed" => {
                 let prefs = Box::leak(Box::new(crate::acceptance::tests::preferences()));
                 crate::delivery::reject_acceptance_fixture(case, prefs);

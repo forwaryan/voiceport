@@ -38,6 +38,9 @@ mod file_transcript;
 #[path = "../src/hotkey.rs"]
 mod hotkey;
 #[cfg(target_os = "macos")]
+#[path = "../src/keyboard_delivery_timer.rs"]
+mod keyboard_delivery_timer;
+#[cfg(target_os = "macos")]
 #[allow(dead_code, unused_imports)]
 #[path = "../src/local_audio.rs"]
 mod local_audio;
@@ -135,6 +138,7 @@ fn main() {
             "acceptance-start-stop",
             "gui-delivery",
             "final-delivery-fast",
+            "keyboard-timer-input-activity",
         ],
         [flag, case] if flag == "--case" => vec![case],
         _ => panic!("expected no arguments or --case followed by a fixture name"),
