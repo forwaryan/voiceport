@@ -66,6 +66,24 @@ The bundle ID gives the App its own preference domain. Sources, models and defau
 
 The test workbench shows software updates as disabled. `app update status` reports `state:"disabled"` and `app update check` returns `unsupported`. The App disables automatic checks, downloads and installation, including direct use of its install helper.
 
+## Local certificate-signed preview
+
+Run on native arm64 macOS with a preinstalled Rust toolchain, a cached Cargo registry and an already authorized signing certificate. Supply the previous public ZIP and its SHA-256 from a trusted release record. Use the matching previous source commit or tag. The existing updater fixture covers the next patch version with a higher build number.
+
+```sh
+python3 -I scripts/preview_macos.py dist/preview-run \
+  --source HEAD --previous-source "$PREVIOUS_COMMIT" \
+  --previous-zip "$PREVIOUS_ZIP" --previous-sha256 "$PREVIOUS_SHA256" \
+  --identity "$CERTIFICATE_SHA1" --signing-home "$HOME" \
+  --rust-bin "$(dirname "$(rustup which rustc)")"
+```
+
+Use an unused run directory with an existing parent. The command holds the host and checkout verification locks and exports both committed source trees under a private directory in `/private/tmp`. Cargo uses its own HOME, registry copy and separate targets. The command rejects Cargo configuration in staging ancestors and records any configuration shipped at either frozen source root. Use `--cargo-registry` if the cache is outside the caller's Cargo home. Only the native certificate lookup and the selected fingerprint's native signature calls use the explicit login HOME. `preview.json` and private logs record the actual signature probe and strict verification before any cold build. Inspect the original probe receipt if it fails or times out. Keychain authorization stays with macOS and the operator.
+
+The candidate source's frozen verifier and dependencies check both ZIPs. After verifying the candidate's App/CLI versions and scanning for host paths, the command runs the exact updater test from the commit or tag corresponding to the previous ZIP. The fixture checks private staging, signed replacement, busy IPC refusal and rollback after a synthetic process exit. `preview.json` binds the test exit and logs to both source commits, versions, signer and ZIP hashes.
+
+The deliverable requires `status: ready` in `preview.json` and a fresh SHA-256 readback of all three files under `attachments/` against that same receipt. The three files are the versioned arm64 ZIP, `INSTALL.zh-CN.md` and `SHA256SUMS.txt`. Preserve the original directory and receipt after an interrupted or failed run. Use a new directory for a retry. See [preview signing and trust](MACOS_UPDATES.md#本机签名预览).
+
 ## Private same-bundle macOS acceptance
 
 `--acceptance-v1 RUN_ID` is an explicit, single-run arm64 App launch argument. It keeps the normal App bundle identity and uses the ordinary AppKit event loop, Carbon Control+Option+Space Toggle, recorder and local final transcription. `RUN_ID` is a fresh, nonzero 32-character lowercase hexadecimal identifier. The flag is reserved, must appear first, and cannot be combined with diagnostic or update-helper arguments. Test executables reject it. Ordinary launches and the separately packaged Test behavior use their existing paths.
