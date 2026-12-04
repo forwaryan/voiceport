@@ -306,6 +306,12 @@ struct GuiProfile {
     output: OutputPipeline,
 }
 
+pub(crate) enum KeyboardDeliveryPoll {
+    Settled,
+    Pending,
+    ConfirmSingleChunk,
+}
+
 pub struct Controller {
     pub(crate) acceptance: Option<&'static crate::acceptance::Preferences>,
     pub state: Lifecycle,
@@ -2695,12 +2701,20 @@ impl Controller {
         self.state.phase == Phase::Delivering && self.delivery.keyboard_timer_pending()
     }
 
-    pub(crate) fn poll_keyboard_delivery(&mut self) -> bool {
-        if self.keyboard_delivery_pending() {
-            self.poll_delivery();
-            self.observe_recent_dictation();
+    pub(crate) fn poll_keyboard_delivery(&mut self) -> KeyboardDeliveryPoll {
+        if !self.keyboard_delivery_pending() {
+            return KeyboardDeliveryPoll::Settled;
         }
-        self.keyboard_delivery_pending()
+        let was_awaiting_readback = self.delivery.single_keyboard_chunk_readback_pending();
+        self.poll_delivery();
+        self.observe_recent_dictation();
+        if !self.keyboard_delivery_pending() {
+            KeyboardDeliveryPoll::Settled
+        } else if !was_awaiting_readback && self.delivery.single_keyboard_chunk_readback_pending() {
+            KeyboardDeliveryPoll::ConfirmSingleChunk
+        } else {
+            KeyboardDeliveryPoll::Pending
+        }
     }
 
     fn poll_delivery(&mut self) {
@@ -3940,7 +3954,16 @@ pub(crate) mod stop_failure_regression {
                         // keyboard timer. It must not advance the queue.
                         c.poll();
                         assert_eq!(field.borrow().writes.len(), expected_writes);
-                        c.poll_keyboard_delivery();
+                        let next = c.poll_keyboard_delivery();
+                        if matches!(surface, Surface::WebRichText) && sample == "short" {
+                            if expected_writes == 0 {
+                                assert!(matches!(next, KeyboardDeliveryPoll::ConfirmSingleChunk));
+                            } else {
+                                assert!(matches!(next, KeyboardDeliveryPoll::Settled));
+                            }
+                        } else {
+                            assert!(!matches!(next, KeyboardDeliveryPoll::ConfirmSingleChunk));
+                        }
                     } else {
                         c.poll();
                     }

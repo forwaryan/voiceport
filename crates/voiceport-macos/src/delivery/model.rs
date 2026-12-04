@@ -764,6 +764,10 @@ impl<T: Target> ChunkedInput<T> {
         self.submitted && !self.ended && self.failure.is_none()
     }
 
+    pub(super) fn single_chunk_readback_pending(&self) -> bool {
+        self.pending.is_some() && self.queue.is_empty() && self.receipt.submitted_operations == 1
+    }
+
     pub fn end(&mut self) {
         self.receipt.stop();
         self.target.abandon();
