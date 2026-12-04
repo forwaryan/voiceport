@@ -1290,7 +1290,6 @@ enum InputKind {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SourceState {
-    Private,
     CombinedSession,
     HidSystem,
     Unknown,
@@ -1338,11 +1337,9 @@ impl InputActivity {
         ) {
             return;
         }
-        // kCGEventSourceStateID describes the event's state table. It cannot
-        // establish physical input or identify the sender.
+        // The event carries a state-table identifier, not the argument used
+        // to create its source. Private state may have an opaque identifier.
         let source_state = match raw.map(|raw| unsafe { CGEventGetIntegerValueField(raw, 45) }) {
-            // The SDK's signed 32-bit private value can be zero-extended.
-            Some(-1 | 0xffff_ffff) => SourceState::Private,
             Some(0) => SourceState::CombinedSession,
             Some(1) => SourceState::HidSystem,
             Some(_) => SourceState::Unknown,

@@ -90,7 +90,7 @@ impl Fixture {
         let observed = input.first.get().unwrap();
         assert_eq!(observed.scope, MonitorScope::Global);
         assert_eq!(observed.kind, InputKind::KeyDown);
-        assert_eq!(observed.source_state, SourceState::Private);
+        assert_eq!(observed.source_state, SourceState::Unknown);
     }
 
     pub(crate) fn observe_local_click(&self) {
