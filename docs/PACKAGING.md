@@ -75,7 +75,7 @@ python3 -I scripts/preview_macos.py dist/preview-run \
   --source HEAD --previous-source "$PREVIOUS_COMMIT" \
   --previous-zip "$PREVIOUS_ZIP" --previous-sha256 "$PREVIOUS_SHA256" \
   --identity "$CERTIFICATE_SHA1" --signing-home "$HOME" \
-  --rust-bin "$(dirname "$(rustup which --toolchain 1.95.0 cargo)")"
+  --rust-bin "$(dirname "$(rustup which rustc)")"
 ```
 
 Use an unused run directory with an existing parent. The command holds the host and checkout verification locks, exports both committed source trees, and uses a fresh private HOME, registry copy and separate Cargo targets. Use `--cargo-registry` if the cache is outside the caller's Cargo home. Only the native certificate lookup and the selected fingerprint's native signature calls use the explicit login HOME. `preview.json` and private logs record the actual signature probe and strict verification before any cold build. Inspect the original probe receipt if it fails or times out. Keychain authorization stays with macOS and the operator.
