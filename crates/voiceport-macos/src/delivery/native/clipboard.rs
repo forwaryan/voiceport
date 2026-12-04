@@ -195,7 +195,7 @@ impl ClipboardTarget {
         if secure_input() {
             return Err(Failure::SecureInput);
         }
-        self.monitor.check()?;
+        self.monitor.check("clipboard")?;
         let (pid, bundle) = frontmost()?;
         if pid != self.pid || bundle != self.bundle {
             return Err(Failure::FocusApplicationChanged);

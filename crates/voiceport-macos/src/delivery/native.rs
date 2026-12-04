@@ -19,22 +19,24 @@ use core_foundation::{
     dictionary::CFDictionary,
     string::{CFString, CFStringGetCharacters, CFStringGetLength, CFStringGetTypeID},
 };
-use objc2::{msg_send, rc::Retained, runtime::AnyObject};
+use objc2::{rc::Retained, runtime::AnyObject};
 use objc2_app_kit::{
     NSEvent, NSEventMask, NSEventType, NSPasteboard, NSPasteboardTypeString, NSRunningApplication,
     NSWorkspace,
 };
 use objc2_foundation::NSString;
 use std::{
+    cell::Cell,
     ffi::c_void,
     ptr::{self, NonNull},
     rc::Rc,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
     time::{Duration, Instant},
 };
+
+#[link(name = "Foundation", kind = "framework")]
+unsafe extern "C" {
+    fn NSLog(format: &NSString, ...);
+}
 
 // AXUIElement / AXValue are CF objects. These declarations deliberately keep
 // ownership explicit; successful Copy/Create calls are balanced by OwnedCf.
@@ -476,7 +478,10 @@ impl FocusPreparation {
         if secure_input() {
             return Err(Failure::SecureInput);
         }
-        self.monitor.as_ref().ok_or(Failure::Monitor)?.check()?;
+        self.monitor
+            .as_ref()
+            .ok_or(Failure::Monitor)?
+            .check("focusPreparation")?;
         let (pid, bundle) = frontmost()?;
         if pid != self.pid || bundle != self.bundle {
             return Err(Failure::FocusApplicationChanged);
@@ -983,7 +988,7 @@ impl NativeTarget {
             return Err(Failure::SecureInput);
         }
         if let Some(monitor) = &self.monitor {
-            monitor.check()?;
+            monitor.check("focusedField")?;
         }
         if let Some(binding) = &self.acceptance {
             binding.validate(&self.element)?;
@@ -1241,7 +1246,10 @@ fn unicode_events(raw: &str) -> Result<(OwnedCf, OwnedCf, OwnedCf), Failure> {
 
 impl TerminalTarget for NativeTarget {
     fn current(&mut self) -> Result<(), Failure> {
-        self.monitor.as_ref().ok_or(Failure::Monitor)?.check()?;
+        self.monitor
+            .as_ref()
+            .ok_or(Failure::Monitor)?
+            .check("terminal")?;
         self.read()?;
         if !self.is_terminal() {
             return Err(Failure::Focus);
@@ -1268,33 +1276,111 @@ impl TerminalTarget for NativeTarget {
     }
 }
 
-/// AppKit global monitors exclude this process, so a local pass-through monitor
-/// covers clicks/keys in VoicePort too. No callback stores input text.
-struct UserMonitor {
-    global: Retained<AnyObject>,
-    local: Retained<AnyObject>,
-    invalidated: Arc<AtomicBool>,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MonitorScope {
+    Global,
+    Local,
 }
 
-fn observe(event: &NSEvent, invalidated: &AtomicBool, stop_shortcut: Option<model::StopShortcut>) {
-    let raw: *const c_void = unsafe { msg_send![event, CGEvent] };
-    let tag = if raw.is_null() {
-        0
-    } else {
-        unsafe { CGEventGetIntegerValueField(raw, 42) }
-    };
-    let key_down = event.r#type() == NSEventType::KeyDown;
-    // keyCode is meaningful only for keyboard events.
-    let key = if key_down { event.keyCode() } else { 0 };
-    if model::invalidates_input(
-        tag,
-        key_down,
-        key,
-        event.modifierFlags().0 as u64,
-        stop_shortcut,
-    ) {
-        invalidated.store(true, Ordering::SeqCst);
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InputKind {
+    KeyDown,
+    PointerDown,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SourceState {
+    CombinedSession,
+    HidSystem,
+    Unknown,
+    Unavailable,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct InputObservation {
+    scope: MonitorScope,
+    kind: InputKind,
+    source_state: SourceState,
+}
+
+struct InputActivity {
+    stop_shortcut: Option<model::StopShortcut>,
+    first: Cell<Option<InputObservation>>,
+    reported: Cell<bool>,
+}
+
+impl InputActivity {
+    fn observe(&self, event: &NSEvent, scope: MonitorScope) {
+        if self.first.get().is_some() {
+            return;
+        }
+        let kind = match event.r#type() {
+            NSEventType::KeyDown => InputKind::KeyDown,
+            NSEventType::LeftMouseDown
+            | NSEventType::RightMouseDown
+            | NSEventType::OtherMouseDown => InputKind::PointerDown,
+            _ => return,
+        };
+        let quartz = event.CGEvent();
+        let raw = quartz.as_deref().map(|event| ptr::from_ref(event).cast());
+        let tag = raw.map_or(0, |raw| unsafe { CGEventGetIntegerValueField(raw, 42) });
+        let key_down = kind == InputKind::KeyDown;
+        // keyCode is meaningful only for keyboard events. The raw fields are
+        // used for the existing exemptions and are never retained or logged.
+        let key = if key_down { event.keyCode() } else { 0 };
+        if !model::invalidates_input(
+            tag,
+            key_down,
+            key,
+            event.modifierFlags().0 as u64,
+            self.stop_shortcut,
+        ) {
+            return;
+        }
+        // The event carries a state-table identifier, not the argument used
+        // to create its source. Private state may have an opaque identifier.
+        let source_state = match raw.map(|raw| unsafe { CGEventGetIntegerValueField(raw, 45) }) {
+            Some(0) => SourceState::CombinedSession,
+            Some(1) => SourceState::HidSystem,
+            Some(_) => SourceState::Unknown,
+            None => SourceState::Unavailable,
+        };
+        self.first.set(Some(InputObservation {
+            scope,
+            kind,
+            source_state,
+        }));
     }
+
+    fn check(&self, guard: &'static str) -> Result<(), Failure> {
+        let Some(InputObservation {
+            scope,
+            kind,
+            source_state,
+        }) = self.first.get()
+        else {
+            return Ok(());
+        };
+        if !self.reported.replace(true) {
+            let message = NSString::from_str(&format!(
+                "VoicePort delivery invalidated guard={guard} monitor={scope:?} event={kind:?} source_state={source_state:?}"
+            ));
+            unsafe {
+                NSLog(
+                    objc2_foundation::ns_string!("%@"),
+                    &*message as *const NSString,
+                )
+            };
+        }
+        Err(Failure::UserInput)
+    }
+}
+
+/// Both AppKit callbacks run on the main thread. The global monitor excludes
+/// this process; the local pass-through monitor covers events in VoicePort.
+struct UserMonitor {
+    handles: Option<(Retained<AnyObject>, Retained<AnyObject>)>,
+    activity: Rc<InputActivity>,
 }
 
 fn user_input_event_mask() -> NSEventMask {
@@ -1312,17 +1398,28 @@ impl UserMonitor {
         if !main_thread() {
             return Err(Failure::MainThread);
         }
-        let invalidated = Arc::new(AtomicBool::new(false));
+        let activity = Rc::new(InputActivity {
+            stop_shortcut,
+            first: Cell::new(None),
+            reported: Cell::new(false),
+        });
+        #[cfg(test)]
+        if acceptance_fixture::install_input_activity(activity.clone()) {
+            return Ok(Self {
+                handles: None,
+                activity,
+            });
+        }
         let mask = user_input_event_mask();
-        let global_flag = invalidated.clone();
+        let global_activity = activity.clone();
         let global_block = RcBlock::new(move |event: NonNull<NSEvent>| {
-            observe(unsafe { event.as_ref() }, &global_flag, stop_shortcut);
+            global_activity.observe(unsafe { event.as_ref() }, MonitorScope::Global);
         });
         let global = NSEvent::addGlobalMonitorForEventsMatchingMask_handler(mask, &global_block)
             .ok_or(Failure::Monitor)?;
-        let local_flag = invalidated.clone();
+        let local_activity = activity.clone();
         let local_block = RcBlock::new(move |event: NonNull<NSEvent>| -> *mut NSEvent {
-            observe(unsafe { event.as_ref() }, &local_flag, stop_shortcut);
+            local_activity.observe(unsafe { event.as_ref() }, MonitorScope::Local);
             event.as_ptr()
         });
         let local =
@@ -1334,27 +1431,24 @@ impl UserMonitor {
             return Err(Failure::Monitor);
         };
         Ok(Self {
-            global,
-            local,
-            invalidated,
+            handles: Some((global, local)),
+            activity,
         })
     }
 
-    fn check(&self) -> Result<(), Failure> {
-        if self.invalidated.load(Ordering::SeqCst) {
-            Err(Failure::UserInput)
-        } else {
-            Ok(())
-        }
+    fn check(&self, guard: &'static str) -> Result<(), Failure> {
+        self.activity.check(guard)
     }
 }
 
 impl Drop for UserMonitor {
     fn drop(&mut self) {
         // Delivery is !Send and can only acquire monitors on the main thread.
-        unsafe {
-            NSEvent::removeMonitor(&self.global);
-            NSEvent::removeMonitor(&self.local);
+        if let Some((global, local)) = &self.handles {
+            unsafe {
+                NSEvent::removeMonitor(global);
+                NSEvent::removeMonitor(local);
+            }
         }
     }
 }
