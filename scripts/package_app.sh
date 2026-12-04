@@ -5,16 +5,22 @@ cd "$project_directory"
 skip_build=false
 distribution=false
 test_build=false
+preview=false
 for argument in "$@"; do
     case "$argument" in
         --skip-build) [[ "$skip_build" == false ]] || exit 2; skip_build=true ;;
         --distribution) [[ "$distribution" == false ]] || exit 2; distribution=true ;;
         --test) [[ "$test_build" == false ]] || exit 2; test_build=true ;;
-        *) printf 'Usage: bash scripts/package_app.sh [--skip-build] [--distribution | --test]\n' >&2; exit 2 ;;
+        --preview) [[ "$preview" == false ]] || exit 2; preview=true ;;
+        *) printf 'Usage: bash scripts/package_app.sh [--skip-build] [--distribution | --test | --preview]\n' >&2; exit 2 ;;
     esac
 done
 if [[ "$distribution" == true && "$test_build" == true ]]; then
     printf '%s\n' '--test and --distribution are mutually exclusive' >&2
+    exit 2
+fi
+if [[ "$preview" == true ]] && { [[ "$distribution" == true || "$test_build" == true || "$skip_build" == false ]] || [[ -z "${VOICEPORT_APP_DIRECTORY:-}" ]]; }; then
+    printf '%s\n' '--preview stages prebuilt products at an explicit VOICEPORT_APP_DIRECTORY; use preview_macos.py' >&2
     exit 2
 fi
 app_name=VoicePort.app
@@ -42,6 +48,8 @@ if [[ "$test_build" == true ]]; then
     export CARGO_NET_OFFLINE=true
 elif [[ "$distribution" == true ]]; then
     signing_identity="$(python3 -I scripts/signing_identity.py --distribution)"
+elif [[ "$preview" == true ]]; then
+    signing_identity="$(python3 -I scripts/signing_identity.py --preview)"
 else
     signing_identity="$(python3 -I scripts/signing_identity.py)"
 fi
@@ -85,6 +93,11 @@ if [[ "$distribution" == true ]]; then
 elif [[ "$test_build" == true ]]; then
     codesign --force --sign - --timestamp=none --identifier io.github.forwaryan.voiceport.test.cli "$staged_app/Contents/MacOS/$cli_name"
     codesign --force --sign - --timestamp=none "$staged_app"
+elif [[ "$preview" == true ]]; then
+    HOME="$VOICEPORT_PREVIEW_SIGNING_HOME" /usr/bin/codesign --force --sign "$signing_identity" \
+        --timestamp=none --identifier voiceport "$staged_app/Contents/MacOS/$cli_name"
+    HOME="$VOICEPORT_PREVIEW_SIGNING_HOME" /usr/bin/codesign --force --sign "$signing_identity" \
+        --timestamp=none "$staged_app"
 else
     codesign --force --sign "$signing_identity" "$staged_app/Contents/MacOS/$cli_name"
     codesign --force --sign "$signing_identity" "$staged_app"
