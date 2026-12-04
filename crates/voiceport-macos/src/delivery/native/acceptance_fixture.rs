@@ -2,6 +2,8 @@
 use super::*;
 use crate::acceptance::Preferences;
 use core_foundation::number::CFNumber;
+use objc2_app_kit::NSEventModifierFlags;
+use objc2_foundation::NSPoint;
 use std::cell::RefCell;
 
 const WINDOW: i64 = 10;
@@ -11,6 +13,7 @@ const OTHER_COMPOSER: i64 = 101;
 
 struct State {
     prefs: &'static Preferences,
+    input: Option<Rc<InputActivity>>,
     window: i64,
     focus: i64,
     owner: i64,
@@ -21,6 +24,7 @@ struct State {
     body_reads: usize,
     move_window_after_read: Option<usize>,
     posts: usize,
+    after_first_post: Option<fn()>,
     clipboard: String,
 }
 
@@ -31,11 +35,17 @@ thread_local! {
 pub(crate) struct Fixture;
 
 impl Fixture {
+    pub(crate) const STOP: model::StopShortcut = model::StopShortcut {
+        key_code: 12,
+        modifiers: 1 << 20,
+    };
+
     pub(crate) fn new(prefs: &'static Preferences) -> Self {
         STATE.with_borrow_mut(|slot| {
             assert!(slot.is_none());
             *slot = Some(State {
                 prefs,
+                input: None,
                 window: WINDOW,
                 focus: COMPOSER,
                 owner: WINDOW,
@@ -49,10 +59,82 @@ impl Fixture {
                 body_reads: 0,
                 move_window_after_read: None,
                 posts: 0,
+                after_first_post: None,
                 clipboard: "untouched fixture clipboard".into(),
             });
         });
         Self
+    }
+
+    pub(crate) fn observe_stop(&self) {
+        let input = input_activity().unwrap();
+        let event = stop_key(Self::STOP.modifiers);
+        input.observe(&event, MonitorScope::Global);
+        assert!(input.first.get().is_none());
+    }
+
+    pub(crate) fn observe_delivery_feedback() {
+        let input = input_activity().unwrap();
+        let (_source, down, _up) = unicode_events("S").unwrap();
+        input.observe(&appkit_event(&down), MonitorScope::Global);
+        assert!(input.first.get().is_none());
+    }
+
+    pub(crate) fn observe_unmatched_key() {
+        // The same virtual key without the registered modifier still blocks.
+        let input = input_activity().unwrap();
+        let event = stop_key(0);
+        input.observe(&event, MonitorScope::Global);
+        // A later local delivery of an input observation cannot overwrite the first.
+        input.observe(&event, MonitorScope::Local);
+        let observed = input.first.get().unwrap();
+        assert_eq!(observed.scope, MonitorScope::Global);
+        assert_eq!(observed.kind, InputKind::KeyDown);
+        assert_eq!(observed.source_state, SourceState::Unknown);
+    }
+
+    pub(crate) fn observe_local_click(&self) {
+        let input = input_activity().unwrap();
+        let event = NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
+            NSEventType::LeftMouseDown,
+            NSPoint::new(0.0, 0.0),
+            NSEventModifierFlags::empty(),
+            0.0,
+            0,
+            None,
+            0,
+            1,
+            1.0,
+        ).unwrap();
+        input.observe(&event, MonitorScope::Local);
+        let observed = input.first.get().unwrap();
+        assert_eq!(observed.scope, MonitorScope::Local);
+        assert_eq!(observed.kind, InputKind::PointerDown);
+    }
+
+    pub(crate) fn change_focus(&self) {
+        STATE.with_borrow_mut(|slot| slot.as_mut().unwrap().focus = OTHER_COMPOSER);
+    }
+
+    pub(crate) fn after_first_post(&self, action: fn()) {
+        STATE.with_borrow_mut(|slot| {
+            let state = slot.as_mut().unwrap();
+            assert_eq!(state.posts, 0);
+            state.after_first_post = Some(action);
+        });
+    }
+
+    pub(crate) fn select_first_character() {
+        STATE.with_borrow_mut(|slot| {
+            slot.as_mut().unwrap().selection = TextRange {
+                location: 0,
+                length: 1,
+            };
+        });
+    }
+
+    pub(crate) fn input_block_reported(&self) -> bool {
+        input_activity().unwrap().reported.get()
     }
 
     pub(crate) fn readback(&self) -> (String, usize, String) {
@@ -73,6 +155,34 @@ impl Drop for Fixture {
 
 pub(super) fn active() -> bool {
     STATE.with_borrow(Option::is_some)
+}
+
+pub(super) fn install_input_activity(activity: Rc<InputActivity>) -> bool {
+    STATE.with_borrow_mut(|slot| {
+        let Some(state) = slot.as_mut() else {
+            return false;
+        };
+        state.input = Some(activity);
+        true
+    })
+}
+
+fn input_activity() -> Option<Rc<InputActivity>> {
+    STATE.with_borrow(|slot| slot.as_ref().and_then(|state| state.input.clone()))
+}
+
+fn stop_key(modifiers: u64) -> Retained<NSEvent> {
+    let source = OwnedCf::new(unsafe { CGEventSourceCreate(-1) }).unwrap();
+    let key =
+        OwnedCf::new(unsafe { CGEventCreateKeyboardEvent(source.0, Fixture::STOP.key_code, true) })
+            .unwrap();
+    unsafe { CGEventSetFlags(key.0, modifiers) };
+    appkit_event(&key)
+}
+
+fn appkit_event(event: &OwnedCf) -> Retained<NSEvent> {
+    // The fixture owns this CGEvent for the duration of the AppKit conversion.
+    NSEvent::eventWithCGEvent(unsafe { &*event.0.cast() }).unwrap()
 }
 
 pub(super) fn launch_time(pid: i32) -> Option<Result<f64, Failure>> {
@@ -170,7 +280,7 @@ pub(super) fn attribute(element: CFTypeRef, name: &str) -> Option<Result<OwnedCf
 }
 
 pub(super) fn post(pid: i32, text: &str) -> Result<(), Failure> {
-    STATE.with_borrow_mut(|slot| {
+    let action = STATE.with_borrow_mut(|slot| {
         let state = slot.as_mut().unwrap();
         assert_eq!(pid, state.prefs.orca_pid);
         assert_eq!(
@@ -183,8 +293,14 @@ pub(super) fn post(pid: i32, text: &str) -> Result<(), Failure> {
         state.selection.length = 0;
         state.character_count = Some(state.text.encode_utf16().count() as i64);
         state.posts += 1;
-        Ok(())
-    })
+        Ok(state.after_first_post.take())
+    })?;
+    // Interleave after the synthetic field received the first write and
+    // before the writer can observe its readback, even within the same tick.
+    if let Some(action) = action {
+        action();
+    }
+    Ok(())
 }
 
 // Run on the real OS main thread via the existing stop_failure harness.

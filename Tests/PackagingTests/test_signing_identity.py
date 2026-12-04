@@ -180,6 +180,29 @@ class SigningIdentityTests(unittest.TestCase):
             self.assertEqual(signing_identity.main(), 0)
         self.assertEqual(output.getvalue(), SECOND + '\n')
 
+    def test_preview_main_confines_login_home_to_native_identity_lookup(self):
+        login = self.root / 'login'
+        env = {'HOME': str(self.root), 'VOICEPORT_CODESIGN_IDENTITY': SECOND.lower(),
+               'VOICEPORT_PREVIEW_SIGNING_HOME': str(login)}
+        with patch.dict(signing_identity.os.environ, env, clear=True), \
+             patch.object(signing_identity, 'preview_signing_home', return_value=login), \
+             patch.object(signing_identity.sys, 'argv', ['signing_identity.py', '--preview']), \
+             contextlib.redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(signing_identity.main(), 0)
+            self.assertEqual(signing_identity.os.environ['HOME'], str(self.root))
+        self.assertEqual(output.getvalue(), SECOND + '\n')
+        self.run.assert_called_once_with(['/usr/bin/security', 'find-identity', '-v', '-p', 'codesigning'],
+                                         check=True, capture_output=True, text=True, timeout=15,
+                                         env=dict(env, HOME=str(login)), stdin=subprocess.DEVNULL)
+
+    def test_preview_rejects_ad_hoc_before_querying_keychain(self):
+        with patch.dict(signing_identity.os.environ, {'VOICEPORT_CODESIGN_IDENTITY': '-'}, clear=True), \
+             patch.object(signing_identity.sys, 'argv', ['signing_identity.py', '--preview']), \
+             contextlib.redirect_stderr(io.StringIO()) as error:
+            self.assertEqual(signing_identity.main(), 1)
+        self.assertIn('40-digit certificate SHA-1', error.getvalue())
+        self.run.assert_not_called()
+
     def test_main_failure_has_no_stdout_identity(self):
         self.save()
         self.run.return_value.stdout = ''

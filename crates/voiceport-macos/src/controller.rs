@@ -3717,9 +3717,11 @@ pub(crate) mod stop_failure_regression {
         }
     }
 
-    fn acceptance_start_stop_without_os_permissions() {
+    fn acceptance_start_stop_without_os_permissions(case: &str) {
+        use crate::delivery::AcceptanceFixture;
         use crate::local_models::{Model, ModelKind, WHISPER, local_entry};
         use std::cell::Cell;
+        use voiceport_control::DeliveryState;
 
         let prefs: &'static crate::acceptance::Preferences =
             Box::leak(Box::new(crate::acceptance::tests::preferences()));
@@ -3805,12 +3807,13 @@ pub(crate) mod stop_failure_regression {
             Some(BlockReason::MicrophoneDenied)
         );
 
-        let composer = crate::delivery::AcceptanceFixture::new(prefs);
+        let composer = AcceptanceFixture::new(prefs);
         let (initial, posts, clipboard) = composer.readback();
         assert!(initial.is_empty());
         assert_eq!(posts, 0);
         let mut fixture = Fixture::with_start(Input::Valid, |c| {
             prepare(c);
+            c.set_stop_shortcut(Some(AcceptanceFixture::STOP));
             c.start_gui_with(
                 GuiStartOrigin::Shortcut(Some(&target)),
                 |_| (true, true),
@@ -3838,6 +3841,10 @@ pub(crate) mod stop_failure_regression {
         let c = &mut fixture.controller;
         let generation = c.state.generation();
         let worker = controlled_worker(c, 1);
+        if case == "stop-and-feedback" {
+            composer.observe_stop();
+            composer.after_first_post(AcceptanceFixture::observe_delivery_feedback);
+        }
         c.stop();
         assert_eq!(
             worker.started.recv_timeout(Duration::from_secs(5)).unwrap(),
@@ -3851,6 +3858,18 @@ pub(crate) mod stop_failure_regression {
             .published
             .recv_timeout(Duration::from_secs(5))
             .unwrap();
+        match case {
+            "key-before-write" => AcceptanceFixture::observe_unmatched_key(),
+            "click-before-write" => composer.observe_local_click(),
+            "focus-before-write" => composer.change_focus(),
+            "key-during-readback" => {
+                composer.after_first_post(AcceptanceFixture::observe_unmatched_key)
+            }
+            "selection-during-readback" => {
+                composer.after_first_post(AcceptanceFixture::select_first_character)
+            }
+            _ => {}
+        }
         for _ in 0..64 {
             c.poll();
             if c.state.phase == Phase::Ready {
@@ -3860,21 +3879,53 @@ pub(crate) mod stop_failure_regression {
         let receipt = c.gui_dictation_receipt().unwrap();
         assert_eq!(c.transcript, "Synthetic acceptance result");
         assert_eq!(receipt.transcription, TranscriptionState::Completed);
+        let (stage, state, expected_text) = match case {
+            "stop-and-feedback" => (
+                None,
+                DeliveryState::Confirmed,
+                "Synthetic acceptance result",
+            ),
+            "key-before-write" | "click-before-write" => {
+                (Some("userInput"), DeliveryState::NotSent, "")
+            }
+            "focus-before-write" => (Some("focus"), DeliveryState::NotSent, ""),
+            "key-during-readback" => (Some("userInput"), DeliveryState::Uncertain, "S"),
+            "selection-during-readback" => (Some("ownership"), DeliveryState::Uncertain, "S"),
+            _ => unreachable!(),
+        };
+        let posts = expected_text.chars().count();
+        let confirmations = if stage.is_none() { posts } else { 0 };
+        assert_eq!(receipt.method.as_deref(), Some("keyboard_final"), "{case}");
+        assert_eq!(receipt.failure_stage.as_deref(), stage, "{case}");
+        assert_eq!(receipt.delivery.state, state, "{case}");
+        assert_eq!(receipt.delivery.stopped, stage.is_some(), "{case}");
         assert_eq!(
-            receipt.delivery.state,
-            voiceport_control::DeliveryState::Confirmed
+            (
+                receipt.delivery.submitted_operations,
+                receipt.delivery.confirmed_operations
+            ),
+            (posts, confirmations),
+            "{case}"
         );
         assert_eq!(
-            receipt.delivery.submitted_operations,
-            receipt.delivery.confirmed_operations
+            composer.input_block_reported(),
+            stage == Some("userInput"),
+            "{case}"
         );
-        let (final_text, posts, final_clipboard) = composer.readback();
-        assert_eq!(final_text, "Synthetic acceptance result");
-        assert_eq!(posts, final_text.chars().count());
-        assert_eq!(final_clipboard, clipboard);
-        println!("acceptance: one local job, {posts} confirmed scalar posts, clipboard unchanged");
+        c.delivery.deliver("duplicate final", true);
+        c.delivery.preview("late preview");
+        c.poll();
+        assert_eq!(c.gui_dictation_receipt().unwrap(), receipt, "{case}");
+        assert_eq!(
+            composer.readback(),
+            (expected_text.into(), posts, clipboard),
+            "{case}"
+        );
+        println!(
+            "acceptance: {case} state={state:?} stage={stage:?} posts={posts} confirmations={confirmations}"
+        );
         worker.thread.join().unwrap();
-        assert!(fixture.released("acceptance-start-stop", "complete"));
+        assert!(fixture.released("acceptance-start-stop", case));
     }
 
     fn final_delivery_timing(fast: bool) {
@@ -4015,7 +4066,18 @@ pub(crate) mod stop_failure_regression {
             "cancel" => cancellation_waits_for_recording_release(),
             "local-stop-failure" => local_stop_failure_waits_for_worker(),
             "cli-session" => cli_start_stop_uses_pinned_policy_without_devices(),
-            "acceptance-start-stop" => acceptance_start_stop_without_os_permissions(),
+            "acceptance-start-stop" => {
+                for case in [
+                    "stop-and-feedback",
+                    "key-before-write",
+                    "click-before-write",
+                    "focus-before-write",
+                    "key-during-readback",
+                    "selection-during-readback",
+                ] {
+                    acceptance_start_stop_without_os_permissions(case);
+                }
+            }
             "final-delivery-baseline" => final_delivery_timing(false),
             "final-delivery-fast" => final_delivery_timing(true),
             "acceptance-draft" | "acceptance-other-window" | "acceptance-window-changed" => {
