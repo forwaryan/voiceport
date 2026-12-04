@@ -3,6 +3,7 @@
 import json
 import os
 import pathlib
+import pwd
 import re
 import stat
 import subprocess
@@ -63,7 +64,19 @@ def validate_team_id(team_id):
     return team_id
 
 
-def resolve_identity(explicit, config_path, *, distribution=False, team_id=None):
+def preview_signing_home(home):
+    if not home or not pathlib.Path(home).is_absolute():
+        raise ValueError('preview requires an explicit absolute signing login HOME')
+    home = pathlib.Path(home).resolve(strict=True)
+    account_home = pathlib.Path(pwd.getpwuid(os.geteuid()).pw_dir).resolve(strict=True)
+    if home != account_home or not home.is_dir() or home.stat().st_uid != os.geteuid():
+        raise ValueError('preview signing HOME must be the current account login home')
+    if home == pathlib.Path.home().resolve():
+        raise ValueError('preview requires a separate private build HOME')
+    return home
+
+
+def resolve_identity(explicit, config_path, *, distribution=False, team_id=None, security_env=None):
     """Return a verified SHA1, or '-' only when no persistent identity is saved.
 
     Explicit certificate names remain supported, but must match exactly one
@@ -86,9 +99,10 @@ def resolve_identity(explicit, config_path, *, distribution=False, team_id=None)
         return '-'
     if not isinstance(selected, str) or not selected.strip():
         raise ValueError('VOICEPORT_CODESIGN_IDENTITY must not be empty')
+    query_context = {} if security_env is None else {'env': security_env, 'stdin': subprocess.DEVNULL}
     try:
         result = subprocess.run(['/usr/bin/security', 'find-identity', '-v', '-p', 'codesigning'],
-                                check=True, capture_output=True, text=True, timeout=15)
+                                check=True, capture_output=True, text=True, timeout=15, **query_context)
     except (OSError, subprocess.SubprocessError) as error:
         raise ValueError('could not list valid signing identities; refusing ad-hoc fallback') from error
     identities = [match.groups() for line in result.stdout.splitlines()
@@ -111,13 +125,21 @@ def resolve_identity(explicit, config_path, *, distribution=False, team_id=None)
 def main():
     import argparse
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--distribution', action='store_true')
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument('--distribution', action='store_true')
+    modes.add_argument('--preview', action='store_true')
     args = parser.parse_args()
     try:
-        identity = resolve_identity(os.environ.get('VOICEPORT_CODESIGN_IDENTITY'),
-                                    pathlib.Path.home() / '.config/voiceport/signing.json',
-                                    distribution=args.distribution,
-                                    team_id=os.environ.get('VOICEPORT_TEAM_ID'))
+        explicit = os.environ.get('VOICEPORT_CODESIGN_IDENTITY')
+        config = pathlib.Path.home() / '.config/voiceport/signing.json'
+        if args.preview:
+            if not explicit or not FINGERPRINT.fullmatch(explicit):
+                raise ValueError('preview requires an explicit 40-digit certificate SHA-1 fingerprint')
+            login = preview_signing_home(os.environ.get('VOICEPORT_PREVIEW_SIGNING_HOME'))
+            identity = resolve_identity(explicit, config, security_env=dict(os.environ, HOME=str(login)))
+        else:
+            identity = resolve_identity(explicit, config, distribution=args.distribution,
+                                        team_id=os.environ.get('VOICEPORT_TEAM_ID'))
     except (OSError, ValueError) as error:
         print(f'Signing identity error: {error}', file=sys.stderr)
         return 1
