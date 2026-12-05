@@ -7,8 +7,8 @@ import WebKit
 let arguments = Array(CommandLine.arguments.dropFirst())
 precondition(arguments.count == 2, "MODE ABSOLUTE_NEW_RECEIPT")
 let mode = arguments[0]
-precondition(["standard", "standard-descendant", "web-textarea", "web-contenteditable",
-    "web-deep-contenteditable"].contains(mode))
+precondition(["standard", "standard-descendant", "standard-slow-value", "web-textarea",
+    "web-contenteditable", "web-deep-contenteditable"].contains(mode))
 let standard = mode.hasPrefix("standard")
 let receipt = URL(fileURLWithPath: arguments[1])
 precondition(arguments[1].hasPrefix("/") && !FileManager.default.fileExists(atPath: receipt.path))
@@ -56,6 +56,14 @@ edit.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquival
 let item = NSMenuItem(); item.submenu = edit
 let menu = NSMenu(); menu.addItem(item); app.mainMenu = menu
 final class FixtureTextView: NSTextView {
+    override func accessibilityValue() -> String? {
+        if mode == "standard-slow-value" {
+            // Exceed the ancestor-message limit while leaving role and parent fast.
+            Thread.sleep(forTimeInterval: 0.12)
+        }
+        return super.accessibilityValue()
+    }
+
     override func isAccessibilityFocused() -> Bool {
         if mode == "standard-descendant" {
             return window?.isKeyWindow == true && window?.firstResponder === self
