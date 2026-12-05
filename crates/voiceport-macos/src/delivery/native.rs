@@ -360,7 +360,7 @@ fn inspect_focus(pid: libc::pid_t, mut result: serde_json::Value) -> serde_json:
             Err(failure) => failure.message().into(),
         };
     }
-    result["webContent"] = match web_content(&element) {
+    result["webContent"] = match focus::web_content(&element) {
         Ok(value) => value.into(),
         Err(failure) => failure.message().into(),
     };
@@ -531,28 +531,6 @@ impl Preparation for FocusPreparation {
         let monitor = self.monitor.take().ok_or(Failure::Monitor)?;
         captured_target(self.pid, self.bundle.clone(), element, monitor, false).map(Some)
     }
-}
-
-fn web_content(element: &OwnedCf) -> Result<bool, Failure> {
-    // Read metadata only. WebKit can advertise AX text setters that acknowledge
-    // the request without editing the DOM. Pick keyboard delivery before writes.
-    let mut parent: Option<OwnedCf> = None;
-    for _ in 0..16 {
-        let current = parent.as_ref().unwrap_or(element);
-        let role = attribute(current.0, "AXRole")
-            .map_err(|_| Failure::Role)?
-            .string(100)
-            .ok_or(Failure::Role)?;
-        if role == "AXWebArea" {
-            return Ok(true);
-        }
-        parent = match attribute(current.0, "AXParent") {
-            Ok(value) if unsafe { CFGetTypeID(value.0) == AXUIElementGetTypeID() } => Some(value),
-            Err(AX_UNSUPPORTED | AX_NO_VALUE) => return Ok(false),
-            _ => return Err(Failure::Focus),
-        };
-    }
-    Ok(false)
 }
 
 pub(super) fn keyboard_pacing(
@@ -739,7 +717,12 @@ fn captured_target(
             .ok_or(Failure::Role)?;
         let pacing = match keyboard_pacing(&target.bundle, &role, false, false) {
             Some(pacing) => Some(pacing),
-            None => keyboard_pacing(&target.bundle, &role, false, web_content(&target.element)?),
+            None => keyboard_pacing(
+                &target.bundle,
+                &role,
+                false,
+                focus::web_content(&target.element)?,
+            ),
         };
         match pacing {
             Some(pacing) => Ok(Captured::Keyboard(
