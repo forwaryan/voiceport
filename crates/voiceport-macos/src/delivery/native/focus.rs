@@ -179,6 +179,52 @@ pub(super) fn resolve(pid: libc::pid_t) -> Result<Resolved, Failure> {
     })
 }
 
+// Web-backed inputs can advertise AX setters that acknowledge a write without
+// applying it to the editor. Classify the field before choosing a write path.
+pub(super) fn web_content(element: &OwnedCf) -> Result<bool, Failure> {
+    let tree = NativeTree {
+        started: Instant::now(),
+    };
+    web_ancestor(
+        element,
+        |node| {
+            tree.attribute(node.0, "AXRole")
+                .map_err(|_| Failure::Role)?
+                .string(100)
+                .ok_or(Failure::Role)
+        },
+        |node| match tree.attribute(node.0, "AXParent") {
+            Ok(parent) if unsafe { CFGetTypeID(parent.0) == AXUIElementGetTypeID() } => {
+                Ok(Some(parent))
+            }
+            Err(AX_UNSUPPORTED | AX_NO_VALUE) => Ok(None),
+            _ => Err(Failure::Focus),
+        },
+    )
+}
+
+fn web_ancestor<Node>(
+    element: &Node,
+    role: impl Fn(&Node) -> Result<String, Failure>,
+    parent: impl Fn(&Node) -> Result<Option<Node>, Failure>,
+) -> Result<bool, Failure> {
+    let mut ancestor = None;
+    for _ in 0..=MAX_DEPTH {
+        let node = ancestor.as_ref().unwrap_or(element);
+        match role(node)?.as_str() {
+            "AXWebArea" => return Ok(true),
+            "AXWindow" | "AXApplication" => return Ok(false),
+            _ => {}
+        }
+        ancestor = parent(node)?;
+        if ancestor.is_none() {
+            return Ok(false);
+        }
+    }
+    // An unfinished walk cannot establish that AX setters are safe to use.
+    Err(Failure::Focus)
+}
+
 /// AX positions use screen points with a top-left origin. Missing geometry is
 /// diagnostic null, never a reason to guess a field or reject valid delivery.
 pub(super) fn bounds(element: &OwnedCf) -> serde_json::Value {
@@ -328,6 +374,37 @@ mod tests {
         }
         assert_eq!(search(&fixture(deep, vec![1]), 0), Err(Failure::Focus));
     }
+
+    fn web_roles(roles: &[&str]) -> Result<bool, Failure> {
+        web_ancestor(
+            &0,
+            |&index| Ok(roles[index].to_owned()),
+            |&index| Ok((index + 1 < roles.len()).then_some(index + 1)),
+        )
+    }
+
+    #[test]
+    fn deep_web_editor_is_classified_before_writing() {
+        let mut roles = vec!["AXGroup"; 18];
+        roles[0] = "AXTextArea";
+        roles[17] = "AXWebArea";
+        assert_eq!(web_roles(&roles), Ok(true));
+    }
+
+    #[test]
+    fn native_root_and_incomplete_web_ancestry_are_distinct() {
+        assert_eq!(web_roles(&["AXTextArea", "AXWindow"]), Ok(false));
+        assert_eq!(web_roles(&["AXTextArea"]), Ok(false));
+        let mut roles = vec!["AXGroup"; MAX_DEPTH + 2];
+        roles[0] = "AXTextArea";
+        roles[MAX_DEPTH + 1] = "AXWebArea";
+        assert_eq!(web_roles(&roles), Err(Failure::Focus));
+        assert_eq!(
+            web_ancestor(&0, |_| Ok("AXTextArea".into()), |_| Err(Failure::Focus)),
+            Err(Failure::Focus)
+        );
+    }
+
     #[test]
     fn geometry_keeps_negative_monitor_origins_and_rejects_invalid_frames() {
         let frame = geometry(-600.0, -100.0, 572.0, 119.0);

@@ -1,5 +1,5 @@
 // Build with xcrun swiftc; launch only as a dedicated test App bundle.
-// Usage: fixture standard|web-textarea|web-contenteditable ABSOLUTE_NEW_RECEIPT
+// Usage: fixture MODE ABSOLUTE_NEW_RECEIPT
 // A dedicated synthetic receiver. Local HTML only; never records or sends data.
 import Cocoa
 import WebKit
@@ -7,7 +7,8 @@ import WebKit
 let arguments = Array(CommandLine.arguments.dropFirst())
 precondition(arguments.count == 2, "MODE ABSOLUTE_NEW_RECEIPT")
 let mode = arguments[0]
-precondition(["standard", "standard-descendant", "web-textarea", "web-contenteditable"].contains(mode))
+precondition(["standard", "standard-descendant", "web-textarea", "web-contenteditable",
+    "web-deep-contenteditable"].contains(mode))
 let standard = mode.hasPrefix("standard")
 let receipt = URL(fileURLWithPath: arguments[1])
 precondition(arguments[1].hasPrefix("/") && !FileManager.default.fileExists(atPath: receipt.path))
@@ -72,11 +73,15 @@ if standard {
 } else {
     window.contentView = web
     let field = mode == "web-textarea" ? "<textarea id='target'>左|右</textarea>" : "<div id='target' contenteditable='true'>左|右</div>"
+    // Named groups are exposed in the AX tree instead of being flattened as layout wrappers.
+    let depth = mode == "web-deep-contenteditable" ? 18 : 0
+    let ancestors = String(repeating: "<div role=\"group\" aria-label=\"Editor container\">", count: depth)
+    let closingTags = String(repeating: "</div>", count: depth)
     web.loadHTMLString("""
     <!doctype html><html><head><meta charset="utf-8">
     <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'">
     <style>body { margin:24px; font:20px sans-serif } #target { width:560px; min-height:180px; border:1px solid #777; padding:8px }</style>
-    </head><body>\(field)</body></html>
+    </head><body>\(ancestors)\(field)\(closingTags)</body></html>
     """, baseURL: nil)
 }
 window.center(); window.makeKeyAndOrderFront(nil)
