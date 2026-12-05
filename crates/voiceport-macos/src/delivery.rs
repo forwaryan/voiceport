@@ -835,7 +835,15 @@ impl Delivery {
     }
 
     pub fn copy(text: &str) -> bool {
-        native::copy(text)
+        native::copy(text, objc2_app_kit::NSPasteboard::generalPasteboard)
+    }
+    #[cfg(debug_assertions)]
+    pub(crate) fn copy_to_fixture_pasteboard(
+        text: &str,
+        board: &objc2_app_kit::NSPasteboard,
+    ) -> bool {
+        use objc2::Message;
+        native::copy(text, || board.retain())
     }
     pub fn trusted() -> bool {
         native::trusted()

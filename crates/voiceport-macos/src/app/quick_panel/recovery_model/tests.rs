@@ -106,7 +106,7 @@ fn live_and_settled_delivery_have_distinct_status_and_next_step() {
         assert_eq!(model.outcome, outcome);
         assert_eq!(model.status, status);
         assert!(model.next.contains(next), "{outcome:?}: {}", model.next);
-        assert_eq!(model.allows_reveal(7), recoverable);
+        assert_eq!(model.allows_actions(7), recoverable);
     }
 }
 
@@ -217,7 +217,7 @@ fn stale_earlier_writes_remain_context_not_current_success() {
 }
 
 #[test]
-fn unsettled_stale_or_collapsed_actions_never_write_and_copy_is_once_per_result() {
+fn unsettled_and_stale_actions_never_claim_copy_and_each_result_allows_one_attempt() {
     let mut receipt = receipt(7, DeliveryReceipt::default());
     receipt.delivery.waiting();
     let waiting = for_receipt(Phase::Delivering, &receipt);
@@ -225,33 +225,22 @@ fn unsettled_stale_or_collapsed_actions_never_write_and_copy_is_once_per_result(
     receipt.delivery.stop();
     let result = for_receipt(Phase::Ready, &receipt);
     let copy = CopyOnce::default();
-    let mut fake_clipboard_writes = Vec::new();
-    let mut clicked_copy = |displayed, expanded, model| {
-        if copy.claim(displayed, expanded, model) {
-            // This fake records the attempted side effect, even if its result is unknown.
-            fake_clipboard_writes.push("本次🙂\n文字");
-        }
-    };
-    assert!(!waiting.allows_reveal(7));
-    assert!(!result.allows_reveal(6));
-    clicked_copy(7, true, waiting);
-    clicked_copy(6, true, result);
-    clicked_copy(7, false, result);
+    assert!(!waiting.allows_actions(7));
+    assert!(!result.allows_actions(6));
+    assert!(!copy.claim(7, waiting));
+    assert!(!copy.claim(6, result));
     assert!(!copy.attempted(7));
 
-    assert!(result.allows_reveal(7));
-    clicked_copy(7, true, result);
-    assert!(copy.attempted(7));
-    clicked_copy(7, true, result); // Duplicate AppKit callback.
-    clicked_copy(7, false, result); // Reopened card starts collapsed.
-    clicked_copy(7, true, result); // Explicitly reopened body still cannot duplicate the copy.
+    assert!(result.allows_actions(7));
+    // A successful claim consumes the attempt even if the clipboard write fails.
+    assert!(copy.claim(7, result));
+    assert!(!copy.claim(7, result));
     assert!(!copy.attempted(8));
 
     receipt.session = 8;
     receipt.generation = 8;
     let next = for_receipt(Phase::Ready, &receipt);
-    clicked_copy(7, true, next); // Stale sender/model mismatch after a new result.
-    clicked_copy(8, true, next);
-    clicked_copy(7, true, result);
-    assert_eq!(fake_clipboard_writes, ["本次🙂\n文字", "本次🙂\n文字"]);
+    assert!(!copy.claim(7, next));
+    assert!(copy.claim(8, next));
+    assert!(!copy.claim(7, result));
 }

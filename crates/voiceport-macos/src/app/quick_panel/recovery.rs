@@ -2,25 +2,38 @@ use super::{
     recovery_model::{CopyOnce, Presentation},
     *,
 };
+use crate::controller::VisibleTranscript;
 use objc2::{Message, rc::Weak};
+
+#[cfg(debug_assertions)]
+#[path = "recovery_fixture.rs"]
+pub(super) mod fixture;
 
 const COLLAPSED_HEIGHT: f64 = 112.;
 const EXPANDED_HEIGHT: f64 = COLLAPSED_HEIGHT + 104.;
 
 fn current_presentation(c: &Controller) -> Option<Presentation> {
+    let generation = c.state.generation();
+    let has_text = matches!(
+        c.visible_transcript,
+        Some(VisibleTranscript::Final(origin) | VisibleTranscript::Incomplete(origin))
+            if origin == generation
+    ) && !c.transcript.trim().is_empty();
     Presentation::from_receipt(
         c.state.phase,
-        c.state.generation(),
-        !c.transcript.trim().is_empty(),
+        generation,
+        has_text,
         &c.gui_dictation_receipt()?,
     )
 }
 
-/// Closing the popover clears its AppKit view and text, but never rearms copy.
+/// Closing the popover clears its AppKit view and text and preserves copy history.
 #[derive(Default)]
 pub(super) struct ResultCard {
     visible: RefCell<Option<Card>>,
     copy_once: CopyOnce,
+    #[cfg(debug_assertions)]
+    fixture_pasteboard: OnceCell<Retained<NSPasteboard>>,
 }
 
 define_class!(
@@ -67,7 +80,13 @@ struct Card {
 }
 
 impl Card {
-    fn new(d: &Delegate, parent: &NSView, target: &RecoveryActions, generation: u64) -> Self {
+    fn new(
+        d: &Delegate,
+        parent: &NSView,
+        target: &RecoveryActions,
+        generation: u64,
+        attempted: bool,
+    ) -> Self {
         let mtm = d.mtm();
         let view = NSView::initWithFrame(NSView::alloc(mtm), rect(0., 0., WIDTH, COLLAPSED_HEIGHT));
         parent.addSubview(&view);
@@ -86,13 +105,6 @@ impl Card {
             button.setAccessibilityIdentifier(Some(id));
             button
         };
-        let show = action(
-            "查看本次文字",
-            sel!(revealQuickText:),
-            ns_string!("voiceport.quick.show-recovery"),
-            20.,
-            110.,
-        );
         let copy = action(
             "复制本次文字",
             sel!(copyQuickText:),
@@ -100,8 +112,18 @@ impl Card {
             20.,
             110.,
         );
-        copy.setHidden(true);
-        let feedback = d.caption(&view, "", rect(134., 10., WIDTH - 158., 16.));
+        let show = action(
+            "查看本次文字",
+            sel!(revealQuickText:),
+            ns_string!("voiceport.quick.show-recovery"),
+            130.,
+            106.,
+        );
+        let feedback = d.caption(
+            &view,
+            if attempted { "已尝试复制" } else { "" },
+            rect(238., 10., WIDTH - 258., 16.),
+        );
         let scroll = NSScrollView::initWithFrame(
             NSScrollView::alloc(mtm),
             rect(24., COLLAPSED_HEIGHT - 4., WIDTH - 48., 96.),
@@ -153,15 +175,15 @@ impl Card {
         set_label_text(&self.detail, result.reason.unwrap_or_default());
         self.detail
             .setToolTip(result.reason.map(NSString::from_str).as_deref());
-        let actionable = unlocked && result.allows_reveal(self.generation);
+        let actionable = unlocked && result.allows_actions(self.generation);
         self.show.setEnabled(actionable);
         self.copy.setEnabled(actionable && !attempted);
     }
 
-    fn reveal(&self, sender: &NSButton, result: Presentation, text: &str, attempted: bool) -> bool {
+    fn reveal(&self, sender: &NSButton, result: Presentation, text: &str) -> bool {
         if !std::ptr::eq(&*self.show, sender)
             || self.expanded.get()
-            || !result.allows_reveal(self.generation)
+            || !result.allows_actions(self.generation)
         {
             return false;
         }
@@ -170,18 +192,12 @@ impl Card {
         self.text.scrollPoint(NSPoint::ZERO);
         self.scroll.setHidden(false);
         self.show.setHidden(true);
-        self.copy.setHidden(false);
-        if attempted {
-            set_label_text(&self.feedback, "已尝试；可选中文字");
-        }
         self.view.setFrameSize(NSSize::new(WIDTH, EXPANDED_HEIGHT));
         true
     }
 
     fn claim_copy(&self, sender: &NSButton, result: Presentation, copy_once: &CopyOnce) -> bool {
-        if !std::ptr::eq(&*self.copy, sender)
-            || !copy_once.claim(self.generation, self.expanded.get(), result)
-        {
+        if !std::ptr::eq(&*self.copy, sender) || !copy_once.claim(self.generation, result) {
             return false;
         }
         self.copy.setEnabled(false);
@@ -194,7 +210,7 @@ impl Card {
             if copied {
                 "文字已复制"
             } else {
-                "复制失败，可选中文字"
+                "复制失败"
             },
         );
     }
@@ -210,10 +226,9 @@ impl Drop for Card {
 impl QuickPanel {
     pub(super) fn append_recovery_key_views(&self, controls: &mut Vec<Retained<NSView>>) {
         if let Some(card) = self.recovery.visible.borrow().as_ref() {
-            // AppKit skips disabled controls. Keep the visible button linked
-            // when a receipt settles without changing the card's layout.
+            // Keep buttons linked while AppKit skips disabled controls.
+            controls.push(card.copy.clone().into_super().into_super());
             if card.expanded.get() {
-                controls.push(card.copy.clone().into_super().into_super());
                 controls.push(card.text.clone().into_super().into_super());
             } else {
                 controls.push(card.show.clone().into_super().into_super());
@@ -238,6 +253,7 @@ impl QuickPanel {
             self.clear_recovery();
             return 0.;
         };
+        let attempted = self.recovery.copy_once.attempted(result.generation);
         let mut card = self.recovery.visible.borrow_mut();
         if card
             .as_ref()
@@ -248,31 +264,26 @@ impl QuickPanel {
                 &self.recovery_slot,
                 &self.recovery_actions,
                 result.generation,
+                attempted,
             ));
         }
         let card = card.as_ref().unwrap();
-        card.update(
-            result,
-            unlocked,
-            self.recovery.copy_once.attempted(result.generation),
-        );
+        card.update(result, unlocked, attempted);
         card.view.frame().size.height
     }
 
     #[cfg(debug_assertions)]
-    fn fixture_receipt(waiting: bool) -> Presentation {
-        use crate::lifecycle::Phase;
+    pub(super) fn fixture_recovery(
+        &self,
+        d: &Delegate,
+        reveal: bool,
+    ) -> (f64, Retained<NSButton>, Retained<NSButton>) {
         use voiceport_control::{
             DeliveryReceipt, DeliveryState, GuiDictationReceipt, TranscriptionState,
         };
 
-        let (phase, state) = if waiting {
-            (Phase::Delivering, DeliveryState::Waiting)
-        } else {
-            (Phase::Ready, DeliveryState::Uncertain)
-        };
-        Presentation::from_receipt(
-            phase,
+        let result = Presentation::from_receipt(
+            Phase::Ready,
             7,
             true,
             &GuiDictationReceipt {
@@ -281,7 +292,7 @@ impl QuickPanel {
                 automatic: true,
                 transcription: TranscriptionState::Completed,
                 delivery: DeliveryReceipt {
-                    state,
+                    state: DeliveryState::Uncertain,
                     ..Default::default()
                 },
                 method: None,
@@ -289,60 +300,23 @@ impl QuickPanel {
                 block_reason: None,
             },
         )
-        .expect("synthetic receipt must be displayable")
-    }
-
-    #[cfg(debug_assertions)]
-    pub(super) fn fixture_recovery(&self, d: &Delegate, reveal: bool) -> (f64, Retained<NSButton>) {
-        let result = Self::fixture_receipt(false);
-        self.present_recovery(d, Some(result), true);
-        let card = self.recovery.visible.borrow();
-        let card = card.as_ref().unwrap();
-        assert_eq!(card.delivery.stringValue().to_string(), result.status);
-        if reveal {
-            assert!(card.reveal(
-                &card.show,
-                result,
-                "仅供测试的合成文字 · Synthetic result",
-                false
-            ));
-        } else {
-            assert!(card.text.string().is_empty());
-        }
-        let action = if reveal { &card.copy } else { &card.show };
-        (card.view.frame().size.height, action.clone())
-    }
-
-    #[cfg(debug_assertions)]
-    pub(super) fn fixture_recovery_copy_once(&self, d: &Delegate) {
-        let result = Self::fixture_receipt(false);
-        let waiting = Self::fixture_receipt(true);
-        {
-            let visible = self.recovery.visible.borrow();
-            let card = visible.as_ref().unwrap();
-            assert!(!card.claim_copy(&card.copy, waiting, &self.recovery.copy_once));
-            assert!(card.claim_copy(&card.copy, result, &self.recovery.copy_once));
-            assert!(!card.claim_copy(&card.copy, result, &self.recovery.copy_once));
-        }
-        self.clear_recovery();
-        self.present_recovery(d, Some(waiting), true);
-        {
-            let visible = self.recovery.visible.borrow();
-            let card = visible.as_ref().unwrap();
-            assert!(!card.show.isEnabled());
-            assert!(card.text.string().is_empty());
-            assert!(!card.reveal(&card.show, waiting, "synthetic text", false));
-        }
+        .expect("synthetic receipt must be displayable");
         self.present_recovery(d, Some(result), true);
         let visible = self.recovery.visible.borrow();
         let card = visible.as_ref().unwrap();
-        assert!(card.show.isEnabled());
-        assert!(card.reveal(&card.show, result, "synthetic text", true));
-        assert!(!card.copy.isEnabled());
-        assert!(!card.claim_copy(&card.copy, result, &self.recovery.copy_once));
-        println!(
-            "quick-panel fixture: waiting recovery and once-per-generation copy verified without a clipboard"
-        );
+        assert_eq!(card.delivery.stringValue().to_string(), result.status);
+        if reveal {
+            assert!(card.reveal(&card.show, result, "仅供测试的合成文字 · Synthetic result"));
+        } else {
+            assert!(card.text.string().is_empty());
+            assert!(!card.show.isHidden() && !card.copy.isHidden());
+            assert!(card.show.isEnabled() && card.copy.isEnabled());
+        }
+        (
+            card.view.frame().size.height,
+            card.show.clone(),
+            card.copy.clone(),
+        )
     }
 
     #[cfg(debug_assertions)]
@@ -354,7 +328,10 @@ impl QuickPanel {
 impl Delegate {
     fn recovery_panel(&self) -> Option<&QuickPanel> {
         let panel = self.ivars().quick_panel.get()?;
-        (panel.popover.isShown() && self.quick_actions_unlocked()).then_some(panel)
+        let shown = panel.popover.isShown();
+        #[cfg(debug_assertions)]
+        let shown = shown || panel.recovery.fixture_pasteboard.get().is_some();
+        (shown && self.quick_actions_unlocked()).then_some(panel)
     }
 
     fn reveal_quick_result(&self, sender: &NSButton) {
@@ -369,18 +346,9 @@ impl Delegate {
             if !c.busy()
                 && let Some(card) = panel.recovery.visible.borrow().as_ref()
                 && let Some(result) = current_presentation(c)
-                && card.reveal(
-                    sender,
-                    result,
-                    &c.transcript,
-                    panel.recovery.copy_once.attempted(result.generation),
-                )
+                && card.reveal(sender, result, &c.transcript)
             {
-                next = Some(if card.copy.isEnabled() {
-                    card.copy.clone().into_super().into_super()
-                } else {
-                    card.text.clone().into_super().into_super()
-                });
+                next = Some(card.text.clone());
             }
         });
         self.refresh();
@@ -403,6 +371,13 @@ impl Delegate {
             })
         };
         if let Some(transcript) = transcript {
+            #[cfg(debug_assertions)]
+            let copied = if let Some(board) = panel.recovery.fixture_pasteboard.get() {
+                Delivery::copy_to_fixture_pasteboard(&transcript, board)
+            } else {
+                Delivery::copy(&transcript)
+            };
+            #[cfg(not(debug_assertions))]
             let copied = Delivery::copy(&transcript);
             if let Some(card) = panel.recovery.visible.borrow().as_ref()
                 && std::ptr::eq(&*card.copy, sender)
