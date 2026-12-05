@@ -279,18 +279,20 @@ pub(in crate::app) fn run(
     panel.screen_height.set(260.);
     render(&panel, &d, &c);
     assert!(!panel.reason.isHidden());
-    let (recovery, show) = panel.fixture_recovery(&d, false);
+    let (recovery, show, copy) = panel.fixture_recovery(&d, false);
     panel.position(panel.layout_for(0, 0., recovery));
     panel.relink_key_views();
     panel.scroll_to_top();
     assert_eq!(panel.scroll.bounds().size.height, 236.);
     check_viewport(&panel, &panel.open);
     check_viewport(&panel, &panel.shortcut);
-    assert!(window.makeFirstResponder(Some(&show)));
+    assert_eq!(unsafe { copy.nextKeyView() }.as_deref(), Some(&***show));
+    assert_eq!(unsafe { show.previousKeyView() }.as_deref(), Some(&***copy));
+    assert!(window.makeFirstResponder(Some(&copy)));
     check_viewport(&panel, &show);
-    panel.scroll_to_top();
+    check_viewport(&panel, &copy);
     capture(&panel, &window, output, "dark-small-recovery.png");
-    let (recovery, copy) = panel.fixture_recovery(&d, true);
+    let (recovery, _, copy) = panel.fixture_recovery(&d, true);
     panel.position(panel.layout_for(0, 0., recovery));
     panel.relink_key_views();
     assert!(window.makeFirstResponder(Some(&copy)));
@@ -299,9 +301,9 @@ pub(in crate::app) fn run(
     assert!(window.makeFirstResponder(Some(&panel.manage)));
     check_viewport(&panel, &panel.manage);
     println!(
-        "260-point screen: synthetic uncertain receipt, show/copy slot and add independently reachable by local focus"
+        "260-point screen: separate show and copy buttons in the collapsed card, native key-view links and add reachable by local focus"
     );
-    panel.fixture_recovery_copy_once(&d);
+    recovery::fixture::copy_current_result(mtm);
     history::fixture::run(&panel, &d, &window, output);
 
     c.catalog.entries.clear();

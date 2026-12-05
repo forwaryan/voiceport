@@ -40,7 +40,7 @@ SCENES.update({
 })
 MARKERS = (
     'stable IDs, disabled reason, key-view links and scroll-to-last focus',
-    'waiting recovery and once-per-generation copy verified without a clipboard',
+    'waiting recovery and once-per-generation copy verified',
     'two real Controller finals, one old-entry memory copy, one target write each',
     'never showed or made the fixture window key',
 )

@@ -135,7 +135,7 @@ impl Presentation {
         })
     }
 
-    pub(super) fn allows_reveal(self, displayed_generation: u64) -> bool {
+    pub(super) fn allows_actions(self, displayed_generation: u64) -> bool {
         self.settled
             && self.generation == displayed_generation
             && !matches!(
@@ -172,16 +172,8 @@ impl CopyOnce {
         self.0.get().is_some_and(|last| last >= generation)
     }
 
-    pub(super) fn claim(
-        &self,
-        displayed_generation: u64,
-        expanded: bool,
-        result: Presentation,
-    ) -> bool {
-        if !expanded
-            || !result.allows_reveal(displayed_generation)
-            || self.attempted(displayed_generation)
-        {
+    pub(super) fn claim(&self, displayed_generation: u64, result: Presentation) -> bool {
+        if !result.allows_actions(displayed_generation) || self.attempted(displayed_generation) {
             return false;
         }
         // Consume before touching the clipboard, even if native copy then fails.
