@@ -165,9 +165,9 @@ impl<'a> Readiness<'a> {
             )
         } else if c.automatic && own_app {
             panel.with_state(
-                "待定位 · 请先回到输入应用",
-                Some(Action::Checks),
-                Some("当前前台是 VoicePort。可在自检中改为仅转写。".into()),
+                "自动输入已开启",
+                None,
+                Some("在要输入的应用里点击输入框，再按听写快捷键。".into()),
             )
         } else {
             panel

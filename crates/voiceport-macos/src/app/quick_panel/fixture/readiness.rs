@@ -7,7 +7,7 @@ pub(super) fn run(panel: &QuickPanel, d: &Delegate, window: &NSWindow) {
     c.automatic = false;
     c.catalog.entries[0].title = "合成来源".into();
     panel.screen_height.set(f64::INFINITY);
-    set_label_text(&panel.device, "麦克风：跟随系统输入");
+    set_quick_value(&panel.device, "麦克风", "跟随系统输入");
     let check =
         |c: &Controller, frame: &str, status: &str, action: Option<Action>, trusted, target| {
             let snapshot = menu_surface::Snapshot::read(d, c, trusted);
@@ -92,6 +92,24 @@ pub(super) fn run(panel: &QuickPanel, d: &Delegate, window: &NSWindow) {
         "合成来源的配置已停用。"
     );
     assert_eq!(window.firstResponder().as_deref(), Some(&****panel.open));
+    let short_reason = panel.reason.frame().size.height;
+    let long_reason = "合成来源需要修复，检查已选择的本机模型是否可用。".repeat(8);
+    c.catalog.entries[0].source = Err(long_reason.clone());
+    check(
+        &c,
+        "unavailable-long",
+        "当前来源不可用",
+        Some(Action::Source),
+        true,
+        None,
+    );
+    assert!(panel.reason.frame().size.height > 4. * short_reason);
+    assert_eq!(
+        panel.reason.accessibilityLabel().unwrap().to_string(),
+        long_reason
+    );
+    assert_eq!(panel.reason.stringValue().to_string(), long_reason);
+    assert!(panel.reason.frame().max().y <= panel.status.frame().min().y);
 
     c.catalog.entries[0] = selected;
     c.automatic = true;
@@ -103,18 +121,7 @@ pub(super) fn run(panel: &QuickPanel, d: &Delegate, window: &NSWindow) {
         false,
         None,
     );
-    let snapshot = menu_surface::Snapshot::read(d, &c, true);
-    for (mic, own_app, state) in [
-        ("denied", false, "权限待检查 · 麦克风"),
-        ("notDetermined", false, "权限待检查 · 麦克风"),
-        ("authorized", true, "待定位 · 请先回到输入应用"),
-    ] {
-        let readiness = Readiness::project(&c, &snapshot, || mic, || (own_app, None));
-        assert_eq!(
-            (readiness.state, readiness.action),
-            (state, Some(Action::Checks))
-        );
-    }
+    automatic_input(panel, d, window, evidence.as_deref());
     c.automatic = false;
     d.ivars()
         .hotkey_registration_failure
@@ -313,7 +320,7 @@ pub(super) fn run(panel: &QuickPanel, d: &Delegate, window: &NSWindow) {
                 window.setAppearance(Some(&appearance));
                 check_local(c, frame, "应用规则来源不可用", Action::AppRule);
                 assert_eq!(panel.reason.effectiveAppearance().name(), appearance.name());
-                assert!(panel.reason.bounds().size.height > REASON_HEIGHT);
+                assert!(panel.reason.bounds().size.height > STATUS_HEIGHT);
                 check_reason(frame, Some(&failure.issue));
                 check_viewport(panel, &panel.reason);
             }
@@ -402,4 +409,173 @@ fn guarded_dispatch(panel: &QuickPanel, d: &Delegate) {
     let c = d.ivars().controller.take().unwrap();
     assert_ne!(c.state.generation(), generation);
     assert_eq!(c.state.phase, Phase::Permissions);
+}
+
+fn automatic_input(
+    panel: &QuickPanel,
+    d: &Delegate,
+    window: &NSWindow,
+    evidence: Option<&std::ffi::OsStr>,
+) {
+    use crate::{
+        controller::recent_dictations::fixture::SyntheticDictations,
+        delivery::model::{ApplicationTarget, Failure},
+    };
+    use voiceport_control::DeliveryState;
+
+    const TEXT: &str = "合成编辑器里的听写结果";
+    let editor = ApplicationTarget {
+        pid: 42,
+        bundle: "com.example.Editor".into(),
+    };
+    let show = |c: &Controller, trusted, microphone, own_app| {
+        let snapshot = menu_surface::Snapshot::read(d, c, trusted);
+        let readiness = Readiness::project(
+            c,
+            &snapshot,
+            || microphone,
+            || (own_app, if own_app { None } else { Some(editor.clone()) }),
+        );
+        panel.refresh_contents(d, c, &snapshot, &readiness);
+        assert_eq!(panel.status.stringValue().to_string(), readiness.state);
+        assert_eq!(
+            panel.primary.borrow().as_ref().map(|(action, _)| *action),
+            readiness.action
+        );
+        (readiness.state, readiness.action)
+    };
+
+    let mut rig = SyntheticDictations::new();
+    rig.controller.automatic = true;
+    for (trusted, microphone, status) in [
+        (true, "denied", "权限待检查 · 麦克风"),
+        (true, "notDetermined", "权限待检查 · 麦克风"),
+        (false, "authorized", "权限待检查 · 辅助功能"),
+    ] {
+        assert_eq!(
+            show(&rig.controller, trusted, microphone, true),
+            (status, Some(Action::Checks))
+        );
+        assert!(primary(panel).1.isEnabled());
+    }
+    let checks = primary(panel).1;
+    let reason_with_button = panel.reason.frame().origin.y;
+    assert!(window.makeFirstResponder(Some(&checks)));
+    assert_eq!(
+        show(&rig.controller, true, "authorized", true),
+        ("自动输入已开启", None)
+    );
+    assert_eq!(
+        panel.reason.stringValue().to_string(),
+        "在要输入的应用里点击输入框，再按听写快捷键。"
+    );
+    assert!(!checks.isEnabled() && unsafe { checks.superview() }.is_none());
+    assert_eq!(
+        reason_with_button - panel.reason.frame().origin.y,
+        ACTION_ROW_HEIGHT
+    );
+    assert_eq!(window.firstResponder().as_deref(), Some(&****panel.open));
+
+    for (confirm, state, result_status) in [
+        (true, DeliveryState::Confirmed, "已确认输入"),
+        (false, DeliveryState::Uncertain, "输入结果不明"),
+    ] {
+        let (generation, receiver) = rig.begin_in_application(&editor.bundle, true);
+        receiver.borrow_mut().confirm = confirm;
+        rig.finish(generation, TEXT);
+        if !confirm {
+            receiver.borrow_mut().failure = Some(Failure::FocusElementChanged);
+            receiver.borrow_mut().confirm = true;
+            rig.poll();
+        }
+        let receipt = rig.controller.gui_dictation_receipt().unwrap();
+        assert_eq!(receipt.delivery.state, state);
+        for own_app in [false, true, false] {
+            let expected = if own_app {
+                ("自动输入已开启", None)
+            } else {
+                ("就绪", Some(Action::Start))
+            };
+            assert_eq!(show(&rig.controller, true, "authorized", own_app), expected);
+            let card = panel.recovery_slot.subviews().firstObject().unwrap();
+            let delivery = card
+                .subviews()
+                .iter()
+                .find(|view| {
+                    NSAccessibility::accessibilityIdentifier(&**view).as_deref()
+                        == Some(ns_string!("voiceport.quick.delivery"))
+                })
+                .unwrap()
+                .downcast::<NSTextField>()
+                .unwrap();
+            assert_eq!(delivery.stringValue().to_string(), result_status);
+            assert_eq!(
+                rig.controller.gui_dictation_receipt().as_ref(),
+                Some(&receipt)
+            );
+            assert_eq!(receiver.borrow().writes, 1);
+            if own_app
+                && confirm
+                && let Some(path) = evidence
+            {
+                panel.scroll_to_top();
+                capture(panel, window, Path::new(path), "light-auto-enabled.png");
+                capture_collapsed_comparison(panel, d, window, Path::new(path));
+            }
+        }
+    }
+
+    rig.controller.automatic = false;
+    assert_eq!(
+        show(&rig.controller, false, "authorized", true),
+        ("就绪", Some(Action::Start))
+    );
+    rig.controller.automatic = true;
+    let generation = rig.controller.state.begin().unwrap();
+    assert!(rig.controller.state.permissions(generation, true));
+    assert_eq!(
+        show(&rig.controller, true, "authorized", true),
+        ("正在听写", Some(Action::Stop))
+    );
+    assert!(!panel.cancel.isHidden() && panel.cancel.isEnabled());
+    println!(
+        "quick-panel automatic input: permissions keep checks, own app removes the action row, editor → VoicePort → editor preserves confirmed and uncertain receipts and one write each, panel-only starts and recording stops"
+    );
+}
+
+fn capture_collapsed_comparison(panel: &QuickPanel, d: &Delegate, window: &NSWindow, path: &Path) {
+    let previous = window.appearance();
+    let appearances = [
+        ("light", unsafe { NSAppearanceNameAqua }),
+        ("dark", unsafe { NSAppearanceNameDarkAqua }),
+    ];
+    for state in ["confirmed", "submitted"] {
+        if state == "submitted" {
+            let (height, _, _) = panel.fixture_recovery(d, false);
+            panel.position(panel.layout_for(0, panel.history.view.frame().size.height, height));
+            panel.relink_key_views();
+        }
+        panel.scroll_to_top();
+        let viewport = panel.scroll.bounds().size;
+        assert_eq!(viewport.width, WIDTH);
+        assert_eq!(viewport.height, panel.document.frame().size.height);
+        println!(
+            "quick-panel comparison: {state} width_pt={} height_pt={} header_pt={} footer_pt={} result_pt={}",
+            viewport.width,
+            viewport.height,
+            panel.header.frame().size.height,
+            panel.toolbar.frame().size.height,
+            panel.recovery_slot.frame().size.height,
+        );
+        for (theme, appearance) in appearances {
+            window.setAppearance(NSAppearance::appearanceNamed(appearance).as_deref());
+            capture(
+                panel,
+                window,
+                path,
+                &format!("comparison-{theme}-{state}.png"),
+            );
+        }
+    }
+    window.setAppearance(previous.as_deref());
 }

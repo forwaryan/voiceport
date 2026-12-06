@@ -4,6 +4,50 @@ use crate::{
     controller::recent_dictations::fixture::SyntheticDictations, delivery::model::Failure,
 };
 
+pub(super) fn check_layout(card: &Card, result: Presentation) {
+    let short = card.view.frame().size.height;
+    let guidance = card.next.frame();
+    let copy = card.copy.frame();
+    let show = card.show.frame();
+    assert!(
+        short <= 112. * 2. / 3.,
+        "short submitted card is {short} pt"
+    );
+    assert!(card.detail.isHidden() && !card.detail.isAccessibilityElement());
+    assert!((0.0..=2.0).contains(&(guidance.min().y - copy.max().y)));
+    assert!(copy.max().x < show.min().x && copy.size.height == 27. && show.size.height == 27.);
+    assert!(card.copy.cell().unwrap().cellSize().width <= copy.size.width);
+    assert!(card.show.cell().unwrap().cellSize().width <= show.size.width);
+    assert_eq!(card.title.frame().max().y, card.delivery.frame().max().y);
+    assert!(card.title.frame().max().x < card.delivery.frame().min().x);
+
+    let mut long = result;
+    long.status = "已经提交写入请求，正在等待可编辑应用提供本次输入操作的确认结果";
+    long.next = "尚未确认收到。请先检查原输入框已有的内容。如果看到本轮听写文字，请勿再次粘贴。如果没有看到文字，可以先展开本次完整转写，再决定是否复制并粘贴。";
+    long.reason = Some(
+        "系统暂时无法读取原输入框里的文字。请切回原应用检查光标处的内容，同时保留编辑器内已有的修改。",
+    );
+    card.update(long, true, false);
+    let taller = card.view.frame().size.height;
+    assert!(taller > short);
+    assert!(card.next.frame().size.height > guidance.size.height);
+    assert!(card.delivery.frame().size.height > guidance.size.height);
+    assert!(card.detail.frame().size.height > guidance.size.height);
+    assert!(card.detail.isAccessibilityElement() && !card.detail.isHidden());
+    assert_eq!(card.next.stringValue().to_string(), long.next);
+    assert_eq!(card.detail.stringValue().to_string(), long.reason.unwrap());
+    assert!(card.detail.frame().max().y < card.next.frame().min().y);
+    assert!(card.next.frame().max().y < card.delivery.frame().min().y);
+    assert_eq!((card.copy.frame(), card.show.frame()), (copy, show));
+    card.update(result, true, false);
+    assert_eq!(card.next.stringValue().to_string(), result.next);
+    assert_eq!(card.view.frame().size.height, short);
+    assert!(card.detail.isHidden() && !card.detail.isAccessibilityElement());
+    println!(
+        "quick-panel result layout: full long labels grew from {short} to {taller} pt and returned to {short} pt; native action frames stayed separate"
+    );
+}
+
 pub(in crate::app::quick_panel) fn copy_current_result(mtm: MainThreadMarker) {
     const FIRST: &str = "合成听写🙂\n第一轮\t正文";
     const SECOND: &str = "第二轮 · Synthetic dictation";
@@ -82,6 +126,7 @@ pub(in crate::app::quick_panel) fn copy_current_result(mtm: MainThreadMarker) {
         assert_eq!(card.text.string().to_string(), FIRST);
     }
     assert_eq!(board.changeCount(), copied);
+    assert_eq!(target.borrow().writes, 1);
 
     panel.clear_recovery();
     render();
@@ -97,6 +142,7 @@ pub(in crate::app::quick_panel) fn copy_current_result(mtm: MainThreadMarker) {
     send(&reopened_copy);
     render();
     assert!(panel.fixture_recovery_is_empty());
+    assert_eq!(panel.recovery_slot.frame().size.height, 0.);
     assert_eq!(board.changeCount(), copied);
 
     rig.controller = d.ivars().controller.take().unwrap();

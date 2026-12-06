@@ -22,11 +22,13 @@ pub(super) use performance::{
 const WIDTH: f64 = 320.;
 const ROW_HEIGHT: f64 = 46.;
 const VISIBLE_ROWS: usize = 4;
-const HEADER_HEIGHT: f64 = 196.;
-const REASON_HEIGHT: f64 = 30.;
-const MAX_REASON_HEIGHT: f64 = 60.;
+const SETTINGS_TOP: f64 = 66.;
+const ACTION_ROW_HEIGHT: f64 = 32.;
+const STATUS_HEIGHT: f64 = 22.;
+const CHROME_HEIGHT: f64 = 34.;
+const HEADER_HEIGHT: f64 = SETTINGS_TOP + ACTION_ROW_HEIGHT + STATUS_HEIGHT + CHROME_HEIGHT;
 const UPDATE_REFRESH_INTERVAL: Duration = Duration::from_millis(250);
-const TOOLBAR_HEIGHT: f64 = 76.;
+const TOOLBAR_HEIGHT: f64 = 36.;
 const SCREEN_MARGIN: f64 = 24.; // popover arrow and screen-edge clearance
 
 #[derive(Debug, PartialEq)]
@@ -236,7 +238,7 @@ impl QuickPanel {
                 &self.header,
                 action.title(),
                 sel!(activateQuickPrimary:),
-                rect(16., 71., 154., 30.),
+                rect(16., SETTINGS_TOP, 154., 30.),
             );
             unsafe { button.setTarget(Some(&*self.actions)) };
             button.setControlSize(NSControlSize::Regular);
@@ -268,12 +270,13 @@ impl QuickPanel {
             self.reason.setAccessibilityLabel(Some(&text));
             self.reason.setToolTip(Some(&text));
             let width = self.reason.frame().size.width;
-            let height = self.reason.cell().map_or(REASON_HEIGHT, |cell| {
-                cell.cellSizeForBounds(rect(0., 0., width, MAX_REASON_HEIGHT))
-                    .height
-                    .ceil()
-                    .clamp(REASON_HEIGHT, MAX_REASON_HEIGHT)
-            });
+            let height = self
+                .reason
+                .cell()
+                .expect("native status text cell")
+                .cellSizeForBounds(rect(0., 0., width, f64::MAX))
+                .height
+                .ceil();
             self.reason.setFrameSize(NSSize::new(width, height));
         }
         let show_reason = readiness.reason.is_some();
@@ -295,29 +298,22 @@ impl QuickPanel {
             self.manage.setHidden(manage_hidden);
         }
         let action_row = readiness.action.is_some() || can_cancel;
-        let reason_y = if action_row { 102. } else { 68. };
+        let reason_y = SETTINGS_TOP + if action_row { ACTION_ROW_HEIGHT } else { 0. };
         let reason_height = if show_reason {
             self.reason.frame().size.height
         } else {
             0.
         };
         let status_y = reason_y + reason_height;
-        let header_height = status_y + 64.;
+        let header_height = status_y + STATUS_HEIGHT + CHROME_HEIGHT;
         if self.reason.frame().origin.y != reason_y {
             self.reason.setFrameOrigin(NSPoint::new(16., reason_y));
         }
         if self.header.frame().size.height != header_height {
             self.header.setFrameSize(NSSize::new(WIDTH, header_height));
             self.status.setFrameOrigin(NSPoint::new(16., status_y));
-            self.chrome.setFrameOrigin(NSPoint::new(0., status_y + 23.));
-        }
-        if manage_changed {
-            let toolbar_height = if manage_hidden { 43. } else { TOOLBAR_HEIGHT };
-            self.toolbar
-                .setFrameSize(NSSize::new(WIDTH, toolbar_height));
-            for button in [&self.files, &self.disclosure] {
-                button.setFrameOrigin(NSPoint::new(button.frame().origin.x, toolbar_height - 35.));
-            }
+            self.chrome
+                .setFrameOrigin(NSPoint::new(0., status_y + STATUS_HEIGHT));
         }
         if cancel_changed || changed {
             self.cancel.setFrameOrigin(NSPoint::new(
@@ -326,7 +322,7 @@ impl QuickPanel {
                 } else {
                     16.
                 },
-                71.,
+                SETTINGS_TOP,
             ));
         }
         changed || cancel_changed || manage_changed
@@ -652,7 +648,8 @@ impl Delegate {
         let height = HEADER_HEIGHT + TOOLBAR_HEIGHT;
         let scroll =
             NSScrollView::initWithFrame(NSScrollView::alloc(mtm), rect(0., 0., WIDTH, height));
-        scroll.setDrawsBackground(false);
+        scroll.setBackgroundColor(&NSColor::windowBackgroundColor());
+        scroll.setDrawsBackground(true);
         scroll.setHasVerticalScroller(true);
         scroll.setScrollerStyle(NSScrollerStyle::Overlay);
         scroll.setAutohidesScrollers(true);
@@ -666,7 +663,10 @@ impl Delegate {
             view
         };
         let header = section(TOOLBAR_HEIGHT, HEADER_HEIGHT);
-        let chrome = NSView::initWithFrame(NSView::alloc(mtm), rect(0., 155., WIDTH, 41.));
+        let chrome = NSView::initWithFrame(
+            NSView::alloc(mtm),
+            rect(0., HEADER_HEIGHT - CHROME_HEIGHT, WIDTH, CHROME_HEIGHT),
+        );
         header.addSubview(&chrome);
         let recovery_slot = section(TOOLBAR_HEIGHT, 0.);
         let history = history::History::new(self, section(TOOLBAR_HEIGHT, 0.));
@@ -675,13 +675,13 @@ impl Delegate {
         sources.setHidden(true);
         let actions = PanelActions::new(self);
 
-        let icon = self.icon(&chrome, "waveform.circle.fill", rect(16., 8., 21., 21.));
+        let icon = self.icon(&chrome, "waveform.circle.fill", rect(16., 7., 19., 19.));
         icon.setContentTintColor(Some(&NSColor::controlAccentColor()));
         let brand_width = if test_build::active() { 135. } else { 74. };
         let brand = self.label(
             &chrome,
             test_build::application_name(),
-            rect(45., 9., brand_width, 21.),
+            rect(42., 6., brand_width, 21.),
             14.,
         );
         brand.setFont(Some(&NSFont::boldSystemFontOfSize(14.)));
@@ -690,7 +690,7 @@ impl Delegate {
             &chrome,
             "",
             sel!(updateVoicePort:),
-            rect(121., 9., 62., 21.),
+            rect(121., 6., 62., 22.),
         );
         update.setBezelStyle(NSBezelStyle::AccessoryBarAction);
         update.setFont(Some(&NSFont::systemFontOfSize(10.)));
@@ -702,7 +702,7 @@ impl Delegate {
             &chrome,
             "打开完整界面",
             sel!(showWindow:),
-            rect(WIDTH - 134., 5., 118., 29.),
+            rect(WIDTH - 118., 4., 102., 26.),
         );
         open.setAccessibilityLabel(Some(ns_string!("打开 VoicePort 完整界面")));
         open.setAccessibilityIdentifier(Some(ns_string!("voiceport.quick.open")));
@@ -710,19 +710,24 @@ impl Delegate {
         let separator = NSBox::initWithFrame(NSBox::alloc(mtm), rect(16., 0., WIDTH - 32., 1.));
         separator.setBoxType(NSBoxType::Separator);
         chrome.addSubview(&separator);
-        let status = self.label(&header, "", rect(16., 132., WIDTH - 32., 22.), 16.);
+        let status = self.label(
+            &header,
+            "",
+            rect(
+                16.,
+                SETTINGS_TOP + ACTION_ROW_HEIGHT,
+                WIDTH - 32.,
+                STATUS_HEIGHT,
+            ),
+            16.,
+        );
         single_line(&status);
         status.setFont(Some(&NSFont::boldSystemFontOfSize(16.)));
         status.setAccessibilityElement(true);
         status.setAccessibilityRole(Some(unsafe { NSAccessibilityStaticTextRole }));
         status.setAccessibilityIdentifier(Some(ns_string!("voiceport.quick.state")));
-        let reason = self.label(
-            &header,
-            "",
-            rect(16., 100., WIDTH - 32., REASON_HEIGHT),
-            12.,
-        );
-        reason.setMaximumNumberOfLines(4);
+        let reason = self.label(&header, "", rect(16., SETTINGS_TOP, WIDTH - 32., 0.), 12.);
+        reason.setTextColor(Some(&NSColor::secondaryLabelColor()));
         reason.setHidden(true);
         reason.setAccessibilityElement(false);
         reason.setAccessibilityRole(Some(unsafe { NSAccessibilityStaticTextRole }));
@@ -732,31 +737,49 @@ impl Delegate {
             &header,
             "取消",
             sel!(cancel:),
-            rect(174., 71., 64., 30.),
+            rect(174., SETTINGS_TOP, 64., 30.),
         );
         cancel.setAccessibilityLabel(Some(ns_string!("取消听写")));
         cancel.setAccessibilityIdentifier(Some(ns_string!("voiceport.quick.cancel")));
         cancel.setHidden(true);
         cancel.setEnabled(false);
 
-        let current = self.caption(&header, "", rect(16., 46., 180., 19.));
+        let settings = self.surface(&header, rect(12., 2., WIDTH - 24., SETTINGS_TOP - 4.));
+        settings.setFillColor(&NSColor::alternatingContentBackgroundColors().objectAtIndex(1));
+        settings.setAccessibilityElement(false);
+        for (parent, x, y) in [
+            (&header, 24., 23.),
+            (&header, 24., 43.),
+            (&toolbar, 16., 35.),
+        ] {
+            let rule = NSBox::initWithFrame(NSBox::alloc(mtm), rect(x, y, WIDTH - 2. * x, 1.));
+            rule.setBoxType(NSBoxType::Separator);
+            rule.setAccessibilityElement(false);
+            parent.addSubview(&rule);
+        }
+        let current = self.caption(&header, "", rect(24., 44., 170., 18.));
         single_line(&current);
         current.setAccessibilityIdentifier(Some(ns_string!("voiceport.quick.current")));
-        let language = self.caption(&header, "", rect(200., 46., 104., 19.));
+        let language = self.caption(&header, "", rect(198., 44., 98., 18.));
         language.setAlignment(NSTextAlignment::Right);
         single_line(&language);
-        let shortcut = self.caption(&header, "", rect(16., 25., WIDTH - 32., 18.));
-        single_line(&shortcut);
-        shortcut.setAccessibilityIdentifier(Some(ns_string!("voiceport.quick.shortcut")));
-        let device = self.caption(&header, "", rect(16., 4., WIDTH - 32., 18.));
-        single_line(&device);
-        device.setAccessibilityIdentifier(Some(ns_string!("voiceport.quick.device")));
+        let setting_value = |caption, y, id| {
+            let label = self.caption(&header, caption, rect(24., y, 54., 18.));
+            label.setAccessibilityElement(false);
+            let value = self.label(&header, "", rect(80., y, 216., 18.), 11.);
+            value.setAlignment(NSTextAlignment::Right);
+            single_line(&value);
+            value.setAccessibilityIdentifier(Some(id));
+            value
+        };
+        let shortcut = setting_value("快捷键", 24., ns_string!("voiceport.quick.shortcut"));
+        let device = setting_value("麦克风", 4., ns_string!("voiceport.quick.device"));
         let files = panel_button(
             self,
             &toolbar,
             "转写音频文件…",
             sel!(showFileTranscription:),
-            rect(16., 41., 123., 28.),
+            rect(12., 4., 98., 28.),
         );
         files.setAccessibilityIdentifier(Some(ns_string!("voiceport.quick.files")));
         let manage = panel_button(
@@ -764,7 +787,7 @@ impl Delegate {
             &toolbar,
             "添加转写方式…",
             sel!(quickManageSources:),
-            rect(16., 8., 130., 28.),
+            rect(111., 4., 98., 28.),
         );
         manage.setAccessibilityIdentifier(Some(ns_string!("voiceport.quick.add")));
         let disclosure = panel_button(
@@ -772,8 +795,12 @@ impl Delegate {
             &toolbar,
             "",
             sel!(toggleQuickSources:),
-            rect(WIDTH - 164., 41., 148., 28.),
+            rect(210., 4., 98., 28.),
         );
+        for button in [&open, &files, &manage, &disclosure] {
+            button.setBordered(false);
+            button.setContentTintColor(Some(&NSColor::labelColor()));
+        }
         disclosure.setAccessibilityIdentifier(Some(ns_string!("voiceport.quick.more-sources")));
         disclosure.setAccessibilityHelp(Some(ns_string!("展开后用 Tab 或滚动查看其他来源")));
         unsafe { disclosure.setTarget(Some(&*actions)) };
@@ -837,7 +864,7 @@ impl Delegate {
         let cached = iv.menu_snapshot.borrow();
         if let Some(snapshot) = fresh.as_ref().or(cached.as_ref()) {
             let device = iv.menu_device.borrow().label(c.microphone_uid.as_deref());
-            set_label_text(&panel.device, &format!("麦克风：{device}"));
+            set_quick_value(&panel.device, "麦克风", &device);
             panel.refresh_update(self, opening, Instant::now());
             panel.refresh_contents(self, c, snapshot, &Readiness::read(c, snapshot));
         }
@@ -933,10 +960,14 @@ impl QuickPanel {
             self.current.setAccessibilityLabel(Some(&text));
             self.current.setToolTip(Some(&text));
         }
-        set_label_text(
+        if set_label_text(
             &self.language,
             &format!("语言：{}", language_name(language)),
-        );
+        ) {
+            let text = self.language.stringValue();
+            self.language.setAccessibilityLabel(Some(&text));
+            self.language.setToolTip(Some(&text));
+        }
         use voiceport_control::readiness::Hotkey;
         let shortcut_help = match d.hotkey_registration() {
             Hotkey::Registered => d.ivars().shortcut_mode.get().instruction(),
@@ -944,10 +975,11 @@ impl QuickPanel {
             Hotkey::Suspended => "正在编辑，已暂停",
             Hotkey::Unknown => "注册状态待确认",
         };
-        let shortcut_text = format!("快捷键：{} · {shortcut_help}", snapshot.shortcut);
-        if set_label_text(&self.shortcut, &shortcut_text) {
-            self.shortcut.setToolTip(Some(&self.shortcut.stringValue()));
-        }
+        set_quick_value(
+            &self.shortcut,
+            "快捷键",
+            &format!("{} · {shortcut_help}", snapshot.shortcut),
+        );
         let lock_reason = if c.discovering() {
             Some("正在检查来源，请稍候")
         } else if c.catalog_refresh_failed() {
@@ -1191,6 +1223,15 @@ fn set_label_text(label: &NSTextField, text: &str) -> bool {
     }
     label.setStringValue(&text);
     true
+}
+
+fn set_quick_value(label: &NSTextField, caption: &str, value: &str) {
+    if set_label_text(label, value) {
+        let full = NSString::from_str(&format!("{caption}：{value}"));
+        let full = (!value.is_empty()).then_some(&*full);
+        label.setAccessibilityLabel(full);
+        label.setToolTip(full);
+    }
 }
 
 fn set_button_enabled(button: &NSButton, enabled: bool) {
