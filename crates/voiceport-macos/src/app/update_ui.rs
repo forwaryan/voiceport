@@ -341,9 +341,14 @@ fn download_title(transfer: presentation::UpdateTransfer, verifying: bool) -> St
             None => "下载完成 · 正在校验并暂存…".into(),
         };
     }
+    if transfer.received_bytes == 0 {
+        return match transfer.total_bytes {
+            Some(total) => format!("正在连接下载… · {}", download_bytes(total)),
+            None => "正在连接下载…".into(),
+        };
+    }
     let mut title = match transfer.percent {
         Some(percent) => format!("下载中 {percent}%"),
-        None if transfer.received_bytes == 0 => "正在连接下载…".into(),
         None => format!(
             "下载中 · {} · 百分比不可用",
             download_bytes(transfer.received_bytes)
@@ -752,6 +757,7 @@ impl Delegate {
         };
         let (sender, receiver) = mpsc::channel();
         let progress = DownloadProgress::default();
+        progress.set_total(Some(offer.candidate.bytes));
         let worker_progress = progress.clone();
         let candidate = Arc::clone(&offer.candidate);
         let started = std::thread::Builder::new()

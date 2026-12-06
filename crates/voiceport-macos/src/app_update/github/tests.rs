@@ -1,4 +1,5 @@
 use super::*;
+use crate::app_update::{DownloadSnapshot, verify_download};
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
 use std::thread;
@@ -30,7 +31,8 @@ fn slow_loopback_body_reports_actual_bytes_and_framing() {
         listener.set_nonblocking(true).unwrap();
         let url = format!("http://{}/synthetic.zip", listener.local_addr().unwrap());
         let progress = DownloadProgress::default();
-        assert_eq!(progress.snapshot().percent(), None);
+        progress.set_total(Some(TOTAL as u64));
+        assert_eq!(progress.snapshot().percent(), Some(0));
         let client_progress = progress.clone();
         let client = thread::spawn(move || {
             tokio::runtime::Builder::new_current_thread()
@@ -45,8 +47,7 @@ fn slow_loopback_body_reports_actual_bytes_and_framing() {
                         .unwrap();
                     let response = client.get(url).send().await.unwrap();
                     assert_eq!(response.status(), StatusCode::OK);
-                    // The final response may be shorter than the earlier metadata.
-                    read_body(response, (TOTAL * 2) as u64, Some(&client_progress)).await
+                    read_body(response, TOTAL as u64, Some(&client_progress)).await
                 })
         });
 
@@ -86,7 +87,7 @@ fn slow_loopback_body_reports_actual_bytes_and_framing() {
         send_bytes(&mut connection, &[1; 512], chunked);
         wait_for(|| progress.snapshot().received == 512);
         let first = progress.snapshot();
-        assert_eq!(first.percent(), (!chunked).then_some(12));
+        assert_eq!(first.percent(), Some(12));
         assert_eq!(first.rate(Instant::now()), None);
 
         thread::sleep(Duration::from_millis(550));
@@ -94,12 +95,12 @@ fn slow_loopback_body_reports_actual_bytes_and_framing() {
         wait_for(|| progress.snapshot().received == 768);
         let second = progress.snapshot();
         let slow = second.rate(Instant::now()).unwrap();
-        assert_eq!(second.percent(), (!chunked).then_some(18));
+        assert_eq!(second.percent(), Some(18));
         if truncated {
             drop(connection);
             assert!(matches!(
                 client.join().unwrap(),
-                Err(PublicError::Connection)
+                Err(PublicError::InvalidAsset)
             ));
             assert!(!progress.snapshot().verifying);
             println!(
@@ -114,7 +115,7 @@ fn slow_loopback_body_reports_actual_bytes_and_framing() {
         let third = progress.snapshot();
         let fast = third.rate(Instant::now()).unwrap();
         assert!(fast > slow, "{fast} should exceed {slow}");
-        assert_eq!(third.percent(), (!chunked).then_some(68));
+        assert_eq!(third.percent(), Some(68));
         send_bytes(&mut connection, &[4; TOTAL - 2816], chunked);
         if chunked {
             connection.write_all(b"0\r\n\r\n").unwrap();
@@ -122,9 +123,9 @@ fn slow_loopback_body_reports_actual_bytes_and_framing() {
         let bytes = client.join().unwrap().unwrap();
         assert_eq!(bytes.len(), TOTAL);
         assert_eq!(progress.snapshot().received, TOTAL as u64);
-        assert_eq!(progress.snapshot().percent(), (!chunked).then_some(99));
+        assert_eq!(progress.snapshot().percent(), Some(99));
         progress.verifying();
-        assert_eq!(progress.snapshot().percent(), (!chunked).then_some(100));
+        assert_eq!(progress.snapshot().percent(), Some(100));
         assert_eq!(progress.snapshot().rate(Instant::now()), None);
         println!(
             "loopback {}: 512 → 768 → 2816 → {TOTAL} B, {:?} → {:?} → {:?} → {:?}%, {slow} → {fast} B/s, complete before verification",
@@ -137,6 +138,220 @@ fn slow_loopback_body_reports_actual_bytes_and_framing() {
             second.percent(),
             third.percent(),
             progress.snapshot().percent(),
+        );
+    }
+}
+
+type Reply = &'static [(u64, &'static str)];
+const ARCHIVE_HEADER: &str = "HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: close\r\n\r\n";
+const VALID: Reply = &[(0, ARCHIVE_HEADER), (0, "12345678")];
+const NO_RESPONSE: Reply = &[(2_000, ARCHIVE_HEADER)];
+const NO_BODY: Reply = &[(0, ARCHIVE_HEADER), (2_000, "12345678")];
+const IDLE: Duration = Duration::from_millis(400);
+const TOTAL: Duration = Duration::from_secs(4);
+
+async fn fixture_download(
+    direct: Reply,
+    asset: Reply,
+    deadline: Duration,
+) -> (
+    std::result::Result<Vec<u8>, PublicError>,
+    Vec<String>,
+    DownloadSnapshot,
+) {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let (sent, mut requests) = tokio::sync::mpsc::unbounded_channel();
+    let server = tokio::spawn(async move {
+        loop {
+            let (stream, _) = listener.accept().await.unwrap();
+            let sent = sent.clone();
+            tokio::spawn(async move {
+                let mut stream = BufReader::new(stream);
+                let mut line = String::new();
+                assert_ne!(stream.read_line(&mut line).await.unwrap(), 0);
+                let path = line.split_ascii_whitespace().nth(1).unwrap().to_owned();
+                let mut accept = false;
+                loop {
+                    line.clear();
+                    assert_ne!(stream.read_line(&mut line).await.unwrap(), 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                    let lower = line.to_ascii_lowercase();
+                    assert!(!lower.starts_with("authorization:"));
+                    accept |= lower.trim_end() == "accept: application/octet-stream";
+                }
+                assert!(accept);
+                let reply = if path == "/download" { direct } else { asset };
+                sent.send(path).unwrap();
+                for &(delay, bytes) in reply {
+                    if delay > 0 {
+                        tokio::time::sleep(Duration::from_millis(delay)).await;
+                    }
+                    if stream.get_mut().write_all(bytes.as_bytes()).await.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+    let client = Client::builder()
+        .no_proxy()
+        .redirect(Policy::none())
+        .read_timeout(IDLE)
+        .build()
+        .unwrap();
+    let progress = DownloadProgress::default();
+    progress.set_total(Some(8));
+    let result = download_public(
+        &client,
+        &format!("{base}/download"),
+        &format!("{base}/{}", asset_endpoint(23)),
+        8,
+        &progress,
+        deadline,
+    )
+    .await;
+    server.abort();
+    let mut paths = Vec::new();
+    while let Ok(path) = requests.try_recv() {
+        paths.push(path);
+    }
+    (result, paths, progress.snapshot())
+}
+
+#[tokio::test]
+async fn public_direct_and_zero_byte_fallback() {
+    let (result, paths, progress) = fixture_download(VALID, NO_RESPONSE, TOTAL).await;
+    assert_eq!(result.unwrap(), b"12345678");
+    assert_eq!(paths, ["/download"]);
+    assert_eq!(progress.percent(), Some(99));
+
+    for direct in [NO_RESPONSE, NO_BODY] {
+        let (result, paths, progress) = fixture_download(direct, VALID, TOTAL).await;
+        assert_eq!(result.unwrap(), b"12345678");
+        assert_eq!(
+            paths,
+            ["/download", "/repos/forwaryan/voiceport/releases/assets/23"]
+        );
+        assert_eq!(progress.received, 8);
+    }
+
+    let (result, paths, progress) = fixture_download(NO_RESPONSE, NO_RESPONSE, TOTAL).await;
+    assert_eq!(result, Err(PublicError::TimedOut));
+    assert_eq!(
+        paths,
+        ["/download", "/repos/forwaryan/voiceport/releases/assets/23"]
+    );
+    assert_eq!(progress.received, 0);
+    assert!(!progress.verifying);
+    assert!(public_download_message(result.unwrap_err()).contains("重试"));
+}
+
+#[tokio::test]
+async fn public_transfer_separates_idle_and_elapsed_timeouts() {
+    const SLOW: Reply = &[
+        (0, ARCHIVE_HEADER),
+        (0, "12"),
+        (180, "34"),
+        (180, "56"),
+        (180, "78"),
+    ];
+    const STALL: Reply = &[(0, ARCHIVE_HEADER), (0, "12"), (2_000, "345678")];
+    let (result, paths, progress) = fixture_download(NO_RESPONSE, SLOW, TOTAL).await;
+    assert_eq!(result.unwrap(), b"12345678");
+    assert_eq!(paths.len(), 2);
+    assert_eq!(progress.received, 8);
+
+    let (result, paths, progress) = fixture_download(STALL, VALID, TOTAL).await;
+    assert_eq!(result, Err(PublicError::TimedOut));
+    assert_eq!(paths, ["/download"]);
+    assert_eq!(progress.received, 2);
+    assert_eq!(progress.percent(), Some(25));
+
+    // The first route uses 400 ms of a shared budget. The fallback is still
+    // sending within each idle interval when the total deadline ends it.
+    let (result, paths, progress) =
+        fixture_download(NO_RESPONSE, SLOW, Duration::from_millis(700)).await;
+    assert_eq!(result, Err(PublicError::TimedOut));
+    assert_eq!(paths.len(), 2);
+    assert!((1..8).contains(&progress.received));
+    assert!(!progress.verifying);
+}
+
+#[tokio::test]
+async fn public_invalid_asset_is_not_retried_or_promoted_to_verification() {
+    const SHORT_HEADER: Reply = &[(
+        0,
+        "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n12",
+    )];
+    const TRUNCATED: Reply = &[(0, ARCHIVE_HEADER), (10, "12")];
+    const OVERSIZED: Reply = &[(0, "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n123456789")];
+    const JSON: Reply = &[(
+        0,
+        "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.github+json; charset=utf-8\r\nContent-Length: 8\r\nConnection: close\r\n\r\n{\"id\":1}",
+    )];
+    const PARTIAL: Reply = &[(
+        0,
+        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-1/8\r\nContent-Length: 2\r\nConnection: close\r\n\r\n12",
+    )];
+    for reply in [SHORT_HEADER, TRUNCATED, OVERSIZED, JSON, PARTIAL] {
+        let (result, paths, progress) = fixture_download(reply, VALID, TOTAL).await;
+        assert_eq!(result, Err(PublicError::InvalidAsset));
+        assert_eq!(paths, ["/download"]);
+        assert!(progress.received <= 8);
+        assert!(!progress.verifying);
+        assert_eq!(
+            public_download_message(result.unwrap_err()),
+            INVALID_DOWNLOAD
+        );
+    }
+    let (result, paths, _) = fixture_download(NO_RESPONSE, JSON, TOTAL).await;
+    assert_eq!(result, Err(PublicError::InvalidAsset));
+    assert_eq!(paths.len(), 2);
+
+    let update = Update {
+        version: "0.3.27".into(),
+        tag: "v0.3.27".into(),
+        asset_name: "VoicePort-v0.3.27-macos-arm64.zip".into(),
+        id: 23,
+        digest: [0; 32],
+        bytes: 8,
+        source: Source::Public,
+    };
+    let (result, paths, _) = fixture_download(NO_RESPONSE, VALID, TOTAL).await;
+    assert_eq!(paths.len(), 2);
+    assert_eq!(
+        verify_download(&result.unwrap(), &update),
+        Err(INVALID_DOWNLOAD)
+    );
+}
+
+#[test]
+fn asset_redirects_allow_only_the_official_https_hosts_and_bounded_hops() {
+    for host in [
+        "release-assets.githubusercontent.com",
+        "objects.githubusercontent.com",
+    ] {
+        let url = Url::parse(&format!("https://{host}/asset")).unwrap();
+        assert!(allowed_asset_redirect(&url, 3));
+        assert!(!allowed_asset_redirect(&url, 4));
+    }
+    for url in [
+        "http://release-assets.githubusercontent.com/asset",
+        "https://release-assets.githubusercontent.com:8443/asset",
+        "https://user:pass@release-assets.githubusercontent.com/asset",
+        "https://release-assets.githubusercontent.com.example.org/asset",
+        "https://api.github.com/repos/forwaryan/voiceport/releases/assets/23",
+        "https://github.com/other/repo/releases/download/v1/asset",
+    ] {
+        assert!(
+            !allowed_asset_redirect(&Url::parse(url).unwrap(), 1),
+            "{url}"
         );
     }
 }

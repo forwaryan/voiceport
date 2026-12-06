@@ -117,15 +117,13 @@ impl Delegate {
 
         let begin = || {
             let (done, progress) = self.begin_fixture_download();
-            assert_eq!(item.title().to_string(), "正在连接下载…");
+            assert_eq!(item.title().to_string(), "正在连接下载… · 1.2 KB");
             assert!(item.isEnabled());
             read(&|page| {
                 assert_eq!(page.status.stringValue().to_string(), "正在连接下载…");
-                assert_eq!(
-                    page.metrics.stringValue().to_string(),
-                    "已下载 0 B · 总量未知"
-                );
-                assert!(page.progress.isHidden());
+                assert_eq!(page.metrics.stringValue().to_string(), "更新包大小 1.2 KB");
+                assert!(!page.progress.isHidden());
+                assert_eq!(page.progress.doubleValue(), 0.);
                 assert!(!page.install.isEnabled());
             });
             (done, progress)
@@ -215,6 +213,7 @@ impl Delegate {
         assert!(self.take_staged_for_install().is_none());
 
         let (done, retry) = begin();
+        retry.set_total(None);
         retry.received(500);
         std::thread::sleep(Duration::from_millis(550));
         retry.received(1_500);

@@ -20,6 +20,7 @@ pub(super) use install::{
 
 pub(super) const RELEASES_PAGE: &str = "https://github.com/forwaryan/voiceport/releases";
 const MAX_ZIP: u64 = 64 * 1024 * 1024;
+const INVALID_DOWNLOAD: &str = "更新包不完整或未通过大小、SHA-256 校验。";
 pub(super) const TEST_BUILD_UPDATES_DISABLED: &str = "VoicePort Test 已停用软件更新。";
 pub(super) type Result<T> = std::result::Result<T, &'static str>;
 
@@ -68,7 +69,7 @@ pub(super) struct Update {
     asset_name: String,
     id: u64,
     digest: [u8; 32],
-    bytes: u64,
+    pub(super) bytes: u64,
     source: github::Source,
 }
 
@@ -264,7 +265,7 @@ fn verify_download(bytes: &[u8], update: &Update) -> Result<()> {
     if bytes.len() as u64 != update.bytes
         || digest::digest(&digest::SHA256, bytes).as_ref() != update.digest
     {
-        return Err("更新包的大小或 SHA-256 不匹配；未安装。");
+        return Err(INVALID_DOWNLOAD);
     }
     Ok(())
 }

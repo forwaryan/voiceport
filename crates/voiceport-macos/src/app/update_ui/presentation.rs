@@ -61,6 +61,7 @@ impl UpdateViewPhase {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(in crate::app) struct UpdateTransfer {
     pub received_bytes: u64,
+    pub total_bytes: Option<u64>,
     pub percent: Option<u64>,
     pub bytes_per_second: Option<f64>,
     pub stalled: bool,
@@ -70,6 +71,7 @@ impl UpdateTransfer {
     pub(super) fn read(progress: DownloadSnapshot, receiving: bool, now: Instant) -> Self {
         Self {
             received_bytes: progress.received,
+            total_bytes: progress.total,
             percent: progress.percent(),
             bytes_per_second: if receiving { progress.rate(now) } else { None },
             stalled: receiving && progress.stalled(now),
@@ -121,7 +123,7 @@ impl UpdateUi {
                     snapshot.refresh_error = offer.refresh_error;
                     if progress.verifying {
                         Verifying
-                    } else if progress.received == 0 && progress.percent().is_none() {
+                    } else if progress.received == 0 {
                         Connecting
                     } else {
                         Downloading

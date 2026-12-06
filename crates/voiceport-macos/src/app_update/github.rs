@@ -1,8 +1,8 @@
 use super::{
-    CommandFailed, DownloadProgress, RELEASES_PAGE, Result, Update, bounded_output,
-    bounded_output_with_progress,
+    CommandFailed, DownloadProgress, INVALID_DOWNLOAD, RELEASES_PAGE, Result, Update,
+    bounded_output, bounded_output_with_progress,
 };
-use reqwest::{Response, StatusCode, header, redirect::Policy};
+use reqwest::{Client, Response, StatusCode, Url, header, redirect::Policy};
 use std::fs;
 use std::io;
 use std::os::unix::fs::PermissionsExt;
@@ -14,6 +14,8 @@ const REPO: &str = "repos/forwaryan/voiceport";
 const LATEST: &str = "repos/forwaryan/voiceport/releases/latest";
 const MAX_METADATA: u64 = 1024 * 1024;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+const ASSET_IDLE_TIMEOUT: Duration = Duration::from_secs(20);
+const ASSET_TOTAL_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 
 #[derive(Debug)]
 pub(super) enum Source {
@@ -21,49 +23,42 @@ pub(super) enum Source {
     Cli(PathBuf),
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PublicError {
     Restricted,
     RateLimited,
     Connection,
+    TimedOut,
     Response,
+    InvalidAsset,
+}
+
+fn public_client() -> reqwest::ClientBuilder {
+    Client::builder()
+        .https_only(true)
+        .referer(false)
+        .user_agent("VoicePort-Updater")
+        .connect_timeout(Duration::from_secs(10))
+}
+
+fn allowed_asset_redirect(url: &Url, hops: usize) -> bool {
+    hops <= 3
+        && url.scheme() == "https"
+        && url.port_or_known_default() == Some(443)
+        && url.username().is_empty()
+        && url.password().is_none()
+        && matches!(
+            url.host_str(),
+            Some("release-assets.githubusercontent.com" | "objects.githubusercontent.com")
+        )
 }
 
 async fn get(
+    client: &Client,
     url: &str,
     limit: u64,
     progress: Option<&DownloadProgress>,
 ) -> std::result::Result<Vec<u8>, PublicError> {
-    let redirect = if progress.is_some() {
-        Policy::custom(|attempt| {
-            let url = attempt.url();
-            if attempt.previous().len() <= 3
-                && url.scheme() == "https"
-                && url.port_or_known_default() == Some(443)
-                && url.username().is_empty()
-                && url.password().is_none()
-                && matches!(
-                    url.host_str(),
-                    Some("release-assets.githubusercontent.com" | "objects.githubusercontent.com")
-                )
-            {
-                attempt.follow()
-            } else {
-                attempt.error("unexpected GitHub asset redirect")
-            }
-        })
-    } else {
-        Policy::none()
-    };
-    let client = reqwest::Client::builder()
-        .https_only(true)
-        .redirect(redirect)
-        .referer(false)
-        .user_agent("VoicePort-Updater")
-        .connect_timeout(Duration::from_secs(10))
-        .timeout(REQUEST_TIMEOUT)
-        .build()
-        .map_err(|_| PublicError::Connection)?;
     let response = client
         .get(url)
         .header(
@@ -79,12 +74,15 @@ async fn get(
         .map_err(|error| {
             if error.is_redirect() {
                 PublicError::Response
+            } else if error.is_timeout() {
+                PublicError::TimedOut
             } else {
                 PublicError::Connection
             }
         })?;
     match response.status() {
         StatusCode::OK => (),
+        StatusCode::PARTIAL_CONTENT if progress.is_some() => return Err(PublicError::InvalidAsset),
         StatusCode::TOO_MANY_REQUESTS => return Err(PublicError::RateLimited),
         StatusCode::FORBIDDEN
             if response
@@ -108,46 +106,83 @@ async fn read_body(
     progress: Option<&DownloadProgress>,
 ) -> std::result::Result<Vec<u8>, PublicError> {
     let length = response.content_length();
-    if length.is_some_and(|size| size > limit) {
-        return Err(PublicError::Response);
-    }
-    if let Some(progress) = progress {
-        // Public URLs address the asset by name. If the response does not
-        // give a usable size, an earlier release lookup may describe another asset.
+    let invalid_body = if progress.is_some() {
         let headers = response.headers();
-        if !headers.contains_key(header::CONTENT_RANGE)
-            && !headers.contains_key(header::CONTENT_ENCODING)
+        let json = headers
+            .get(header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.split(';').next())
+            .is_some_and(|mime| {
+                let mime = mime.trim().to_ascii_lowercase();
+                mime == "application/json" || mime.ends_with("+json")
+            });
+        if json
+            || headers.contains_key(header::CONTENT_RANGE)
+            || headers.contains_key(header::CONTENT_ENCODING)
+            || length.is_some_and(|size| size != limit)
         {
-            progress.set_total(length);
+            return Err(PublicError::InvalidAsset);
         }
+        PublicError::InvalidAsset
+    } else {
+        PublicError::Response
+    };
+    if length.is_some_and(|size| size > limit) {
+        return Err(invalid_body);
     }
     let mut bytes = Vec::new();
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .map_err(|_| PublicError::Connection)?
-    {
+    while let Some(chunk) = response.chunk().await.map_err(|error| {
+        if error.is_timeout() {
+            PublicError::TimedOut
+        } else if progress.is_some() {
+            PublicError::InvalidAsset
+        } else {
+            PublicError::Connection
+        }
+    })? {
         if bytes.len() as u64 + chunk.len() as u64 > limit {
-            return Err(PublicError::Response);
+            return Err(invalid_body);
         }
         bytes.extend_from_slice(&chunk);
         if let Some(progress) = progress {
             progress.received(bytes.len() as u64);
         }
     }
+    if progress.is_some() && bytes.len() as u64 != limit {
+        return Err(PublicError::InvalidAsset);
+    }
     Ok(bytes)
 }
 
-fn public_get(
-    url: &str,
+async fn download_public(
+    client: &Client,
+    direct: &str,
+    asset: &str,
     limit: u64,
-    progress: Option<&DownloadProgress>,
+    progress: &DownloadProgress,
+    deadline: Duration,
 ) -> std::result::Result<Vec<u8>, PublicError> {
+    // Both routes share one elapsed budget. Restart only before any body bytes
+    // arrive, so a working slow connection or corrupt response cannot trigger it.
+    tokio::time::timeout(deadline, async {
+        match get(client, direct, limit, Some(progress)).await {
+            Err(PublicError::Connection | PublicError::TimedOut)
+                if progress.snapshot().received == 0 =>
+            {
+                get(client, asset, limit, Some(progress)).await
+            }
+            result => result,
+        }
+    })
+    .await
+    .map_err(|_| PublicError::TimedOut)?
+}
+
+fn public_runtime() -> std::result::Result<tokio::runtime::Runtime, PublicError> {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
-        .map_err(|_| PublicError::Connection)?
-        .block_on(get(url, limit, progress))
+        .map_err(|_| PublicError::Connection)
 }
 
 fn executable(candidates: impl IntoIterator<Item = PathBuf>) -> Option<PathBuf> {
@@ -203,10 +238,12 @@ fn latest_with(
         Err(PublicError::RateLimited) => {
             "GitHub 限制了公开查询，且未找到 GitHub CLI（gh）；请稍后重试。"
         }
-        Err(PublicError::Connection) => {
+        Err(PublicError::Connection | PublicError::TimedOut) => {
             return Err("无法连接 GitHub 或查询超时，请检查网络后重试。");
         }
-        Err(PublicError::Response) => return Err("GitHub 返回了异常的发布响应，请稍后重试。"),
+        Err(PublicError::Response | PublicError::InvalidAsset) => {
+            return Err("GitHub 返回了异常的发布响应，请稍后重试。");
+        }
     };
     let gh = find_cli(home).ok_or(unavailable)?;
     let bytes = bounded_output(
@@ -234,12 +271,66 @@ fn latest_with(
 }
 
 pub(super) fn latest(home: &Path) -> Result<(Vec<u8>, Source)> {
-    let response = public_get(
-        &format!("https://api.github.com/{LATEST}"),
-        MAX_METADATA,
-        None,
-    );
+    let response = public_runtime().and_then(|runtime| {
+        let client = public_client()
+            .redirect(Policy::none())
+            .timeout(REQUEST_TIMEOUT)
+            .build()
+            .map_err(|_| PublicError::Connection)?;
+        runtime.block_on(get(
+            &client,
+            &format!("https://api.github.com/{LATEST}"),
+            MAX_METADATA,
+            None,
+        ))
+    });
     latest_with(home, response, github_client)
+}
+
+fn asset_endpoint(id: u64) -> String {
+    format!("{REPO}/releases/assets/{id}")
+}
+
+fn public_archive(update: &Update, progress: &DownloadProgress) -> Result<Vec<u8>> {
+    let client = public_client()
+        .redirect(Policy::custom(|attempt| {
+            if allowed_asset_redirect(attempt.url(), attempt.previous().len()) {
+                attempt.follow()
+            } else {
+                attempt.error("unexpected GitHub asset redirect")
+            }
+        }))
+        .retry(reqwest::retry::never())
+        .read_timeout(ASSET_IDLE_TIMEOUT)
+        .build();
+    public_runtime()
+        .and_then(|runtime| {
+            let client = client.map_err(|_| PublicError::Connection)?;
+            runtime.block_on(download_public(
+                &client,
+                &format!(
+                    "{RELEASES_PAGE}/download/{}/{}",
+                    update.tag, update.asset_name
+                ),
+                &format!("https://api.github.com/{}", asset_endpoint(update.id)),
+                update.bytes,
+                progress,
+                ASSET_TOTAL_TIMEOUT,
+            ))
+        })
+        .map_err(public_download_message)
+}
+
+fn public_download_message(error: PublicError) -> &'static str {
+    match error {
+        PublicError::TimedOut => "更新包下载超时，请检查网络后重试。",
+        PublicError::InvalidAsset => INVALID_DOWNLOAD,
+        PublicError::RateLimited => "GitHub 限制了更新包下载，请稍后重试。",
+        PublicError::Response => "GitHub 返回了异常的下载响应，请稍后重试。",
+        PublicError::Connection | PublicError::Restricted => {
+            "无法从 GitHub 下载更新包，请检查网络后重试。"
+        }
+    }
 }
 
 pub(super) fn download(
@@ -247,33 +338,21 @@ pub(super) fn download(
     update: &Update,
     progress: &DownloadProgress,
 ) -> Result<Vec<u8>> {
+    progress.set_total(Some(update.bytes));
     match &update.source {
-        Source::Public => public_get(
-            &format!(
-                "{RELEASES_PAGE}/download/{}/{}",
-                update.tag, update.asset_name
+        Source::Public => public_archive(update, progress),
+        Source::Cli(gh) => bounded_output_with_progress(
+            &mut github(
+                gh,
+                home,
+                &asset_endpoint(update.id),
+                "Accept: application/octet-stream",
             ),
             update.bytes,
-            Some(progress),
+            REQUEST_TIMEOUT,
+            Some(progress.clone()),
         )
-        .map_err(|_| "无法从 GitHub 下载更新包，请检查网络或查看发布页。"),
-        Source::Cli(gh) => {
-            // gh emits the body without headers. This endpoint pins the same
-            // asset ID whose validated size we received with the release.
-            progress.set_total(Some(update.bytes));
-            bounded_output_with_progress(
-                &mut github(
-                    gh,
-                    home,
-                    &format!("{REPO}/releases/assets/{}", update.id),
-                    "Accept: application/octet-stream",
-                ),
-                update.bytes,
-                REQUEST_TIMEOUT,
-                Some(progress.clone()),
-            )
-            .map_err(|_| "GitHub CLI 下载失败，请检查 GitHub 登录状态、仓库权限和网络。")
-        }
+        .map_err(|_| "GitHub CLI 下载失败，请检查 GitHub 登录状态、仓库权限和网络。"),
     }
 }
 
