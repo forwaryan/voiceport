@@ -65,6 +65,100 @@ fn cli_start(fixture: &Fixture<'_>) -> String {
     reply["data"]["operation"].as_str().unwrap().into()
 }
 
+fn binding_retry(
+    fixture: &Fixture<'_>,
+    backend: &Backend,
+    asr: &crate::controller::AudioFixtureAsr,
+) {
+    use objc2_core_audio::kAudioHardwareIllegalOperationError as REJECTED;
+    use voiceport_control::CaptureSignal;
+
+    let owner = &fixture.owner;
+    let stroke = Stroke::fixture_stroke(270);
+    let (edges, incoming) = std::sync::mpsc::channel();
+    owner.ivars().hotkey_rx.replace(Some(incoming));
+    owner.ivars().shortcut_mode.set(ShortcutMode::Toggle);
+    let press = || {
+        edges
+            .send(HotKeyEvent::Press(KeyPress {
+                stroke,
+                at: Instant::now(),
+                application: None,
+                target: None,
+            }))
+            .unwrap();
+    };
+    owner.with_controller(|c| c.microphone_uid = None);
+    backend.reject_next_binding(REJECTED);
+    backend.reject_next_binding(REJECTED);
+    let before = backend.counts();
+    press();
+    phase(fixture, Phase::Failed);
+    released(fixture);
+    assert_eq!(
+        backend.counts(),
+        (before.0 + 2, before.1, before.2, before.3)
+    );
+    asr.assert_no_job();
+
+    backend.reject_next_binding(REJECTED);
+    let first = backend.block_next_open();
+    let retry = backend.block_next_open();
+    first.send(true).unwrap();
+    press();
+    until(|| backend.counts().0 == before.0 + 4);
+    let mut cancelled_generation = 0;
+    owner.with_controller(|c| cancelled_generation = c.state.generation());
+    press();
+    phase(fixture, Phase::Idle);
+    owner.with_controller(|c| assert!(c.audio_input_busy()));
+    assert_eq!(
+        fixture.call(&["dictation", "start", "--source", CHATGPT], 4)["error"]["code"],
+        "busy"
+    );
+    retry.send(true).unwrap();
+    released(fixture);
+    assert_eq!(
+        backend.counts(),
+        (before.0 + 4, before.1, before.2, before.3)
+    );
+    asr.assert_no_job();
+
+    owner.with_controller(|c| c.microphone_uid = Some("fixture-2".into()));
+    backend.reject_next_binding(REJECTED);
+    press();
+    phase(fixture, Phase::Recording);
+    sampled(fixture);
+    let mut generation = 0;
+    owner.with_controller(|c| {
+        generation = c.state.generation();
+        assert_ne!(generation, cancelled_generation);
+        assert!(c.capture_level().is_some_and(|level| level > 0));
+    });
+    asr.stale_reply(cancelled_generation);
+    press();
+    until(|| asr.complete(generation));
+    phase(fixture, Phase::Ready);
+    released(fixture);
+    owner.with_controller(|c| {
+        let diagnostics = c.gui_dictation_diagnostics().unwrap();
+        let capture = diagnostics.capture.unwrap();
+        assert_eq!(capture.generation, generation);
+        assert_eq!(capture.signal, CaptureSignal::Signal);
+        assert!(diagnostics.timings.capture_first_frame_ms.is_some());
+        assert_eq!(c.transcript, "Synthetic capture result");
+        c.microphone_uid = None;
+    });
+    asr.assert_no_job();
+    assert_eq!(
+        backend.counts(),
+        (before.0 + 6, before.1 + 1, before.2 + 1, before.3 + 1)
+    );
+    println!(
+        "audio-start binding rejection: bounded retry, cancellation, release, one signal and ASR job"
+    );
+}
+
 fn baseline_comparison(fixture: &Fixture<'_>, backend: &Backend) {
     let opens = backend.counts().0;
     let resume = backend.block_next_open();
@@ -1370,6 +1464,9 @@ pub fn isolated_audio_start_regression(
     println!("audio-start immediate stop: admitted input with zero frames did not submit ASR");
 
     ready_cue::exercise(&fixture, &backend, &asr, alert_probe, alert_count);
+
+    prepare();
+    binding_retry(&fixture, &backend, &asr);
 
     prepare();
     let first = backend.counts();
