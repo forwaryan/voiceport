@@ -150,7 +150,7 @@ fn stage_hint(stage: &str) -> &'static str {
     match stage {
         "accessibility" => "请在系统设置中检查辅助功能授权。",
         "secureInput" | "sensitive" => "安全输入或密码框不支持自动输入。",
-        "application" | "focus" => "无法确认原输入框，未切换输入目标。",
+        "application" | "focus" => "原输入框不可用或已改变。",
         "role" | "disabled" | "writable" => "原控件只读或不可安全编辑。",
         "content" | "selection" | "ownership" | "userInput" | "revision" => {
             "原文字或光标位置已变，已停止。"

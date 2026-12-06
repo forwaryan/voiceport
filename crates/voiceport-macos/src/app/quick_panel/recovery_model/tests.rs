@@ -116,7 +116,8 @@ fn permission_readonly_focus_become_specific_terminal_guidance() {
         ("accessibility", "辅助功能授权"),
         ("writable", "只读"),
         ("disabled", "只读"),
-        ("focus", "未切换输入目标"),
+        ("application", "原输入框不可用"),
+        ("focus", "原输入框不可用"),
     ] {
         let mut delivery = DeliveryReceipt::default();
         delivery.waiting();
@@ -143,7 +144,7 @@ fn focus_loss_after_a_write_differs_from_a_prewrite_stop() {
     let model = for_receipt(Phase::Ready, &receipt);
     assert_eq!(model.outcome, Outcome::Partial);
     assert!(model.next.contains("先检查"));
-    assert!(model.reason.unwrap().contains("未切换输入目标"));
+    assert_eq!(model.reason, Some("原输入框不可用或已改变。"));
 }
 
 #[test]

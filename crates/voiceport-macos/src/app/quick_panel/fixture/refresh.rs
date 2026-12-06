@@ -70,7 +70,7 @@ pub(super) fn run(mtm: MainThreadMarker, cli: &Path) {
     assert!(panel.device.stringValue().is_empty());
     d.prepare_quick_panel(panel);
     assert_eq!(primary(panel).0, Action::Start);
-    assert_eq!(panel.device.stringValue().to_string(), "麦克风：指定输入");
+    assert_eq!(panel.device.stringValue().to_string(), "指定输入");
     assert!(panel.update.isHidden());
     assert!(!panel.is_shown());
 
@@ -118,7 +118,7 @@ pub(super) fn run(mtm: MainThreadMarker, cli: &Path) {
     open.sort_unstable();
     let p95 = open[(open.len() * 95).div_ceil(100) - 1];
     assert!(p95 <= Duration::from_millis(100), "open prep p95 {p95:?}");
-    assert_eq!(panel.device.stringValue().to_string(), "麦克风：指定输入");
+    assert_eq!(panel.device.stringValue().to_string(), "指定输入");
     assert!(!panel.update.isHidden());
     assert_eq!(panel.update.title().to_string(), "检查中");
     let mut queries = Vec::new();
@@ -170,10 +170,11 @@ pub(super) fn run(mtm: MainThreadMarker, cli: &Path) {
         .borrow_mut()
         .poll(Some("fixture-b"), false, Instant::now(), no_query);
     d.with_controller(|c| d.refresh_quick_panel(c, false));
-    assert_eq!(panel.device.stringValue().to_string(), "麦克风：指定输入");
+    assert_eq!(panel.device.stringValue().to_string(), "指定输入");
     d.prepare_quick_panel(panel);
+    assert_eq!(panel.device.stringValue().to_string(), "指定输入 · 新设备");
     assert_eq!(
-        panel.device.stringValue().to_string(),
+        panel.device.accessibilityLabel().unwrap().to_string(),
         "麦克风：指定输入 · 新设备"
     );
 

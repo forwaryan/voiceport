@@ -146,12 +146,36 @@ pub(in crate::app) fn run(
     assert!(panel.manage.accessibilityHelp().is_some());
     assert!(panel.sources.isHidden());
     assert_eq!(panel.disclosure.title().to_string(), "更多来源（40）");
+    let mut right = 0.;
+    for (button, action) in [
+        (&panel.files, sel!(showFileTranscription:)),
+        (&panel.manage, sel!(quickManageSources:)),
+        (&panel.disclosure, sel!(toggleQuickSources:)),
+    ] {
+        let frame = button.frame();
+        assert!(!button.isHidden() && button.action() == Some(action));
+        assert_eq!((frame.origin.y, frame.size.height), (4., 28.));
+        assert!(frame.min().x >= right && frame.max().x <= WIDTH);
+        assert!(button.cell().unwrap().cellSize().width <= frame.size.width);
+        right = frame.max().x;
+    }
+    assert_eq!(panel.open.action(), Some(sel!(showWindow:)));
+    assert!(panel.open.cell().unwrap().cellSize().width <= panel.open.frame().size.width);
     let collapsed = panel.scroll.bounds().size.height;
     let rendered_at = capture(&panel, &window, output, "dark-busy.png");
     println!(
         "native-ui-timing: busy_offscreen_refresh_us {}",
         rendered_at.duration_since(busy_update).as_micros()
     );
+    let previous_language = std::mem::replace(&mut c.language, "id".into());
+    render(&panel, &d, &c);
+    let language = "语言：Bahasa Indonesia";
+    assert_eq!(
+        panel.language.accessibilityLabel().unwrap().to_string(),
+        language
+    );
+    assert_eq!(panel.language.toolTip().unwrap().to_string(), language);
+    c.language = previous_language;
     panel.expanded.set(true);
     c.state.phase = Phase::Idle;
     render(&panel, &d, &c);
@@ -289,19 +313,41 @@ pub(in crate::app) fn run(
     assert_eq!(unsafe { copy.nextKeyView() }.as_deref(), Some(&***show));
     assert_eq!(unsafe { show.previousKeyView() }.as_deref(), Some(&***copy));
     assert!(window.makeFirstResponder(Some(&copy)));
+    let card = unsafe { copy.superview() }.unwrap();
+    card.scrollRectToVisible(card.bounds());
+    check_viewport(&panel, &card);
     check_viewport(&panel, &show);
     check_viewport(&panel, &copy);
     capture(&panel, &window, output, "dark-small-recovery.png");
+    if let Some(path) = std::env::var_os("VOICEPORT_QUICK_PANEL_READINESS_DIR") {
+        let path = Path::new(&path);
+        visual::capture_view(&window, &card, &path.join("dark-submitted-result.png"));
+        window.setAppearance(Some(&light));
+        visual::capture_view(&window, &card, &path.join("light-submitted-result.png"));
+        window.setAppearance(Some(&dark));
+    }
     let (recovery, _, copy) = panel.fixture_recovery(&d, true);
     panel.position(panel.layout_for(0, 0., recovery));
     panel.relink_key_views();
     assert!(window.makeFirstResponder(Some(&copy)));
     check_viewport(&panel, &copy);
     capture(&panel, &window, output, "dark-small-revealed.png");
+    assert!(window.makeFirstResponder(Some(&panel.files)));
+    check_viewport(&panel, &panel.files);
+    assert_eq!(
+        unsafe { panel.files.nextKeyView() }.as_deref(),
+        Some(&***panel.manage)
+    );
+    if app.isFullKeyboardAccessEnabled() {
+        window.selectNextKeyView(None);
+        assert_eq!(window.firstResponder().as_deref(), Some(&****panel.manage));
+        window.selectPreviousKeyView(None);
+        assert_eq!(window.firstResponder().as_deref(), Some(&****panel.files));
+    }
     assert!(window.makeFirstResponder(Some(&panel.manage)));
     check_viewport(&panel, &panel.manage);
     println!(
-        "260-point screen: separate show and copy buttons in the collapsed card, native key-view links and add reachable by local focus"
+        "260-point screen: separate show and copy buttons in the collapsed card, native key-view links and both footer actions reachable by local focus"
     );
     recovery::fixture::copy_current_result(mtm);
     history::fixture::run(&panel, &d, &window, output);

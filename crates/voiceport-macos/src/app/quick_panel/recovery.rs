@@ -9,8 +9,19 @@ use objc2::{Message, rc::Weak};
 #[path = "recovery_fixture.rs"]
 pub(super) mod fixture;
 
-const COLLAPSED_HEIGHT: f64 = 112.;
-const EXPANDED_HEIGHT: f64 = COLLAPSED_HEIGHT + 104.;
+const TEXT_X: f64 = 24.;
+const TEXT_WIDTH: f64 = WIDTH - 2. * TEXT_X;
+const BODY_HEIGHT: f64 = 96.;
+
+fn label_height(label: &NSTextField) -> f64 {
+    let width = label.frame().size.width;
+    label
+        .cell()
+        .expect("native result label has a text cell")
+        .cellSizeForBounds(rect(0., 0., width, f64::MAX))
+        .height
+        .ceil()
+}
 
 fn current_presentation(c: &Controller) -> Option<Presentation> {
     let generation = c.state.generation();
@@ -69,6 +80,8 @@ struct Card {
     generation: u64,
     expanded: Cell<bool>,
     view: Retained<NSView>,
+    surface: Retained<NSBox>,
+    title: Retained<NSTextField>,
     delivery: Retained<NSTextField>,
     next: Retained<NSTextField>,
     detail: Retained<NSTextField>,
@@ -88,17 +101,24 @@ impl Card {
         attempted: bool,
     ) -> Self {
         let mtm = d.mtm();
-        let view = NSView::initWithFrame(NSView::alloc(mtm), rect(0., 0., WIDTH, COLLAPSED_HEIGHT));
+        let view = NSView::initWithFrame(NSView::alloc(mtm), rect(0., 0., WIDTH, 0.));
         parent.addSubview(&view);
-        d.surface(&view, rect(12., 4., WIDTH - 24., COLLAPSED_HEIGHT - 6.));
-        let title = d.label(&view, "本次转写", rect(24., 95., WIDTH - 48., 15.), 12.);
+        let surface = d.surface(&view, rect(12., 4., WIDTH - 24., 0.));
+        let title = d.label(&view, "本次转写", rect(TEXT_X, 0., 56., 0.), 12.);
         title.setFont(Some(&NSFont::boldSystemFontOfSize(12.)));
-        let delivery = d.label(&view, "", rect(24., 79., WIDTH - 48., 16.), 12.);
+        let status_x = title.frame().max().x + 6.;
+        let delivery = d.label(
+            &view,
+            "",
+            rect(status_x, 0., WIDTH - TEXT_X - status_x, 0.),
+            12.,
+        );
         delivery.setAccessibilityIdentifier(Some(ns_string!("voiceport.quick.delivery")));
-        let next = d.caption(&view, "", rect(24., 50., WIDTH - 48., 29.));
+        let next = d.caption(&view, "", rect(TEXT_X, 0., TEXT_WIDTH, 0.));
         next.setAccessibilityIdentifier(Some(ns_string!("voiceport.quick.delivery.next")));
-        let detail = d.caption(&view, "", rect(24., 35., WIDTH - 48., 15.));
-        detail.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
+        let detail = d.caption(&view, "", rect(TEXT_X, 0., TEXT_WIDTH, 0.));
+        detail.setHidden(true);
+        detail.setAccessibilityElement(false);
         let action = |title, selector, id, x, width| {
             let button = panel_button(d, &view, title, selector, rect(x, 8., width, 27.));
             unsafe { button.setTarget(Some(target)) };
@@ -110,7 +130,7 @@ impl Card {
             sel!(copyQuickText:),
             ns_string!("voiceport.quick.copy-recovery"),
             20.,
-            110.,
+            106.,
         );
         let show = action(
             "查看本次文字",
@@ -126,7 +146,7 @@ impl Card {
         );
         let scroll = NSScrollView::initWithFrame(
             NSScrollView::alloc(mtm),
-            rect(24., COLLAPSED_HEIGHT - 4., WIDTH - 48., 96.),
+            rect(TEXT_X, 0., TEXT_WIDTH, BODY_HEIGHT),
         );
         scroll.setDrawsBackground(false);
         scroll.setHasVerticalScroller(true);
@@ -135,7 +155,7 @@ impl Card {
         scroll.setHidden(true);
         let text = NSTextView::initWithFrame(
             NSTextView::alloc(mtm),
-            rect(0., 0., scroll.contentSize().width, 96.),
+            rect(0., 0., scroll.contentSize().width, BODY_HEIGHT),
         );
         text.setEditable(false);
         text.setSelectable(true);
@@ -158,6 +178,8 @@ impl Card {
             generation,
             expanded: Cell::new(false),
             view,
+            surface,
+            title,
             delivery,
             next,
             detail,
@@ -170,14 +192,60 @@ impl Card {
     }
 
     fn update(&self, result: Presentation, unlocked: bool, attempted: bool) {
-        set_label_text(&self.delivery, result.status);
-        set_label_text(&self.next, result.next);
-        set_label_text(&self.detail, result.reason.unwrap_or_default());
-        self.detail
-            .setToolTip(result.reason.map(NSString::from_str).as_deref());
+        let status_changed = set_label_text(&self.delivery, result.status);
+        let next_changed = set_label_text(&self.next, result.next);
+        let detail_changed = set_label_text(&self.detail, result.reason.unwrap_or_default());
+        if detail_changed {
+            self.detail.setHidden(result.reason.is_none());
+            self.detail.setAccessibilityElement(result.reason.is_some());
+            self.detail
+                .setToolTip(result.reason.map(NSString::from_str).as_deref());
+        }
+        if status_changed || next_changed || detail_changed {
+            self.layout();
+        }
         let actionable = unlocked && result.allows_actions(self.generation);
-        self.show.setEnabled(actionable);
-        self.copy.setEnabled(actionable && !attempted);
+        set_button_enabled(&self.show, actionable);
+        set_button_enabled(&self.copy, actionable && !attempted);
+    }
+
+    fn layout(&self) {
+        let place = |label: &NSTextField, y, height| {
+            let frame = label.frame();
+            label.setFrame(rect(frame.origin.x, y, frame.size.width, height));
+        };
+        // AppKit coordinates grow from the fixed action row toward the heading.
+        let mut y = self.copy.frame().max().y + 1.;
+        if !self.detail.isHidden() {
+            let height = label_height(&self.detail);
+            place(&self.detail, y, height);
+            y += height + 1.;
+        }
+        let next_height = label_height(&self.next);
+        place(&self.next, y, next_height);
+        y += next_height + 1.;
+        let title_height = label_height(&self.title);
+        let status_height = label_height(&self.delivery);
+        let row_top = y + title_height.max(status_height);
+        place(&self.title, row_top - title_height, title_height);
+        place(&self.delivery, row_top - status_height, status_height);
+
+        let height = row_top + 6.;
+        self.surface
+            .setFrameSize(NSSize::new(WIDTH - 24., height - 6.));
+        self.scroll
+            .setFrameOrigin(NSPoint::new(TEXT_X, height - 4.));
+        self.resize();
+    }
+
+    fn resize(&self) {
+        let height = self.surface.frame().max().y + 2.;
+        let height = if self.expanded.get() {
+            self.scroll.frame().max().y + 12.
+        } else {
+            height
+        };
+        self.view.setFrameSize(NSSize::new(WIDTH, height));
     }
 
     fn reveal(&self, sender: &NSButton, result: Presentation, text: &str) -> bool {
@@ -192,7 +260,7 @@ impl Card {
         self.text.scrollPoint(NSPoint::ZERO);
         self.scroll.setHidden(false);
         self.show.setHidden(true);
-        self.view.setFrameSize(NSSize::new(WIDTH, EXPANDED_HEIGHT));
+        self.resize();
         true
     }
 
@@ -292,11 +360,11 @@ impl QuickPanel {
                 automatic: true,
                 transcription: TranscriptionState::Completed,
                 delivery: DeliveryReceipt {
-                    state: DeliveryState::Uncertain,
+                    state: DeliveryState::Submitted,
                     ..Default::default()
                 },
                 method: None,
-                failure_stage: Some("readback".into()),
+                failure_stage: None,
                 block_reason: None,
             },
         )
@@ -311,6 +379,15 @@ impl QuickPanel {
             assert!(card.text.string().is_empty());
             assert!(!card.show.isHidden() && !card.copy.isHidden());
             assert!(card.show.isEnabled() && card.copy.isEnabled());
+            fixture::check_layout(card, result);
+            let guidance = card.next.frame();
+            let button = card.copy.frame();
+            println!(
+                "quick-panel submitted: width_pt={} slot_height_pt={} guidance_to_action_pt={}",
+                card.view.frame().size.width,
+                card.view.frame().size.height,
+                guidance.origin.y - button.origin.y - button.size.height,
+            );
         }
         (
             card.view.frame().size.height,
