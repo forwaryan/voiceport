@@ -16,8 +16,8 @@ VoicePort 是一个插件化的语音能力转接器。为已有 App 接好适�
 ## 快速开始
 
 1. **下载并打开。** 在 **macOS 13+ / Apple Silicon** 上，打开 [GitHub 最新发行页](https://github.com/forwaryan/voiceport/releases/latest)，从该页的 Assets 下载 macOS arm64 ZIP、中文安装说明（`INSTALL.zh-CN.md`）和 `SHA256SUMS.txt`。按说明校验并验签，用 Python 3.11+ 安装，再打开 `~/Applications/VoicePort.app`。此开发预览使用 VoicePort Local Signing 自签名，未经 Apple 公证。
-2. **选择转写来源。** 右键点击 VoicePort 的菜单栏图标，打开「语音模型…」。下载一个支持你所用语言的本机模型，再点「使用」。首次下载会安装共用识别引擎，之后可离线识别。也可改用 [已有 App 的插件](#通过插件接入-app)、默认的 ChatGPT 来源或兼容 HTTP 服务。
-3. **试一次听写。** 在「首次使用与自检」中准备麦克风权限。开启自动输入时还需辅助功能权限。回到目标输入框点好光标，按 **Control + Option + Space** 开始，再按一次结束。检查结果后自行发送。想先试本机识别，可以在自检里点「试一次仅转写」，在窗口内查看文字。
+2. **查看听写就绪情况。** 「首次使用与自检」显示当前来源和所需权限。默认使用 ChatGPT，已有 Codex 的 ChatGPT 文件登录即可沿用。缺少登录时，在终端运行 `codex login`。按窗口提示准备麦克风权限。开启自动输入时，还需辅助功能权限。
+3. **开始听写。** 回到目标输入框点好光标，按 **Control + Option + Space** 开始，再按一次结束。检查结果后自行发送。如需离线识别，可在「语音模型…」里安装并选用支持当前语言的本机模型，再回到自检窗口按需试用。[本机模型](docs/LOCAL_MODELS.md)
 
 首次打开会显示就绪检查。Mac 右上角菜单栏是日常入口。若已运行，可从快捷面板打开工作台。详见 [菜单栏、权限与快捷键](docs/USAGE.md)。也可按 [从源码构建](#从源码构建) 的步骤安装。
 
