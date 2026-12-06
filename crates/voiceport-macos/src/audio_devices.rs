@@ -20,7 +20,9 @@ use objc2_core_audio::*;
 #[cfg(debug_assertions)]
 #[path = "audio_device_fixture.rs"]
 pub(crate) mod fixture;
-use objc2_foundation::{NSNotification, NSNotificationCenter, NSObjectProtocol};
+use objc2_foundation::{
+    NSError, NSNotification, NSNotificationCenter, NSOSStatusErrorDomain, NSObjectProtocol,
+};
 use std::{
     ptr::{self, NonNull},
     sync::{
@@ -113,6 +115,8 @@ fn with_inventory<T>(f: impl FnOnce(&dyn Inventory) -> T) -> T {
 pub(super) enum OpenError {
     Unavailable(String),
     Unverified(String),
+    BindingRejected(String),
+    EngineStartRejected(String),
     Reconfigured,
     AdmissionClosed,
 }
@@ -136,9 +140,21 @@ impl From<String> for OpenError {
 }
 
 impl OpenError {
+    // Retry eligibility must not change the meaning of a terminal failure.
+    fn without_startup_retry(self) -> Self {
+        match self {
+            Self::BindingRejected(message) => Self::Unverified(message),
+            Self::EngineStartRejected(message) => Self::Unavailable(message),
+            error => error,
+        }
+    }
+
     pub fn message(self) -> String {
         match self {
-            Self::Unavailable(message) | Self::Unverified(message) => message,
+            Self::Unavailable(message)
+            | Self::Unverified(message)
+            | Self::BindingRejected(message)
+            | Self::EngineStartRejected(message) => message,
             Self::Reconfigured => "打开麦克风时系统音频已重新配置，请重新开始。".into(),
             Self::AdmissionClosed => "音频操作已停止或取消。".into(),
         }
@@ -473,6 +489,29 @@ pub(super) fn system_input_preview() -> Result<Device, String> {
     confirm(Hal.system_input()?, Hal::default_input_id()?)
 }
 
+fn binding_status(code: i32) -> Result<(), OpenError> {
+    status(code).map_err(|message| {
+        if code == kAudioHardwareIllegalOperationError {
+            OpenError::BindingRejected(message)
+        } else {
+            OpenError::Unverified(message)
+        }
+    })
+}
+
+fn engine_start_error(error: Retained<NSError>) -> OpenError {
+    if error.code() == kAudioHardwareIllegalOperationError as isize
+        && &*error.domain() == unsafe { NSOSStatusErrorDomain }
+    {
+        OpenError::EngineStartRejected(format!(
+            "启动麦克风时系统音频拒绝操作（CoreAudio {}）。",
+            error.code()
+        ))
+    } else {
+        OpenError::Unavailable(super::native_error(error))
+    }
+}
+
 fn unit_device(node: &AVAudioInputNode) -> Result<u32, String> {
     let unit = unsafe { node.audioUnit() };
     if unit.is_null() {
@@ -791,7 +830,10 @@ fn verify_reopen(
 }
 
 // The same budget covers engine startup and tap admission.
-struct ReopenBudget(u8);
+struct ReopenBudget {
+    remaining: u8,
+    retry_startup_rejection: bool,
+}
 
 impl ReopenBudget {
     fn reopen<T>(
@@ -801,17 +843,26 @@ impl ReopenBudget {
         open: impl Fn() -> Result<T, OpenError>,
     ) -> Result<T, OpenError> {
         loop {
-            match result {
-                Err(OpenError::Reconfigured) => {
-                    verify()?;
-                    if self.0 == 0 {
-                        return Err(OpenError::Reconfigured);
-                    }
-                    self.0 -= 1;
-                    result = open();
-                }
-                result => return result,
+            let error = match result {
+                Ok(value) => return Ok(value),
+                Err(error) => error,
+            };
+            let rejection = matches!(
+                error,
+                OpenError::BindingRejected(_) | OpenError::EngineStartRejected(_)
+            );
+            if !(matches!(error, OpenError::Reconfigured)
+                || rejection && self.retry_startup_rejection)
+            {
+                return Err(error.without_startup_retry());
             }
+            verify()?;
+            if self.remaining == 0 {
+                return Err(error.without_startup_retry());
+            }
+            self.retry_startup_rejection &= !rejection;
+            self.remaining -= 1;
+            result = open();
         }
     }
 }
@@ -973,7 +1024,10 @@ impl OpenInput {
         prepare: impl Fn(&AVAudioFormat) -> Result<T, String>,
         can_reopen: impl Fn() -> bool,
     ) -> Result<PreparedInput<T>, OpenError> {
-        let mut budget = ReopenBudget(if recovered { 1 } else { 2 });
+        let mut budget = ReopenBudget {
+            remaining: if recovered { 1 } else { 2 },
+            retry_startup_rejection: !recovered,
+        };
         with_inventory(|inventory| {
             let (route, (mut input, prepared), watch) =
                 open_route(inventory, preferred, recovered, check, |device, watch| {
@@ -1035,7 +1089,8 @@ impl OpenInput {
         if let Some(fixture) = fixture::current() {
             return fixture.open(device, check, prepare);
         }
-        Self::open(device, check, prepare)
+        // Drain this attempt's native temporaries before reopening the device.
+        autoreleasepool(|_| Self::open(device, check, prepare))
     }
 
     fn open<T>(
@@ -1054,7 +1109,7 @@ impl OpenInput {
         }
         if unit_device(&node).ok() != Some(device.id) {
             check()?;
-            status(unsafe {
+            binding_status(unsafe {
                 AudioUnitSetProperty(
                     unit,
                     kAudioOutputUnitProperty_CurrentDevice,
@@ -1130,8 +1185,7 @@ impl OpenInput {
         check()?;
         unsafe { native.engine.prepare() };
         check()?;
-        let started = unsafe { native.engine.startAndReturnError() }
-            .map_err(|error| OpenError::Unavailable(super::native_error(error)));
+        let started = unsafe { native.engine.startAndReturnError() }.map_err(engine_start_error);
         input.verify_opened(device, check, started)?;
         Ok((input, prepared))
     }
@@ -1387,6 +1441,52 @@ mod tests {
             require_built_in_input(&input, "pinned", |_| Err("unreadable transport".into())),
             Err(OpenError::Unverified(_))
         ));
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn startup_retries_exact_binding_and_engine_start_rejection_on_the_same_route() {
+        autoreleasepool(|_| {
+            for preferred in [None, Some("fixture-2")] {
+                for binding in [true, false] {
+                    let folder = tempfile::tempdir().unwrap();
+                    let backend = fixture::Backend::new(crate::storage::Storage::at(
+                        folder.path().join("capture"),
+                    ));
+                    fixture::set_current(Some(backend.clone()));
+                    let code = kAudioHardwareIllegalOperationError;
+                    if binding {
+                        backend.reject_next_binding(code);
+                    } else {
+                        backend.reject_next_engine_start(code);
+                    }
+                    let initial = OpenInput::select(preferred, &|| Ok(()));
+                    fixture::set_current(None);
+                    let initial = initial.unwrap_or_else(|error| panic!("{preferred:?}: {error}"));
+                    assert_eq!(initial.route.device.uid, preferred.unwrap_or("fixture-1"));
+                    assert_eq!(initial.route.follows_default, preferred.is_none());
+                    let failed_engine = u32::from(!binding);
+                    assert_eq!(backend.counts(), (2, 1 + failed_engine, 0, failed_engine));
+                }
+            }
+        });
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn recovery_binding_rejection_does_not_verify_replacement_unavailability() {
+        autoreleasepool(|_| {
+            let folder = tempfile::tempdir().unwrap();
+            let backend =
+                fixture::Backend::new(crate::storage::Storage::at(folder.path().join("capture")));
+            fixture::set_current(Some(backend.clone()));
+            backend.reject_next_binding(kAudioHardwareIllegalOperationError);
+            let result =
+                OpenInput::select_prepared(None, true, &|| Ok(()), validate_initial, || true);
+            fixture::set_current(None);
+            assert!(matches!(result, Err(OpenError::Unverified(_))));
+            assert_eq!(backend.counts(), (1, 0, 0, 0));
+        });
     }
 
     #[cfg(debug_assertions)]
