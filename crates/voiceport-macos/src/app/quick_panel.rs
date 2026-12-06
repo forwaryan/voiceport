@@ -23,6 +23,9 @@ const WIDTH: f64 = 320.;
 const ROW_HEIGHT: f64 = 46.;
 const VISIBLE_ROWS: usize = 4;
 const SETTINGS_TOP: f64 = 66.;
+const SETTING_HEIGHT: f64 = 18.;
+const SETTINGS_INSET: f64 = 24.;
+const LANGUAGE_WIDTH: f64 = 98.;
 const ACTION_ROW_HEIGHT: f64 = 32.;
 const STATUS_HEIGHT: f64 = 22.;
 const CHROME_HEIGHT: f64 = 34.;
@@ -189,11 +192,15 @@ pub(super) struct QuickPanel {
     screen_height: Cell<f64>,
     header: Retained<NSView>,
     chrome: Retained<NSView>,
+    settings: Retained<NSBox>,
+    settings_rules: [Retained<NSBox>; 2],
     current: Retained<NSTextField>,
     language: Retained<NSTextField>,
     status: Retained<NSTextField>,
     reason: Retained<NSTextField>,
+    shortcut_caption: Retained<NSTextField>,
     shortcut: Retained<NSTextField>,
+    device_caption: Retained<NSTextField>,
     device: Retained<NSTextField>,
     update: Retained<NSButton>,
     next_update_refresh: Cell<Option<Instant>>,
@@ -258,6 +265,48 @@ impl QuickPanel {
         true
     }
 
+    fn set_device(&self, value: &str) {
+        if !set_quick_value(&self.device, "麦克风", value) {
+            return;
+        }
+        self.device_caption.setHidden(value.is_empty());
+        single_line(&self.device);
+        let cell = self.device.cell().expect("native device text cell");
+        let size = self.device.frame().size;
+        let height = if cell.cellSize().width > size.width {
+            self.device.setMaximumNumberOfLines(0);
+            self.device
+                .setLineBreakMode(NSLineBreakMode::ByWordWrapping);
+            cell.cellSizeForBounds(rect(0., 0., size.width, f64::MAX))
+                .height
+                .ceil()
+                .max(SETTING_HEIGHT)
+        } else {
+            SETTING_HEIGHT
+        };
+        let delta = height - size.height;
+        if delta == 0. {
+            return;
+        }
+        self.device.setFrameSize(NSSize::new(size.width, height));
+        let background = self.settings.frame().size;
+        self.settings
+            .setFrameSize(NSSize::new(background.width, background.height + delta));
+        let shifted: [&NSView; 7] = [
+            &self.current,
+            &self.language,
+            &self.shortcut_caption,
+            &self.shortcut,
+            &self.device_caption,
+            &self.settings_rules[0],
+            &self.settings_rules[1],
+        ];
+        for view in shifted {
+            let origin = view.frame().origin;
+            view.setFrameOrigin(NSPoint::new(origin.x, origin.y + delta));
+        }
+    }
+
     fn set_readiness(&self, d: &Delegate, readiness: &Readiness<'_>, can_cancel: bool) -> bool {
         if set_label_text(&self.status, readiness.state) {
             self.status
@@ -297,8 +346,23 @@ impl QuickPanel {
             }
             self.manage.setHidden(manage_hidden);
         }
+        let settings_top = SETTINGS_TOP + self.device.frame().size.height - SETTING_HEIGHT;
         let action_row = readiness.action.is_some() || can_cancel;
-        let reason_y = SETTINGS_TOP + if action_row { ACTION_ROW_HEIGHT } else { 0. };
+        let reason_y = settings_top + if action_row { ACTION_ROW_HEIGHT } else { 0. };
+        if let Some((_, button)) = self.primary.borrow().as_ref()
+            && button.frame().origin.y != settings_top
+        {
+            button.setFrameOrigin(NSPoint::new(16., settings_top));
+        }
+        let cancel_x = if readiness.action.is_some() {
+            174.
+        } else {
+            16.
+        };
+        let cancel_origin = NSPoint::new(cancel_x, settings_top);
+        if self.cancel.frame().origin != cancel_origin {
+            self.cancel.setFrameOrigin(cancel_origin);
+        }
         let reason_height = if show_reason {
             self.reason.frame().size.height
         } else {
@@ -314,16 +378,6 @@ impl QuickPanel {
             self.status.setFrameOrigin(NSPoint::new(16., status_y));
             self.chrome
                 .setFrameOrigin(NSPoint::new(0., status_y + STATUS_HEIGHT));
-        }
-        if cancel_changed || changed {
-            self.cancel.setFrameOrigin(NSPoint::new(
-                if readiness.action.is_some() {
-                    174.
-                } else {
-                    16.
-                },
-                SETTINGS_TOP,
-            ));
         }
         changed || cancel_changed || manage_changed
     }
@@ -747,33 +801,49 @@ impl Delegate {
         let settings = self.surface(&header, rect(12., 2., WIDTH - 24., SETTINGS_TOP - 4.));
         settings.setFillColor(&NSColor::alternatingContentBackgroundColors().objectAtIndex(1));
         settings.setAccessibilityElement(false);
-        for (parent, x, y) in [
-            (&header, 24., 23.),
-            (&header, 24., 43.),
-            (&toolbar, 16., 35.),
-        ] {
+        let separator = |parent: &NSView, x, y| {
             let rule = NSBox::initWithFrame(NSBox::alloc(mtm), rect(x, y, WIDTH - 2. * x, 1.));
             rule.setBoxType(NSBoxType::Separator);
             rule.setAccessibilityElement(false);
             parent.addSubview(&rule);
-        }
-        let current = self.caption(&header, "", rect(24., 44., 170., 18.));
-        single_line(&current);
-        current.setAccessibilityIdentifier(Some(ns_string!("voiceport.quick.current")));
-        let language = self.caption(&header, "", rect(198., 44., 98., 18.));
-        language.setAlignment(NSTextAlignment::Right);
-        single_line(&language);
-        let setting_value = |caption, y, id| {
-            let label = self.caption(&header, caption, rect(24., y, 54., 18.));
-            label.setAccessibilityElement(false);
-            let value = self.label(&header, "", rect(80., y, 216., 18.), 11.);
-            value.setAlignment(NSTextAlignment::Right);
-            single_line(&value);
-            value.setAccessibilityIdentifier(Some(id));
-            value
+            rule
         };
-        let shortcut = setting_value("快捷键", 24., ns_string!("voiceport.quick.shortcut"));
-        let device = setting_value("麦克风", 4., ns_string!("voiceport.quick.device"));
+        let settings_rules = [23., 43.].map(|y| separator(&header, SETTINGS_INSET, y));
+        separator(&toolbar, 16., 35.);
+        let current = self.caption(&header, "", rect(SETTINGS_INSET, 44., 170., SETTING_HEIGHT));
+        let language = self.caption(&header, "", rect(198., 44., LANGUAGE_WIDTH, SETTING_HEIGHT));
+        language.setAlignment(NSTextAlignment::Right);
+        let setting_row = |caption, y| {
+            let caption = self.caption(
+                &header,
+                caption,
+                rect(SETTINGS_INSET, y, 38., SETTING_HEIGHT),
+            );
+            caption.setAccessibilityElement(false);
+            let value = self.label(
+                &header,
+                "",
+                rect(64., y, WIDTH - SETTINGS_INSET - 64., SETTING_HEIGHT),
+                11.,
+            );
+            value.setAlignment(NSTextAlignment::Right);
+            (caption, value)
+        };
+        let (shortcut_caption, shortcut) = setting_row("快捷键", 24.);
+        let (device_caption, device) = setting_row("麦克风", 4.);
+        device_caption.setHidden(true);
+        for (label, id) in [
+            (&current, ns_string!("voiceport.quick.current")),
+            (&language, ns_string!("voiceport.quick.language")),
+            (&shortcut, ns_string!("voiceport.quick.shortcut")),
+            (&device, ns_string!("voiceport.quick.device")),
+        ] {
+            single_line(label);
+            label.setAccessibilityRole(Some(unsafe { NSAccessibilityStaticTextRole }));
+            label.setAccessibilityIdentifier(Some(id));
+            label.setAccessibilityElement(false);
+            label.setHidden(true);
+        }
         let files = panel_button(
             self,
             &toolbar,
@@ -823,11 +893,15 @@ impl Delegate {
             screen_height: Cell::new(f64::INFINITY),
             header,
             chrome,
+            settings,
+            settings_rules,
             current,
             language,
             status,
             reason,
+            shortcut_caption,
             shortcut,
+            device_caption,
             device,
             update,
             next_update_refresh: Cell::new(None),
@@ -864,7 +938,7 @@ impl Delegate {
         let cached = iv.menu_snapshot.borrow();
         if let Some(snapshot) = fresh.as_ref().or(cached.as_ref()) {
             let device = iv.menu_device.borrow().label(c.microphone_uid.as_deref());
-            set_quick_value(&panel.device, "麦克风", &device);
+            panel.set_device(&device);
             panel.refresh_update(self, opening, Instant::now());
             panel.refresh_contents(self, c, snapshot, &Readiness::read(c, snapshot));
         }
@@ -956,17 +1030,25 @@ impl QuickPanel {
             (caption, title, language)
         };
         if set_label_text(&self.current, &format!("{caption}：{title}")) {
-            let text = self.current.stringValue();
-            self.current.setAccessibilityLabel(Some(&text));
-            self.current.setToolTip(Some(&text));
+            set_setting_name(&self.current, Some(&self.current.stringValue()));
         }
         if set_label_text(
             &self.language,
             &format!("语言：{}", language_name(language)),
         ) {
-            let text = self.language.stringValue();
-            self.language.setAccessibilityLabel(Some(&text));
-            self.language.setToolTip(Some(&text));
+            set_setting_name(&self.language, Some(&self.language.stringValue()));
+            let measured = self
+                .language
+                .cell()
+                .expect("native language text cell")
+                .cellSize()
+                .width;
+            let width = measured.ceil().clamp(LANGUAGE_WIDTH, WIDTH / 2.);
+            let left = WIDTH - SETTINGS_INSET - width;
+            let y = self.language.frame().origin.y;
+            self.language.setFrame(rect(left, y, width, SETTING_HEIGHT));
+            self.current
+                .setFrameSize(NSSize::new(left - SETTINGS_INSET - 4., SETTING_HEIGHT));
         }
         use voiceport_control::readiness::Hotkey;
         let shortcut_help = match d.hotkey_registration() {
@@ -1225,13 +1307,20 @@ fn set_label_text(label: &NSTextField, text: &str) -> bool {
     true
 }
 
-fn set_quick_value(label: &NSTextField, caption: &str, value: &str) {
-    if set_label_text(label, value) {
-        let full = NSString::from_str(&format!("{caption}：{value}"));
-        let full = (!value.is_empty()).then_some(&*full);
-        label.setAccessibilityLabel(full);
-        label.setToolTip(full);
+fn set_setting_name(label: &NSTextField, name: Option<&NSString>) {
+    label.setHidden(name.is_none());
+    label.setAccessibilityElement(name.is_some());
+    label.setAccessibilityLabel(name);
+    label.setToolTip(name);
+}
+
+fn set_quick_value(label: &NSTextField, caption: &str, value: &str) -> bool {
+    if !set_label_text(label, value) {
+        return false;
     }
+    let name = (!value.is_empty()).then(|| NSString::from_str(&format!("{caption}：{value}")));
+    set_setting_name(label, name.as_deref());
+    true
 }
 
 fn set_button_enabled(button: &NSButton, enabled: bool) {

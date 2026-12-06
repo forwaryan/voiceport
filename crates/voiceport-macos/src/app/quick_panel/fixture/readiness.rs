@@ -7,7 +7,7 @@ pub(super) fn run(panel: &QuickPanel, d: &Delegate, window: &NSWindow) {
     c.automatic = false;
     c.catalog.entries[0].title = "合成来源".into();
     panel.screen_height.set(f64::INFINITY);
-    set_quick_value(&panel.device, "麦克风", "跟随系统输入");
+    panel.set_device("跟随系统输入");
     let check =
         |c: &Controller, frame: &str, status: &str, action: Option<Action>, trusted, target| {
             let snapshot = menu_surface::Snapshot::read(d, c, trusted);
@@ -514,13 +514,15 @@ fn automatic_input(
                 Some(&receipt)
             );
             assert_eq!(receiver.borrow().writes, 1);
-            if own_app
-                && confirm
-                && let Some(path) = evidence
-            {
-                panel.scroll_to_top();
-                capture(panel, window, Path::new(path), "light-auto-enabled.png");
-                capture_collapsed_comparison(panel, d, window, Path::new(path));
+            if own_app && confirm {
+                if let Some(path) = evidence {
+                    panel.scroll_to_top();
+                    capture(panel, window, Path::new(path), "light-auto-enabled.png");
+                    capture_collapsed_comparison(panel, d, window, Path::new(path));
+                }
+                settings_values(panel, window, &mut rig.controller, evidence, |c| {
+                    show(c, true, "authorized", true);
+                });
             }
         }
     }
@@ -541,6 +543,146 @@ fn automatic_input(
     println!(
         "quick-panel automatic input: permissions keep checks, own app removes the action row, editor → VoicePort → editor preserves confirmed and uncertain receipts and one write each, panel-only starts and recording stops"
     );
+}
+
+fn settings_values(
+    panel: &QuickPanel,
+    window: &NSWindow,
+    c: &mut Controller,
+    evidence: Option<&std::ffi::OsStr>,
+    render: impl Fn(&Controller),
+) {
+    const DEVICE: &str = "合成麦克风 Device with a long display name";
+    let original_device = panel.device.stringValue().to_string();
+    let original_language = std::mem::replace(&mut c.language, "id".into());
+    let normal_size = panel.document.frame().size;
+    assert_eq!(normal_size, NSSize::new(320., 245.));
+    assert!(window.makeFirstResponder(Some(&panel.manage)));
+    panel.set_device(DEVICE);
+    render(c);
+
+    let fields = [
+        (&panel.current, "当前来源："),
+        (&panel.language, "语言：Bahasa Indonesia"),
+        (&panel.shortcut, "快捷键："),
+        (
+            &panel.device,
+            "麦克风：合成麦克风 Device with a long display name",
+        ),
+    ];
+    let children = NSAccessibility::accessibilityChildren(&*panel.header).unwrap();
+    let mut present = 0;
+    for (field, prefix) in fields {
+        let view: &objc2::runtime::AnyObject = field;
+        let matches = children
+            .iter()
+            .filter(|child| std::ptr::eq(&**child, view))
+            .count();
+        let unignored =
+            unsafe { objc2_app_kit::NSAccessibilityUnignoredChildrenForOnlyChild(view) };
+        let role = field.accessibilityRole().unwrap();
+        let label = field.accessibilityLabel().unwrap().to_string();
+        println!(
+            "quick-panel setting: {label} role={role} children={matches} element={}",
+            field.isAccessibilityElement()
+        );
+        assert!(label.starts_with(prefix));
+        if matches == 1
+            && unignored.iter().any(|child| std::ptr::eq(&*child, view))
+            && field.isAccessibilityElement()
+            && &*role == ns_string!("AXStaticText")
+        {
+            present += 1;
+            let value = NSAccessibility::accessibilityValue(&**field).unwrap();
+            assert_eq!(value.downcast::<NSString>().unwrap(), field.stringValue());
+            assert_eq!(field.toolTip().unwrap().to_string(), label);
+        }
+    }
+    let fits = |field: &NSTextField| {
+        let needed = field.cell().unwrap().cellSize().width;
+        let width = field.frame().size.width;
+        println!(
+            "quick-panel setting width: {} needs {needed}, has {width}",
+            field.stringValue()
+        );
+        needed <= width
+    };
+    let device_fits = fits(&panel.device);
+    let language_fits = fits(&panel.language);
+    assert_eq!((present, device_fits, language_fits), (4, true, true));
+    assert_eq!(panel.document.frame().size, normal_size);
+    assert_eq!(window.firstResponder().as_deref(), Some(&****panel.manage));
+    let bare_captions = ["快捷键", "麦克风"];
+    assert!(!children.iter().any(|child| {
+        child
+            .downcast::<NSTextField>()
+            .is_ok_and(|field| bare_captions.contains(&field.stringValue().to_string().as_str()))
+    }));
+
+    let capture_settings = |case| {
+        if let Some(path) = evidence {
+            let previous = window.appearance();
+            panel.scroll_to_top();
+            for (theme, appearance) in [
+                ("light", unsafe { NSAppearanceNameAqua }),
+                ("dark", unsafe { NSAppearanceNameDarkAqua }),
+            ] {
+                window.setAppearance(NSAppearance::appearanceNamed(appearance).as_deref());
+                check_viewport(panel, &panel.device);
+                capture(
+                    panel,
+                    window,
+                    Path::new(path),
+                    &format!("settings-{case}-{theme}.png"),
+                );
+            }
+            window.setAppearance(previous.as_deref());
+        }
+    };
+    capture_settings("long");
+    let longer = format!("{DEVICE} and a second line with a distinctive ending");
+    panel.set_device(&longer);
+    render(c);
+    let device_frame = panel.device.frame();
+    let growth = device_frame.size.height - SETTING_HEIGHT;
+    assert!(growth > 0.);
+    assert_eq!(
+        panel.document.frame().size.height,
+        normal_size.height + growth
+    );
+    assert!(panel.shortcut.frame().min().y > device_frame.max().y);
+    assert_eq!(
+        panel.device.lineBreakMode(),
+        NSLineBreakMode::ByWordWrapping
+    );
+    assert_eq!(panel.device.stringValue().to_string(), longer);
+    assert_eq!(window.firstResponder().as_deref(), Some(&****panel.manage));
+    assert_eq!(
+        unsafe { panel.files.nextKeyView() }.as_deref(),
+        Some(&***panel.manage)
+    );
+    capture_settings("wrapped");
+    panel.set_device("");
+    render(c);
+    let device: &objc2::runtime::AnyObject = &panel.device;
+    assert!(panel.device.isHidden() && panel.device_caption.isHidden());
+    assert!(!panel.device.isAccessibilityElement());
+    assert!(panel.device.accessibilityLabel().is_none());
+    assert!(
+        !NSAccessibility::accessibilityChildren(&*panel.header)
+            .unwrap()
+            .iter()
+            .any(|child| std::ptr::eq(&*child, device))
+    );
+    assert!(
+        !unsafe { objc2_app_kit::NSAccessibilityUnignoredChildrenForOnlyChild(device) }
+            .iter()
+            .any(|child| std::ptr::eq(&*child, device))
+    );
+    c.language = original_language;
+    panel.set_device(&original_device);
+    render(c);
+    assert_eq!(panel.document.frame().size, normal_size);
 }
 
 fn capture_collapsed_comparison(panel: &QuickPanel, d: &Delegate, window: &NSWindow, path: &Path) {

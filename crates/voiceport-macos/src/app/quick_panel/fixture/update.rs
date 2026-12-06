@@ -14,7 +14,7 @@ pub(super) fn run(panel: &QuickPanel, d: &Delegate, window: &NSWindow, output: &
     d.configure_update_fixture(home.path().to_owned(), bundle, requests);
     assert!(replies.try_recv().is_err());
 
-    set_quick_value(&panel.device, "麦克风", "系统默认");
+    panel.set_device("系统默认");
     let height = panel.document.frame().size.height;
     let check_badge = |title: &str| {
         assert!(!panel.update.isHidden());
@@ -147,7 +147,7 @@ pub(super) fn run(panel: &QuickPanel, d: &Delegate, window: &NSWindow, output: &
     assert!(panel.update.isHidden());
     assert_eq!(d.update_snapshot()["state"], "up_to_date");
     window.setAppearance(light.as_deref());
-    set_quick_value(&panel.device, "麦克风", "");
+    panel.set_device("");
     panel.screen_height.set(f64::INFINITY);
     panel.position(panel.layout_for(0, 0., 0.));
     assert!(window.makeFirstResponder(Some(window)));
