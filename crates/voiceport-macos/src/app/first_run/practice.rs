@@ -120,7 +120,7 @@ impl PracticeButton {
             down_at: Cell::new(None),
         });
         let button: Retained<Self> =
-            unsafe { msg_send![super(button), initWithFrame: rect(369., 514., 167., 26.)] };
+            unsafe { msg_send![super(button), initWithFrame: rect(369., 89., 153., 26.)] };
         button.setButtonType(NSButtonType::MomentaryPushIn);
         button.setBezelStyle(NSBezelStyle::Push);
         button.setTitle(ns_string!("开始练习"));
@@ -179,7 +179,7 @@ pub(super) struct Practice {
 
 impl Practice {
     pub(super) fn new(delegate: &Delegate, view: &NSView) -> Self {
-        let status = delegate.label(view, "", rect(24., 487., 338., 53.), 12.);
+        let status = delegate.label(view, "", rect(38., 76., 315., 51.), 12.);
         status.setAccessibilityIdentifier(Some(ns_string!("voiceport.first-run.practice-status")));
         let button = PracticeButton::new(delegate, view);
         let cancel = delegate.button(
@@ -187,8 +187,8 @@ impl Practice {
             "取消练习",
             sel!(cancelFirstRunPractice:),
             369.,
-            484.,
-            167.,
+            54.,
+            153.,
         );
         cancel.setHidden(true);
         Self {

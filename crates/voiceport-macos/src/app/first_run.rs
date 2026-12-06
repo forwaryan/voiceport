@@ -1,6 +1,9 @@
 //! Read-only readiness plus explicit repairs and an AppKit-owned input check.
 use super::*;
-use crate::{audio::Recorder, local_models::SessionSource};
+use crate::{
+    audio::Recorder,
+    local_models::{CHATGPT, SessionSource},
+};
 use objc2_foundation::NSURL;
 use std::{
     path::Path,
@@ -15,6 +18,40 @@ mod field;
 mod practice;
 
 use practice::Practice;
+
+const CHECKS_HEIGHT: f64 = 500.;
+const LOCAL_HEIGHT: f64 = 170.;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LoginFile {
+    Present,
+    Missing,
+    Unusable,
+    Unknown,
+}
+
+impl LoginFile {
+    fn read(path: Option<&Path>) -> Self {
+        match path.map(std::fs::metadata) {
+            Some(Ok(info))
+                if info.is_file()
+                    && (1..=voiceport_core::auth::MAXIMUM_AUTH_BYTES).contains(&info.len()) =>
+            {
+                Self::Present
+            }
+            Some(Ok(_)) => Self::Unusable,
+            Some(Err(error)) if error.kind() == std::io::ErrorKind::NotFound => Self::Missing,
+            _ => Self::Unknown,
+        }
+    }
+}
+
+fn selected_local(c: &Controller) -> bool {
+    c.catalog.snapshot(&c.source_id).is_ok_and(|s| s.is_local())
+        || crate::model_library::MODELS
+            .iter()
+            .any(|m| m.id == c.source_id)
+}
 
 #[derive(Clone, Copy)]
 pub(super) enum PermissionCheck {
@@ -34,6 +71,9 @@ enum TrialAction {
 
 fn trial_action(c: &Controller, microphone: &str, unlocked: bool) -> TrialAction {
     use TrialAction::*;
+    if !selected_local(c) {
+        return Wait("");
+    }
     if c.first_run_trial().is_some() && !c.state.can_start() {
         return if c.state.phase == Phase::Recording {
             Stop
@@ -57,7 +97,7 @@ fn trial_action(c: &Controller, microphone: &str, unlocked: bool) -> TrialAction
             Models("当前模型不支持所选语言。")
         }
         Ok(SessionSource::Local(_)) => Start,
-        Ok(_) => Models("请先选择本机语音模型。"),
+        Ok(_) => Wait(""),
         Err(_) => Models("当前来源不可用，请检查已安装的模型与引擎。"),
     }
 }
@@ -77,6 +117,9 @@ fn start_trial(c: &mut Controller) -> Result<(), &'static str> {
 pub(super) struct Panel {
     window: Retained<NSWindow>,
     source: Retained<NSTextField>,
+    guidance: Retained<NSTextField>,
+    source_settings: Retained<NSButton>,
+    local_tools: Retained<NSView>,
     trial: Retained<NSButton>,
     trial_text: Retained<NSTextView>,
     trial_action: Cell<TrialAction>,
@@ -101,7 +144,7 @@ impl Panel {
         let window = unsafe {
             NSWindow::initWithContentRect_styleMask_backing_defer(
                 NSWindow::alloc(mtm),
-                rect(0., 0., 560., 651.),
+                rect(0., 0., 560., CHECKS_HEIGHT),
                 NSWindowStyleMask::Titled | NSWindowStyleMask::Closable,
                 NSBackingStoreType::Buffered,
                 false,
@@ -112,19 +155,49 @@ impl Panel {
         }
         let name = voiceport_core::test_build::application_name();
         window.setTitle(&NSString::from_str(&format!("{name} · 首次使用与自检")));
-        let view = window.contentView().expect("first-run content view");
+        let content = window.contentView().expect("first-run content view");
+        let view = NSView::initWithFrame(NSView::alloc(mtm), content.bounds());
+        view.setAutoresizingMask(NSAutoresizingMaskOptions::ViewMinYMargin);
+        content.addSubview(&view);
         window.setDelegate(Some(ProtocolObject::from_ref(delegate)));
-        let heading = delegate.label(&view, "听写就绪检查", rect(24., 600., 510., 28.), 21.);
+        let heading = delegate.label(&view, "听写就绪检查", rect(24., 454., 512., 28.), 21.);
         heading.setFont(Some(&NSFont::systemFontOfSize_weight(21., unsafe {
             NSFontWeightSemibold
         })));
-        let source = delegate.label(&view, "", rect(24., 548., 338., 42.), 13.);
-        let trial = delegate.button(&view, "检查中…", sel!(firstRunTrial:), 369., 552., 167.);
-        trial.setBezelColor(Some(&NSColor::controlAccentColor()));
+        let source = delegate.label(&view, "", rect(24., 414., 350., 34.), 15.);
+        let guidance = delegate.label(&view, "", rect(24., 382., 512., 34.), 12.);
+        let source_settings = delegate.button(
+            &view,
+            "来源设置…",
+            sel!(firstRunSourceSettings:),
+            399.,
+            420.,
+            123.,
+        );
+        source_settings.setHidden(true);
+        let local_tools =
+            NSView::initWithFrame(NSView::alloc(mtm), rect(0., 0., 560., LOCAL_HEIGHT));
+        local_tools.setHidden(true);
+        content.addSubview(&local_tools);
+        delegate.surface(&local_tools, rect(24., 15., 512., 146.));
+        delegate.label(
+            &local_tools,
+            "可选 · 本机试用",
+            rect(38., 129., 307., 21.),
+            15.,
+        );
+        let trial = delegate.button(
+            &local_tools,
+            "试一次仅转写",
+            sel!(firstRunTrial:),
+            369.,
+            122.,
+            153.,
+        );
         trial.setEnabled(false);
-        let practice = Practice::new(delegate, &view);
+        let practice = Practice::new(delegate, &local_tools);
         let scroll = NSTextView::scrollableTextView(mtm);
-        scroll.setFrame(rect(24., 388., 512., 94.));
+        scroll.setFrame(rect(38., 27., 315., 47.));
         scroll.setBorderType(NSBorderType::BezelBorder);
         let trial_text = scroll
             .documentView()
@@ -134,7 +207,7 @@ impl Panel {
         trial_text.setEditable(false);
         trial_text.setSelectable(true);
         trial_text.setAccessibilityLabel(Some(ns_string!("仅转写试用结果")));
-        view.addSubview(&scroll);
+        local_tools.addSubview(&scroll);
         delegate.surface(&view, rect(24., 191., 512., 188.));
         let row = |title, y, selector| {
             delegate.label(&view, title, rect(38., y + 12., 323., 20.), 13.);
@@ -144,17 +217,13 @@ impl Panel {
         };
         let (microphone, repair_microphone) =
             row("麦克风 · 听写必需", 342., sel!(firstRunMicrophone:));
-        let (speech, repair_speech) = row("系统语音识别 · 可选预览", 298., sel!(firstRunSpeech:));
         let (accessibility, repair_accessibility) = row(
             "辅助功能 · 自动输入需要",
-            254.,
+            298.,
             sel!(firstRunAccessibility:),
         );
-        let (shortcut, repair_shortcut) = row(
-            "全局快捷键 · 请在普通听写中验证",
-            210.,
-            sel!(firstRunShortcut:),
-        );
+        let (speech, repair_speech) = row("系统语音识别 · 可选预览", 254., sel!(firstRunSpeech:));
+        let (shortcut, repair_shortcut) = row("全局快捷键", 210., sel!(firstRunShortcut:));
         repair_shortcut.setTitle(ns_string!("快捷键设置…"));
         repair_accessibility.setTitle(ns_string!("前往授权…"));
 
@@ -189,37 +258,35 @@ impl Panel {
         );
         let close = delegate.button(&view, "完成", sel!(closeFirstRunChecks:), 428., 13., 108.);
         close.setKeyEquivalent(ns_string!("\u{1b}"));
-        let key_views: [&NSView; 11] = [
-            &trial,
-            &practice.button,
-            &practice.cancel,
-            &trial_text,
+        let key_views: [&NSView; 13] = [
+            &source_settings,
             &repair_microphone,
-            &repair_speech,
             &repair_accessibility,
+            &repair_speech,
             &repair_shortcut,
             &field,
             &run_check,
             &transcribe_only,
+            &close,
+            &trial,
+            &practice.button,
+            &practice.cancel,
+            &trial_text,
         ];
         window.setAutorecalculatesKeyViewLoop(false);
-        let close_view: &NSView = &close;
-        for (view, next) in key_views
-            .iter()
-            .zip(key_views.iter().skip(1).copied().chain([close_view]))
-        {
+        for (view, next) in key_views.iter().zip(key_views.iter().cycle().skip(1)) {
             unsafe {
                 view.setNextKeyView(Some(next));
             }
         }
-        unsafe {
-            close.setNextKeyView(Some(&trial));
-        }
-        window.setInitialFirstResponder(Some(&trial_text));
+        window.setInitialFirstResponder(Some(&field));
         window.center();
         Self {
             window,
             source,
+            guidance,
+            source_settings,
+            local_tools,
             trial,
             trial_text,
             trial_action: Cell::new(TrialAction::Wait("")),
@@ -294,14 +361,88 @@ impl Panel {
             .setEnabled(can_repair && readiness.hotkey != Hotkey::Suspended);
         self.transcribe_only.setHidden(!automatic);
         self.transcribe_only.setEnabled(can_repair);
+        self.source_settings.setEnabled(can_repair);
+    }
+
+    fn render_source(&self, c: &Controller, readiness: &readiness::Readiness, login: LoginFile) {
+        let source = quick_panel::selected_title(c);
+        set_label(
+            &self.source,
+            &format!(
+                "当前来源 · {}",
+                if source.is_empty() {
+                    "未选择"
+                } else {
+                    source
+                }
+            ),
+        );
+        let selected = c.catalog.snapshot(&c.source_id);
+        let source_settings = selected.is_err() && !selected_local(c) && !c.discovering();
+        self.source_settings.setHidden(!source_settings);
+        let next = if c.busy() || c.audio_input_busy() {
+            "请先结束当前操作。"
+        } else if readiness.microphone != Permission::Granted
+            || (c.automatic && readiness.accessibility != Permission::Granted)
+        {
+            "请处理下方必需权限。"
+        } else if readiness.hotkey == Hotkey::Registered {
+            "可开始普通听写。回到要听写的应用，使用下方快捷键。"
+        } else {
+            "可从菜单栏开始普通听写。快捷键状态见下方。"
+        };
+        let guidance = match selected {
+            Ok(SessionSource::ChatGpt) => match login {
+                LoginFile::Present => format!("已找到 Codex 登录文件，听写时验证登录。\n{next}"),
+                LoginFile::Missing => {
+                    "缺少 ChatGPT 登录文件。请在终端运行 codex login，使用 ChatGPT 文件登录。"
+                        .into()
+                }
+                LoginFile::Unusable => {
+                    "ChatGPT 登录文件不可用。请在终端运行 codex login，使用 ChatGPT 文件登录。"
+                        .into()
+                }
+                LoginFile::Unknown => {
+                    "无法确认 ChatGPT 登录文件状态。请检查 Codex 的文件登录配置。".into()
+                }
+            },
+            _ if c.discovering() => "正在检查当前来源…".into(),
+            Err(_) if c.source_id.is_empty() => "请在来源设置中选择转写来源。".into(),
+            Err(error) => error,
+            Ok(SessionSource::Local(model)) if !model.kind.supports_language(&c.language) => {
+                "当前本机模型不支持所选语言。请调整识别语言或选用其他模型。".into()
+            }
+            Ok(_) => next.into(),
+        };
+        set_label(&self.guidance, &guidance);
     }
 
     fn render_trial(&self, c: &Controller, microphone: &str, unlocked: bool) {
         use TrialAction::*;
-        set_label(
-            &self.source,
-            &format!("当前来源 · {}", quick_panel::selected_title(c)),
-        );
+        let local = selected_local(c);
+        if local == self.local_tools.isHidden() {
+            let delta = if local { LOCAL_HEIGHT } else { -LOCAL_HEIGHT };
+            let mut frame = self.window.frame();
+            frame.origin.y -= delta;
+            frame.size.height += delta;
+            let visible = self.window.isVisible();
+            if visible && let Some(screen) = self.window.screen() {
+                let available = screen.visibleFrame();
+                frame.origin.y = frame
+                    .origin
+                    .y
+                    .max(available.origin.y)
+                    .min(available.max().y - frame.size.height);
+            }
+            self.window.setFrame_display(frame, visible);
+            self.local_tools.setHidden(!local);
+        }
+        if !local {
+            self.trial_action.set(Wait(""));
+            self.trial.setEnabled(false);
+            self.practice.button.setEnabled(false);
+            return;
+        }
         if self.practice.is_running() {
             return;
         }
@@ -347,12 +488,19 @@ impl Panel {
 }
 
 impl Delegate {
-    pub(super) fn show_first_run_if_new(&self) {
-        let seen =
-            NSUserDefaults::standardUserDefaults().boolForKey(ns_string!("didShowFirstRunChecks"));
+    pub(super) fn show_first_run_if_new(&self, seen: bool) {
         if !seen && !self.ivars().show_models_on_launch.get() {
             self.show_first_run_checks();
         }
+    }
+
+    pub(super) fn open_first_run_setting(&self, picker: &OnceCell<Retained<NSPopUpButton>>) {
+        self.show_workbench_page(workbench::Page::Settings);
+        if let (Some(window), Some(picker)) = (self.ivars().window.get(), picker.get()) {
+            window.makeFirstResponder(Some(picker));
+            preferences::reveal_focused_control(picker);
+        }
+        self.close_first_run_checks();
     }
 
     pub(super) fn show_first_run_checks(&self) {
@@ -478,8 +626,15 @@ impl Delegate {
             "hotkey": {"registration": self.hotkey_registration()},
             "input": {"automatic": c.automatic},
         }));
+        let readiness = readiness::assess(Path::new(&bundle), Some(pid), &status);
+        let login = if c.source_id == CHATGPT {
+            LoginFile::read(voiceport_core::auth::default_path().ok().as_deref())
+        } else {
+            LoginFile::Unknown
+        };
+        panel.render_source(c, &readiness, login);
         panel.render(
-            readiness::assess(Path::new(&bundle), Some(pid), &status),
+            readiness,
             c.automatic,
             c.uses_system_speech(),
             &self.ivars().shortcut_binding.get().label(),
@@ -487,7 +642,9 @@ impl Delegate {
         );
         let unlocked = self.trial_unlocked();
         panel.render_trial(c, microphone, unlocked);
-        panel.render_practice(self, c, microphone, unlocked);
+        if !panel.local_tools.isHidden() {
+            panel.render_practice(self, c, microphone, unlocked);
+        }
     }
 
     fn trial_unlocked(&self) -> bool {
@@ -646,6 +803,12 @@ pub fn first_run_field_fixture() -> Result<(), &'static str> {
     let mtm = MainThreadMarker::new().ok_or("first-run fixture requires the main thread")?;
     NSApplication::sharedApplication(mtm)
         .setActivationPolicy(NSApplicationActivationPolicy::Prohibited);
+    assert_eq!(
+        NSApplication::sharedApplication(mtm).activationPolicy(),
+        NSApplicationActivationPolicy::Prohibited
+    );
+    #[cfg(debug_assertions)]
+    source_fixture(mtm);
     let delegate = Delegate::new(mtm);
     let panel = Panel::new(&delegate);
     assert!(!panel.window.isVisible());
@@ -744,6 +907,170 @@ pub fn first_run_field_fixture() -> Result<(), &'static str> {
     Ok(())
 }
 
+#[cfg(debug_assertions)]
+fn source_fixture(mtm: MainThreadMarker) {
+    use crate::{
+        audio::devices::fixture::Backend,
+        storage::{NAMESPACE, Storage},
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let login_path = root.join("auth.json");
+    let store = Storage::at(root.join(NAMESPACE));
+    let backend = Backend::new(store);
+    let delegate = Delegate::new(mtm);
+    let mut controller = Controller::new();
+    let asr = controller.install_audio_fixture(backend.clone());
+    delegate.ivars().controller.replace(Some(controller));
+
+    delegate.show_first_run_if_new(true);
+    assert!(delegate.ivars().first_run.get().is_none());
+    delegate.ivars().show_models_on_launch.set(true);
+    delegate.show_first_run_if_new(false);
+    assert!(delegate.ivars().first_run.get().is_none());
+    delegate.ivars().show_models_on_launch.set(false);
+    delegate.show_first_run_if_new(false);
+    let panel = delegate
+        .ivars()
+        .first_run
+        .get()
+        .expect("clean first launch");
+    let guidance = || panel.guidance.stringValue().to_string();
+    let render = |microphone, accessibility, hotkey| {
+        delegate.with_controller(|c| {
+            let readiness = readiness::Readiness {
+                instance: readiness::Instance::Matched,
+                microphone,
+                speech: Permission::NotDetermined,
+                accessibility,
+                hotkey,
+                next_steps: Vec::new(),
+            };
+            panel.render_source(c, &readiness, LoginFile::read(Some(&login_path)));
+            panel.render(
+                readiness,
+                c.automatic,
+                c.uses_system_speech(),
+                "⌃⌥空格",
+                true,
+            );
+            panel.render_trial(c, c.capture_permission_status().0, true);
+        });
+    };
+    render(
+        Permission::NotDetermined,
+        Permission::Denied,
+        Hotkey::Registered,
+    );
+    assert_eq!(panel.source.stringValue().to_string(), "当前来源 · ChatGPT");
+    assert!(guidance().contains("codex login"));
+    assert!(!panel.repair_microphone.isHidden());
+    assert!(!panel.repair_accessibility.isHidden());
+    assert!(panel.source_settings.isHidden());
+    assert!(panel.trial.isHiddenOrHasHiddenAncestor());
+    assert!(panel.practice.button.isHiddenOrHasHiddenAncestor());
+    unsafe { panel.trial.performClick(None) };
+    assert!(!panel.window.isVisible());
+    assert!(delegate.ivars().model_manager.borrow().is_none());
+    assert!(delegate.ivars().permission_rx.borrow().is_none());
+    assert_eq!(backend.counts(), (0, 0, 0, 0));
+    asr.assert_no_job();
+
+    // The check uses metadata only, even when the file has no usable contents.
+    std::fs::write(&login_path, "synthetic marker").unwrap();
+    render(Permission::Granted, Permission::Denied, Hotkey::Conflict);
+    assert!(guidance().contains("处理下方必需权限"));
+    assert!(!panel.repair_accessibility.isHidden());
+    assert!(!panel.repair_shortcut.isHidden());
+    render(Permission::Granted, Permission::Granted, Hotkey::Registered);
+    assert!(guidance().contains("可开始普通听写"));
+    assert!(guidance().contains("听写时验证登录"));
+    assert!(!panel.repair_speech.isHidden()); // Preview stays optional.
+    for button in [
+        &panel.repair_microphone,
+        &panel.repair_accessibility,
+        &panel.repair_shortcut,
+    ] {
+        assert!(button.isHidden());
+    }
+    assert!(panel.local_tools.isHidden());
+    delegate.with_controller(|c| c.automatic = false);
+    render(Permission::Granted, Permission::Denied, Hotkey::Conflict);
+    assert!(guidance().contains("可从菜单栏开始普通听写"));
+    assert!(panel.repair_accessibility.isHidden());
+    let app = NSApplication::sharedApplication(mtm);
+    let toggle =
+        || assert!(unsafe { app.sendAction_to_from(sel!(toggle:), Some(&*delegate), None) });
+    let until = |check: &dyn Fn(&Controller) -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let mut ready = false;
+            delegate.with_controller(|c| {
+                delegate.poll_dictation(c);
+                ready = check(c);
+                assert!(
+                    ready || Instant::now() < deadline,
+                    "ordinary dictation: {}",
+                    c.message
+                );
+            });
+            if ready {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    toggle();
+    until(&|c| c.state.phase == Phase::Recording && c.capture_level().is_some());
+    toggle();
+    until(&|c| asr.complete(c.state.generation()));
+    until(&|c| c.state.phase == Phase::Ready && !c.audio_input_busy());
+    delegate.with_controller(|c| {
+        assert_eq!(c.transcript, "Synthetic capture result");
+        assert!(c.first_run_trial().is_none());
+    });
+    asr.assert_no_job();
+
+    delegate.with_controller(|c| {
+        c.source_id = "removed-configured-source".into();
+        c.catalog = crate::local_models::Catalog::pending(&c.source_id);
+    });
+    render(Permission::Granted, Permission::Denied, Hotkey::Conflict);
+    assert!(panel.local_tools.isHidden());
+    assert!(!panel.source_settings.isHidden());
+    assert!(panel.repair_speech.isHidden());
+    // These are production controls and selectors. Prohibited keeps them offscreen.
+    unsafe { panel.source_settings.performClick(None) };
+    let iv = delegate.ivars();
+    let window = iv.window.get().unwrap();
+    assert!(!window.isVisible());
+    let focused = |picker: &NSResponder| {
+        window
+            .firstResponder()
+            .is_some_and(|responder| std::ptr::eq(&*responder, picker))
+    };
+    assert!(focused(iv.source.get().unwrap()));
+    unsafe { panel.repair_shortcut.performClick(None) };
+    assert!(focused(iv.shortcut.get().unwrap()));
+    assert!(iv.model_manager.borrow().is_none());
+    let checks = iv
+        .settings_input_slots
+        .get()
+        .unwrap()
+        .self_check
+        .subviews()
+        .objectAtIndex(0)
+        .downcast::<NSButton>()
+        .unwrap();
+    unsafe { checks.performClick(None) };
+    assert!(std::ptr::eq(iv.first_run.get().unwrap(), panel));
+    assert!(iv.model_manager.borrow().is_none());
+    println!(
+        "first-run source: clean launch, ChatGPT login metadata and permissions, ordinary dictation and settings routes passed"
+    );
+}
+
 #[cfg(all(debug_assertions, target_arch = "aarch64"))]
 fn trial_fixture(delegate: &Delegate, panel: Panel, close_phase: Phase) {
     use crate::{
@@ -771,12 +1098,23 @@ fn trial_fixture(delegate: &Delegate, panel: Panel, close_phase: Phase) {
     let asr = c.install_audio_fixture(backend.clone());
     c.transcript = "Previous dictation".into();
     c.set_recent_dictations_enabled(true);
-    c.source_id = "synthetic-local".into();
     let render = |c: &Controller| panel.render_trial(c, c.capture_permission_status().0, true);
     let shown = || panel.trial_text.string().to_string();
+    let compact = panel.window.frame();
+    c.source_id = local_models::PARAFORMER.into();
     render(&c);
+    assert!(!panel.local_tools.isHidden());
+    assert_eq!(
+        panel.window.frame().size.height,
+        compact.size.height + LOCAL_HEIGHT
+    );
     assert_eq!(panel.trial.title().to_string(), "打开语音模型…");
     assert!(shown().contains("来源不可用"));
+    c.source_id = CHATGPT.into();
+    render(&c);
+    assert!(panel.local_tools.isHidden());
+    assert_eq!(panel.window.frame(), compact);
+    c.source_id = "synthetic-local".into();
     c.catalog
         .entries
         .push(local_models::local_entry(&c.source_id, model));

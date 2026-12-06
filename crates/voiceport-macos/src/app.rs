@@ -305,7 +305,9 @@ define_class!(
                 self.show_window();
             } else {
                 self.refresh();
-                self.show_first_run_if_new();
+                let seen = NSUserDefaults::standardUserDefaults()
+                    .boolForKey(ns_string!("didShowFirstRunChecks"));
+                self.show_first_run_if_new(seen);
             }
         }
         #[unsafe(method(applicationDidBecomeActive:))]
@@ -397,8 +399,11 @@ define_class!(
         }
         #[unsafe(method(firstRunShortcut:))]
         fn first_run_shortcut_action(&self, _sender: Option<&AnyObject>) {
-            self.preferences_action(sel!(showPreferences:), None);
-            self.close_first_run_checks();
+            self.open_first_run_setting(&self.ivars().shortcut);
+        }
+        #[unsafe(method(firstRunSourceSettings:))]
+        fn first_run_source_settings_action(&self, _sender: Option<&AnyObject>) {
+            self.open_first_run_setting(&self.ivars().source);
         }
         #[unsafe(method(firstRunTranscribeOnly:))]
         fn first_run_transcribe_only_action(&self, _sender: Option<&AnyObject>) {
