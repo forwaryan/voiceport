@@ -496,3 +496,88 @@ impl Worker {
         }
     }
 }
+
+#[cfg(all(test, debug_assertions))]
+mod tests {
+    #[test]
+    fn replacement_start_rejection_preserves_verified_audible_fragment_without_retry() {
+        use super::*;
+        use objc2_core_audio::kAudioHardwareIllegalOperationError as REJECTED;
+
+        let mut failures = Vec::new();
+        for preferred_uid in [None, Some("fixture-1")] {
+            let folder = tempfile::tempdir().unwrap();
+            let root = folder.path().canonicalize().unwrap();
+            let backend =
+                devices::fixture::Backend::new(crate::storage::Storage::at(root.join("capture")));
+            let lane = Lane {
+                fixture: Some(backend.clone()),
+                ..Lane::default()
+            };
+            let deadline = Instant::now() + WAIT;
+            let wait = |condition: &dyn Fn() -> bool| {
+                while !condition() {
+                    assert!(
+                        Instant::now() < deadline,
+                        "fixture deadline: {preferred_uid:?}"
+                    );
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            };
+            let capture = Capture::begin(
+                &lane,
+                Start {
+                    generation: 1,
+                    events: mpsc::channel().0,
+                    speech: false,
+                    language: "en".into(),
+                    preferred_uid: preferred_uid.map(str::to_owned),
+                    local: None,
+                },
+            )
+            .unwrap();
+            let next = || capture.replies.recv_timeout(WAIT).unwrap();
+            assert!(matches!(next(), Reply::Prepared));
+            capture.commit().unwrap();
+            let Reply::Started { lease, .. } = next() else {
+                panic!("missing initial recording")
+            };
+            let original = lease.path().to_owned();
+            drop(lease);
+            // Each completed synthetic health check has delivered a PCM block.
+            wait(&|| capture.checking.load(Ordering::Acquire) >= 8);
+            assert!(capture.level().is_some_and(|level| level > 0));
+            assert!(original.is_file());
+            backend.reject_next_engine_start(REJECTED);
+            backend.set_default(2);
+            backend.disconnect(1);
+            assert!(matches!(next(), Reply::Recovering));
+            let terminal = next();
+            wait(&|| !lane.busy());
+            assert_eq!(backend.counts(), (2, 2, 1, 2), "{preferred_uid:?}");
+            match terminal {
+                Reply::Interrupted {
+                    diagnostics: Some(diagnostics),
+                    ..
+                } => {
+                    assert_eq!(diagnostics.signal, super::super::InputSignal::Signal);
+                    let fragment = capture.take_finalized().unwrap();
+                    assert_eq!(fragment.path(), original);
+                    super::super::validate_fragment_signal(fragment.path()).unwrap();
+                    assert!(capture.take_finalized().is_err());
+                    drop(fragment);
+                    assert!(!original.exists());
+                }
+                Reply::Failed(error) => {
+                    drop(capture);
+                    assert!(!original.exists());
+                    failures.push(format!(
+                        "lost verified fragment for {preferred_uid:?}: {error}"
+                    ));
+                }
+                _ => panic!("unexpected recovery reply for {preferred_uid:?}"),
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+}

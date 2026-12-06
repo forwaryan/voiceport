@@ -36,6 +36,8 @@ struct State {
     open_gates: Mutex<VecDeque<mpsc::Receiver<bool>>>,
     next_start_changes: Mutex<VecDeque<(u32, bool)>>,
     next_binding_status: Mutex<VecDeque<i32>>,
+    #[cfg(test)]
+    next_engine_start_status: Mutex<Option<i32>>,
     first_input_rate: AtomicU32,
     release_gate: Mutex<Option<(mpsc::Receiver<bool>, mpsc::Sender<()>)>>,
     default_gate: QueryGate,
@@ -85,6 +87,8 @@ impl Backend {
             open_gates: Mutex::default(),
             next_start_changes: Mutex::default(),
             next_binding_status: Mutex::default(),
+            #[cfg(test)]
+            next_engine_start_status: Mutex::default(),
             first_input_rate: AtomicU32::new(48_000),
             release_gate: Mutex::default(),
             default_gate: Mutex::default(),
@@ -109,6 +113,11 @@ impl Backend {
 
     pub(crate) fn reject_next_binding(&self, code: i32) {
         self.0.next_binding_status.lock().unwrap().push_back(code);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reject_next_engine_start(&self, code: i32) {
+        *self.0.next_engine_start_status.lock().unwrap() = Some(code);
     }
 
     pub(crate) fn reconfigure_next_start(&self, sample_rate: u32) {
@@ -354,6 +363,13 @@ impl Backend {
                     "Synthetic engine start failed.".into(),
                 ));
             }
+        }
+        #[cfg(test)]
+        if let Some(code) = self.0.next_engine_start_status.lock().unwrap().take() {
+            let error = unsafe {
+                NSError::errorWithDomain_code_userInfo(NSOSStatusErrorDomain, code as isize, None)
+            };
+            started = Err(engine_start_error(error));
         }
         input.verify_opened(device, check, started)?;
         Ok((input, prepared))
