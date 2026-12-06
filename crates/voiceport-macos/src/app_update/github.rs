@@ -76,8 +76,11 @@ async fn get(
                 PublicError::Response
             } else if error.is_timeout() {
                 PublicError::TimedOut
-            } else {
+            } else if error.is_connect() {
                 PublicError::Connection
+            } else {
+                // Invalid HTTP can fail before send() returns a Response.
+                PublicError::Response
             }
         })?;
     match response.status() {

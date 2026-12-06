@@ -151,7 +151,7 @@ const IDLE: Duration = Duration::from_millis(400);
 const TOTAL: Duration = Duration::from_secs(4);
 
 async fn fixture_download(
-    direct: Reply,
+    direct: Option<Reply>,
     asset: Reply,
     deadline: Duration,
 ) -> (
@@ -160,10 +160,20 @@ async fn fixture_download(
     DownloadSnapshot,
 ) {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-    use tokio::net::TcpListener;
+    use tokio::net::{TcpListener, TcpSocket};
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
+    // Keep the port reserved without listening, so the OS refuses the connection.
+    let unlistening = direct.is_none().then(|| {
+        let socket = TcpSocket::new_v4().unwrap();
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        socket
+    });
+    let direct_url = match &unlistening {
+        Some(socket) => format!("http://{}/download", socket.local_addr().unwrap()),
+        None => format!("{base}/download"),
+    };
     let (sent, mut requests) = tokio::sync::mpsc::unbounded_channel();
     let server = tokio::spawn(async move {
         loop {
@@ -186,7 +196,11 @@ async fn fixture_download(
                     accept |= lower.trim_end() == "accept: application/octet-stream";
                 }
                 assert!(accept);
-                let reply = if path == "/download" { direct } else { asset };
+                let reply = if path == "/download" {
+                    direct.expect("fixture for the direct route")
+                } else {
+                    asset
+                };
                 sent.send(path).unwrap();
                 for &(delay, bytes) in reply {
                     if delay > 0 {
@@ -202,6 +216,7 @@ async fn fixture_download(
     let client = Client::builder()
         .no_proxy()
         .redirect(Policy::none())
+        .retry(reqwest::retry::never())
         .read_timeout(IDLE)
         .build()
         .unwrap();
@@ -209,7 +224,7 @@ async fn fixture_download(
     progress.set_total(Some(8));
     let result = download_public(
         &client,
-        &format!("{base}/download"),
+        &direct_url,
         &format!("{base}/{}", asset_endpoint(23)),
         8,
         &progress,
@@ -226,13 +241,18 @@ async fn fixture_download(
 
 #[tokio::test]
 async fn public_direct_and_zero_byte_fallback() {
-    let (result, paths, progress) = fixture_download(VALID, NO_RESPONSE, TOTAL).await;
+    let (result, paths, progress) = fixture_download(Some(VALID), NO_RESPONSE, TOTAL).await;
     assert_eq!(result.unwrap(), b"12345678");
     assert_eq!(paths, ["/download"]);
     assert_eq!(progress.percent(), Some(99));
 
+    let (result, paths, progress) = fixture_download(None, VALID, TOTAL).await;
+    assert_eq!(result.unwrap(), b"12345678");
+    assert_eq!(paths, ["/repos/forwaryan/voiceport/releases/assets/23"]);
+    assert_eq!(progress.received, 8);
+
     for direct in [NO_RESPONSE, NO_BODY] {
-        let (result, paths, progress) = fixture_download(direct, VALID, TOTAL).await;
+        let (result, paths, progress) = fixture_download(Some(direct), VALID, TOTAL).await;
         assert_eq!(result.unwrap(), b"12345678");
         assert_eq!(
             paths,
@@ -241,7 +261,7 @@ async fn public_direct_and_zero_byte_fallback() {
         assert_eq!(progress.received, 8);
     }
 
-    let (result, paths, progress) = fixture_download(NO_RESPONSE, NO_RESPONSE, TOTAL).await;
+    let (result, paths, progress) = fixture_download(Some(NO_RESPONSE), NO_RESPONSE, TOTAL).await;
     assert_eq!(result, Err(PublicError::TimedOut));
     assert_eq!(
         paths,
@@ -262,12 +282,12 @@ async fn public_transfer_separates_idle_and_elapsed_timeouts() {
         (180, "78"),
     ];
     const STALL: Reply = &[(0, ARCHIVE_HEADER), (0, "12"), (2_000, "345678")];
-    let (result, paths, progress) = fixture_download(NO_RESPONSE, SLOW, TOTAL).await;
+    let (result, paths, progress) = fixture_download(Some(NO_RESPONSE), SLOW, TOTAL).await;
     assert_eq!(result.unwrap(), b"12345678");
     assert_eq!(paths.len(), 2);
     assert_eq!(progress.received, 8);
 
-    let (result, paths, progress) = fixture_download(STALL, VALID, TOTAL).await;
+    let (result, paths, progress) = fixture_download(Some(STALL), VALID, TOTAL).await;
     assert_eq!(result, Err(PublicError::TimedOut));
     assert_eq!(paths, ["/download"]);
     assert_eq!(progress.received, 2);
@@ -276,11 +296,39 @@ async fn public_transfer_separates_idle_and_elapsed_timeouts() {
     // The first route uses 400 ms of a shared budget. The fallback is still
     // sending within each idle interval when the total deadline ends it.
     let (result, paths, progress) =
-        fixture_download(NO_RESPONSE, SLOW, Duration::from_millis(700)).await;
+        fixture_download(Some(NO_RESPONSE), SLOW, Duration::from_millis(700)).await;
     assert_eq!(result, Err(PublicError::TimedOut));
     assert_eq!(paths.len(), 2);
     assert!((1..8).contains(&progress.received));
     assert!(!progress.verifying);
+}
+
+#[tokio::test]
+async fn public_bad_http_response_does_not_trigger_fallback() {
+    const MALFORMED: Reply = &[(
+        0,
+        "HTTP/1.1 200 OK\r\nContent-Length: nope\r\nConnection: close\r\n\r\n",
+    )];
+    const NOT_FOUND: Reply = &[(
+        0,
+        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+    )];
+    const RATE_LIMIT: Reply = &[(
+        0,
+        "HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+    )];
+    for (reply, expected) in [
+        (MALFORMED, PublicError::Response),
+        (NOT_FOUND, PublicError::Restricted),
+        (RATE_LIMIT, PublicError::RateLimited),
+        (&[(0, ARCHIVE_HEADER)][..], PublicError::InvalidAsset),
+    ] {
+        let (result, paths, progress) = fixture_download(Some(reply), VALID, TOTAL).await;
+        assert_eq!(paths, ["/download"], "{result:?}, {} B", progress.received);
+        assert_eq!(result, Err(expected));
+        assert_eq!(progress.received, 0);
+        assert!(!progress.verifying);
+    }
 }
 
 #[tokio::test]
@@ -300,7 +348,7 @@ async fn public_invalid_asset_is_not_retried_or_promoted_to_verification() {
         "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-1/8\r\nContent-Length: 2\r\nConnection: close\r\n\r\n12",
     )];
     for reply in [SHORT_HEADER, TRUNCATED, OVERSIZED, JSON, PARTIAL] {
-        let (result, paths, progress) = fixture_download(reply, VALID, TOTAL).await;
+        let (result, paths, progress) = fixture_download(Some(reply), VALID, TOTAL).await;
         assert_eq!(result, Err(PublicError::InvalidAsset));
         assert_eq!(paths, ["/download"]);
         assert!(progress.received <= 8);
@@ -310,7 +358,7 @@ async fn public_invalid_asset_is_not_retried_or_promoted_to_verification() {
             INVALID_DOWNLOAD
         );
     }
-    let (result, paths, _) = fixture_download(NO_RESPONSE, JSON, TOTAL).await;
+    let (result, paths, _) = fixture_download(Some(NO_RESPONSE), JSON, TOTAL).await;
     assert_eq!(result, Err(PublicError::InvalidAsset));
     assert_eq!(paths.len(), 2);
 
@@ -323,12 +371,14 @@ async fn public_invalid_asset_is_not_retried_or_promoted_to_verification() {
         bytes: 8,
         source: Source::Public,
     };
-    let (result, paths, _) = fixture_download(NO_RESPONSE, VALID, TOTAL).await;
-    assert_eq!(paths.len(), 2);
-    assert_eq!(
-        verify_download(&result.unwrap(), &update),
-        Err(INVALID_DOWNLOAD)
-    );
+    for (direct, expected_requests) in [(VALID, 1), (NO_RESPONSE, 2)] {
+        let (result, paths, _) = fixture_download(Some(direct), VALID, TOTAL).await;
+        assert_eq!(paths.len(), expected_requests);
+        assert_eq!(
+            verify_download(&result.unwrap(), &update),
+            Err(INVALID_DOWNLOAD)
+        );
+    }
 }
 
 #[test]
