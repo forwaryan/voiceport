@@ -1,5 +1,4 @@
-//! Resolve explicit focus in custom editors whose application AX focus is absent.
-//! Only roles, focus flags, children and window identity are inspected here.
+//! Resolve AX focus and classify its ancestry using bounded metadata reads.
 use super::*;
 use core_foundation::array::{CFArrayGetCount, CFArrayGetTypeID, CFArrayGetValueAtIndex};
 use std::collections::VecDeque;
@@ -65,19 +64,31 @@ struct NativeTree {
 }
 impl NativeTree {
     fn attribute(&self, element: CFTypeRef, name: &str) -> Result<OwnedCf, i32> {
+        self.bounded_read(
+            |timeout| unsafe { AXUIElementSetMessagingTimeout(element, timeout) },
+            || attribute(element, name),
+        )
+    }
+
+    fn bounded_read<T>(
+        &self,
+        set_timeout: impl Fn(f32) -> i32,
+        read: impl FnOnce() -> Result<T, i32>,
+    ) -> Result<T, i32> {
         const CANNOT_COMPLETE: i32 = -25204;
         let remaining = SEARCH_BUDGET.saturating_sub(self.started.elapsed());
         if remaining.is_zero() {
             return Err(CANNOT_COMPLETE);
         }
-        // AX timeouts belong to an object, not its process or equal objects.
-        // Configure every receiver, including the application/window lookups.
+        // AX timeouts are per handle. Resolved fields use the process default
+        // outside bounded reads, including when reused for writes and readback.
         let timeout = remaining.min(Duration::from_millis(50)).as_secs_f32();
-        if unsafe { AXUIElementSetMessagingTimeout(element, timeout) } != 0 {
+        if set_timeout(timeout) != 0 {
             return Err(CANNOT_COMPLETE);
         }
-        let result = attribute(element, name);
-        if !self.within_budget() {
+        let result = read();
+        let reset = set_timeout(0.0);
+        if reset != 0 || !self.within_budget() {
             return Err(CANNOT_COMPLETE);
         }
         result
@@ -177,6 +188,47 @@ pub(super) fn resolve(pid: libc::pid_t) -> Result<Resolved, Failure> {
         element,
         source: "window_focused_descendant",
     })
+}
+
+// Web-backed inputs can advertise AX setters that acknowledge a write without
+// applying it to the editor. Classify the field before choosing a write path.
+pub(super) fn web_content(element: &OwnedCf) -> Result<bool, Failure> {
+    let tree = NativeTree {
+        started: Instant::now(),
+    };
+    web_ancestor(
+        element,
+        |node| {
+            tree.attribute(node.0, "AXRole")
+                .map_err(|_| Failure::Role)?
+                .string(100)
+                .ok_or(Failure::Role)
+        },
+        |node| {
+            tree.attribute(node.0, "AXParent")
+                .ok()
+                .filter(|parent| unsafe { CFGetTypeID(parent.0) == AXUIElementGetTypeID() })
+        },
+    )
+}
+
+fn web_ancestor<Node>(
+    element: &Node,
+    role: impl Fn(&Node) -> Result<String, Failure>,
+    parent: impl Fn(&Node) -> Option<Node>,
+) -> Result<bool, Failure> {
+    let mut ancestor = None;
+    for depth in 0..=MAX_DEPTH {
+        let node = ancestor.as_ref().unwrap_or(element);
+        match role(node)?.as_str() {
+            "AXWebArea" => return Ok(true),
+            "AXWindow" | "AXApplication" => return Ok(false),
+            _ if depth == MAX_DEPTH => break,
+            _ => ancestor = Some(parent(node).ok_or(Failure::Focus)?),
+        }
+    }
+    // An unfinished walk cannot establish that AX setters are safe to use.
+    Err(Failure::Focus)
 }
 
 /// AX positions use screen points with a top-left origin. Missing geometry is
@@ -328,6 +380,78 @@ mod tests {
         }
         assert_eq!(search(&fixture(deep, vec![1]), 0), Err(Failure::Focus));
     }
+
+    fn web_roles(roles: &[&str]) -> Result<bool, Failure> {
+        web_ancestor(
+            &0,
+            |&index| Ok(roles[index].to_owned()),
+            |&index| (index + 1 < roles.len()).then_some(index + 1),
+        )
+    }
+
+    #[test]
+    fn deep_web_editor_is_classified_before_writing() {
+        let mut roles = vec!["AXGroup"; 18];
+        roles[0] = "AXTextArea";
+        roles[17] = "AXWebArea";
+        assert_eq!(web_roles(&roles), Ok(true));
+    }
+
+    #[test]
+    fn native_root_and_incomplete_web_ancestry_are_distinct() {
+        assert_eq!(web_roles(&["AXTextArea", "AXWindow"]), Ok(false));
+        assert_eq!(web_roles(&["AXTextArea", "AXApplication"]), Ok(false));
+        assert_eq!(web_roles(&["AXTextArea"]), Err(Failure::Focus));
+        let mut roles = vec!["AXGroup"; MAX_DEPTH + 2];
+        roles[0] = "AXTextArea";
+        roles[MAX_DEPTH + 1] = "AXWebArea";
+        assert_eq!(web_roles(&roles), Err(Failure::Focus));
+        roles[MAX_DEPTH] = "AXWebArea";
+        assert_eq!(web_roles(&roles), Ok(true));
+    }
+
+    #[test]
+    fn missing_parent_in_the_middle_of_web_ancestry_stops_classification() {
+        let mut roles = vec!["AXGroup"; 19];
+        roles[0] = "AXTextArea";
+        assert_eq!(web_roles(&roles), Err(Failure::Focus));
+        roles.push("AXWebArea");
+        assert_eq!(web_roles(&roles), Ok(true));
+    }
+
+    #[test]
+    fn bounded_reads_restore_the_default_timeout_after_success_or_failure() {
+        for response in [Ok(()), Err(AX_NO_VALUE), Err(-25204)] {
+            let tree = NativeTree {
+                started: Instant::now(),
+            };
+            let timeout = Cell::new(0.0);
+            let result = tree.bounded_read(
+                |seconds| {
+                    timeout.set(seconds);
+                    0
+                },
+                || {
+                    let seconds = timeout.get();
+                    assert!(seconds > 0.0 && seconds <= 0.05);
+                    response
+                },
+            );
+            assert_eq!(result, response);
+            assert_eq!(timeout.get(), 0.0);
+        }
+    }
+
+    #[test]
+    fn a_failed_timeout_reset_rejects_the_bounded_read() {
+        let tree = NativeTree {
+            started: Instant::now(),
+        };
+        let result =
+            tree.bounded_read(|seconds| if seconds == 0.0 { -25202 } else { 0 }, || Ok(()));
+        assert_eq!(result, Err(-25204));
+    }
+
     #[test]
     fn geometry_keeps_negative_monitor_origins_and_rejects_invalid_frames() {
         let frame = geometry(-600.0, -100.0, 572.0, 119.0);

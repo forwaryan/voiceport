@@ -27,7 +27,9 @@
 
 最终 Unicode 键入与兼容粘贴共用物理修饰键判定。Unicode 的每个待发段在原快照仍匹配时，非阻塞等待 Shift、Control、Option、Command、Fn 松开；连续等待最多1秒，超时停止，较晚松键不重投。等待期间不丢弃待发段，已发段先完成读回；取消只丢弃未发部分。事件构造后、真正发出前再查物理状态，新按键冲突时停止。标准 AX 编辑不依赖键盘组合，Orca 终端保持原专用策略。
 
-WebKit 网页可能声明 AX 文字接口可写，却不把 `AXSelectedText` 更新应用到网页。对于可读文字/选区的标准输入控件，沿最多 16 层 AX 父元素元数据识别 `AXWebArea`，在首次写入前选定带读回的键盘路径；实时预览留在面板，最终文字才进入原光标。网页每段最多 20 个 UTF-16 单元。最终 Unicode 队列从首段到最后一次读回都由同一个主循环定时器推进，每次至多发送一段。默认模式下，首段和多段的后续推进沿用 15 ms 间隔，给输入监测回调留出处理时间，但不保证异步回调一定先送达。只有整次投递仅含一段时，提交后才用 2 ms 的一次性定时器提前尝试读回；未匹配则恢复 15 ms，读回期限不变。菜单跟踪和模态等其他模式以 100 ms 安排下一次推进。例行轮询只接收结果和安排首次推进。先检查已有能力，在任何文字修改前固定路径；一旦有写入或无法确认的副作用，不换路径自动重投。
+网页编辑器可能声明 AX 文字接口可写，但 `AXSelectedText` 更新未实际进入编辑内容。对于可读文字和选区的标准输入控件，检查控件及最多 32 层 AX 父元素，找到 `AXWebArea` 时在首次写入前选定带读回的键盘路径。先找到 `AXWindow` 或 `AXApplication` 时，使用普通 AX 路径。遍历限时 200 毫秒，单次 AX 消息最长 50 毫秒。每次有界读取结束后恢复该句柄使用进程的默认限时，供随后取快照、写入和读回。遇到父节点缺失（包括 AX 的 `NoValue` 和 `AttributeUnsupported`）、其他查询失败或到达上限仍未确认路径时，停止自动投递，结果留在面板。
+
+键盘路径的实时预览留在面板，最终文字才进入原光标，每段最多 20 个 UTF-16 单元。最终 Unicode 队列从首段到最后一次读回都由同一个主循环定时器推进，每次至多发送一段。默认模式下，首段和多段的后续推进沿用 15 ms 间隔，给输入监测回调留出处理时间，但不保证异步回调一定先送达。只有整次投递仅含一段时，提交后才用 2 ms 的一次性定时器提前尝试读回；未匹配则恢复 15 ms，读回期限不变。菜单跟踪和模态等其他模式以 100 ms 安排下一次推进。例行轮询只接收结果和安排首次推进。先检查已有能力，在任何文字修改前固定路径；一旦有写入或无法确认的副作用，不换路径自动重投。
 
 识别能力与目标路径分别决定体验。Paraformer、Parakeet Unified 和 Nemotron 在录音中消费音频并产生本地部分结果。启用 Apple 语音预览的来源可显示另一条本机识别链路的预览，最终结果仍取自所选来源。支持 AX 范围编辑的目标可随部分结果更新原范围并在停录后校正，带文字处理规则时等待处理后的最终文字。键盘兼容编辑器只在停录、取得最终结果后开始输入，分段写入与读回是投递过程。 [来源能力](../crates/voiceport-macos/src/local_models.rs) · [部分结果分流](../crates/voiceport-macos/src/controller.rs) · [公开实现比较](CURSOR_INPUT_RESEARCH.md#识别预览和最终投递)
 
@@ -130,7 +132,9 @@ AppKit 监测到未获豁免的按键或鼠标按下时，相关守卫停止投�
 
 `compatibility_fixture` 是只接受键盘和粘贴、不提供 AX 文字编辑接口的专用合成目标，支持 `custom`、`editable-cell`、`readonly-cell`、`button`、`secure` 五种模式。`compatibility_delivery_probe` 仅在该目标 bundle、PID 和初始合成回执均匹配时调用生产 Delivery；通过目标自身的接收回执核对文字，事件提交不单独算成功。探针不录音、不上传、不向真实用户输入框写入。
 
-`scripts/input_editor_fixture.swift` 使用标准 `NSTextView` 和仅加载本地 HTML 的 `WKWebView`，分别提供 `standard`、`standard-descendant`、`web-textarea`、`web-contenteditable` 模式。`standard-descendant` 让应用级焦点返回空值，并在实际拥有键盘焦点的字段上显式声明 `AXFocused=true`，用于验证窗口后代解析与原范围 AX 输入的衔接。用 `xcrun swiftc` 构建后，只在专用测试 App 包中启动（bundle ID 为 `io.github.forwaryan.voiceport.compatibility-fixture`），传入模式和不存在的绝对回执路径；等待回执的 PID、初始「左|右」及 `ready=true` 匹配，再运行 `compatibility_delivery_probe PID RECEIPT --final-only`。该选项只跳过兼容路径的预览断言，目标保护及最终文字接收判据保持不变。网页就绪还要求原生键盘焦点和 `document.hasFocus()`；接收器会在 45 秒后退出。
+`scripts/input_editor_fixture.swift` 使用标准 `NSTextView` 和仅加载本地 HTML 的 `WKWebView`。深层网页模式 `web-deep-contenteditable` 用命名容器嵌套编辑区，验证超出旧搜索范围时仍能选择网页键盘路径。另有 `web-textarea` 和 `web-contenteditable`。`standard` 验证普通 AX 投递。`standard-descendant` 让应用级焦点返回空值，并在拥有键盘焦点的字段上显式声明 `AXFocused=true`，验证窗口后代解析与 AX 投递的衔接。`standard-slow-value` 让 `AXValue` 回应延迟 120 毫秒，检验角色和父链读取完成后，同一输入框仍能通过普通 AX 路径写入并读回一次。
+
+用 `xcrun swiftc` 构建后，只在专用测试 App 包中启动（bundle ID 为 `io.github.forwaryan.voiceport.compatibility-fixture`），传入模式和不存在的绝对回执路径。等待回执的 PID、初始「左|右」及 `ready=true` 匹配，再运行 `compatibility_delivery_probe PID RECEIPT --final-only`。该选项跳过兼容路径的预览断言，仍执行目标保护及最终文字接收检查。网页就绪还要求原生键盘焦点和 `document.hasFocus()`。接收器会在 45 秒后退出。
 
 2026-11-15 验证记录：
 
