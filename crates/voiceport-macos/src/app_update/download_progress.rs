@@ -12,7 +12,7 @@ pub(crate) struct DownloadProgress(Arc<Mutex<DownloadSnapshot>>);
 pub(crate) struct DownloadSnapshot {
     pub(crate) received: u64,
     pub(crate) verifying: bool,
-    total: Option<u64>,
+    pub(crate) total: Option<u64>,
     sample: Option<(Instant, u64)>,
     last_chunk: Option<Instant>,
     rate: Option<f64>,

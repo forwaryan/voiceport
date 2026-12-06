@@ -201,11 +201,17 @@ impl Page {
         let mut guidance = None;
         if let Some(transfer) = snapshot.transfer {
             percent = transfer.percent;
-            metrics = format!("已下载 {}", download_bytes(transfer.received_bytes));
-            if let Some(percent) = percent {
-                metrics.push_str(&format!(" · {percent}%"));
+            if phase == Connecting
+                && let Some(total) = transfer.total_bytes
+            {
+                metrics = format!("更新包大小 {}", download_bytes(total));
             } else {
-                metrics.push_str(" · 总量未知");
+                metrics = format!("已下载 {}", download_bytes(transfer.received_bytes));
+                if let Some(percent) = percent {
+                    metrics.push_str(&format!(" · {percent}%"));
+                } else {
+                    metrics.push_str(" · 总量未知");
+                }
             }
             if let Some(rate) = transfer.bytes_per_second {
                 metrics.push_str(&format!(" · {}", download_speed(rate)));
