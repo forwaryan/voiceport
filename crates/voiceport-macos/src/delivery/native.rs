@@ -142,11 +142,11 @@ pub(super) fn request_accessibility() {
     }
 }
 
-pub(super) fn copy(text: &str) -> bool {
+pub(super) fn copy(text: &str, pasteboard: impl FnOnce() -> Retained<NSPasteboard>) -> bool {
     if !main_thread() {
         return false;
     }
-    let board = NSPasteboard::generalPasteboard();
+    let board = pasteboard();
     board.clearContents();
     // Manual copy preserves newlines and control characters exactly.
     unsafe { board.setString_forType(&NSString::from_str(text), NSPasteboardTypeString) }
