@@ -2,38 +2,38 @@
 
 **把一个 App 的语音转文字能力，带到另一个 App 的输入框。**
 
-VoicePort 是一个插件化的语音能力转接器。为已有 App 接好适配器后，你可以选用它的转写能力，在编辑器、终端或聊天窗口中听写。VoicePort 负责录音、快捷键、结果查看和文字输入。也可以直接选用本机模型或兼容的转写 API。
+给已有的语音转文字 App 接好适配器，就能在别的 App 里用它听写。写文档、在终端口述一段指令，或起草聊天回复时，把光标放在要输入的位置，按快捷键说话。VoicePort 负责录音和接收转写结果，你可以查看文字，也可以开启自动输入。转写来源还可选本机模型或兼容的 API。
 
 [下载最新版 macOS 开发预览](https://github.com/forwaryan/voiceport/releases/latest) · [快速开始](#快速开始) · [插件接入](#通过插件接入-app) · [命令行与集成](#命令行与集成)
 
 | 菜单栏快捷面板 | 偏好设置 |
 | :---: | :---: |
-| <a href="docs/images/voiceport-quick-panel-6980291.png"><img src="docs/images/voiceport-quick-panel-6980291.png" alt="VoicePort 菜单栏快捷面板显示未配置来源。面板提供添加转写方式、打开完整界面和转写音频文件入口。" width="340"></a> | <a href="docs/images/voiceport-preferences-05fe8cb.png"><img src="docs/images/voiceport-preferences-05fe8cb.png" alt="VoicePort 工作台的偏好设置。左侧按工作、配置和系统分组，右侧显示历史保留、快捷键、识别语言和输入权限。" width="468"></a> |
-| 选择或添加转写方式、打开完整界面，或转写音频文件。 | 设置快捷键、识别语言、输入权限和历史保留。 |
+| <a href="docs/images/voiceport-quick-panel-macos.png"><img src="docs/images/voiceport-quick-panel-macos.png" alt="macOS 快捷面板的待设置状态，显示添加转写方式、打开完整界面和转写音频文件三个入口。" width="280"></a> | <a href="docs/images/voiceport-preferences-macos.png"><img src="docs/images/voiceport-preferences-macos.png" alt="macOS 工作台选中偏好设置，显示最近听写、录音就绪提示音、快捷键模式、识别语言、自动输入和辅助功能设置。" width="500"></a> |
+| 查看当前来源和听写状态，也可以添加来源、打开工作台或转写音频文件。 | 设置快捷键、识别语言和历史保留，选择是否自动输入，并查看所需权限。 |
 
-<sub>点击图片可查看原图。快捷面板是基于 <code>6980291</code> 的原生 AppKit 离屏合成场景，尚未配置转写来源。偏好设置来自与 <code>05fe8cb</code> 同源码树的 VoicePort Test 隔离实窗（PR #102），使用独立测试配置。<a href="docs/images/voiceport-quick-panel-20261116.webp">早期快捷面板</a> · <a href="docs/images/voiceport-preferences-20261116.webp">早期偏好设置</a></sub>
+<sub>点击图片可查看原图。截图使用 macOS v0.3.28（build 34）发布源码的原生控件和离屏演示数据。<a href="docs/images/README.md">截图来源</a> · <a href="docs/images/voiceport-quick-panel-20261116.webp">早期快捷面板</a> · <a href="docs/images/voiceport-preferences-20261116.webp">早期偏好设置</a></sub>
 
 ## 快速开始
 
-1. **下载并打开。** 在 **macOS 13+ / Apple Silicon** 上，打开 [GitHub 最新发行页](https://github.com/forwaryan/voiceport/releases/latest)，从该页的 Assets 下载 macOS arm64 ZIP、中文安装说明（`INSTALL.zh-CN.md`）和 `SHA256SUMS.txt`。按说明校验并验签，用 Python 3.11+ 安装，再打开 `~/Applications/VoicePort.app`。此开发预览使用 VoicePort Local Signing 自签名，未经 Apple 公证。
-2. **查看听写就绪情况。** 「首次使用与自检」显示当前来源和所需权限。默认使用 ChatGPT，已有 Codex 的 ChatGPT 文件登录即可沿用。缺少登录时，在终端运行 `codex login`。按窗口提示准备麦克风权限。开启自动输入时，还需辅助功能权限。
-3. **开始听写。** 回到目标输入框点好光标，按 **Control + Option + Space** 开始，再按一次结束。检查结果后自行发送。如需离线识别，可在「语音模型…」里安装并选用支持当前语言的本机模型，再回到自检窗口按需试用。[本机模型](docs/LOCAL_MODELS.md)
+1. **下载并安装。** 在运行 **macOS 13 或更新版本的 Apple 芯片 Mac** 上，从 [GitHub 最新发行页](https://github.com/forwaryan/voiceport/releases/latest) 的 Assets 把 **macOS arm64 ZIP**、`INSTALL.zh-CN.md` 和 `SHA256SUMS.txt` 下载到同一目录。按中文说明校验文件、核对签名，再用 Python 3.11+ 安装并打开 `~/Applications/VoicePort.app`。开发预览使用 VoicePort Local Signing 自签名，未经 Apple 公证。
+2. **在自检窗口准备听写。** 第一次打开时，「首次使用与自检」会列出当前来源和所需权限。默认的 ChatGPT 来源沿用 Codex 登录，缺少登录时可在终端运行 `codex login`。按提示授权麦克风。要把文字自动填回输入框，还需开启自动输入并授予辅助功能权限。想离线听写，可以在「语音模型…」安装并选用支持当前语言的本机模型。[本机模型](docs/LOCAL_MODELS.md)
+3. **到目标 App 里说一句。** 在要输入的位置点好光标，按 **Control + Option + Space** 开始，再按一次结束。用仅转写模式时，在「听写结果」查看和复制文字。开启自动输入时，先检查原输入框，再自行发送。
 
-首次打开会显示就绪检查。Mac 右上角菜单栏是日常入口。若已运行，可从快捷面板打开工作台。详见 [菜单栏、权限与快捷键](docs/USAGE.md)。也可按 [从源码构建](#从源码构建) 的步骤安装。
+日常从 Mac 右上角的菜单栏图标打开快捷面板，也可以从那里进入工作台。[菜单栏、权限与快捷键](docs/USAGE.md) · [从源码构建](#从源码构建)
 
 ## 听写如何工作
 
-同一个来源可以在不同 App 中使用。同一个输入位置也可以改用其他来源。VoicePort 根据原控件选择文字更新、键入或粘贴。切窗、移动光标或更改文字时，它会停止后续自动输入。部分控件只返回提交状态。请先检查原输入框，再决定是否从结果页手动复制。VoicePort 不会自动按回车或发送消息。详见 [投递路径与兼容性](docs/INPUT_DELIVERY.md)。
+同一个转写来源可以在不同 App 里使用。开启自动输入后，VoicePort 根据原输入框选择更新文字、键入或粘贴。切窗、移动光标或更改文字时，它会停止后续写入。如果投递状态只显示「已提交」，先检查原输入框有没有收到文字，再决定要不要手动粘贴。VoicePort 只写入文字，回车和发送由你操作。[投递路径与兼容性](docs/INPUT_DELIVERY.md)
 
-工作台的「听写结果」可查看本轮正文和投递状态、复制原文或编辑副本。[听写结果页截图（离屏合成场景）](docs/images/voiceport-dictation-result-05fe8cb.png)
+工作台的「听写结果」可查看正文和投递状态、复制原文或编辑副本。[听写结果页截图（macOS 演示场景）](docs/images/voiceport-dictation-result-macos.png)
 
 ## 通过插件接入 App
 
-插件定义怎样调用来源 App 或服务，来源保存一份实际使用的配置。同一个插件可配置多个来源，每次听写使用一个来源。
+插件负责调用已有 App 或服务的转写能力，来源保存使用该插件的一份配置。同一个插件可以配置多个来源，每轮听写使用选定的一个。
 
-<a href="docs/images/voiceport-app-bridge-20261116.webp"><img src="docs/images/voiceport-app-bridge-20261116.webp" alt="插件转接机制示意。不同来源 App 分别通过适配插件进入 VoicePort，再向选定的编辑器、终端或聊天输入框提供文字。" width="880"></a>
+<a href="docs/images/voiceport-app-bridge.svg"><img src="docs/images/voiceport-app-bridge.svg" alt="插件转接示意：VoicePort 把录好的音频交给适配器，适配器调用来源 App 并返回文字。开启自动输入后，VoicePort 尝试把文字填回原输入框。" width="760"></a>
 
-*插件转接机制示意。每个来源 App 都需要可调用的转写能力和对应适配器。一次听写使用一个来源，并针对一个输入位置。[图像来源与制作记录](docs/images/README.md#生成图)*
+*停录后，适配器调用一个来源 App 返回文字。开启自动输入时，VoicePort 再尝试将文字送回本轮原输入框。[示意图来源](docs/images/README.md#当前素材)*
 
 - **已有适配器。** 安装适配程序后，从「添加转写方式… → 导入本地插件…」导入 JSON 清单，核对程序和参数，再配置、启用并选用该来源。导入不会执行程序。执行转写时，外部程序以当前用户权限运行，并可能联网。
 - **编写适配器。** 外部 v1 插件通过本机程序的 stdin/stdout 交换 JSONL 请求和结果。停录后，VoicePort 将 WAV 音频、语言与来源配置交给适配器，由它调用 App 或服务并返回文字。可从「添加转写方式… → AI / Skill 帮助…」取得接入说明，或查阅 [插件协议](docs/TRANSCRIPTION_PLUGINS.md) 和 [接入 Skill](skills/voiceport-plugins/SKILL.md)。

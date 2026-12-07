@@ -1,14 +1,35 @@
 # README 素材
 
-README 使用真实产品截图展示界面，再用一张机制图解释“来源 App → 插件 → VoicePort → 目标 App”。两类素材分别标注，避免把示意图当作实际界面或兼容性证据。
+README 用 macOS 原生界面展示日常操作，用插件流程图说明音频和文字的传递路径。
 
 ## 当前素材
 
+界面取自 VoicePort **v0.3.28（build 34）** 的发布源码 `d15e966f5c14d64891772d6fac9df274fb5024a7`，于 2026-12-07 在 Apple Silicon、macOS 26.2 上以浅色外观采集。AppKit 从夹具自己创建的未展示窗口渲染控件。快捷面板使用未配置来源的演示状态，听写结果使用合成文字和投递确认。[GitHub 发行页](https://github.com/forwaryan/voiceport/releases/tag/v0.3.28) · [离屏夹具](../NATIVE_UI_SCENARIOS.md)
+
+| README 原条目 | 当前资源 | 展示内容与来源 | 像素尺寸 | 字节 |
+| --- | --- | --- | ---: | ---: |
+| 左列 [菜单栏快捷面板](voiceport-quick-panel-6980291.png) | [新版快捷面板](voiceport-quick-panel-macos.png) | `light-empty.png` 原帧，展示添加来源、打开工作台和转写文件。 | 640 × 380 | 45,339 |
+| 右列 [偏好设置](voiceport-preferences-05fe8cb.png) | [新版偏好设置](voiceport-preferences-macos.png) | 同标签独立副本调用原有工作台与偏好设置构建器，使用同一离屏位图入口。保留侧栏及听写、权限两组完整控件。以 Aqua 原窗口底色填充未渲染的透明区域，从底部裁去下一组的局部边缘。 | 1632 × 1012 | 180,331 |
+| 正文 [听写结果页](voiceport-dictation-result-05fe8cb.png) | [新版听写结果页](voiceport-dictation-result-macos.png) | `light-result.png` 原帧，展示合成正文、投递状态、展开详情、编辑副本和复制原文。 | 1144 × 900 | 78,235 |
+| 正文 [插件转接机制](voiceport-app-bridge-20261116.webp) | [新版插件流程图](voiceport-app-bridge.svg) | 手工绘制的矢量图，内嵌发行版使用的 [VoicePort 图标](../../resources/AppIcon.icns)。双向箭头区分交给适配器的音频与返回的文字。 | 760 × 192 | 5,328 |
+| [早期快捷面板](voiceport-quick-panel-20261116.webp) | [原历史链接](voiceport-quick-panel-20261116.webp) | 历史版本展示已选的 QQ 来源。 | 602 × 564 | 54,550 |
+| [早期偏好设置](voiceport-preferences-20261116.webp) | [原历史链接](voiceport-preferences-20261116.webp) | 历史版本展示旧设置窗口。 | 1514 × 1032 | 51,846 |
+
+当前四张图合计约 302 KiB。流程中的来源 App 需要可调用的转写能力与对应适配器。每轮使用一个来源，开启自动输入时尝试写回本轮的原输入框。[插件协议](../TRANSCRIPTION_PLUGINS.md)
+
+## 本次结构参考
+
+2026-12-07 查阅了三个项目的 GitHub README，采用各自的信息组织方法。
+
+- 首段直接说明产品解决的问题，并配一张能指认功能的界面截图。[Joplin](https://github.com/laurent22/joplin/blob/04f53e0c698dfc7de9c88dce701ccdb46d324f78/README.md)
+- 把下载、权限准备和第一次听写写成连续操作。[Handy](https://github.com/cjpais/Handy/blob/c271a64a5df1ce2c41264fc44258ff2918c8fbc8/README.md)
+- 把下载集中到当前发行入口，并就近说明平台与包类型。[LosslessCut](https://github.com/mifi/lossless-cut/blob/14b89b425213b447396e3c3cddc2ef2a7d45d61f/README.md)
+
+## 上一版截图
+
 - [菜单栏快捷面板](voiceport-quick-panel-6980291.png) 使用 #103 验收提交 `2cc6e36` 与 `main` `6980291` 的同源 AppKit 离屏夹具，展示未配置来源的合成场景。
 - [偏好设置](voiceport-preferences-05fe8cb.png) 来自 #102 的隔离 VoicePort Test 实窗，源码树对应 `main` `05fe8cb`，使用独立测试配置。
-- [听写结果页](voiceport-dictation-result-05fe8cb.png) 来自 `05fe8cb` 的 AppKit 离屏合成场景，作为正文的补充链接。
-
-原[插件转接机制图](voiceport-app-bridge-20261116.webp) 继续在插件小节展示。[生成记录](#生成图)
+- [听写结果页](voiceport-dictation-result-05fe8cb.png) 来自 `05fe8cb` 的 AppKit 离屏合成场景。
 
 ## 2026-11-16 历史展示
 
