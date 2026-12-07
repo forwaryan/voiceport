@@ -67,7 +67,7 @@ const METER_FLOOR_DB: f64 = -60.0;
 const METER_THRESHOLDS_DB: [f64; 4] = [-44.0, -36.0, -30.0, -16.0];
 
 #[derive(Clone, Copy)]
-struct DisplayLevel {
+pub(super) struct DisplayLevel {
     observed: Instant,
     db: f64,
     bars: u8,
@@ -180,13 +180,18 @@ impl CaptureObservation {
         self.published_level.publish(None);
     }
 
+    pub(super) fn publish_live_level(&mut self, level: DisplayLevel) {
+        self.live_level = Some(level);
+        self.published_level.publish(Some(level));
+    }
+
     #[cfg(test)]
     pub(super) fn live_level(&self, now: Instant) -> Option<u8> {
         self.published_level.read(|| now)
     }
 
-    /// Observe the bounds-checked PCM prefix once. Only a short-lived, coarse
-    /// pre-mix level (not PCM, a device name, or a speech decision) is retained.
+    /// Observe the bounds-checked PCM prefix once. The caller may publish the
+    /// pre-mix level only after the recording accepts those frames.
     pub(super) fn observe(
         &mut self,
         frames: usize,
@@ -194,7 +199,7 @@ impl CaptureObservation {
         rate: f64,
         sample: impl Fn(usize, usize) -> f64,
         now: impl FnOnce() -> Instant,
-    ) {
+    ) -> Option<DisplayLevel> {
         let observed = now();
         let mut peak = 0.0_f64;
         let mut max_energy = 0.0_f64;
@@ -204,7 +209,7 @@ impl CaptureObservation {
                 let sample = sample(frame, channel);
                 if !sample.is_finite() {
                     self.unavailable();
-                    return;
+                    return None;
                 }
                 peak = peak.max(sample.abs());
                 energy += sample * sample;
@@ -214,15 +219,6 @@ impl CaptureObservation {
         if self.observed_frames == 0 {
             self.first_frame = self.started.finish(|| observed);
         }
-        // Use the strongest channel so silent or opposite-phase channels do
-        // not attenuate the display. Signal diagnostics still use the peak.
-        self.live_level = Some(DisplayLevel::update(
-            self.live_level,
-            observed,
-            max_energy / frames as f64,
-            frames as f64 / rate,
-        ));
-        self.published_level.publish(self.live_level);
         self.observed_frames += frames as u64;
         let signal = if peak >= SIGNAL_PEAK {
             InputSignal::Signal
@@ -232,6 +228,14 @@ impl CaptureObservation {
             InputSignal::DigitalSilence
         };
         self.signal = self.signal.max(signal);
+        // Use the strongest channel so silent or opposite-phase channels do
+        // not attenuate the display. Signal diagnostics still use the peak.
+        Some(DisplayLevel::update(
+            self.live_level,
+            observed,
+            max_energy / frames as f64,
+            frames as f64 / rate,
+        ))
     }
 
     pub(super) fn snapshot(&self) -> CaptureDiagnostics {
@@ -252,7 +256,7 @@ mod tests {
     use super::{CaptureObservation, Instant};
 
     fn observe_tone(meter: &mut CaptureObservation, rms: f64, ms: usize, now: Instant) {
-        meter.observe(
+        let level = meter.observe(
             ms * 48,
             2,
             48_000.0,
@@ -263,6 +267,7 @@ mod tests {
             },
             || now,
         );
+        meter.publish_live_level(level.unwrap());
     }
 
     #[test]
