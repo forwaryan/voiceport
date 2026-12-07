@@ -194,7 +194,9 @@ impl Backend {
     }
 
     #[cfg(test)]
-    pub(super) fn block_next_matches(&self) -> (mpsc::SyncSender<()>, mpsc::Receiver<()>) {
+    pub(in crate::audio) fn block_next_matches(
+        &self,
+    ) -> (mpsc::SyncSender<()>, mpsc::Receiver<()>) {
         block_query(&self.0.matches_gate)
     }
 
@@ -260,6 +262,21 @@ impl Backend {
         self.0.frames.store(frames, Ordering::Release);
     }
 
+    #[cfg(test)]
+    pub(in crate::audio) fn deliver_pcm(&self, rate: f64, frames: u32, sample: f32) {
+        let tap = self.0.current_tap.lock().unwrap().upgrade().unwrap();
+        let format = unsafe {
+            AVAudioFormat::initStandardFormatWithSampleRate_channels(
+                AVAudioFormat::alloc(),
+                rate,
+                1,
+            )
+            .unwrap()
+        };
+        let pcm = fixture_pcm(&format, frames, sample);
+        tap.consume(&pcm, &format, || Some(audio_host_time()));
+    }
+
     pub(crate) fn set_authorized(&self, allowed: bool) {
         self.0.authorized.store(allowed, Ordering::Release);
     }
@@ -312,26 +329,19 @@ impl Backend {
         } else {
             16_000.0
         };
-        let (format, pcm) = unsafe {
-            let format = AVAudioFormat::initStandardFormatWithSampleRate_channels(
+        let format = unsafe {
+            AVAudioFormat::initStandardFormatWithSampleRate_channels(
                 AVAudioFormat::alloc(),
                 sample_rate,
                 1,
             )
-            .unwrap();
-            let pcm = AVAudioPCMBuffer::initWithPCMFormat_frameCapacity(
-                AVAudioPCMBuffer::alloc(),
-                &format,
-                1024,
-            )
-            .unwrap();
-            let frames = self.0.frames.load(Ordering::Acquire);
-            pcm.setFrameLength(frames);
-            let sample = f32::from_bits(self.0.sample.load(Ordering::Acquire));
-            std::slice::from_raw_parts_mut((*pcm.floatChannelData()).as_ptr(), frames as usize)
-                .fill(sample);
-            (format, pcm)
+            .unwrap()
         };
+        let pcm = fixture_pcm(
+            &format,
+            self.0.frames.load(Ordering::Acquire),
+            f32::from_bits(self.0.sample.load(Ordering::Acquire)),
+        );
         let prepared = prepare(&format)?;
         check()?;
         self.0.starts.fetch_add(1, Ordering::Release);
@@ -406,6 +416,21 @@ impl Inventory for Backend {
     ) -> Result<Option<DefaultListener>, String> {
         self.watch_default(admission);
         Ok(None)
+    }
+}
+
+fn fixture_pcm(format: &AVAudioFormat, frames: u32, sample: f32) -> Retained<AVAudioPCMBuffer> {
+    unsafe {
+        let pcm = AVAudioPCMBuffer::initWithPCMFormat_frameCapacity(
+            AVAudioPCMBuffer::alloc(),
+            format,
+            1024,
+        )
+        .unwrap();
+        pcm.setFrameLength(frames);
+        std::slice::from_raw_parts_mut((*pcm.floatChannelData()).as_ptr(), frames as usize)
+            .fill(sample);
+        pcm
     }
 }
 

@@ -30,7 +30,9 @@ use std::time::Instant;
 
 #[path = "audio_diagnostics.rs"]
 pub(crate) mod diagnostics;
-use diagnostics::{CaptureDiagnostics, CaptureObservation, InputSignal, StageTimer};
+use diagnostics::{
+    CaptureDiagnostics, CaptureObservation, DisplayLevel, InputSignal, PublishedLevel, StageTimer,
+};
 #[path = "audio_devices.rs"]
 pub(crate) mod devices;
 use devices::{InitialInput, OpenError, OpenInput, Route};
@@ -86,6 +88,7 @@ pub struct Recorder {
     events: Option<Arc<Events>>,
     activity: Option<worker::Activity>,
     capture_diagnostics: Option<CaptureDiagnostics>,
+    published_level: Option<Arc<PublishedLevel>>,
     finalized: bool,
     failure: Option<String>,
     _owner_thread: PhantomData<Rc<()>>,
@@ -110,6 +113,7 @@ impl Recorder {
             events: None,
             activity: None,
             capture_diagnostics: None,
+            published_level: None,
             finalized: false,
             failure: None,
             _owner_thread: PhantomData,
@@ -285,6 +289,8 @@ impl Recorder {
             let live = speech.is_some();
             let speech_active = Arc::new(AtomicBool::new(live));
             let request = speech.as_ref().map(|s| s.request.clone());
+            let diagnostics = CaptureObservation::new(capture_started);
+            self.published_level = Some(diagnostics.published_level());
             let sink = Arc::new(Sink {
                 first_frame: Default::default(),
                 state: Mutex::new(SinkState {
@@ -295,7 +301,7 @@ impl Recorder {
                     // Nothing can reach this sink until the verified tap is bound.
                     accepting: true,
                     valid: true,
-                    diagnostics: CaptureObservation::new(capture_started),
+                    diagnostics,
                     writer: Some(writer),
                     request,
                     local,
@@ -476,13 +482,16 @@ impl Recorder {
         self.capture_diagnostics
     }
 
+    fn meter(&self) -> Option<CaptureMeter> {
+        Some(CaptureMeter {
+            published_level: self.published_level.clone()?,
+            tap: self.input.as_ref()?.tap(),
+        })
+    }
+
+    #[cfg(test)]
     pub(crate) fn live_level(&self) -> Option<u8> {
-        // The main run loop never waits for the tap or the encoder.
-        let state = self.sink.as_ref()?.state.try_lock().ok()?;
-        if !state.accepting {
-            return None;
-        }
-        state.diagnostics.live_level(Instant::now())
+        self.meter()?.read()
     }
 
     fn mark_capture_unknown(&mut self) {
@@ -572,6 +581,7 @@ impl Recorder {
             events.active.store(false, Ordering::Release);
         }
         self.input.take();
+        self.published_level = None;
         if let Some(sink) = self.sink.take() {
             let (result, diagnostics) = sink.finish();
             self.capture_diagnostics = Some(diagnostics);
@@ -806,6 +816,19 @@ impl InitialFrames {
     }
 }
 
+/// A reading belongs to this tap even though recovery reuses the PCM sink.
+pub(crate) struct CaptureMeter {
+    published_level: Arc<PublishedLevel>,
+    tap: Weak<devices::TapGate>,
+}
+
+impl CaptureMeter {
+    fn read(&self) -> Option<u8> {
+        let bars = self.published_level.read(Instant::now)?;
+        self.tap.upgrade()?.is_valid().then_some(bars)
+    }
+}
+
 struct Sink {
     first_frame: Arc<AtomicBool>,
     state: Mutex<SinkState>,
@@ -843,18 +866,7 @@ impl Sink {
         if let Some(bridge) = bridge {
             let bridge = Mutex::new(bridge);
             input.attach(route, check, accepting, move |buffer| {
-                if !sink.observe_replacement(buffer) {
-                    return;
-                }
-                let result = bridge
-                    .lock()
-                    .map_err(|_| "备用麦克风转换锁失效。".to_owned())
-                    .and_then(|mut bridge| {
-                        bridge.convert(buffer, |output| sink.consume_pcm(output, false))
-                    });
-                if let Err(error) = result {
-                    sink.fail_route_conversion(error);
-                }
+                sink.consume_replacement(&bridge, buffer);
             })
         } else {
             input.attach(route, check, accepting, move |buffer| sink.consume(buffer))
@@ -874,10 +886,18 @@ impl Sink {
             "备用麦克风不可用，请重新录音：{error}"
         )));
     }
-    fn observe_replacement(&self, buffer: &AVAudioPCMBuffer) -> bool {
-        if let Ok(mut state) = self.state.lock()
-            && state.accepting
-        {
+    fn consume_replacement(
+        &self,
+        bridge: &Mutex<recovery_pcm::FormatBridge>,
+        buffer: &AVAudioPCMBuffer,
+    ) {
+        let level = {
+            let Ok(mut state) = self.state.lock() else {
+                return;
+            };
+            if !state.accepting {
+                return;
+            }
             state.diagnostics.callback();
             let (original, replacement) =
                 unsafe { (state.format.sampleRate(), buffer.format().sampleRate()) };
@@ -886,31 +906,53 @@ impl Sink {
             state.observe_pcm(
                 buffer,
                 (unsafe { buffer.frameLength() } as usize).min(raw_limit),
-            );
-            return true;
+            )
+        };
+        // A converter can produce multiple output buffers or no output yet.
+        let mut accepted = None;
+        let result = bridge
+            .lock()
+            .map_err(|_| "备用麦克风转换锁失效。".to_owned())
+            .and_then(|mut bridge| {
+                bridge.convert(buffer, |output| {
+                    let written = self.consume_pcm(output, false);
+                    accepted = Some(accepted.unwrap_or(true) && written);
+                })
+            });
+        if let Err(error) = result {
+            self.fail_route_conversion(error);
+        } else if accepted == Some(true)
+            && let Some(level) = level
+            && let Ok(mut state) = self.state.lock()
+            && state.accepting
+        {
+            state.diagnostics.publish_live_level(level);
         }
-        false
     }
     fn consume(&self, buffer: &AVAudioPCMBuffer) {
         self.consume_pcm(buffer, true);
     }
-    fn consume_pcm(&self, buffer: &AVAudioPCMBuffer, observe: bool) {
-        let event = {
+    fn consume_pcm(&self, buffer: &AVAudioPCMBuffer, observe: bool) -> bool {
+        let (event, accepted) = {
             let Ok(mut state) = self.state.lock() else {
                 self.events
                     .send(AudioEvent::Failed("录音写入锁失效，请重新录音。".into()));
-                return;
+                return false;
             };
             if !state.accepting {
-                return;
+                return false;
             }
             if observe {
                 state.diagnostics.callback();
             }
-            let first = state.frames == 0;
+            let previous_frames = state.frames;
             let event =
                 match state.consume(buffer, self.speech_active.load(Ordering::Acquire), observe) {
-                    Ok(false) if first && state.frames > 0 && state.local_error.is_none() => {
+                    Ok(false)
+                        if previous_frames == 0
+                            && state.frames > 0
+                            && state.local_error.is_none() =>
+                    {
                         self.first_frame.store(true, Ordering::Release);
                         None
                     }
@@ -927,12 +969,15 @@ impl Sink {
                 };
             if event.is_some() {
                 self.first_frame.store(false, Ordering::Release);
+                state.diagnostics.clear_live_level();
             }
-            event
+            let accepted = event.is_none() && state.frames > previous_frames;
+            (event, accepted)
         };
         if let Some(event) = event {
             self.events.send(event);
         }
+        accepted
     }
     fn finish(&self) -> (Result<(), String>, CaptureDiagnostics) {
         self.speech_active.store(false, Ordering::Release);
@@ -964,9 +1009,9 @@ impl Sink {
     }
 }
 impl SinkState {
-    fn observe_pcm(&mut self, buffer: &AVAudioPCMBuffer, count: usize) {
+    fn observe_pcm(&mut self, buffer: &AVAudioPCMBuffer, count: usize) -> Option<DisplayLevel> {
         if count == 0 {
-            return;
+            return None;
         }
         match pcm_samples(buffer, MAXIMUM_TAP_FRAMES as usize) {
             Ok(pcm) => self.diagnostics.observe(
@@ -976,7 +1021,10 @@ impl SinkState {
                 pcm.sample,
                 Instant::now,
             ),
-            Err(_) => self.diagnostics.unavailable(),
+            Err(_) => {
+                self.diagnostics.unavailable();
+                None
+            }
         }
     }
     fn consume(
@@ -999,9 +1047,11 @@ impl SinkState {
             }
             // Observe only the frames accepted by the current recording limit,
             // before any mixing. Missing observations cannot alter writer/ASR input.
-            if observe {
-                self.observe_pcm(buffer, count as usize);
-            }
+            let level = if observe {
+                self.observe_pcm(buffer, count as usize)
+            } else {
+                None
+            };
             let copy;
             let input = if count < buffer.frameLength() as u64 {
                 copy = prefix(buffer, count as u32)?;
@@ -1031,6 +1081,11 @@ impl SinkState {
             if self.frames == self.maximum_frames {
                 self.accepting = false;
                 return Ok(true);
+            }
+            if self.local_error.is_none()
+                && let Some(level) = level
+            {
+                self.diagnostics.publish_live_level(level);
             }
         }
         Ok(false)
@@ -1172,6 +1227,8 @@ struct AacWriter {
     mix_format: Option<Retained<AVAudioFormat>>,
     output_format: Retained<AVAudioFormat>,
     frames: u64,
+    #[cfg(test)]
+    before_write: Option<Box<dyn FnOnce() -> Result<(), String> + Send>>,
 }
 impl AacWriter {
     fn new(path: &Path, input_format: &AVAudioFormat) -> Result<Self, String> {
@@ -1229,10 +1286,16 @@ impl AacWriter {
                 mix_format,
                 output_format,
                 frames: 0,
+                #[cfg(test)]
+                before_write: None,
             })
         }
     }
     fn write(&mut self, input: &AVAudioPCMBuffer) -> Result<(), String> {
+        #[cfg(test)]
+        if let Some(before_write) = self.before_write.take() {
+            before_write()?;
+        }
         let mixed;
         let input = if let Some(format) = &self.mix_format {
             mixed = mix_to_mono(input, format)?;
@@ -2030,6 +2093,7 @@ mod tests {
                 .unwrap();
             let sink = recorder.sink.as_ref().unwrap().clone();
             let old_tap = recorder.input.as_ref().unwrap().tap().upgrade().unwrap();
+            let old_meter = recorder.meter().unwrap();
             for _ in 0..5 {
                 assert!(
                     recorder
@@ -2042,11 +2106,15 @@ mod tests {
             let snapshot = || sink.state.lock().unwrap().diagnostics.snapshot();
             let before = snapshot();
             let sampled = Instant::now();
-            assert_eq!(recorder.live_level(), Some(4));
+            // The meter does not take the writer's lock.
+            let writer = sink.state.lock().unwrap();
+            assert_eq!(old_meter.read(), Some(4));
+            drop(writer);
 
             backend.set_default(2);
             backend.disconnect(1);
             backend.notify_engine_configuration();
+            assert_eq!(old_meter.read(), None);
             backend.set_samples(320, 0.0);
             assert!(matches!(
                 recorder
@@ -2068,6 +2136,7 @@ mod tests {
                     .healthy(recorder.route.as_ref().unwrap(), true)
             );
             let first = recorder.live_level();
+            assert_eq!(old_meter.read(), None);
             println!(
                 "replacement {original_rate} -> 16000: before first frame={before_first:?}, with silent first frame={first:?}"
             );
@@ -2087,22 +2156,99 @@ mod tests {
         assert_eq!(levels, [(None, Some(0)); 2]);
     }
 
+    #[cfg(debug_assertions)]
+    #[test]
+    fn status_overlay_meter_waits_for_the_writer_on_both_pcm_paths() {
+        use std::{sync::mpsc, time::Duration};
+
+        let folder = tempfile::tempdir().unwrap();
+        let store = storage::Storage::at(
+            folder
+                .path()
+                .canonicalize()
+                .unwrap()
+                .join(storage::NAMESPACE),
+        );
+        let (target, _) = synthetic_buffer(48_000., 1, 1024);
+        let check = || Ok(());
+        let mut premature_readings = Vec::new();
+        for rate in [48_000, 16_000] {
+            for (fail, expires) in [(false, false), (true, false), (false, true)] {
+                let backend = devices::fixture::Backend::new(store.clone());
+                backend.set_first_input_rate(rate);
+                devices::fixture::set_current(Some(backend.clone()));
+                let recording = store.create_recording().unwrap();
+                let (sink, _events) = diagnostic_sink(&recording, &target, 1);
+                let (entered, paused) = mpsc::channel();
+                let (resume, released) = mpsc::channel();
+                let level = {
+                    let mut state = sink.state.lock().unwrap();
+                    state.writer.as_mut().unwrap().before_write = Some(Box::new(move || {
+                        entered.send(Instant::now()).unwrap();
+                        released.recv_timeout(worker::WAIT).unwrap();
+                        if fail {
+                            Err("synthetic AAC write failure".into())
+                        } else {
+                            Ok(())
+                        }
+                    }));
+                    state.diagnostics.published_level()
+                };
+                let (_, input, ()) = Recorder::prepare_input(None, &check)
+                    .unwrap()
+                    .admit(&check, |route, input| {
+                        let bridge = recovery_pcm::FormatBridge::new(&input.format, &target)?;
+                        sink.attach(route, input, &check, || true, bridge)
+                    })
+                    .unwrap();
+                assert_eq!(level.read(Instant::now), None);
+                let sampled = std::thread::scope(|scope| {
+                    let callback = scope.spawn(|| {
+                        objc2::rc::autoreleasepool(|_| {
+                            backend.deliver_pcm(f64::from(rate), 1024, 0.85);
+                        });
+                    });
+                    let sampled = paused.recv_timeout(worker::WAIT).unwrap();
+                    premature_readings.push((rate, fail, expires, level.read(|| sampled)));
+                    if expires {
+                        std::thread::sleep(Duration::from_millis(320));
+                    }
+                    resume.send(()).unwrap();
+                    callback.join().unwrap();
+                    sampled
+                });
+                let at_sample = level.read(|| sampled);
+                assert_eq!(at_sample.is_some_and(|bars| bars > 0), !fail);
+                if fail || expires {
+                    assert_eq!(level.read(Instant::now), None);
+                }
+                drop(input);
+                devices::fixture::set_current(None);
+                assert_eq!(sink.finish().0.is_err(), fail);
+            }
+        }
+        assert!(
+            premature_readings
+                .iter()
+                .all(|(_, _, _, level)| level.is_none()),
+            "readings before the writer accepted PCM: {premature_readings:?}"
+        );
+    }
+
     #[test]
     fn replacement_diagnostics_are_raw_single_callback_and_limited_by_remaining_time() {
         let dir = tempfile::tempdir().unwrap();
         let store =
             storage::Storage::at(dir.path().canonicalize().unwrap().join(storage::NAMESPACE));
         let recording = store.create_recording().unwrap();
-        let (original, normalized) = synthetic_buffer(48_000., 1, 480);
-        let (_, incoming) = synthetic_buffer(16_000., 2, 480);
-        unsafe {
-            let samples = (*normalized.floatChannelData()).as_ptr();
-            std::slice::from_raw_parts_mut(samples, 480).fill(0.0);
-        }
+        let (original, _) = synthetic_buffer(48_000., 1, 480);
+        let (replacement, incoming) = synthetic_buffer(16_000., 2, 480);
         let (sink, _) = diagnostic_sink(&recording, &original, 85);
         sink.state.lock().unwrap().maximum_frames = 480;
-        sink.observe_replacement(&incoming);
-        sink.consume_pcm(&normalized, false);
+        let bridge = recovery_pcm::FormatBridge::new(&replacement, &original)
+            .unwrap()
+            .unwrap();
+        sink.consume_replacement(&Mutex::new(bridge), &incoming);
         let (result, diagnostics) = sink.finish();
         result.unwrap();
         assert_eq!(diagnostics.signal, InputSignal::Signal);
