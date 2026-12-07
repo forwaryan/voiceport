@@ -811,14 +811,25 @@ impl Delegate {
         };
         let settings_rules = [23., 43.].map(|y| separator(&header, SETTINGS_INSET, y));
         separator(&toolbar, 16., 35.);
-        let current = self.caption(&header, "", rect(SETTINGS_INSET, 44., 170., SETTING_HEIGHT));
-        let language = self.caption(&header, "", rect(198., 44., LANGUAGE_WIDTH, SETTING_HEIGHT));
+        let current = self.label(
+            &header,
+            "",
+            rect(SETTINGS_INSET, 44., 170., SETTING_HEIGHT),
+            11.,
+        );
+        let language = self.label(
+            &header,
+            "",
+            rect(198., 44., LANGUAGE_WIDTH, SETTING_HEIGHT),
+            11.,
+        );
         language.setAlignment(NSTextAlignment::Right);
         let setting_row = |caption, y| {
-            let caption = self.caption(
+            let caption = self.label(
                 &header,
                 caption,
                 rect(SETTINGS_INSET, y, 38., SETTING_HEIGHT),
+                11.,
             );
             caption.setAccessibilityElement(false);
             let value = self.label(
