@@ -8,16 +8,12 @@
 
 <table>
   <tr>
-    <td align="center" valign="top"><strong>快捷面板</strong><br><a href="docs/images/voiceport-quick-panel-macos.png"><img src="docs/images/voiceport-quick-panel-macos.png" alt="macOS 快捷面板的待设置状态，显示添加转写方式、打开完整界面和转写音频文件三个入口。" width="390"></a></td>
-    <td align="center" valign="top"><strong>转写来源</strong><br><a href="docs/images/voiceport-transcription-sources-macos.png"><img src="docs/images/voiceport-transcription-sources-preview-macos.png" alt="转写来源页的局部预览，显示当前来源为 ChatGPT，Whisper Tiny 可选用，音频留在本机，并有用于下一轮听写按钮。" width="390"></a></td>
-  </tr>
-  <tr>
-    <td align="center" valign="middle"><strong>录音浮层</strong><br><a href="docs/images/voiceport-recording-overlay-macos.png"><img src="docs/images/voiceport-recording-overlay-macos.png" alt="听写状态浮层显示正在录音，合成输入使右侧亮起三格音量。" width="210"></a></td>
-    <td align="center" valign="top"><strong>听写结果</strong><br><a href="docs/images/voiceport-dictation-result-macos.png"><img src="docs/images/voiceport-dictation-result-preview-macos.png" alt="听写结果页的局部预览，显示本轮转写完成、合成原输入框已确认接收，以及编辑副本和复制原文按钮。" width="390"></a><br><sub>示例已送达原输入框</sub></td>
+    <td align="center" valign="top"><strong>快捷面板</strong><br><a href="docs/images/voiceport-quick-panel-configured-macos.png"><img src="docs/images/voiceport-quick-panel-configured-macos.png" alt="VoicePort 快捷面板显示自动输入已开启、当前来源为 ChatGPT，并提供打开完整界面、转写音频文件和添加转写方式的入口。" width="390"></a></td>
+    <td align="center" valign="top"><strong>语音模型</strong><br><a href="docs/images/voiceport-speech-models-macos.png"><img src="docs/images/voiceport-speech-models-macos.png" alt="VoicePort 语音模型窗口选中这台电脑，显示本机模型的语言筛选、Whisper Tiny 推荐，以及 SenseVoice 和 Whisper Large v3 Turbo 的导入和下载入口。" width="390"></a></td>
   </tr>
 </table>
 
-<sub>点击图片可查看原图。截图使用 macOS v0.3.28（build 34）发布源码的原生控件和离屏演示数据。<a href="docs/images/README.md">截图来源</a> · <a href="docs/images/voiceport-quick-panel-20261116.webp">早期快捷面板</a> · <a href="docs/images/voiceport-preferences-20261116.webp">早期偏好设置</a></sub>
+<sub>两张截图由用户提供，点击查看大图。<a href="docs/images/README.md">截图来源与演示素材</a> · <a href="docs/images/voiceport-quick-panel-20261116.webp">早期快捷面板</a> · <a href="docs/images/voiceport-preferences-20261116.webp">早期偏好设置</a></sub>
 
 ## 快速开始
 
