@@ -15,9 +15,9 @@
 
 ## 快速开始
 
-1. **下载并安装。** 在运行 **macOS 13 或更新版本的 Apple 芯片 Mac** 上，从 [GitHub 最新发行页](https://github.com/forwaryan/voiceport/releases/latest) 的 Assets 把 **macOS arm64 ZIP**、`INSTALL.zh-CN.md` 和 `SHA256SUMS.txt` 下载到同一目录。按中文说明校验文件、核对签名，再用 Python 3.11+ 安装并打开 `~/Applications/VoicePort.app`。开发预览使用 VoicePort Local Signing 自签名，未经 Apple 公证。
-2. **在自检窗口准备听写。** 第一次打开时，「首次使用与自检」会列出当前来源和所需权限。默认的 ChatGPT 来源沿用 Codex 登录，缺少登录时可在终端运行 `codex login`。按提示授权麦克风。要把文字自动填回输入框，还需开启自动输入并授予辅助功能权限。想离线听写，可以在「语音模型…」安装并选用支持当前语言的本机模型。[本机模型](docs/LOCAL_MODELS.md)
-3. **到目标 App 里说一句。** 在要输入的位置点好光标，按 **Control + Option + Space** 开始，再按一次结束。用仅转写模式时，在「听写结果」查看和复制文字。开启自动输入时，先检查原输入框，再自行发送。
+1. **下载并安装。** 在运行 **macOS 13 或更新版本的 Apple 芯片 Mac** 上，从 [GitHub 最新发行页](https://github.com/forwaryan/voiceport/releases/latest) 的 Assets 把 **macOS arm64 ZIP**、`INSTALL.zh-CN.md` 和 `SHA256SUMS.txt` 下载到同一目录。按[下载版安装步骤](docs/MACOS_UPDATES.md#安装-github-下载版)校验文件、验签，用同一发行标签的安装器安装并打开 `~/Applications/VoicePort.app`。开发预览使用 VoicePort Local Signing 自签名，未经 Apple 公证。
+2. **在自检窗口准备听写。** 「首次使用与自检」会列出当前来源和所需权限。默认的 ChatGPT 来源沿用 Codex 登录，缺少登录时可在终端运行 `codex login`。按提示授权麦克风。全新安装默认开启自动输入，需要辅助功能权限。如果只想在 VoicePort 内看结果，点「改为仅转写」，录音只需麦克风权限。想离线听写，可以在「语音模型…」安装并选用支持当前语言的本机模型。[本机模型](docs/LOCAL_MODELS.md)
+3. **到目标 App 里说一句。** 在要输入的位置点好光标，按默认快捷键 **Control + Option + Space** 开始，再按一次结束。用仅转写模式时，在「听写结果」查看和复制文字。开启自动输入时，先检查原输入框，再自行发送。
 
 日常从 Mac 右上角的菜单栏图标打开快捷面板，也可以从那里进入工作台。[菜单栏、权限与快捷键](docs/USAGE.md) · [从源码构建](#从源码构建)
 
