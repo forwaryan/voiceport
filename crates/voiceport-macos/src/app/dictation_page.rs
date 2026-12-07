@@ -1066,34 +1066,6 @@ impl Page {
         }
     }
 
-    #[cfg(debug_assertions)]
-    pub(super) fn render_fixture_final(&self, c: &crate::controller::Controller) {
-        let generation = c.visible_transcript.unwrap().final_generation().unwrap();
-        self.refresh(Snapshot {
-            attempt: None,
-            retained: None,
-            active_generation: c.state.generation(),
-            origin: Some(TranscriptOrigin {
-                generation,
-                final_text: true,
-                incomplete: false,
-            }),
-            original: &c.transcript,
-            raw_available: false,
-            can_open_raw: false,
-            shortcut: "",
-            activity: Activity {
-                title: None,
-                source_issue: None,
-                recording: false,
-                can_toggle: false,
-                can_cancel: false,
-                can_retry: false,
-                can_transcribe_fragment: false,
-            },
-        });
-    }
-
     pub(super) fn copy(&self, write: impl FnOnce(&str) -> bool) -> Option<(u64, String)> {
         let origin = self.origin.get().filter(|origin| origin.final_text)?;
         if !self.copy.isEnabled() {

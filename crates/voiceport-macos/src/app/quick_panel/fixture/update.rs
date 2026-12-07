@@ -7,6 +7,35 @@ const WAIT: Duration = Duration::from_secs(2);
 const CURRENT: &str = env!("CARGO_PKG_VERSION");
 const NEWER: &str = "9000.1.0";
 
+impl dictation_page::Page {
+    fn render_fixture_final(&self, c: &crate::controller::Controller) {
+        let generation = c.visible_transcript.unwrap().final_generation().unwrap();
+        self.refresh(dictation_page::Snapshot {
+            attempt: None,
+            retained: None,
+            active_generation: c.state.generation(),
+            origin: Some(dictation_page::TranscriptOrigin {
+                generation,
+                final_text: true,
+                incomplete: false,
+            }),
+            original: &c.transcript,
+            raw_available: false,
+            can_open_raw: false,
+            shortcut: "",
+            activity: dictation_page::Activity {
+                title: None,
+                source_issue: None,
+                recording: false,
+                can_toggle: false,
+                can_cancel: false,
+                can_retry: false,
+                can_transcribe_fragment: false,
+            },
+        });
+    }
+}
+
 pub(super) fn run(panel: &QuickPanel, d: &Delegate, window: &NSWindow, output: &Path) {
     let home = tempfile::tempdir_in("/private/tmp").unwrap();
     let bundle = home.path().join("Applications/VoicePort.app");
