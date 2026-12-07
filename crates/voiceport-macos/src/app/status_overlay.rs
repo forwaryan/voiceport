@@ -3,7 +3,7 @@ use crate::{
     delivery::OverlayFocus,
     status_overlay::{CaptureStage, Snapshot, Stage, Visibility},
 };
-use objc2::{MainThreadOnly, define_class, msg_send, rc::Retained};
+use objc2::{MainThreadOnly, define_class, msg_send, rc::Retained, runtime::Bool};
 use objc2_app_kit::*;
 use objc2_foundation::{
     MainThreadMarker, NSPoint, NSRect, NSSize, NSString, NSUserDefaults, ns_string,
@@ -362,14 +362,26 @@ impl Panel {
         window.setOpaque(false);
         window.setBackgroundColor(Some(&NSColor::clearColor()));
         window.setHasShadow(true);
-        let card = NSBox::initWithFrame(NSBox::alloc(mtm), rect(0., 0., WIDTH, HEIGHT));
+        let frame = rect(0., 0., WIDTH, HEIGHT);
+        let radius = 12.;
+        let content = super::material::backdrop(mtm, frame, NSVisualEffectMaterial::HUDWindow);
+        content.setState(NSVisualEffectState::Active);
+        let draw_mask = block2::RcBlock::new(move |bounds| {
+            NSColor::blackColor().setFill();
+            NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(bounds, radius, radius).fill();
+            Bool::YES
+        });
+        let mask = NSImage::imageWithSize_flipped_drawingHandler(frame.size, false, &draw_mask);
+        content.setMaskImage(Some(&mask));
+
+        let card = NSBox::initWithFrame(NSBox::alloc(mtm), frame);
         card.setBoxType(NSBoxType::Custom);
         card.setTitlePosition(NSTitlePosition::NoTitle);
         card.setBorderWidth(0.5);
         card.setBorderColor(&NSColor::separatorColor());
-        card.setCornerRadius(12.);
-        card.setFillColor(&NSColor::windowBackgroundColor());
-        let content = NSView::initWithFrame(NSView::alloc(mtm), rect(0., 0., WIDTH, HEIGHT));
+        card.setCornerRadius(radius);
+        card.setFillColor(&super::material::group_fill());
+        card.setAccessibilityElement(false);
         content.addSubview(&card);
         let icon = NSImageView::initWithFrame(NSImageView::alloc(mtm), rect(13., 10., 16., 16.));
         icon.setAccessibilityElement(false);
@@ -431,10 +443,12 @@ impl Panel {
                 icon.setTemplate(true);
             }
             self.icon.setImage(icon.as_deref());
-            let tint = if stage.shows_level() {
-                NSColor::systemRedColor()
-            } else {
-                NSColor::labelColor()
+            let tint = match stage {
+                Stage::Capture(
+                    CaptureStage::Recording | CaptureStage::Resumed | CaptureStage::Disconnected,
+                ) => NSColor::systemRedColor(),
+                Stage::Capture(CaptureStage::Recovering) => NSColor::systemOrangeColor(),
+                _ => NSColor::secondaryLabelColor(),
             };
             self.icon.setContentTintColor(Some(&tint));
         }

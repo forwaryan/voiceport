@@ -130,8 +130,11 @@ impl Delegate {
         let width = document.bounds().size.width;
         let section = anchor(document, self.mtm(), rect(0., y, width, height), id);
         section.setAutoresizingMask(Resize::ViewWidthSizable);
-        self.surface(&section, section.bounds())
-            .setAutoresizingMask(Resize::ViewWidthSizable);
+        let background = self.surface(&section, section.bounds());
+        background.setFillColor(&material::group_fill());
+        background.setCornerRadius(8.);
+        background.setAccessibilityElement(false);
+        background.setAutoresizingMask(Resize::ViewWidthSizable);
         let heading = self.label(
             &section,
             title,

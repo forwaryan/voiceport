@@ -33,6 +33,7 @@ pub use file_transcription::isolated_file_transcription_regression;
 mod first_run;
 mod hotkey_start;
 mod latest_output;
+mod material;
 mod menu_surface;
 #[doc(hidden)]
 pub use first_run::first_run_field_fixture;

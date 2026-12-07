@@ -1,5 +1,5 @@
 //! Native workbench navigation and page hosting. Controllers belong to the mounted pages.
-use super::{rect, symbol_image};
+use super::{material, rect, symbol_image};
 use objc2::{
     DefinedClass, MainThreadOnly, Message, define_class, msg_send, rc::Retained,
     runtime::ProtocolObject,
@@ -150,7 +150,12 @@ define_class!(
                 7.,
                 7.,
             );
-            NSColor::unemphasizedSelectedContentBackgroundColor().setFill();
+            let fill = if self.isEmphasized() {
+                NSColor::controlAccentColor().colorWithAlphaComponent(0.18)
+            } else {
+                NSColor::unemphasizedSelectedContentBackgroundColor()
+            };
+            fill.setFill();
             shape.fill();
             NSColor::separatorColor().setStroke();
             shape.setLineWidth(0.5);
@@ -271,7 +276,7 @@ impl Workbench {
             voiceport_core::test_build::application_name(),
             language.text("工作台", "Workbench"),
         )));
-        window.setBackgroundColor(Some(&NSColor::windowBackgroundColor()));
+        window.setBackgroundColor(Some(&material::workbench_base()));
         window.setContentMinSize(NSSize::new(MIN_WIDTH, MIN_HEIGHT));
         window.setAutorecalculatesKeyViewLoop(false);
         let root = window.contentView().expect("native workbench content view");
@@ -310,12 +315,11 @@ impl Workbench {
             NSScrollView::alloc(mtm),
             rect(0., 0., SIDEBAR_WIDTH, HEIGHT - 8.),
         );
-        let sidebar_background =
-            NSBox::initWithFrame(NSBox::alloc(mtm), rect(0., 0., SIDEBAR_WIDTH, HEIGHT));
-        sidebar_background.setBoxType(NSBoxType::Custom);
-        sidebar_background.setTitlePosition(NSTitlePosition::NoTitle);
-        sidebar_background.setBorderWidth(0.);
-        sidebar_background.setFillColor(&NSColor::underPageBackgroundColor());
+        let sidebar_background = material::backdrop(
+            mtm,
+            rect(0., 0., SIDEBAR_WIDTH, HEIGHT),
+            NSVisualEffectMaterial::Sidebar,
+        );
         sidebar_background.setAutoresizingMask(NSAutoresizingMaskOptions::ViewHeightSizable);
         root.addSubview(&sidebar_background);
         scroll.setDrawsBackground(false);

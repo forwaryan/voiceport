@@ -702,8 +702,8 @@ impl Delegate {
         let height = HEADER_HEIGHT + TOOLBAR_HEIGHT;
         let scroll =
             NSScrollView::initWithFrame(NSScrollView::alloc(mtm), rect(0., 0., WIDTH, height));
-        scroll.setBackgroundColor(&NSColor::windowBackgroundColor());
-        scroll.setDrawsBackground(true);
+        // Keep the popover's native material visible through the scrolling content.
+        scroll.setDrawsBackground(false);
         scroll.setHasVerticalScroller(true);
         scroll.setScrollerStyle(NSScrollerStyle::Overlay);
         scroll.setAutohidesScrollers(true);
@@ -730,7 +730,7 @@ impl Delegate {
         let actions = PanelActions::new(self);
 
         let icon = self.icon(&chrome, "waveform.circle.fill", rect(16., 7., 19., 19.));
-        icon.setContentTintColor(Some(&NSColor::controlAccentColor()));
+        icon.setContentTintColor(Some(&NSColor::secondaryLabelColor()));
         let brand_width = if test_build::active() { 135. } else { 74. };
         let brand = self.label(
             &chrome,
@@ -799,7 +799,7 @@ impl Delegate {
         cancel.setEnabled(false);
 
         let settings = self.surface(&header, rect(12., 2., WIDTH - 24., SETTINGS_TOP - 4.));
-        settings.setFillColor(&NSColor::alternatingContentBackgroundColors().objectAtIndex(1));
+        settings.setFillColor(&material::group_fill());
         settings.setAccessibilityElement(false);
         let separator = |parent: &NSView, x, y| {
             let rule = NSBox::initWithFrame(NSBox::alloc(mtm), rect(x, y, WIDTH - 2. * x, 1.));
