@@ -6,15 +6,20 @@
 
 [下载最新版 macOS 开发预览](https://github.com/forwaryan/voiceport/releases/latest) · [快速开始](#快速开始) · [插件接入](#通过插件接入-app) · [命令行与集成](#命令行与集成)
 
-| 操作与界面 |
-| --- |
-| **菜单栏快捷面板**<br><a href="docs/images/voiceport-quick-panel-macos.png"><img src="docs/images/voiceport-quick-panel-macos.png" alt="macOS 快捷面板的待设置状态，显示添加转写方式、打开完整界面和转写音频文件三个入口。" width="520"></a><br>查看当前来源和听写状态，也可添加来源、打开工作台或转写音频文件。 |
-| **首次使用与自检**<br><a href="docs/images/voiceport-first-run-macos.png"><img src="docs/images/voiceport-first-run-preview-macos.png" alt="首次使用与自检的局部预览，显示当前 ChatGPT 来源、麦克风与辅助功能权限状态，以及改为仅转写按钮。" width="520"></a><br>核对当前来源和权限，也可以改为仅转写。 |
-| **转写来源**<br><a href="docs/images/voiceport-transcription-sources-macos.png"><img src="docs/images/voiceport-transcription-sources-preview-macos.png" alt="转写来源页的局部预览，显示当前来源为 ChatGPT，Whisper Tiny 可选用，音频留在本机，并有用于下一轮听写按钮。" width="520"></a><br>查看来源是否可用和音频去向，再选用下一轮的来源。 |
-| **正在录音**<br><a href="docs/images/voiceport-recording-overlay-macos.png"><img src="docs/images/voiceport-recording-overlay-macos.png" alt="听写状态浮层显示正在录音，合成输入使右侧亮起三格音量。" width="220"></a><br>按快捷键开始听写，浮层显示正在录音和输入音量。 |
-| **听写结果**<br><a href="docs/images/voiceport-dictation-result-macos.png"><img src="docs/images/voiceport-dictation-result-preview-macos.png" alt="听写结果页的局部预览，显示本轮转写完成、合成原输入框已确认接收，以及编辑副本和复制原文按钮。" width="520"></a><br>停录后核对正文和投递状态，也可编辑副本或复制原文。 |
-| **偏好设置**<br><a href="docs/images/voiceport-preferences-macos.png"><img src="docs/images/voiceport-preferences-macos.png" alt="macOS 工作台选中偏好设置，显示最近听写、录音就绪提示音、快捷键模式、识别语言、自动输入和辅助功能设置。" width="520"></a><br>设置快捷键、识别语言和历史保留，选择是否自动输入，并查看所需权限。 |
-| **插件转接**<br><a href="docs/images/voiceport-app-bridge.svg"><img src="docs/images/voiceport-app-bridge.svg" alt="VoicePort 把音频交给独立的适配插件，由插件调用一个来源 App 或服务，文字经插件返回。开启自动输入后，VoicePort 尝试把文字写回原输入框，例如编辑器、聊天输入框、终端或网页表单。" width="520"></a><br>插件把音频交给选定的来源，返回的文字可由 VoicePort 尝试写回原输入框。 |
+<table>
+  <tr>
+    <td align="center" valign="top"><strong>快捷面板</strong><br><a href="docs/images/voiceport-quick-panel-macos.png"><img src="docs/images/voiceport-quick-panel-macos.png" alt="macOS 快捷面板的待设置状态，显示添加转写方式、打开完整界面和转写音频文件三个入口。" width="390"></a><br>打开工作台</td>
+    <td align="center" valign="top"><strong>首次自检</strong><br><a href="docs/images/voiceport-first-run-macos.png"><img src="docs/images/voiceport-first-run-preview-macos.png" alt="首次使用与自检的局部预览，显示当前 ChatGPT 来源、麦克风与辅助功能权限状态，以及改为仅转写按钮。" width="390"></a><br>核对来源与权限</td>
+  </tr>
+  <tr>
+    <td align="center" valign="top"><strong>转写来源</strong><br><a href="docs/images/voiceport-transcription-sources-macos.png"><img src="docs/images/voiceport-transcription-sources-preview-macos.png" alt="转写来源页的局部预览，显示当前来源为 ChatGPT，Whisper Tiny 可选用，音频留在本机，并有用于下一轮听写按钮。" width="390"></a><br>查看音频去向</td>
+    <td align="center" valign="top"><strong>偏好设置</strong><br><a href="docs/images/voiceport-preferences-macos.png"><img src="docs/images/voiceport-preferences-macos.png" alt="macOS 工作台选中偏好设置，显示最近听写、录音就绪提示音、快捷键模式、识别语言、自动输入和辅助功能设置。" width="390"></a><br>快捷键与输入</td>
+  </tr>
+  <tr>
+    <td align="center" valign="middle"><strong>录音浮层</strong><br><a href="docs/images/voiceport-recording-overlay-macos.png"><img src="docs/images/voiceport-recording-overlay-macos.png" alt="听写状态浮层显示正在录音，合成输入使右侧亮起三格音量。" width="210"></a><br>查看状态与音量</td>
+    <td align="center" valign="top"><strong>听写结果</strong><br><a href="docs/images/voiceport-dictation-result-macos.png"><img src="docs/images/voiceport-dictation-result-preview-macos.png" alt="听写结果页的局部预览，显示本轮转写完成、合成原输入框已确认接收，以及编辑副本和复制原文按钮。" width="390"></a><br>核对正文与投递</td>
+  </tr>
+</table>
 
 <sub>点击图片可查看原图。截图使用 macOS v0.3.28（build 34）发布源码的原生控件和离屏演示数据。<a href="docs/images/README.md">截图来源</a> · <a href="docs/images/voiceport-quick-panel-20261116.webp">早期快捷面板</a> · <a href="docs/images/voiceport-preferences-20261116.webp">早期偏好设置</a></sub>
 
@@ -36,6 +41,8 @@
 ## 通过插件接入 App
 
 插件负责调用已有 App 或服务的转写能力，来源保存使用该插件的一份配置。同一个插件可以配置多个来源，每轮听写使用选定的一个。
+
+<a href="docs/images/voiceport-app-bridge.svg"><img src="docs/images/voiceport-app-bridge.svg" alt="VoicePort 把音频交给独立的适配插件，由插件调用一个来源 App 或服务，文字经插件返回。开启自动输入后，VoicePort 尝试把文字写回原输入框，例如编辑器、聊天输入框、终端或网页表单。" width="680"></a>
 
 在目标输入框按快捷键录音。停录后，已选插件调用来源转写。开启自动输入并授予辅助功能权限后，VoicePort 尝试将返回的文字写回原光标位置，是否送达取决于目标控件的兼容情况。[投递路径与兼容性](docs/INPUT_DELIVERY.md) · [示意图来源](docs/images/README.md#当前素材) · [早期插件图](docs/images/voiceport-app-bridge-20261116.webp)
 

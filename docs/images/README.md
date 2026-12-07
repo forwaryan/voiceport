@@ -18,7 +18,7 @@ README 用 macOS 原生界面展示日常操作，用插件流程图说明音频
 | [早期快捷面板](voiceport-quick-panel-20261116.webp) | [原历史链接](voiceport-quick-panel-20261116.webp) | 历史版本展示已选的 QQ 来源。 | 602 × 564 | 54,550 |
 | [早期偏好设置](voiceport-preferences-20261116.webp) | [原历史链接](voiceport-preferences-20261116.webp) | 历史版本展示旧设置窗口。 | 1514 × 1032 | 51,846 |
 
-当前正文七张图合计约 331 KiB。流程中的来源 App 需要可调用的转写能力与对应适配器。每轮使用一个来源，开启自动输入时尝试写回本轮的原输入框。[插件协议](../TRANSCRIPTION_PLUGINS.md)
+README 页首截图表按快捷面板与首次自检、转写来源与偏好设置、录音浮层与听写结果配对。新版 SVG 单独展示在「通过插件接入 App」。七张图合计约 331 KiB。流程中的来源 App 需要可调用的转写能力与对应适配器。每轮使用一个来源，开启自动输入时尝试写回本轮的原输入框。[插件协议](../TRANSCRIPTION_PLUGINS.md)
 
 ### 正文局部预览
 
