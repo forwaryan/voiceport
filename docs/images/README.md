@@ -10,12 +10,31 @@ README 用 macOS 原生界面展示日常操作，用插件流程图说明音频
 | --- | --- | --- | ---: | ---: |
 | 左列 [菜单栏快捷面板](voiceport-quick-panel-6980291.png) | [新版快捷面板](voiceport-quick-panel-macos.png) | `light-empty.png` 原帧，展示添加来源、打开工作台和转写文件。 | 640 × 380 | 45,339 |
 | 右列 [偏好设置](voiceport-preferences-05fe8cb.png) | [新版偏好设置](voiceport-preferences-macos.png) | 同标签独立副本调用原有工作台与偏好设置构建器，使用同一离屏位图入口。保留侧栏及听写、权限两组完整控件。以 Aqua 原窗口底色填充未渲染的透明区域，从底部裁去下一组的局部边缘。 | 1632 × 1012 | 180,331 |
-| 正文 [听写结果页](voiceport-dictation-result-05fe8cb.png) | [新版听写结果页](voiceport-dictation-result-macos.png) | `light-result.png` 原帧，展示合成正文、投递状态、展开详情、编辑副本和复制原文。 | 1144 × 900 | 78,235 |
-| 正文 [插件转接机制](voiceport-app-bridge-20261116.webp) | [新版插件流程图](voiceport-app-bridge.svg) | 手工绘制的矢量图，内嵌发行版使用的 [VoicePort 图标](../../resources/AppIcon.icns)。双向箭头区分交给适配器的音频与返回的文字。 | 760 × 192 | 5,328 |
+| 快速开始 · 首次使用与自检 | [首次使用与自检](voiceport-first-run-macos.png) | `light-first-run.png`。原生自检内容视图，演示默认 ChatGPT 来源缺少登录、麦克风尚未询问、自动输入尚缺授权，以及「改为仅转写」。 | 1120 × 1000 | 124,286 |
+| 快速开始 · 转写来源 | [转写来源](voiceport-transcription-sources-macos.png) | `light-sources.png`。原生来源页中，当前来源为 ChatGPT，「查看来源」预览已配置的 Whisper Tiny，显示本机音频去向和切换按钮。 | 1208 × 868 | 57,577 |
+| 快速开始 · 正在听写 | [正在录音](voiceport-recording-overlay-macos.png) | `light-recording.png` 原帧。生产 `Panel` 显示「正在录音」，音量由合成 PCM 经生产电平计算得到，亮三格。 | 360 × 72 | 4,885 |
+| 正文 [听写结果页](voiceport-dictation-result-05fe8cb.png) | [新版听写结果页](voiceport-dictation-result-macos.png) | `light-result.png` 原帧。用更完整的合成正文展示原输入框确认、展开投递详情、编辑副本和复制原文。 | 1144 × 900 | 90,205 |
+| 正文 [插件转接机制](voiceport-app-bridge-20261116.webp) | [新版插件流程图](voiceport-app-bridge.svg) | 延续旧图的浅底、线描输入场景和蓝色重点，内嵌发行版 [VoicePort 图标](../../resources/AppIcon.icns)。音频和文字沿相反方向经过独立适配插件，文字从 VoicePort 写回本轮原输入框。 | 680 × 378 | 7,185 |
 | [早期快捷面板](voiceport-quick-panel-20261116.webp) | [原历史链接](voiceport-quick-panel-20261116.webp) | 历史版本展示已选的 QQ 来源。 | 602 × 564 | 54,550 |
 | [早期偏好设置](voiceport-preferences-20261116.webp) | [原历史链接](voiceport-preferences-20261116.webp) | 历史版本展示旧设置窗口。 | 1514 × 1032 | 51,846 |
 
-当前四张图合计约 302 KiB。流程中的来源 App 需要可调用的转写能力与对应适配器。每轮使用一个来源，开启自动输入时尝试写回本轮的原输入框。[插件协议](../TRANSCRIPTION_PLUGINS.md)
+当前正文七张图合计约 331 KiB。流程中的来源 App 需要可调用的转写能力与对应适配器。每轮使用一个来源，开启自动输入时尝试写回本轮的原输入框。[插件协议](../TRANSCRIPTION_PLUGINS.md)
+
+### 正文局部预览
+
+自检、来源和结果的完整界面缩到手机宽度时，状态与按钮不易读。正文使用同一张发行截图的关键区域，各区域按原像素裁取，用留白隔开。点击预览可查看完整原图。
+
+| 正文预览 | 完整原图 | 预览内容 | 像素尺寸 |
+| --- | --- | --- | ---: |
+| [首次使用与自检](voiceport-first-run-preview-macos.png) | [原图](voiceport-first-run-macos.png) | 当前来源、麦克风和辅助功能状态、「改为仅转写」 | 548 × 387 |
+| [转写来源](voiceport-transcription-sources-preview-macos.png) | [原图](voiceport-transcription-sources-macos.png) | 查看来源、可用性、音频去向、「用于下一轮听写」 | 548 × 421 |
+| [听写结果](voiceport-dictation-result-preview-macos.png) | [原图](voiceport-dictation-result-macos.png) | 转写完成、原输入框已确认、「编辑副本」和「复制原文」 | 548 × 367 |
+
+## 操作场景采集
+
+- 自检、来源、浮层和更新后的结果都取自 `git archive v0.3.28` 的独立源码副本，沿用 `--quick-panel-fixture` 的 AppKit 位图路径。窗口保持离屏，进程处于禁止激活模式。自检和来源图用白色 Aqua 背景填充透明区域，来源图加了留白以保留控件边缘。两张图都保留完整内容视图。
+- 自检使用合成权限及登录状态。来源页通过原生选单预览合成目录中的 Whisper Tiny，截图呈现本机模型已配置后的状态。结果页保留夹具的合成投递确认，示例文字为「请把周五的演示安排写进项目笔记，留十分钟做现场答疑。」
+- 浮层用生产控件渲染，分别输入合成静音和 RMS 0.045 的双声道 PCM，用生产计算验证从零格到三格。截图展示录音状态和输入强弱。实际捕获范围为合成数据和离屏视图，现场麦克风、系统授权、外部服务和跨 App 投递另见验证记录。[离屏夹具](../NATIVE_UI_SCENARIOS.md) · [听写状态提示](../DICTATION_STATUS_OVERLAY.md) · [系统验证](../VALIDATION.md)
 
 ## 本次结构参考
 
