@@ -8,16 +8,12 @@
 
 <table>
   <tr>
-    <td align="center" valign="top"><strong>快捷面板</strong><br><a href="docs/images/voiceport-quick-panel-macos.png"><img src="docs/images/voiceport-quick-panel-macos.png" alt="macOS 快捷面板的待设置状态，显示添加转写方式、打开完整界面和转写音频文件三个入口。" width="390"></a><br>打开工作台</td>
-    <td align="center" valign="top"><strong>首次自检</strong><br><a href="docs/images/voiceport-first-run-macos.png"><img src="docs/images/voiceport-first-run-preview-macos.png" alt="首次使用与自检的局部预览，显示当前 ChatGPT 来源、麦克风与辅助功能权限状态，以及改为仅转写按钮。" width="390"></a><br>核对来源与权限</td>
+    <td align="center" valign="top"><strong>快捷面板</strong><br><a href="docs/images/voiceport-quick-panel-macos.png"><img src="docs/images/voiceport-quick-panel-macos.png" alt="macOS 快捷面板的待设置状态，显示添加转写方式、打开完整界面和转写音频文件三个入口。" width="390"></a></td>
+    <td align="center" valign="top"><strong>转写来源</strong><br><a href="docs/images/voiceport-transcription-sources-macos.png"><img src="docs/images/voiceport-transcription-sources-preview-macos.png" alt="转写来源页的局部预览，显示当前来源为 ChatGPT，Whisper Tiny 可选用，音频留在本机，并有用于下一轮听写按钮。" width="390"></a></td>
   </tr>
   <tr>
-    <td align="center" valign="top"><strong>转写来源</strong><br><a href="docs/images/voiceport-transcription-sources-macos.png"><img src="docs/images/voiceport-transcription-sources-preview-macos.png" alt="转写来源页的局部预览，显示当前来源为 ChatGPT，Whisper Tiny 可选用，音频留在本机，并有用于下一轮听写按钮。" width="390"></a><br>查看音频去向</td>
-    <td align="center" valign="top"><strong>偏好设置</strong><br><a href="docs/images/voiceport-preferences-macos.png"><img src="docs/images/voiceport-preferences-macos.png" alt="macOS 工作台选中偏好设置，显示最近听写、录音就绪提示音、快捷键模式、识别语言、自动输入和辅助功能设置。" width="390"></a><br>快捷键与输入</td>
-  </tr>
-  <tr>
-    <td align="center" valign="middle"><strong>录音浮层</strong><br><a href="docs/images/voiceport-recording-overlay-macos.png"><img src="docs/images/voiceport-recording-overlay-macos.png" alt="听写状态浮层显示正在录音，合成输入使右侧亮起三格音量。" width="210"></a><br>查看状态与音量</td>
-    <td align="center" valign="top"><strong>听写结果</strong><br><a href="docs/images/voiceport-dictation-result-macos.png"><img src="docs/images/voiceport-dictation-result-preview-macos.png" alt="听写结果页的局部预览，显示本轮转写完成、合成原输入框已确认接收，以及编辑副本和复制原文按钮。" width="390"></a><br>核对正文与投递</td>
+    <td align="center" valign="middle"><strong>录音浮层</strong><br><a href="docs/images/voiceport-recording-overlay-macos.png"><img src="docs/images/voiceport-recording-overlay-macos.png" alt="听写状态浮层显示正在录音，合成输入使右侧亮起三格音量。" width="210"></a></td>
+    <td align="center" valign="top"><strong>听写结果</strong><br><a href="docs/images/voiceport-dictation-result-macos.png"><img src="docs/images/voiceport-dictation-result-preview-macos.png" alt="听写结果页的局部预览，显示本轮转写完成、合成原输入框已确认接收，以及编辑副本和复制原文按钮。" width="390"></a><br><sub>示例已送达原输入框</sub></td>
   </tr>
 </table>
 
