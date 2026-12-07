@@ -1,34 +1,62 @@
-<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="760" height="192" viewBox="0 0 760 192" role="img" aria-labelledby="title description">
-  <title id="title">VoicePort 插件转接流程</title>
-  <desc id="description">停录后，VoicePort 把音频交给适配器，由适配器调用一个来源 App 并返回文字。开启自动输入时，VoicePort 再尝试把文字送回原输入框。</desc>
-  <rect x="0.5" y="0.5" width="759" height="191" rx="15" fill="#f6f8fc" stroke="#cfd7e5" />
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="680" height="378" viewBox="0 0 680 378" role="img" aria-labelledby="title description">
+  <title id="title">通过适配插件在各类 App 里听写</title>
+  <desc id="description">在目标输入框按快捷键，VoicePort 开始录音。停录后，音频经选定的适配插件交给一个来源 App 或服务转写，文字沿原路返回 VoicePort。开启自动输入时，VoicePort 尝试将文字写回原输入框。</desc>
+  <rect x="0.5" y="0.5" width="679" height="377" rx="16" fill="#f7f9fc" stroke="#cbd4e0"/>
   <g stroke-width="1.5">
-    <rect x="20" y="20" width="180" height="152" rx="12" fill="#fff" stroke="#cfd7e5" />
-    <rect x="286" y="20" width="178" height="152" rx="12" fill="#eef4ff" stroke="#9ab6ee" />
-    <rect x="550" y="20" width="190" height="152" rx="12" fill="#fff" stroke="#cfd7e5" />
+    <rect x="18" y="48" width="154" height="120" rx="12" fill="#fff" stroke="#aeb9c8"/>
+    <rect x="263" y="48" width="154" height="120" rx="12" fill="#edf3fb" stroke="#91a8ca"/>
+    <rect x="508" y="48" width="154" height="120" rx="12" fill="#f3f7ff" stroke="#3564b7" stroke-width="2"/>
+    <rect x="18" y="221" width="644" height="139" rx="12" fill="#fff" stroke="#aeb9c8"/>
   </g>
-  <image x="354" y="32" width="42" height="42" xlink:href="data:image/png;base64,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" />
-  <g fill="#18243a" font-family="system-ui, -apple-system, 'PingFang SC', 'Noto Sans CJK SC', sans-serif" text-anchor="middle">
-    <g font-size="25" font-weight="650">
-      <text x="110" y="82">来源 App</text>
-      <text x="375" y="109">VoicePort</text>
-      <text x="645" y="82">原输入框</text>
+  <g fill="none" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round">
+    <g stroke="#235cb2">
+      <path d="M501 99H423m7-5-7 5 7 5"/>
+      <path d="M256 99H178m7-5-7 5 7 5"/>
     </g>
-    <g fill="#455570" font-size="20">
-      <text x="110" y="122">经适配器转写</text>
-      <text x="375" y="143">录音和输入</text>
-      <text x="645" y="116">编辑器、终端</text>
-      <text x="645" y="142">或聊天窗口</text>
+    <g stroke="#146e63">
+      <path d="M178 147H257m-7-5 7 5-7 5"/>
+      <path d="M423 147H502m-7-5 7 5-7 5"/>
+      <path d="M585 173v43m-5-7 5 7 5-7"/>
     </g>
-    <g fill="#204f9e" font-size="18">
-      <text x="243" y="63">音频</text>
-      <text x="243" y="117">文字</text>
-      <text x="507" y="86">文字</text>
+    <path d="M85 65h20a8 8 0 0 1 8 8v9a8 8 0 0 1-8 8H94l-9 6v-6a8 8 0 0 1-8-8v-9a8 8 0 0 1 8-8Z M85 77h20m-20 6h13" stroke="#3a4960"/>
+    <path d="M330 65v9m20-9v9m-25 0h30v6a12 12 0 0 1-12 12h-6a12 12 0 0 1-12-12Zm15 18v8" stroke="#315e9d"/>
+  </g>
+  <image x="559" y="52" width="52" height="52" xlink:href="data:image/png;base64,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"/>
+  <g font-family="system-ui, -apple-system, 'PingFang SC', 'Noto Sans CJK SC', sans-serif" text-anchor="middle" fill="#1b2b42">
+    <text x="18" y="32" text-anchor="start" font-size="23" font-weight="600">每轮使用一个已选来源</text>
+    <g font-size="25" font-weight="680">
+      <text x="95" y="125">来源 App</text>
+      <text x="340" y="125">适配插件</text>
+      <text x="585" y="125">VoicePort</text>
+    </g>
+    <g font-size="20" fill="#3b4e67">
+      <text x="95" y="151">或转写服务</text>
+      <text x="340" y="151">Plugin</text>
+      <text x="585" y="151">快捷键录音</text>
+    </g>
+    <g font-size="21" font-weight="620" fill="#235cb2">
+      <text x="217" y="89">音频</text>
+      <text x="462" y="89">音频</text>
+    </g>
+    <g font-size="21" font-weight="620" fill="#146e63">
+      <text x="217" y="137">文字</text>
+      <text x="462" y="137">文字</text>
+      <text x="564" y="201" text-anchor="end">写回文字</text>
+    </g>
+    <text x="36" y="254" text-anchor="start" font-weight="680" font-size="26">在各类 App 的输入框里听写</text>
+    <g font-size="23" font-weight="600">
+      <text x="107" y="342">编辑器</text>
+      <text x="262" y="342">聊天输入框</text>
+      <text x="417" y="342">终端</text>
+      <text x="572" y="342">网页表单</text>
     </g>
   </g>
-  <g fill="none" stroke="#275daf" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-    <path d="M271 76h-56m7-6-7 6 7 6" />
-    <path d="M215 130h56m-7-6 7 6-7 6" />
-    <path d="M479 99h56m-7-6 7 6-7 6" />
+  <g fill="#f7f9fc" stroke="#465d79" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+    <rect x="78" y="271" width="58" height="43" rx="5"/>
+    <rect x="233" y="271" width="58" height="43" rx="5"/>
+    <rect x="388" y="271" width="58" height="43" rx="5"/>
+    <rect x="543" y="271" width="58" height="43" rx="5"/>
+    <path d="M79 280h56m-49 8h35m-35 9h22m-22 8h9 M241 280h24a3 3 0 0 1 3 3v3a3 3 0 0 1-3 3h-12l-3 3v-3h-9a3 3 0 0 1-3-3v-3a3 3 0 0 1 3-3Zm-2 17h44v11h-44Z M389 280h56m-48 8 6 5-6 5m12 0h9 M544 280h56m-49 9h16m-16 5h42v13h-42Z" fill="none"/>
+    <path d="M101 300v9m148-9v5m181-17v13m135-4v7" fill="none" stroke="#235cb2" stroke-width="2.2"/>
   </g>
 </svg>

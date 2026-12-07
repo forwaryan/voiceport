@@ -16,8 +16,23 @@
 ## 快速开始
 
 1. **下载并安装。** 在运行 **macOS 13 或更新版本的 Apple 芯片 Mac** 上，从 [GitHub 最新发行页](https://github.com/forwaryan/voiceport/releases/latest) 的 Assets 把 **macOS arm64 ZIP**、`INSTALL.zh-CN.md` 和 `SHA256SUMS.txt` 下载到同一目录。按[下载版安装步骤](docs/MACOS_UPDATES.md#安装-github-下载版)校验文件、验签，用同一发行标签的安装器安装并打开 `~/Applications/VoicePort.app`。开发预览使用 VoicePort Local Signing 自签名，未经 Apple 公证。
-2. **在自检窗口准备听写。** 「首次使用与自检」会列出当前来源和所需权限。默认的 ChatGPT 来源沿用 Codex 登录，缺少登录时可在终端运行 `codex login`。按提示授权麦克风。全新安装默认开启自动输入，需要辅助功能权限。如果只想在 VoicePort 内看结果，点「改为仅转写」，录音只需麦克风权限。想离线听写，可以在「语音模型…」安装并选用支持当前语言的本机模型。[本机模型](docs/LOCAL_MODELS.md)
-3. **到目标 App 里说一句。** 在要输入的位置点好光标，按默认快捷键 **Control + Option + Space** 开始，再按一次结束。用仅转写模式时，在「听写结果」查看和复制文字。开启自动输入时，先检查原输入框，再自行发送。
+2. **在自检窗口准备听写。** 「首次使用与自检」会列出当前来源和所需权限。默认的 ChatGPT 来源沿用 Codex 登录，缺少登录时可在终端运行 `codex login`。按提示授权麦克风。全新安装默认开启自动输入，需要辅助功能权限。
+
+   <a href="docs/images/voiceport-first-run-macos.png"><img src="docs/images/voiceport-first-run-macos.png" alt="首次使用与自检显示 ChatGPT 登录提示、麦克风与辅助功能权限、可选的系统语音识别、全局快捷键，以及改为仅转写按钮。" width="540"></a>
+
+   *只想在 VoicePort 里看结果时，点「改为仅转写」，录音只需麦克风权限。*
+
+3. **按需更换转写来源。** 在工作台打开「转写来源」，可先查看来源是否可用及音频去向。想离线听写，可以在「语音模型…」安装支持当前语言的本机模型。[本机模型](docs/LOCAL_MODELS.md)
+
+   <a href="docs/images/voiceport-transcription-sources-macos.png"><img src="docs/images/voiceport-transcription-sources-macos.png" alt="转写来源页当前使用 ChatGPT，正在查看本机 Whisper Tiny，显示音频去向及用于下一轮听写按钮。" width="540"></a>
+
+   *选中要用的来源后，点「用于下一轮听写」。*
+
+4. **到目标 App 里说一句。** 在要输入的位置点好光标，按默认快捷键 **Control + Option + Space** 开始，再按一次结束。
+
+   <a href="docs/images/voiceport-recording-overlay-macos.png"><img src="docs/images/voiceport-recording-overlay-macos.png" alt="听写状态浮层显示正在录音，合成输入使右侧亮起三格音量。" width="220"></a>
+
+   *看到「正在录音」后就可以说话，音量格随输入强弱变化。开启 macOS「减少动态效果」时，浮层只显示图标和状态文字。*
 
 日常从 Mac 右上角的菜单栏图标打开快捷面板，也可以从那里进入工作台。[菜单栏、权限与快捷键](docs/USAGE.md) · [从源码构建](#从源码构建)
 
@@ -25,15 +40,17 @@
 
 同一个转写来源可以在不同 App 里使用。开启自动输入后，VoicePort 根据原输入框选择更新文字、键入或粘贴。切窗、移动光标或更改文字时，它会停止后续写入。如果投递状态只显示「已提交」，先检查原输入框有没有收到文字，再决定要不要手动粘贴。VoicePort 只写入文字，回车和发送由你操作。[投递路径与兼容性](docs/INPUT_DELIVERY.md)
 
-工作台的「听写结果」可查看正文和投递状态、复制原文或编辑副本。[听写结果页截图（macOS 演示场景）](docs/images/voiceport-dictation-result-macos.png)
+<a href="docs/images/voiceport-dictation-result-macos.png"><img src="docs/images/voiceport-dictation-result-macos.png" alt="听写结果页显示本轮转写完成、合成原输入框已确认接收、示例正文，以及展开投递详情、编辑副本和复制原文按钮。" width="572"></a>
+
+*停录后，在工作台的「听写结果」核对正文和投递状态，或点「复制原文」带走文字。*
 
 ## 通过插件接入 App
 
 插件负责调用已有 App 或服务的转写能力，来源保存使用该插件的一份配置。同一个插件可以配置多个来源，每轮听写使用选定的一个。
 
-<a href="docs/images/voiceport-app-bridge.svg"><img src="docs/images/voiceport-app-bridge.svg" alt="插件转接示意：VoicePort 把录好的音频交给适配器，适配器调用来源 App 并返回文字。开启自动输入后，VoicePort 尝试把文字填回原输入框。" width="760"></a>
+<a href="docs/images/voiceport-app-bridge.svg"><img src="docs/images/voiceport-app-bridge.svg" alt="VoicePort 把音频交给独立的适配插件，由插件调用一个来源 App 或服务，文字经插件返回。开启自动输入后，VoicePort 尝试把文字写回原输入框，例如编辑器、聊天输入框、终端或网页表单。" width="680"></a>
 
-*停录后，适配器调用一个来源 App 返回文字。开启自动输入时，VoicePort 再尝试将文字送回本轮原输入框。[示意图来源](docs/images/README.md#当前素材)*
+*在目标输入框按快捷键录音。停录后，已选插件调用来源转写。开启自动输入并授予辅助功能权限后，VoicePort 尝试将返回的文字写回原光标位置，是否送达取决于目标控件的兼容情况。* [投递路径与兼容性](docs/INPUT_DELIVERY.md) · [示意图来源](docs/images/README.md#当前素材) · [早期插件图](docs/images/voiceport-app-bridge-20261116.webp)
 
 - **已有适配器。** 安装适配程序后，从「添加转写方式… → 导入本地插件…」导入 JSON 清单，核对程序和参数，再配置、启用并选用该来源。导入不会执行程序。执行转写时，外部程序以当前用户权限运行，并可能联网。
 - **编写适配器。** 外部 v1 插件通过本机程序的 stdin/stdout 交换 JSONL 请求和结果。停录后，VoicePort 将 WAV 音频、语言与来源配置交给适配器，由它调用 App 或服务并返回文字。可从「添加转写方式… → AI / Skill 帮助…」取得接入说明，或查阅 [插件协议](docs/TRANSCRIPTION_PLUGINS.md) 和 [接入 Skill](skills/voiceport-plugins/SKILL.md)。
