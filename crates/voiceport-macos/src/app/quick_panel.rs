@@ -702,7 +702,8 @@ impl Delegate {
         let height = HEADER_HEIGHT + TOOLBAR_HEIGHT;
         let scroll =
             NSScrollView::initWithFrame(NSScrollView::alloc(mtm), rect(0., 0., WIDTH, height));
-        scroll.setBackgroundColor(&NSColor::windowBackgroundColor());
+        // Keep text contrast stable over the popover's native backdrop.
+        scroll.setBackgroundColor(&material::floating_fill());
         scroll.setDrawsBackground(true);
         scroll.setHasVerticalScroller(true);
         scroll.setScrollerStyle(NSScrollerStyle::Overlay);
@@ -730,7 +731,7 @@ impl Delegate {
         let actions = PanelActions::new(self);
 
         let icon = self.icon(&chrome, "waveform.circle.fill", rect(16., 7., 19., 19.));
-        icon.setContentTintColor(Some(&NSColor::controlAccentColor()));
+        icon.setContentTintColor(Some(&NSColor::secondaryLabelColor()));
         let brand_width = if test_build::active() { 135. } else { 74. };
         let brand = self.label(
             &chrome,
@@ -799,7 +800,7 @@ impl Delegate {
         cancel.setEnabled(false);
 
         let settings = self.surface(&header, rect(12., 2., WIDTH - 24., SETTINGS_TOP - 4.));
-        settings.setFillColor(&NSColor::alternatingContentBackgroundColors().objectAtIndex(1));
+        settings.setFillColor(&material::group_fill());
         settings.setAccessibilityElement(false);
         let separator = |parent: &NSView, x, y| {
             let rule = NSBox::initWithFrame(NSBox::alloc(mtm), rect(x, y, WIDTH - 2. * x, 1.));
@@ -810,14 +811,25 @@ impl Delegate {
         };
         let settings_rules = [23., 43.].map(|y| separator(&header, SETTINGS_INSET, y));
         separator(&toolbar, 16., 35.);
-        let current = self.caption(&header, "", rect(SETTINGS_INSET, 44., 170., SETTING_HEIGHT));
-        let language = self.caption(&header, "", rect(198., 44., LANGUAGE_WIDTH, SETTING_HEIGHT));
+        let current = self.label(
+            &header,
+            "",
+            rect(SETTINGS_INSET, 44., 170., SETTING_HEIGHT),
+            11.,
+        );
+        let language = self.label(
+            &header,
+            "",
+            rect(198., 44., LANGUAGE_WIDTH, SETTING_HEIGHT),
+            11.,
+        );
         language.setAlignment(NSTextAlignment::Right);
         let setting_row = |caption, y| {
-            let caption = self.caption(
+            let caption = self.label(
                 &header,
                 caption,
                 rect(SETTINGS_INSET, y, 38., SETTING_HEIGHT),
+                11.,
             );
             caption.setAccessibilityElement(false);
             let value = self.label(

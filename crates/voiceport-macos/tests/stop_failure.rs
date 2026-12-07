@@ -75,6 +75,10 @@ use plugin_dependencies::{
     plugin_runtime, source_probe, source_tests,
 };
 #[cfg(target_os = "macos")]
+#[allow(dead_code)]
+#[path = "../src/app/material.rs"]
+mod material;
+#[cfg(target_os = "macos")]
 #[allow(dead_code, unused_imports)] // Its libtest-only imports are inert in this harness.
 #[path = "../src/proxy.rs"]
 mod proxy;
