@@ -2,6 +2,36 @@
 
 日常使用固定的 `~/Applications/VoicePort.app`，bundle ID 始终为 `io.github.forwaryan.voiceport`。版本号可以变化；应用名称、安装位置和代码签名身份不应随一次调试构建改变。`dist/` 中的独立包只作构建产物，避免从多个预览包交替启动日常应用。
 
+## 安装 GitHub 下载版
+
+适用于 macOS 13 或更新版本的 Apple 芯片 Mac。需要 Git 和 Python 3.11+。从 [GitHub 最新发行页](https://github.com/forwaryan/voiceport/releases/latest) 下载同一版本的 macOS arm64 ZIP、`INSTALL.zh-CN.md` 和 `SHA256SUMS.txt`，放在一个新的空目录。若已安装，先保存听写结果并正常退出 VoicePort。
+
+在终端进入下载目录，把示例里的标签和 ZIP 文件名换成下载时发行页上显示的值。校验清单中两项都显示 `OK` 后，才解压和验签。
+
+```sh
+release_tag='v0.3.28'
+zip_name='VoicePort-v0.3.28-macos-arm64.zip'
+shasum -a 256 -c SHA256SUMS.txt &&
+  work_dir="$(mktemp -d /private/tmp/voiceport-download.XXXXXXXX)" &&
+  ditto -x -k "$zip_name" "$work_dir" &&
+  app="$work_dir/VoicePort.app" &&
+  codesign --verify --deep --strict "$app" &&
+  codesign -dv --verbose=4 "$app"
+```
+
+确认验签通过，且输出含 `Identifier=io.github.forwaryan.voiceport`。使用 VoicePort Local Signing 的开发预览应显示 `Authority=VoicePort Local Signing`，这类发行未经 Apple 公证。
+
+安装器在发行标签对应的源码中。核对签名后，在同一终端执行以下命令。安装器的第一个参数是刚解压的 `VoicePort.app`。如果你原先装在其他位置，把 `destination` 改为原安装路径。
+
+```sh
+destination="$HOME/Applications/VoicePort.app"
+git clone --depth 1 --single-branch --branch "$release_tag" \
+  https://github.com/forwaryan/voiceport.git "$work_dir/source" &&
+  python3 -I "$work_dir/source/scripts/install_app.py" "$app" \
+    --destination "$destination" &&
+  open "$destination"
+```
+
 ## 为什么更新后可能要重新授权
 
 macOS 通过代码签名要求（designated requirement，DR）识别程序是否属于同一个应用。Apple TN2206 说明，新版本应该满足旧版本的 DR。固定 bundle ID 或目录名称本身不能证明签名身份连续。
