@@ -2273,8 +2273,10 @@ impl Controller {
                 lease,
                 route,
                 initial_frames,
+                meter,
             } if opening => {
                 capture.initial_frames = initial_frames;
+                capture.meter = meter;
                 self.capture_route = Some(route);
                 self.capture_recovered = false;
                 let incoming = self.capture_incoming.take();
@@ -2284,10 +2286,12 @@ impl Controller {
                 }
             }
             CaptureReply::Recovering if self.state.phase == Phase::Recording => {
+                capture.meter = None;
                 self.capture_route = None;
                 self.message = "输入设备已断开，正在尝试恢复麦克风…".into();
             }
-            CaptureReply::Route(route) if self.state.phase == Phase::Recording => {
+            CaptureReply::Route { route, meter } if self.state.phase == Phase::Recording => {
+                capture.meter = meter;
                 self.capture_route = Some(route);
                 self.capture_recovered = true;
                 self.message = "麦克风已恢复，正在继续录音。".into();

@@ -1,6 +1,12 @@
 //! Per-capture observations and independent monotonic stage durations.
 
-use std::time::{Duration, Instant};
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{Duration, Instant},
+};
 
 /// Signal level at the input tap, before any channel mixing or normalization
 /// beyond converting PCM to full-scale units. A level does not indicate speech.
@@ -61,7 +67,7 @@ const METER_FLOOR_DB: f64 = -60.0;
 const METER_THRESHOLDS_DB: [f64; 4] = [-44.0, -36.0, -30.0, -16.0];
 
 #[derive(Clone, Copy)]
-struct DisplayLevel {
+pub(super) struct DisplayLevel {
     observed: Instant,
     db: f64,
     bars: u8,
@@ -98,6 +104,37 @@ impl DisplayLevel {
     }
 }
 
+/// One atomic snapshot keeps the bar count and its observation time together.
+/// The UI can expire it even while the device check or recording writer stalls.
+pub(super) struct PublishedLevel {
+    epoch: Instant,
+    snapshot: AtomicU64,
+}
+
+impl PublishedLevel {
+    const BAR_BITS: u32 = 3;
+    const BAR_MASK: u64 = (1 << Self::BAR_BITS) - 1;
+
+    fn publish(&self, level: Option<DisplayLevel>) {
+        let snapshot = level.map_or(0, |level| {
+            // 61 bits of nanoseconds covers the entire lifetime of a capture.
+            let nanos = level.observed.duration_since(self.epoch).as_nanos() as u64;
+            (nanos << Self::BAR_BITS) | u64::from(level.bars + 1)
+        });
+        self.snapshot.store(snapshot, Ordering::Relaxed);
+    }
+
+    pub(super) fn read(&self, now: impl FnOnce() -> Instant) -> Option<u8> {
+        let snapshot = self.snapshot.load(Ordering::Relaxed);
+        let bars = ((snapshot & Self::BAR_MASK) as u8).checked_sub(1)?;
+        let observed = Duration::from_nanos(snapshot >> Self::BAR_BITS);
+        let age = now()
+            .checked_duration_since(self.epoch)?
+            .checked_sub(observed)?;
+        (age < LEVEL_FRESHNESS).then_some(bars)
+    }
+}
+
 pub(super) struct CaptureObservation {
     started: StageTimer,
     first_frame: Option<Duration>,
@@ -105,6 +142,7 @@ pub(super) struct CaptureObservation {
     observed_frames: u64,
     signal: InputSignal,
     live_level: Option<DisplayLevel>,
+    published_level: Arc<PublishedLevel>,
 }
 
 impl CaptureObservation {
@@ -116,7 +154,15 @@ impl CaptureObservation {
             observed_frames: 0,
             signal: InputSignal::NoCallbacks,
             live_level: None,
+            published_level: Arc::new(PublishedLevel {
+                epoch: started.0,
+                snapshot: AtomicU64::new(0),
+            }),
         }
+    }
+
+    pub(super) fn published_level(&self) -> Arc<PublishedLevel> {
+        self.published_level.clone()
     }
 
     pub(super) fn callback(&mut self) {
@@ -131,16 +177,21 @@ impl CaptureObservation {
 
     pub(super) fn clear_live_level(&mut self) {
         self.live_level = None;
+        self.published_level.publish(None);
     }
 
+    pub(super) fn publish_live_level(&mut self, level: DisplayLevel) {
+        self.live_level = Some(level);
+        self.published_level.publish(Some(level));
+    }
+
+    #[cfg(test)]
     pub(super) fn live_level(&self, now: Instant) -> Option<u8> {
-        self.live_level
-            .filter(|level| level.is_fresh(now))
-            .map(|level| level.bars)
+        self.published_level.read(|| now)
     }
 
-    /// Observe the bounds-checked PCM prefix once. Only a short-lived, coarse
-    /// pre-mix level (not PCM, a device name, or a speech decision) is retained.
+    /// Observe the bounds-checked PCM prefix once. The caller may publish the
+    /// pre-mix level only after the recording accepts those frames.
     pub(super) fn observe(
         &mut self,
         frames: usize,
@@ -148,7 +199,7 @@ impl CaptureObservation {
         rate: f64,
         sample: impl Fn(usize, usize) -> f64,
         now: impl FnOnce() -> Instant,
-    ) {
+    ) -> Option<DisplayLevel> {
         let observed = now();
         let mut peak = 0.0_f64;
         let mut max_energy = 0.0_f64;
@@ -158,7 +209,7 @@ impl CaptureObservation {
                 let sample = sample(frame, channel);
                 if !sample.is_finite() {
                     self.unavailable();
-                    return;
+                    return None;
                 }
                 peak = peak.max(sample.abs());
                 energy += sample * sample;
@@ -168,14 +219,6 @@ impl CaptureObservation {
         if self.observed_frames == 0 {
             self.first_frame = self.started.finish(|| observed);
         }
-        // Use the strongest channel so silent or opposite-phase channels do
-        // not attenuate the display. Signal diagnostics still use the peak.
-        self.live_level = Some(DisplayLevel::update(
-            self.live_level,
-            observed,
-            max_energy / frames as f64,
-            frames as f64 / rate,
-        ));
         self.observed_frames += frames as u64;
         let signal = if peak >= SIGNAL_PEAK {
             InputSignal::Signal
@@ -185,6 +228,14 @@ impl CaptureObservation {
             InputSignal::DigitalSilence
         };
         self.signal = self.signal.max(signal);
+        // Use the strongest channel so silent or opposite-phase channels do
+        // not attenuate the display. Signal diagnostics still use the peak.
+        Some(DisplayLevel::update(
+            self.live_level,
+            observed,
+            max_energy / frames as f64,
+            frames as f64 / rate,
+        ))
     }
 
     pub(super) fn snapshot(&self) -> CaptureDiagnostics {
@@ -205,7 +256,7 @@ mod tests {
     use super::{CaptureObservation, Instant};
 
     fn observe_tone(meter: &mut CaptureObservation, rms: f64, ms: usize, now: Instant) {
-        meter.observe(
+        let level = meter.observe(
             ms * 48,
             2,
             48_000.0,
@@ -216,6 +267,7 @@ mod tests {
             },
             || now,
         );
+        meter.publish_live_level(level.unwrap());
     }
 
     #[test]

@@ -1,6 +1,6 @@
 //! One native audio operation at a time. AppKit owns only commands and plain
 //! replies. A blocked framework call keeps the slot until native teardown ends.
-use super::{EventSender, Recorder, Recovery, devices};
+use super::{CaptureMeter, EventSender, Recorder, Recovery, devices};
 use crate::{local_audio, storage::Recording};
 use std::{
     sync::{
@@ -136,9 +136,13 @@ pub(crate) enum Reply {
         lease: Arc<Recording>,
         route: String,
         initial_frames: Option<super::InitialFrames>,
+        meter: Option<CaptureMeter>,
     },
     Recovering,
-    Route(String),
+    Route {
+        route: String,
+        meter: Option<CaptureMeter>,
+    },
     Stopped {
         result: Result<(), String>,
         diagnostics: Option<super::CaptureDiagnostics>,
@@ -192,13 +196,13 @@ pub(crate) struct Capture {
     pub deadline: Instant,
     pub replies: Receiver<Reply>,
     pub initial_frames: Option<super::InitialFrames>,
+    pub meter: Option<CaptureMeter>,
     commands: SyncSender<Command>,
     activity: Activity,
     // Only a validated Stop or interrupted reply can transfer this path.
     pending_recording: Arc<Mutex<Option<Arc<Recording>>>>,
     checking: Arc<AtomicU64>,
     input_lost: Arc<AtomicBool>,
-    level: Arc<AtomicU8>,
 }
 
 impl Capture {
@@ -209,7 +213,6 @@ impl Capture {
         let pending_recording = Arc::new(Mutex::new(None));
         let checking = Arc::new(AtomicU64::new(0));
         let input_lost = Arc::new(AtomicBool::new(false));
-        let level = Arc::new(AtomicU8::new(0));
         let generation = start.generation;
         let deadline = Instant::now() + WAIT;
         let worker = Worker {
@@ -218,7 +221,6 @@ impl Capture {
             activity: activity.clone(),
             checking: checking.clone(),
             input_lost: input_lost.clone(),
-            level: level.clone(),
         };
         let worker_recording = pending_recording.clone();
         lane.spawn(move || {
@@ -234,12 +236,12 @@ impl Capture {
             deadline,
             replies,
             initial_frames: None,
+            meter: None,
             commands,
             activity,
             pending_recording,
             checking,
             input_lost,
-            level,
         })
     }
 
@@ -291,7 +293,10 @@ impl Capture {
     }
 
     pub fn level(&self) -> Option<u8> {
-        self.level.load(Ordering::Relaxed).checked_sub(1)
+        if !self.activity.accepting() || self.input_lost() {
+            return None;
+        }
+        self.meter.as_ref()?.read()
     }
 }
 
@@ -319,7 +324,6 @@ struct Worker {
     activity: Activity,
     checking: Arc<AtomicU64>,
     input_lost: Arc<AtomicBool>,
-    level: Arc<AtomicU8>,
 }
 
 impl Worker {
@@ -411,6 +415,7 @@ impl Worker {
             lease: recorder.lease().expect("started recorder owns its lease"),
             route: recorder.route().unwrap().summary(),
             initial_frames: recorder.initial_frames(),
+            meter: recorder.meter(),
         })?;
         loop {
             match self.commands.recv_timeout(AUDIO_POLL) {
@@ -467,8 +472,6 @@ impl Worker {
                     preferred_uid.as_deref(),
                     &recover,
                     || {
-                        // The UI may see the new route before the next level publication.
-                        self.level.store(0, Ordering::Relaxed);
                         self.input_lost.store(true, Ordering::Release);
                         push(Reply::Recovering)
                     },
@@ -482,23 +485,93 @@ impl Worker {
                     // Admission succeeded before Stop. Its command finalizes
                     // the verified capture in the next iteration.
                     self.input_lost.store(false, Ordering::Release);
-                    push(Reply::Route(recorder.route().unwrap().summary()))?;
+                    push(Reply::Route {
+                        route: recorder.route().unwrap().summary(),
+                        meter: recorder.meter(),
+                    })?;
                 }
                 Recovery::Interrupted(reason) => {
                     return self.finish_interruption(recorder, reason, deadline);
                 }
             }
             self.checking.fetch_add(1, Ordering::Release);
-            self.level.store(
-                recorder.live_level().map_or(0, |n| n + 1),
-                Ordering::Relaxed,
-            );
         }
     }
 }
 
 #[cfg(all(test, debug_assertions))]
 mod tests {
+    #[test]
+    fn status_overlay_meter_follows_pcm_during_a_blocked_device_check() {
+        use super::*;
+
+        let folder = tempfile::tempdir().unwrap();
+        let root = folder.path().canonicalize().unwrap();
+        let backend =
+            devices::fixture::Backend::new(crate::storage::Storage::at(root.join("capture")));
+        let lane = Lane {
+            fixture: Some(backend.clone()),
+            ..Lane::default()
+        };
+        let mut capture = Capture::begin(
+            &lane,
+            Start {
+                generation: 1,
+                events: mpsc::channel().0,
+                speech: false,
+                language: "en".into(),
+                preferred_uid: None,
+                local: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(capture.level(), None);
+        assert!(matches!(
+            capture.replies.recv_timeout(WAIT).unwrap(),
+            Reply::Prepared
+        ));
+        capture.commit().unwrap();
+        let Reply::Started { meter, .. } = capture.replies.recv_timeout(WAIT).unwrap() else {
+            panic!("missing initial recording");
+        };
+        capture.meter = meter;
+        let deadline = Instant::now() + WAIT;
+        while capture.level().is_none_or(|level| level == 0) {
+            assert!(Instant::now() < deadline, "no live PCM before the stall");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let (resume, entered) = backend.block_next_matches();
+        entered.recv_timeout(WAIT).unwrap();
+        assert!(capture.checking().is_some());
+        // A worker can be waiting in HAL while the actual tap keeps delivering,
+        // or while the device produces no frames at all.
+        std::thread::sleep(Duration::from_millis(320));
+        let no_frames = capture.level();
+        let mut levels = Vec::new();
+        for rms in [0.0, 0.009, 0.018, 0.045, 0.22, 0.0] {
+            for _ in 0..15 {
+                backend.deliver_pcm(48_000.0, 960, rms);
+            }
+            levels.push(capture.level());
+        }
+        resume.send(()).unwrap();
+        capture.stop().unwrap();
+        assert_eq!(capture.level(), None);
+        assert!(matches!(
+            capture.replies.recv_timeout(WAIT).unwrap(),
+            Reply::Stopped { result: Ok(()), .. }
+        ));
+        let recording = capture.take_finalized().unwrap();
+        super::super::validate_fragment_signal(recording.path()).unwrap();
+        assert_eq!(
+            (no_frames, levels),
+            (
+                None,
+                vec![Some(0), Some(1), Some(2), Some(3), Some(4), Some(0)]
+            )
+        );
+    }
+
     #[test]
     fn replacement_start_rejection_preserves_verified_audible_fragment_without_retry() {
         use super::*;
@@ -524,7 +597,7 @@ mod tests {
                     std::thread::sleep(Duration::from_millis(5));
                 }
             };
-            let capture = Capture::begin(
+            let mut capture = Capture::begin(
                 &lane,
                 Start {
                     generation: 1,
@@ -539,9 +612,10 @@ mod tests {
             let next = || capture.replies.recv_timeout(WAIT).unwrap();
             assert!(matches!(next(), Reply::Prepared));
             capture.commit().unwrap();
-            let Reply::Started { lease, .. } = next() else {
+            let Reply::Started { lease, meter, .. } = next() else {
                 panic!("missing initial recording")
             };
+            capture.meter = meter;
             let original = lease.path().to_owned();
             drop(lease);
             // Each completed synthetic health check has delivered a PCM block.
