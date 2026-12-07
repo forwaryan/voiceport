@@ -132,9 +132,20 @@ pub(super) fn run(panel: &QuickPanel, d: &Delegate, window: &NSWindow, output: &
     progress.verifying();
     refresh(false);
     check_badge("校验中");
+    let mut busy = Controller::new();
+    busy.state.phase = Phase::Transcribing;
+    let previous_controller = d.ivars().controller.borrow_mut().replace(busy);
     done.send(Ok(crate::app_update::Staged::fixture(NEWER)))
         .unwrap();
     d.wait_for_fixture_update(UpdateViewPhase::Ready);
+    assert_eq!(
+        d.update_view_snapshot().reason,
+        Some("正在转写。请等转写完成或取消听写。")
+    );
+    *d.ivars().controller.borrow_mut() = previous_controller;
+    d.update_tick();
+    assert_eq!(d.update_view_snapshot().phase, UpdateViewPhase::Ready);
+    assert!(d.ivars().update_commit.borrow().is_none());
     refresh(false);
     check_badge("可安装");
     capture(panel, window, output, "dark-update-ready.png");

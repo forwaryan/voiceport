@@ -8,6 +8,7 @@ pub(in crate::app) struct UpdateViewSnapshot {
     pub latest_version: Option<String>,
     pub latest_version_stale: bool,
     pub transfer: Option<UpdateTransfer>,
+    pub auto_install: bool,
     pub reason: Option<&'static str>,
     pub refresh_error: Option<&'static str>,
 }
@@ -54,7 +55,10 @@ impl UpdateViewPhase {
     }
 
     pub fn can_view_release(self) -> bool {
-        matches!(self, Self::CheckFailed | Self::Incompatible)
+        matches!(
+            self,
+            Self::CheckFailed | Self::Incompatible | Self::DownloadFailed
+        )
     }
 }
 
@@ -94,6 +98,7 @@ impl UpdateUi {
             latest_version: self.last_check.latest.clone(),
             latest_version_stale: self.latest_version_stale(),
             transfer: None,
+            auto_install: false,
             reason: None,
             refresh_error: None,
         };
@@ -115,8 +120,12 @@ impl UpdateUi {
                     }
                 }
                 State::Downloading {
-                    progress, offer, ..
+                    progress,
+                    offer,
+                    auto_install,
+                    ..
                 } => {
+                    snapshot.auto_install = *auto_install;
                     let progress = progress.snapshot();
                     let receiving = !progress.verifying;
                     snapshot.transfer = Some(UpdateTransfer::read(progress, receiving, now));
@@ -129,9 +138,10 @@ impl UpdateUi {
                         Downloading
                     }
                 }
-                State::Ready(_, refresh_error, progress) => {
-                    snapshot.transfer = Some(UpdateTransfer::read(*progress, false, now));
-                    snapshot.refresh_error = *refresh_error;
+                State::Ready(prepared) => {
+                    snapshot.transfer = Some(UpdateTransfer::read(prepared.progress, false, now));
+                    snapshot.refresh_error = prepared.refresh_error;
+                    snapshot.reason = prepared.install_error;
                     Ready
                 }
                 State::Installing => Installing,

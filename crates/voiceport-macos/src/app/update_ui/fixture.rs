@@ -43,19 +43,13 @@ impl Delegate {
     pub(in crate::app) fn begin_fixture_download(
         &self,
     ) -> (mpsc::Sender<app_update::Result<Staged>>, DownloadProgress) {
-        let confirmed = {
-            let update = self.ivars().update.borrow();
-            let State::Offered(offer) = &update.state else {
-                panic!("expected candidate from the update check");
-            };
-            Arc::clone(&offer.candidate)
-        };
         let (started, start) = mpsc::channel();
         let (done, finish) = mpsc::channel();
-        assert!(self.begin_update_download(&confirmed, move |_, progress| {
+        assert!(self.begin_update_download(move |_, progress| {
             started.send(progress.clone()).unwrap();
             finish.recv_timeout(Duration::from_secs(8)).unwrap()
         }));
+        assert!(!self.begin_update_download(|_, _| panic!("duplicate download")));
         (done, start.recv_timeout(Duration::from_secs(2)).unwrap())
     }
 
@@ -77,7 +71,7 @@ impl Delegate {
         assert_eq!(page.release.title().to_string(), "查看发布页");
         assert_eq!(page.release.action(), Some(sel!(openReleasePage:)));
         let release: &NSView = &page.release;
-        assert!(std::ptr::eq(&*key_views[3], release));
+        assert!(std::ptr::eq(&*key_views[4], release));
         assert!(page.check.isEnabled());
         assert!(!page.install.isEnabled());
     }
@@ -103,8 +97,20 @@ impl Delegate {
             assert!(page.download.isEnabled());
             assert!(!page.install.isEnabled());
             assert!(page.release.isHidden());
-            let expected: [&NSView; 4] =
-                [&page.check, &page.download, &page.install, &page.release];
+            assert_eq!(page.download.title().to_string(), "下载并重启");
+            assert!(
+                page.detail
+                    .stringValue()
+                    .to_string()
+                    .contains("自动安装并重启")
+            );
+            let expected: [&NSView; 5] = [
+                &page.check,
+                &page.download,
+                &page.install,
+                &page.cancel,
+                &page.release,
+            ];
             assert!(
                 key_views
                     .iter()
@@ -177,7 +183,12 @@ impl Delegate {
                 page.metrics.stringValue().to_string(),
                 "已下载 3.2 MB · 65%"
             );
-            assert_eq!(page.detail.stringValue().to_string(), "等待新的下载数据…");
+            assert!(
+                page.detail
+                    .stringValue()
+                    .to_string()
+                    .starts_with("等待新的下载数据…")
+            );
             assert!(!page.install.isEnabled());
         });
         progress.received(5_000_000);
@@ -205,9 +216,16 @@ impl Delegate {
         assert!(item.isEnabled());
         assert_eq!(self.update_snapshot()["busy"], false);
         read(&|page| {
-            assert_eq!(page.detail.stringValue().to_string(), "合成夹具校验失败。");
-            assert_eq!(page.download.title().to_string(), "重试下载");
+            assert!(
+                page.detail
+                    .stringValue()
+                    .to_string()
+                    .starts_with("合成夹具校验失败。")
+            );
+            assert_eq!(page.download.title().to_string(), "重试并重启");
             assert!(page.download.isEnabled());
+            assert!(page.cancel.isHidden());
+            assert!(page.release.isEnabled());
             assert!(!page.install.isEnabled());
         });
         assert!(self.take_staged_for_install().is_none());
@@ -246,6 +264,19 @@ impl Delegate {
             assert!(page.progress.isHidden());
             assert!(!page.install.isEnabled());
         });
+        let cancel = self
+            .ivars()
+            .update
+            .borrow()
+            .page
+            .as_ref()
+            .unwrap()
+            .cancel
+            .clone();
+        assert!(cancel.isEnabled() && !cancel.isHidden());
+        unsafe { cancel.performClick(None) };
+        assert!(!self.update_view_snapshot().auto_install);
+        assert!(cancel.isHidden());
         done.send(Ok(Staged::fixture(version))).unwrap();
         self.wait_for_fixture_update(UpdateViewPhase::Ready);
         assert_eq!(self.quick_update_badge_title(), Some(ns_string!("可安装")));
@@ -258,10 +289,11 @@ impl Delegate {
             assert!(page.install.isEnabled());
             assert!(!page.download.isEnabled());
         });
-        let (staged, _, _) = self
+        let prepared = self
             .take_staged_for_install()
             .expect("staged installation gate");
-        assert_eq!(staged.version, version);
+        assert_eq!(prepared.staged.version, version);
+        assert_eq!(prepared.install_error, None);
         assert!(self.take_staged_for_install().is_none());
         assert!(self.ivars().update_commit.borrow().is_none());
         self.ivars().context_menu_visible.set(false);
