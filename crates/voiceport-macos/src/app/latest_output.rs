@@ -55,12 +55,16 @@ impl Delegate {
         });
     }
 
-    pub(super) fn copy_latest_dictation(&self, c: &mut Controller) -> Response {
+    pub(super) fn copy_dictation_text(&self, text: &str) -> bool {
         #[cfg(debug_assertions)]
         if let Some(fixture) = self.ivars().latest_output_fixture.get() {
-            return c.copy_latest_with(|text| (fixture.copy)(text));
+            return (fixture.copy)(text);
         }
-        c.copy_latest_with(Delivery::copy)
+        Delivery::copy(text)
+    }
+
+    pub(super) fn copy_latest_dictation(&self, c: &mut Controller) -> Response {
+        c.copy_latest_with(|text| self.copy_dictation_text(text))
     }
 
     pub(super) fn paste_latest_dictation(

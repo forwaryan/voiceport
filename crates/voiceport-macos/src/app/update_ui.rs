@@ -149,10 +149,7 @@ impl RetainedResult {
         if c.discovering() {
             return Err("正在检查本地模型。请等检查完成。");
         }
-        let text = !c.transcript.trim().is_empty()
-            || c.raw_transcript
-                .as_ref()
-                .is_some_and(|text| !text.trim().is_empty());
+        let text = c.has_unretrieved_dictation_text();
         Ok(match (text, c.has_retained_recording()) {
             (false, false) => Self::None,
             (true, false) => Self::Text,
@@ -181,8 +178,11 @@ impl RetainedResult {
 struct InstallSnapshot {
     generation: u64,
     retained: RetainedResult,
+    file_result: Option<u64>,
     cli_result: bool,
 }
+
+const UNSAVED_FILE_RESULT: &str = "退出会清除尚未导出的文件转写结果。请在文件转写页面导出，或用原操作编号运行 voiceport file export。";
 
 struct Offer {
     candidate: Arc<Update>,
@@ -780,6 +780,9 @@ impl Delegate {
         if self.settings_locked() {
             return Err("请先完成或关闭来源、模型、快捷键或听写设置中的操作。");
         }
+        if self.file_sheet_open() {
+            return Err("请先完成或关闭文件转写的选择窗口。");
+        }
         if !ivars
             .permission_rx
             .try_borrow()
@@ -802,6 +805,7 @@ impl Delegate {
         Ok(InstallSnapshot {
             generation: c.state.generation(),
             retained: RetainedResult::when_idle(c)?,
+            file_result: c.file_jobs.newest_unexported(),
             cli_result: self.retained_cli_result_for_update()?,
         })
     }
@@ -834,14 +838,22 @@ impl Delegate {
             detail.push_str("\n\n");
             detail.push_str(guidance);
         }
+        if before.file_result.is_some() {
+            detail.push_str("\n\n");
+            detail.push_str(UNSAVED_FILE_RESULT);
+        }
         if before.cli_result {
             detail.push_str("\n\n退出会清除命令行转写结果。请先用原操作编号运行 voiceport dictation result 保存文字。");
         }
-        let (buttons, confirm): (&[&str], _) = if guidance.is_some() {
-            (
-                &["查看听写", "稍后", "放弃并安装"],
-                NSAlertThirdButtonReturn,
-            )
+        let review_page = if guidance.is_some() {
+            Some(("查看听写", workbench::Page::Result))
+        } else if before.file_result.is_some() {
+            Some(("查看文件转写", workbench::Page::Files))
+        } else {
+            None
+        };
+        let (buttons, confirm): (&[&str], _) = if let Some((title, _)) = review_page {
+            (&[title, "稍后", "放弃并安装"], NSAlertThirdButtonReturn)
         } else if before.cli_result {
             (&["稍后", "放弃并安装"], NSAlertSecondButtonReturn)
         } else {
@@ -853,8 +865,10 @@ impl Delegate {
             &detail,
             buttons,
         );
-        if guidance.is_some() && choice == NSAlertFirstButtonReturn {
-            self.show_workbench_page(workbench::Page::Result);
+        if choice == NSAlertFirstButtonReturn
+            && let Some((_, page)) = review_page
+        {
+            self.show_workbench_page(page);
         }
         if choice != confirm {
             return false;
@@ -893,6 +907,9 @@ impl Delegate {
         let snapshot = self.update_install_snapshot()?;
         if let Some(reason) = snapshot.retained.guidance() {
             return Err(reason);
+        }
+        if snapshot.file_result.is_some() {
+            return Err(UNSAVED_FILE_RESULT);
         }
         if snapshot.cli_result {
             return Err(

@@ -211,6 +211,11 @@ impl Controller {
         self.recent_dictation_entry(id)?.text.as_deref()
     }
 
+    pub(crate) fn recent_dictation_for_copy(&self, id: &str) -> Option<(u64, &str)> {
+        let entry = self.recent_dictation_entry(id)?;
+        Some((entry.generation, entry.text.as_deref()?))
+    }
+
     fn recent_dictation_entry(&self, id: &str) -> Option<&Entry> {
         self.recent_dictations
             .entries

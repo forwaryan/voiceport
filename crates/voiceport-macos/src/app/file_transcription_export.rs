@@ -39,7 +39,7 @@ impl Page {
             if self.batch.borrow().as_ref().is_some_and(|batch| {
                 batch
                     .successful_results(&controller.file_jobs)
-                    .any(|(_, result)| result.has_subtitles())
+                    .any(crate::FileTranscript::has_subtitles)
             }) {
                 formats.push((ExportFormat::Srt, ns_string!("SRT 字幕")));
             }

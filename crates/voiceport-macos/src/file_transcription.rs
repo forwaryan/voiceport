@@ -716,6 +716,7 @@ struct Active {
 struct Completed {
     status: Status,
     transcript: Option<FileTranscript>,
+    exported: bool,
 }
 
 #[derive(Default)]
@@ -866,6 +867,7 @@ impl Jobs {
         let completed = Completed {
             status: active.status,
             transcript,
+            exported: false,
         };
         if let Some(row) = active.batch_row {
             self.page_batch[row] = Some(completed);
@@ -954,18 +956,58 @@ impl Jobs {
         self.completed(operation).ok()?.transcript.as_ref()
     }
 
+    pub(crate) fn newest_unexported(&self) -> Option<u64> {
+        self.completed
+            .iter()
+            .chain(self.page_batch.iter().flatten())
+            .filter(|job| job.transcript.is_some() && !job.exported)
+            .map(|job| job.status.generation)
+            .max()
+    }
+
+    fn completed_mut(&mut self, operation: &str) -> Option<&mut Completed> {
+        self.completed
+            .iter_mut()
+            .chain(self.page_batch.iter_mut().flatten())
+            .find(|job| job.status.operation == operation)
+    }
+
     pub(crate) fn export(
-        &self,
+        &mut self,
         operation: &str,
         path: &Path,
         format: ExportFormat,
     ) -> Result<(), Error> {
         self.status(operation)?;
-        let result = self
-            .export_result(operation)
-            .ok_or(Error::new("invalid_state", "转写结果尚不可导出。"))?;
+        let Some(Completed {
+            transcript: Some(result),
+            exported,
+            ..
+        }) = self.completed_mut(operation)
+        else {
+            return Err(Error::new("invalid_state", "转写结果尚不可导出。"));
+        };
         export::save(path, format, result)
-            .map_err(|error| Error::new(error.code(), error.message()))
+            .map_err(|error| Error::new(error.code(), error.message()))?;
+        *exported = true;
+        Ok(())
+    }
+
+    pub(crate) fn export_batch<'a>(
+        &mut self,
+        directory: &Path,
+        format: ExportFormat,
+        operations: impl Iterator<Item = (&'a str, &'a Path)>,
+    ) -> Vec<Result<PathBuf, export::ExportError>> {
+        operations
+            .filter_map(|(operation, source)| {
+                let job = self.completed_mut(operation)?;
+                let result = job.transcript.as_ref()?;
+                let outcome = export::save_in_directory(directory, format, source, result);
+                job.exported |= outcome.is_ok();
+                Some(outcome)
+            })
+            .collect()
     }
 
     #[cfg(any(test, debug_assertions))]

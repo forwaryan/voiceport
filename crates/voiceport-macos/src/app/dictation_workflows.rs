@@ -53,23 +53,29 @@ impl Delegate {
 
     pub(super) fn show_original_transcript(&self) {
         self.workflow_dialog(|| {
-            let Some(original) = self
+            let original = self
                 .ivars()
                 .controller
                 .borrow()
                 .as_ref()
-                .unwrap()
-                .raw_transcript
-                .clone()
-            else {
+                .and_then(|c| Some((c.raw_transcript_generation(), c.raw_transcript.clone()?)));
+            let Some((generation, original)) = original else {
                 return Ok(());
             };
             let view = self.workflow_view(170.);
             self.workflow_text(&view, &original, "原始转写", 0., 170., false);
-            let alert =
-                self.workflow_alert("原始转写", "应用文字处理规则前的本次听写结果。", &["关闭"]);
+            let alert = self.workflow_alert(
+                "原始转写",
+                "应用文字处理规则前的本次听写结果。",
+                &["关闭", "复制原始转写"],
+            );
             alert.setAccessoryView(Some(&view));
-            alert.runModal();
+            if alert.runModal() == NSAlertSecondButtonReturn {
+                if !self.copy_dictation_text(&original) {
+                    return Err("复制失败，请重新打开原始转写后重试。".into());
+                }
+                self.with_controller(|c| c.record_raw_copy(generation, &original));
+            }
             Ok(())
         });
     }

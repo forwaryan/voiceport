@@ -114,11 +114,13 @@ define_class!(
         #[unsafe(method(copyWorkbenchDictation:))]
         fn copy(&self, sender: &NSButton) {
             let Some(owner) = self.action_owner() else { return; };
-            if let Ok(slot) = owner.ivars().controller.try_borrow()
-                && let Some(c) = slot.as_ref()
-            {
-                self.copy_with(c, sender, |text| !Delivery::secure_input() && Delivery::copy(text));
-            }
+            owner.with_controller(|c| {
+                if let Some((generation, text)) = self.copy_with(c, sender, |text| {
+                    !Delivery::secure_input() && owner.copy_dictation_text(text)
+                }) {
+                    c.record_final_copy(generation, &text);
+                }
+            });
         }
     }
 );
@@ -607,24 +609,24 @@ impl HistoryPage {
         self.refresh_selection(c, &entries);
     }
 
-    fn copy_with(&self, c: &Controller, sender: &NSButton, copy: impl FnOnce(&str) -> bool) {
+    fn copy_with(
+        &self,
+        c: &Controller,
+        sender: &NSButton,
+        copy: impl FnOnce(&str) -> bool,
+    ) -> Option<(u64, String)> {
         let controls = self.controls();
         if c.busy()
             || !std::ptr::eq(&*controls.copy, sender)
             || sender.isHidden()
             || !sender.isEnabled()
         {
-            return;
+            return None;
         }
         let selection = self.ivars().selection.borrow();
-        let Some(text) = selection
-            .as_ref()
-            .and_then(|id| c.read_recent_dictation(id))
-        else {
-            return;
-        };
+        let (generation, text) = c.recent_dictation_for_copy(selection.as_deref()?)?;
         if self.ivars().copy_attempted.replace(true) {
-            return;
+            return None;
         }
         let copied = copy(text);
         controls.copy.setEnabled(false);
@@ -636,6 +638,7 @@ impl HistoryPage {
         if self.has_focus(&controls.copy) {
             self.focus(&controls.text);
         }
+        copied.then(|| (generation, text.to_owned()))
     }
 
     fn has_focus(&self, view: &NSView) -> bool {
