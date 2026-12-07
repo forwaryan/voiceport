@@ -380,7 +380,7 @@ impl Panel {
         card.setBorderWidth(0.5);
         card.setBorderColor(&NSColor::separatorColor());
         card.setCornerRadius(radius);
-        card.setFillColor(&super::material::group_fill());
+        card.setFillColor(&super::material::floating_fill());
         card.setAccessibilityElement(false);
         content.addSubview(&card);
         let icon = NSImageView::initWithFrame(NSImageView::alloc(mtm), rect(13., 10., 16., 16.));

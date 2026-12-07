@@ -702,8 +702,9 @@ impl Delegate {
         let height = HEADER_HEIGHT + TOOLBAR_HEIGHT;
         let scroll =
             NSScrollView::initWithFrame(NSScrollView::alloc(mtm), rect(0., 0., WIDTH, height));
-        // Keep the popover's native material visible through the scrolling content.
-        scroll.setDrawsBackground(false);
+        // Keep text contrast stable over the popover's native backdrop.
+        scroll.setBackgroundColor(&material::floating_fill());
+        scroll.setDrawsBackground(true);
         scroll.setHasVerticalScroller(true);
         scroll.setScrollerStyle(NSScrollerStyle::Overlay);
         scroll.setAutohidesScrollers(true);

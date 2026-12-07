@@ -22,6 +22,10 @@ pub(super) fn workbench_base() -> Retained<NSColor> {
     adaptive_color([249, 250, 252], [27, 29, 34], 1.)
 }
 
+pub(super) fn floating_fill() -> Retained<NSColor> {
+    adaptive_color([248, 250, 253], [30, 33, 40], 0.88)
+}
+
 pub(super) fn group_fill() -> Retained<NSColor> {
     adaptive_color([43, 56, 77], [192, 207, 235], 0.08)
 }
