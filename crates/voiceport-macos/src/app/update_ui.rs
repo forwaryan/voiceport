@@ -210,6 +210,15 @@ struct PreparedUpdate {
     refresh_error: Option<&'static str>,
     install_error: Option<&'static str>,
     progress: DownloadSnapshot,
+    auto_install: bool,
+}
+
+impl PreparedUpdate {
+    fn cancel_auto_install(&mut self) {
+        if std::mem::take(&mut self.auto_install) {
+            self.install_error = None;
+        }
+    }
 }
 
 enum Cached {
@@ -327,6 +336,9 @@ impl State {
                 download_title(transfer, snapshot.verifying)
             }
             Self::Installing => "正在处理更新安装…".into(),
+            Self::Ready(prepared) if prepared.auto_install => {
+                format!("v{} 已校验，等待重启…", prepared.staged.version)
+            }
             Self::Ready(prepared) => match (prepared.refresh_error, prepared.install_error) {
                 (Some(_), _) => format!(
                     "已校验 · 刷新失败… · {}",
@@ -475,11 +487,13 @@ impl Delegate {
 
     pub(super) fn quick_update_badge_title(&self) -> Option<&'static NSString> {
         use UpdateViewPhase::*;
-        Some(match self.update_view_snapshot().phase {
+        let snapshot = self.update_view_snapshot();
+        Some(match snapshot.phase {
             Checking => ns_string!("检查中"),
             Available => ns_string!("有新版"),
             Connecting | Downloading => ns_string!("下载中"),
             Verifying => ns_string!("校验中"),
+            Ready if snapshot.auto_install => ns_string!("待重启"),
             Ready => ns_string!("可安装"),
             Installing => ns_string!("安装中"),
             CheckFailed => ns_string!("检查失败"),
@@ -653,7 +667,10 @@ impl Delegate {
             });
         let previous = match std::mem::take(&mut update.state) {
             State::Offered(offer) => Some(Cached::Offer(offer)),
-            State::Ready(prepared) => Some(Cached::Download(prepared)),
+            State::Ready(mut prepared) => {
+                prepared.cancel_auto_install();
+                Some(Cached::Download(prepared))
+            }
             _ => None,
         };
         let result = if worker.is_ok() {
@@ -746,8 +763,10 @@ impl Delegate {
 
     fn cancel_auto_install(&self) {
         let mut update = self.ivars().update.borrow_mut();
-        if let State::Downloading { auto_install, .. } = &mut update.state {
-            *auto_install = false;
+        match &mut update.state {
+            State::Downloading { auto_install, .. } => *auto_install = false,
+            State::Ready(prepared) => prepared.cancel_auto_install(),
+            _ => return,
         }
         drop(update);
         self.refresh_update_views();
@@ -855,14 +874,18 @@ impl Delegate {
         }
     }
 
-    fn take_staged_for_install(&self) -> Option<PreparedUpdate> {
+    fn take_staged_for_install(&self, automatic: bool) -> Option<PreparedUpdate> {
         let mut update = self.ivars().update.borrow_mut();
-        if self.ivars().quitting.get() || !matches!(update.state, State::Ready(..)) {
+        if self.ivars().quitting.get()
+            || !matches!(&update.state, State::Ready(prepared) if prepared.auto_install == automatic)
+        {
             return None;
         }
-        let State::Ready(prepared) = std::mem::replace(&mut update.state, State::Installing) else {
+        let State::Ready(mut prepared) = std::mem::replace(&mut update.state, State::Installing)
+        else {
             unreachable!()
         };
+        prepared.cancel_auto_install();
         Some(prepared)
     }
 
@@ -880,22 +903,27 @@ impl Delegate {
     }
 
     fn install_staged_update(&self, automatic: bool) {
-        let Some(mut prepared) = self.take_staged_for_install() else {
+        if automatic && let Err(reason) = self.automatic_install_allowed() {
+            let mut update = self.ivars().update.borrow_mut();
+            if let State::Ready(prepared) = &mut update.state
+                && prepared.auto_install
+                && prepared.install_error != Some(reason)
+            {
+                // A blocked restart has not attempted handoff. Keep this
+                // package's authorization until the restart gate allows it.
+                prepared.install_error = Some(reason);
+                drop(update);
+                self.refresh_update_views();
+            }
+            return;
+        }
+        let Some(mut prepared) = self.take_staged_for_install(automatic) else {
             return;
         };
         self.refresh_update_views();
-        let proceed = if automatic {
-            match self.automatic_install_allowed() {
-                Ok(()) => true,
-                Err(reason) => {
-                    prepared.install_error = Some(reason);
-                    false
-                }
-            }
-        } else {
-            self.confirm_update_install(&prepared.staged.version, prepared.refresh_error)
-        };
-        if proceed {
+        if automatic
+            || self.confirm_update_install(&prepared.staged.version, prepared.refresh_error)
+        {
             match prepared.staged.handoff(&location().0) {
                 Ok(commit) => {
                     *self.ivars().update_commit.borrow_mut() = Some(commit);
@@ -958,6 +986,11 @@ impl Delegate {
                     None
                 }
             },
+            State::Ready(prepared) if prepared.auto_install => {
+                drop(update);
+                self.install_staged_update(true);
+                return;
+            }
             State::Idle | State::Offered(..) | State::Notice(..) if automatic_due => {
                 drop(update);
                 self.start_update_check(false);
@@ -972,8 +1005,8 @@ impl Delegate {
             }
             return;
         };
-        // The timer also drives dictation and IPC. Automatic installation
-        // either hands off immediately or publishes a reason without a modal.
+        // The timer also drives dictation and IPC. Preserve the click's
+        // authorization with its verified package while the restart gate is busy.
         let mut install_now = false;
         let previous = std::mem::take(&mut update.state);
         update.state = match (finished, previous) {
@@ -999,6 +1032,7 @@ impl Delegate {
                             refresh_error: offer.refresh_error,
                             install_error: None,
                             progress,
+                            auto_install,
                         })
                     }
                     Err(reason) => {
@@ -1074,8 +1108,9 @@ mod tests {
         let ready = State::Ready(PreparedUpdate {
             staged: Staged::fixture("0.3.14"),
             refresh_error: None,
-            install_error: Some("正在转写"),
+            install_error: Some("启动更新助手失败"),
             progress: DownloadSnapshot::default(),
+            auto_install: false,
         });
         assert!(ready.can_refresh());
         assert_eq!(ready.busy(), None);
@@ -1088,7 +1123,9 @@ mod tests {
             Err("无法连接 GitHub。"),
             Some(Cached::Download(ready)),
         );
-        assert!(matches!(&state, State::Ready(ready) if ready.install_error == Some("正在转写")));
+        assert!(
+            matches!(&state, State::Ready(ready) if ready.install_error == Some("启动更新助手失败"))
+        );
         assert!(state.can_refresh());
         assert_eq!(
             state.menu_title("0.3.13"),

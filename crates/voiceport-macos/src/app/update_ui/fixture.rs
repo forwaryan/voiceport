@@ -118,7 +118,7 @@ impl Delegate {
                     .all(|(a, b)| std::ptr::eq(&**a, b))
             );
         });
-        assert!(self.take_staged_for_install().is_none());
+        assert!(self.take_staged_for_install(false).is_none());
         assert_eq!(self.quick_update_badge_title(), Some(ns_string!("有新版")));
 
         let begin = || {
@@ -204,7 +204,7 @@ impl Delegate {
             assert!(!page.install.isEnabled());
         });
         assert_eq!(self.update_snapshot(), busy);
-        assert!(self.take_staged_for_install().is_none());
+        assert!(self.take_staged_for_install(false).is_none());
 
         done.send(Err("合成夹具校验失败。")).unwrap();
         self.wait_for_fixture_update(UpdateViewPhase::DownloadFailed);
@@ -228,7 +228,7 @@ impl Delegate {
             assert!(page.release.isEnabled());
             assert!(!page.install.isEnabled());
         });
-        assert!(self.take_staged_for_install().is_none());
+        assert!(self.take_staged_for_install(false).is_none());
 
         let (done, retry) = begin();
         retry.set_total(None);
@@ -290,11 +290,11 @@ impl Delegate {
             assert!(!page.download.isEnabled());
         });
         let prepared = self
-            .take_staged_for_install()
+            .take_staged_for_install(false)
             .expect("staged installation gate");
         assert_eq!(prepared.staged.version, version);
         assert_eq!(prepared.install_error, None);
-        assert!(self.take_staged_for_install().is_none());
+        assert!(self.take_staged_for_install(false).is_none());
         assert!(self.ivars().update_commit.borrow().is_none());
         self.ivars().context_menu_visible.set(false);
         println!(

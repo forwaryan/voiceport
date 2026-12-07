@@ -139,6 +139,7 @@ impl UpdateUi {
                     }
                 }
                 State::Ready(prepared) => {
+                    snapshot.auto_install = prepared.auto_install;
                     snapshot.transfer = Some(UpdateTransfer::read(prepared.progress, false, now));
                     snapshot.refresh_error = prepared.refresh_error;
                     snapshot.reason = prepared.install_error;

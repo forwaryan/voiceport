@@ -36,7 +36,7 @@ SCENES.update({
     'light-update-current': '最新版时快捷面板收起更新提示',
     'light-update-available': '浅色快捷面板显示有新版小标',
     'dark-update-downloading': '深色短视口显示下载中小标',
-    'dark-update-ready': '深色短视口显示可安装小标',
+    'dark-update-ready': '深色短视口显示待重启小标',
 })
 MARKERS = (
     'stable IDs, disabled reason, key-view links and scroll-to-last focus',

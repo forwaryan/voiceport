@@ -142,13 +142,35 @@ pub(super) fn run(panel: &QuickPanel, d: &Delegate, window: &NSWindow, output: &
         d.update_view_snapshot().reason,
         Some("正在转写。请等转写完成或取消听写。")
     );
-    *d.ivars().controller.borrow_mut() = previous_controller;
-    d.update_tick();
-    assert_eq!(d.update_view_snapshot().phase, UpdateViewPhase::Ready);
-    assert!(d.ivars().update_commit.borrow().is_none());
+    assert!(d.update_view_snapshot().auto_install);
     refresh(false);
-    check_badge("可安装");
+    check_badge("待重启");
     capture(panel, window, output, "dark-update-ready.png");
+
+    d.with_controller(|c| {
+        c.state.phase = Phase::Ready;
+        c.transcript = "synthetic retained result".into();
+    });
+    d.update_tick();
+    assert!(d.update_view_snapshot().auto_install);
+    assert!(
+        d.update_view_snapshot()
+            .reason
+            .unwrap()
+            .contains("保留在 VoicePort")
+    );
+    assert!(d.ivars().update_commit.borrow().is_none());
+
+    d.with_controller(|c| c.transcript.clear());
+    d.update_tick();
+    let failed_handoff = d.update_view_snapshot();
+    assert_eq!(failed_handoff.phase, UpdateViewPhase::Ready);
+    assert!(failed_handoff.reason.unwrap().contains("不能在应用内安装"));
+    assert!(!failed_handoff.auto_install);
+    d.update_tick();
+    assert_eq!(d.update_view_snapshot(), failed_handoff);
+    assert!(d.ivars().update_commit.borrow().is_none());
+    *d.ivars().controller.borrow_mut() = previous_controller;
 
     manual_check()
         .send(Ok(fixture_release(CURRENT, true)))

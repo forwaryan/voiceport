@@ -208,6 +208,7 @@ impl Page {
             Downloading => "下载中",
             Verifying => "正在校验并暂存…",
             DownloadFailed => "无法准备更新",
+            Ready if snapshot.auto_install => "更新已校验，等待重启",
             Ready => "更新已校验，可以安装",
             Installing => "正在处理更新安装…",
             Quitting => "VoicePort 正在退出…",
@@ -242,6 +243,7 @@ impl Page {
             Connecting | Downloading | Verifying if snapshot.auto_install => {
                 Some("校验通过后将自动安装并重启。取消自动安装可保留本次下载。")
             }
+            Ready if snapshot.auto_install => Some("处理完任务和待保留结果后，将自动安装并重启。"),
             Ready if snapshot.reason.is_some() => Some("请处理后选择「安装并重启」或重新检查。"),
             _ => None,
         };
@@ -280,7 +282,8 @@ impl Page {
             ns_string!("下载并重启")
         });
         self.download.setEnabled(phase.can_download());
-        self.install.setEnabled(phase.can_install());
+        self.install
+            .setEnabled(phase.can_install() && !snapshot.auto_install);
         self.cancel.setHidden(!snapshot.auto_install);
         self.cancel.setEnabled(snapshot.auto_install);
         let can_view_release = phase.can_view_release();
