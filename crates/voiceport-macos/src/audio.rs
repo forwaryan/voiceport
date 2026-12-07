@@ -30,7 +30,9 @@ use std::time::Instant;
 
 #[path = "audio_diagnostics.rs"]
 pub(crate) mod diagnostics;
-use diagnostics::{CaptureDiagnostics, CaptureObservation, InputSignal, StageTimer};
+use diagnostics::{
+    CaptureDiagnostics, CaptureObservation, InputSignal, PublishedLevel, StageTimer,
+};
 #[path = "audio_devices.rs"]
 pub(crate) mod devices;
 use devices::{InitialInput, OpenError, OpenInput, Route};
@@ -86,6 +88,7 @@ pub struct Recorder {
     events: Option<Arc<Events>>,
     activity: Option<worker::Activity>,
     capture_diagnostics: Option<CaptureDiagnostics>,
+    published_level: Option<Arc<PublishedLevel>>,
     finalized: bool,
     failure: Option<String>,
     _owner_thread: PhantomData<Rc<()>>,
@@ -110,6 +113,7 @@ impl Recorder {
             events: None,
             activity: None,
             capture_diagnostics: None,
+            published_level: None,
             finalized: false,
             failure: None,
             _owner_thread: PhantomData,
@@ -285,6 +289,8 @@ impl Recorder {
             let live = speech.is_some();
             let speech_active = Arc::new(AtomicBool::new(live));
             let request = speech.as_ref().map(|s| s.request.clone());
+            let diagnostics = CaptureObservation::new(capture_started);
+            self.published_level = Some(diagnostics.published_level());
             let sink = Arc::new(Sink {
                 first_frame: Default::default(),
                 state: Mutex::new(SinkState {
@@ -295,7 +301,7 @@ impl Recorder {
                     // Nothing can reach this sink until the verified tap is bound.
                     accepting: true,
                     valid: true,
-                    diagnostics: CaptureObservation::new(capture_started),
+                    diagnostics,
                     writer: Some(writer),
                     request,
                     local,
@@ -476,13 +482,16 @@ impl Recorder {
         self.capture_diagnostics
     }
 
+    fn meter(&self) -> Option<CaptureMeter> {
+        Some(CaptureMeter {
+            published_level: self.published_level.clone()?,
+            tap: self.input.as_ref()?.tap(),
+        })
+    }
+
+    #[cfg(test)]
     pub(crate) fn live_level(&self) -> Option<u8> {
-        // The main run loop never waits for the tap or the encoder.
-        let state = self.sink.as_ref()?.state.try_lock().ok()?;
-        if !state.accepting {
-            return None;
-        }
-        state.diagnostics.live_level(Instant::now())
+        self.meter()?.read()
     }
 
     fn mark_capture_unknown(&mut self) {
@@ -572,6 +581,7 @@ impl Recorder {
             events.active.store(false, Ordering::Release);
         }
         self.input.take();
+        self.published_level = None;
         if let Some(sink) = self.sink.take() {
             let (result, diagnostics) = sink.finish();
             self.capture_diagnostics = Some(diagnostics);
@@ -806,6 +816,19 @@ impl InitialFrames {
     }
 }
 
+/// A reading belongs to this tap even though recovery reuses the PCM sink.
+pub(crate) struct CaptureMeter {
+    published_level: Arc<PublishedLevel>,
+    tap: Weak<devices::TapGate>,
+}
+
+impl CaptureMeter {
+    fn read(&self) -> Option<u8> {
+        let bars = self.published_level.read(Instant::now)?;
+        self.tap.upgrade()?.is_valid().then_some(bars)
+    }
+}
+
 struct Sink {
     first_frame: Arc<AtomicBool>,
     state: Mutex<SinkState>,
@@ -914,7 +937,10 @@ impl Sink {
                         self.first_frame.store(true, Ordering::Release);
                         None
                     }
-                    Ok(true) => Some(AudioEvent::LimitReached),
+                    Ok(true) => {
+                        state.diagnostics.clear_live_level();
+                        Some(AudioEvent::LimitReached)
+                    }
                     Ok(false) => state.local_error.take().map(AudioEvent::Failed),
                     Err(error) => {
                         state.valid = false;
@@ -2030,6 +2056,7 @@ mod tests {
                 .unwrap();
             let sink = recorder.sink.as_ref().unwrap().clone();
             let old_tap = recorder.input.as_ref().unwrap().tap().upgrade().unwrap();
+            let old_meter = recorder.meter().unwrap();
             for _ in 0..5 {
                 assert!(
                     recorder
@@ -2042,11 +2069,15 @@ mod tests {
             let snapshot = || sink.state.lock().unwrap().diagnostics.snapshot();
             let before = snapshot();
             let sampled = Instant::now();
-            assert_eq!(recorder.live_level(), Some(4));
+            // The meter does not take the writer's lock.
+            let writer = sink.state.lock().unwrap();
+            assert_eq!(old_meter.read(), Some(4));
+            drop(writer);
 
             backend.set_default(2);
             backend.disconnect(1);
             backend.notify_engine_configuration();
+            assert_eq!(old_meter.read(), None);
             backend.set_samples(320, 0.0);
             assert!(matches!(
                 recorder
@@ -2068,6 +2099,7 @@ mod tests {
                     .healthy(recorder.route.as_ref().unwrap(), true)
             );
             let first = recorder.live_level();
+            assert_eq!(old_meter.read(), None);
             println!(
                 "replacement {original_rate} -> 16000: before first frame={before_first:?}, with silent first frame={first:?}"
             );
