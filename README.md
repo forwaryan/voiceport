@@ -18,13 +18,13 @@
 1. **下载并安装。** 在运行 **macOS 13 或更新版本的 Apple 芯片 Mac** 上，从 [GitHub 最新发行页](https://github.com/forwaryan/voiceport/releases/latest) 的 Assets 把 **macOS arm64 ZIP**、`INSTALL.zh-CN.md` 和 `SHA256SUMS.txt` 下载到同一目录。按[下载版安装步骤](docs/MACOS_UPDATES.md#安装-github-下载版)校验文件、验签，用同一发行标签的安装器安装并打开 `~/Applications/VoicePort.app`。开发预览使用 VoicePort Local Signing 自签名，未经 Apple 公证。
 2. **在自检窗口准备听写。** 「首次使用与自检」会列出当前来源和所需权限。默认的 ChatGPT 来源沿用 Codex 登录，缺少登录时可在终端运行 `codex login`。按提示授权麦克风。全新安装默认开启自动输入，需要辅助功能权限。
 
-   <a href="docs/images/voiceport-first-run-macos.png"><img src="docs/images/voiceport-first-run-macos.png" alt="首次使用与自检显示 ChatGPT 登录提示、麦克风与辅助功能权限、可选的系统语音识别、全局快捷键，以及改为仅转写按钮。" width="540"></a>
+   <a href="docs/images/voiceport-first-run-macos.png"><img src="docs/images/voiceport-first-run-preview-macos.png" alt="首次使用与自检的局部预览，显示当前 ChatGPT 来源、麦克风与辅助功能权限状态，以及改为仅转写按钮。" width="400"></a>
 
    *只想在 VoicePort 里看结果时，点「改为仅转写」，录音只需麦克风权限。*
 
 3. **按需更换转写来源。** 在工作台打开「转写来源」，可先查看来源是否可用及音频去向。想离线听写，可以在「语音模型…」安装支持当前语言的本机模型。[本机模型](docs/LOCAL_MODELS.md)
 
-   <a href="docs/images/voiceport-transcription-sources-macos.png"><img src="docs/images/voiceport-transcription-sources-macos.png" alt="转写来源页当前使用 ChatGPT，正在查看本机 Whisper Tiny，显示音频去向及用于下一轮听写按钮。" width="540"></a>
+   <a href="docs/images/voiceport-transcription-sources-macos.png"><img src="docs/images/voiceport-transcription-sources-preview-macos.png" alt="转写来源页的局部预览，显示当前来源为 ChatGPT，Whisper Tiny 可选用，音频留在本机，并有用于下一轮听写按钮。" width="400"></a>
 
    *选中要用的来源后，点「用于下一轮听写」。*
 
@@ -40,7 +40,7 @@
 
 同一个转写来源可以在不同 App 里使用。开启自动输入后，VoicePort 根据原输入框选择更新文字、键入或粘贴。切窗、移动光标或更改文字时，它会停止后续写入。如果投递状态只显示「已提交」，先检查原输入框有没有收到文字，再决定要不要手动粘贴。VoicePort 只写入文字，回车和发送由你操作。[投递路径与兼容性](docs/INPUT_DELIVERY.md)
 
-<a href="docs/images/voiceport-dictation-result-macos.png"><img src="docs/images/voiceport-dictation-result-macos.png" alt="听写结果页显示本轮转写完成、合成原输入框已确认接收、示例正文，以及展开投递详情、编辑副本和复制原文按钮。" width="572"></a>
+<a href="docs/images/voiceport-dictation-result-macos.png"><img src="docs/images/voiceport-dictation-result-preview-macos.png" alt="听写结果页的局部预览，显示本轮转写完成、合成原输入框已确认接收，以及编辑副本和复制原文按钮。" width="400"></a>
 
 *停录后，在工作台的「听写结果」核对正文和投递状态，或点「复制原文」带走文字。*
 

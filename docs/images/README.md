@@ -18,7 +18,17 @@ README 用 macOS 原生界面展示日常操作，用插件流程图说明音频
 | [早期快捷面板](voiceport-quick-panel-20261116.webp) | [原历史链接](voiceport-quick-panel-20261116.webp) | 历史版本展示已选的 QQ 来源。 | 602 × 564 | 54,550 |
 | [早期偏好设置](voiceport-preferences-20261116.webp) | [原历史链接](voiceport-preferences-20261116.webp) | 历史版本展示旧设置窗口。 | 1514 × 1032 | 51,846 |
 
-当前正文七张图合计约 498 KiB。流程中的来源 App 需要可调用的转写能力与对应适配器。每轮使用一个来源，开启自动输入时尝试写回本轮的原输入框。[插件协议](../TRANSCRIPTION_PLUGINS.md)
+当前正文七张图合计约 331 KiB。流程中的来源 App 需要可调用的转写能力与对应适配器。每轮使用一个来源，开启自动输入时尝试写回本轮的原输入框。[插件协议](../TRANSCRIPTION_PLUGINS.md)
+
+### 正文局部预览
+
+自检、来源和结果的完整界面缩到手机宽度时，状态与按钮不易读。正文使用同一张发行截图的关键区域，各区域按原像素裁取，用留白隔开。点击预览可查看完整原图。
+
+| 正文预览 | 完整原图 | 预览内容 | 像素尺寸 |
+| --- | --- | --- | ---: |
+| [首次使用与自检](voiceport-first-run-preview-macos.png) | [原图](voiceport-first-run-macos.png) | 当前来源、麦克风和辅助功能状态、「改为仅转写」 | 548 × 387 |
+| [转写来源](voiceport-transcription-sources-preview-macos.png) | [原图](voiceport-transcription-sources-macos.png) | 查看来源、可用性、音频去向、「用于下一轮听写」 | 548 × 421 |
+| [听写结果](voiceport-dictation-result-preview-macos.png) | [原图](voiceport-dictation-result-macos.png) | 转写完成、原输入框已确认、「编辑副本」和「复制原文」 | 548 × 367 |
 
 ## 操作场景采集
 
