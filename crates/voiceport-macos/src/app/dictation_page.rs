@@ -849,7 +849,8 @@ impl Page {
         }
         self.edit.setEnabled(can_edit);
         self.copy.setEnabled(is_final);
-        let raw_visible = is_final && !incomplete && current_round && s.raw_available;
+        let raw_visible =
+            s.raw_available && (!has_text || (is_final && !incomplete && current_round));
         self.raw_original.setHidden(!raw_visible);
         self.raw_original.setEnabled(raw_visible && s.can_open_raw);
         self.disclosure
@@ -1065,22 +1066,26 @@ impl Page {
         }
     }
 
-    pub(super) fn copy(&self, write: impl FnOnce(&str) -> bool) {
+    pub(super) fn copy(&self, write: impl FnOnce(&str) -> bool) -> Option<(u64, String)> {
+        let origin = self.origin.get().filter(|origin| origin.final_text)?;
         if !self.copy.isEnabled() {
-            return;
+            return None;
         }
         let text = self.result.string().to_string();
-        let feedback = if text.trim().is_empty() {
-            "当前副本没有可复制的文字。"
-        } else if write(&text) {
-            if self.editing.get() {
-                "副本已复制，原转写未改变。"
-            } else {
-                "原文已复制。"
-            }
+        if text.trim().is_empty() {
+            set_label(&self.feedback, "当前副本没有可复制的文字。");
+            return None;
+        }
+        if !write(&text) {
+            set_label(&self.feedback, "复制失败，请选择文字后手动复制。");
+            return None;
+        }
+        let feedback = if self.editing.get() {
+            "副本已复制，原转写未改变。"
         } else {
-            "复制失败，请选择文字后手动复制。"
+            "原文已复制。"
         };
         set_label(&self.feedback, feedback);
+        Some((origin.generation, text))
     }
 }

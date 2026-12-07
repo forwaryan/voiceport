@@ -14,9 +14,7 @@ use std::time::{Duration, Instant};
 
 pub(super) use download_progress::{DownloadProgress, DownloadSnapshot};
 pub(crate) use install::has_no_extended_acl;
-pub(super) use install::{
-    MANUAL_ONLY, QUIT_ACK, Staged, apply, can_install_in_app, checkable_installation,
-};
+pub(super) use install::{QUIT_ACK, Staged, apply, checkable_installation};
 
 pub(super) const RELEASES_PAGE: &str = "https://github.com/forwaryan/voiceport/releases";
 const MAX_ZIP: u64 = 64 * 1024 * 1024;

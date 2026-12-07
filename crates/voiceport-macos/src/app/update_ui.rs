@@ -1,7 +1,7 @@
 //! Shared native update state for the workbench, menu and control endpoint.
 use super::*;
 use crate::app_update::{self, Check, DownloadProgress, DownloadSnapshot, Staged, Update};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, Instant};
@@ -107,8 +107,9 @@ enum State {
         offer: Offer,
         progress: DownloadProgress,
         next_refresh: Instant,
+        auto_install: bool,
     },
-    Ready(Staged, Option<&'static str>, DownloadSnapshot),
+    Ready(PreparedUpdate),
     Installing,
     Notice(Notice),
 }
@@ -148,10 +149,7 @@ impl RetainedResult {
         if c.discovering() {
             return Err("正在检查本地模型。请等检查完成。");
         }
-        let text = !c.transcript.trim().is_empty()
-            || c.raw_transcript
-                .as_ref()
-                .is_some_and(|text| !text.trim().is_empty());
+        let text = c.has_unretrieved_dictation_text();
         Ok(match (text, c.has_retained_recording()) {
             (false, false) => Self::None,
             (true, false) => Self::Text,
@@ -180,8 +178,11 @@ impl RetainedResult {
 struct InstallSnapshot {
     generation: u64,
     retained: RetainedResult,
+    file_result: Option<u64>,
     cli_result: bool,
 }
+
+const UNSAVED_FILE_RESULT: &str = "退出会清除尚未导出的文件转写结果。请在文件转写页面导出，或用原操作编号运行 voiceport file export。";
 
 struct Offer {
     candidate: Arc<Update>,
@@ -204,9 +205,25 @@ struct FailedDownload {
     progress: DownloadSnapshot,
 }
 
+struct PreparedUpdate {
+    staged: Staged,
+    refresh_error: Option<&'static str>,
+    install_error: Option<&'static str>,
+    progress: DownloadSnapshot,
+    auto_install: bool,
+}
+
+impl PreparedUpdate {
+    fn cancel_auto_install(&mut self) {
+        if std::mem::take(&mut self.auto_install) {
+            self.install_error = None;
+        }
+    }
+}
+
 enum Cached {
     Offer(Offer),
-    Download(Staged, DownloadSnapshot),
+    Download(PreparedUpdate),
 }
 
 struct Notice {
@@ -279,8 +296,9 @@ impl State {
                     offer.refresh_error = Some(reason);
                     Self::Offered(offer)
                 }
-                Some(Cached::Download(staged, progress)) => {
-                    Self::Ready(staged, Some(reason), progress)
+                Some(Cached::Download(mut prepared)) => {
+                    prepared.refresh_error = Some(reason);
+                    Self::Ready(prepared)
                 }
                 None if manual => Self::Notice(Notice::failure("无法检查更新", reason)),
                 None => Self::Idle,
@@ -318,12 +336,16 @@ impl State {
                 download_title(transfer, snapshot.verifying)
             }
             Self::Installing => "正在处理更新安装…".into(),
-            Self::Ready(candidate, failure, _) => match failure {
-                None => format!("v{} 已校验，可安装…", candidate.version),
-                Some(_) => format!(
+            Self::Ready(prepared) if prepared.auto_install => {
+                format!("v{} 已校验，等待重启…", prepared.staged.version)
+            }
+            Self::Ready(prepared) => match (prepared.refresh_error, prepared.install_error) {
+                (Some(_), _) => format!(
                     "已校验 · 刷新失败… · {}",
-                    cached_versions(current, &candidate.version)
+                    cached_versions(current, &prepared.staged.version)
                 ),
+                (None, Some(_)) => format!("v{} 已校验，未安装…", prepared.staged.version),
+                (None, None) => format!("v{} 已校验，可安装…", prepared.staged.version),
             },
             Self::Notice(notice) => format!(
                 "{}… · {}",
@@ -465,11 +487,13 @@ impl Delegate {
 
     pub(super) fn quick_update_badge_title(&self) -> Option<&'static NSString> {
         use UpdateViewPhase::*;
-        Some(match self.update_view_snapshot().phase {
+        let snapshot = self.update_view_snapshot();
+        Some(match snapshot.phase {
             Checking => ns_string!("检查中"),
             Available => ns_string!("有新版"),
             Connecting | Downloading => ns_string!("下载中"),
             Verifying => ns_string!("校验中"),
+            Ready if snapshot.auto_install => ns_string!("待重启"),
             Ready => ns_string!("可安装"),
             Installing => ns_string!("安装中"),
             CheckFailed => ns_string!("检查失败"),
@@ -643,7 +667,10 @@ impl Delegate {
             });
         let previous = match std::mem::take(&mut update.state) {
             State::Offered(offer) => Some(Cached::Offer(offer)),
-            State::Ready(staged, _, progress) => Some(Cached::Download(staged, progress)),
+            State::Ready(mut prepared) => {
+                prepared.cancel_auto_install();
+                Some(Cached::Download(prepared))
+            }
             _ => None,
         };
         let result = if worker.is_ok() {
@@ -680,68 +707,15 @@ impl Delegate {
         });
     }
 
-    fn offer_update(&self) {
-        let (candidate, mut detail, retry, refresh_failed) = {
-            let update = self.ivars().update.borrow();
-            let State::Offered(offer) = &update.state else {
-                return;
-            };
-            let current = update.running_version();
-            let version = &offer.candidate.version;
-            let mut detail = versions(&current, Some(version));
-            if let Some(reason) = offer.refresh_error {
-                detail = format!("{}\n{reason}", cached_versions(&current, version));
-            }
-            (
-                Arc::clone(&offer.candidate),
-                detail,
-                offer.download_error.as_ref().map(|failure| failure.reason),
-                offer.refresh_error.is_some(),
-            )
-        };
-        let (title, action) = if let Some(reason) = retry {
-            detail.push_str("\n\n");
-            detail.push_str(reason);
-            ("无法准备更新", "重试下载")
-        } else if refresh_failed {
-            ("无法刷新 VoicePort 版本", "下载并校验")
-        } else {
-            ("发现 VoicePort 新版本", "下载并校验")
-        };
-        if !app_update::can_install_in_app(&location().0) {
-            self.update_message(
-                title,
-                &format!("{detail}\n\n{}", app_update::MANUAL_ONLY),
-                true,
-            );
-            return;
-        }
-        match alert(
-            self.mtm(),
-            title,
-            &format!(
-                "{detail}\n\n下载和校验时可以继续使用 VoicePort。校验完成后，应用会等你确认安装并重启。"
-            ),
-            &[action, "查看发布页", "稍后"],
-        ) {
-            choice if choice == NSAlertFirstButtonReturn => self.download_update(&candidate),
-            choice if choice == NSAlertSecondButtonReturn => release_page(),
-            _ => {}
-        }
-    }
-
-    fn download_update(&self, confirmed: &Arc<Update>) {
+    fn download_update(&self) {
         let (installed, home) = location();
-        if !self.begin_update_download(confirmed, move |candidate, progress| {
+        self.begin_update_download(move |candidate, progress| {
             app_update::stage(&home, &installed, candidate, progress)
-        }) {
-            self.update_message("更新信息已变化", "请查看当前的软件更新状态。", false);
-        }
+        });
     }
 
     fn begin_update_download(
         &self,
-        confirmed: &Arc<Update>,
         stage: impl FnOnce(&Update, &DownloadProgress) -> app_update::Result<Staged> + Send + 'static,
     ) -> bool {
         if self.ivars().quitting.get() {
@@ -749,7 +723,7 @@ impl Delegate {
         }
         let mut update = self.ivars().update.borrow_mut();
         let mut offer = match std::mem::take(&mut update.state) {
-            State::Offered(offer) if Arc::ptr_eq(&offer.candidate, confirmed) => offer,
+            State::Offered(offer) => offer,
             state => {
                 update.state = state;
                 return false;
@@ -773,6 +747,7 @@ impl Delegate {
                 offer,
                 progress,
                 next_refresh: Instant::now(),
+                auto_install: true,
             }
         } else {
             offer.download_error = Some(FailedDownload {
@@ -786,6 +761,17 @@ impl Delegate {
         true
     }
 
+    fn cancel_auto_install(&self) {
+        let mut update = self.ivars().update.borrow_mut();
+        match &mut update.state {
+            State::Downloading { auto_install, .. } => *auto_install = false,
+            State::Ready(prepared) => prepared.cancel_auto_install(),
+            _ => return,
+        }
+        drop(update);
+        self.refresh_update_views();
+    }
+
     fn update_install_snapshot(&self) -> Result<InstallSnapshot, &'static str> {
         let ivars = self.ivars();
         if ivars.quitting.get() {
@@ -793,6 +779,9 @@ impl Delegate {
         }
         if self.settings_locked() {
             return Err("请先完成或关闭来源、模型、快捷键或听写设置中的操作。");
+        }
+        if self.file_sheet_open() {
+            return Err("请先完成或关闭文件转写的选择窗口。");
         }
         if !ivars
             .permission_rx
@@ -816,6 +805,7 @@ impl Delegate {
         Ok(InstallSnapshot {
             generation: c.state.generation(),
             retained: RetainedResult::when_idle(c)?,
+            file_result: c.file_jobs.newest_unexported(),
             cli_result: self.retained_cli_result_for_update()?,
         })
     }
@@ -848,14 +838,22 @@ impl Delegate {
             detail.push_str("\n\n");
             detail.push_str(guidance);
         }
+        if before.file_result.is_some() {
+            detail.push_str("\n\n");
+            detail.push_str(UNSAVED_FILE_RESULT);
+        }
         if before.cli_result {
             detail.push_str("\n\n退出会清除命令行转写结果。请先用原操作编号运行 voiceport dictation result 保存文字。");
         }
-        let (buttons, confirm): (&[&str], _) = if guidance.is_some() {
-            (
-                &["查看听写", "稍后", "放弃并安装"],
-                NSAlertThirdButtonReturn,
-            )
+        let review_page = if guidance.is_some() {
+            Some(("查看听写", workbench::Page::Result))
+        } else if before.file_result.is_some() {
+            Some(("查看文件转写", workbench::Page::Files))
+        } else {
+            None
+        };
+        let (buttons, confirm): (&[&str], _) = if let Some((title, _)) = review_page {
+            (&[title, "稍后", "放弃并安装"], NSAlertThirdButtonReturn)
         } else if before.cli_result {
             (&["稍后", "放弃并安装"], NSAlertSecondButtonReturn)
         } else {
@@ -867,8 +865,10 @@ impl Delegate {
             &detail,
             buttons,
         );
-        if guidance.is_some() && choice == NSAlertFirstButtonReturn {
-            self.show_workbench_page(workbench::Page::Result);
+        if choice == NSAlertFirstButtonReturn
+            && let Some((_, page)) = review_page
+        {
+            self.show_workbench_page(page);
         }
         if choice != confirm {
             return false;
@@ -888,40 +888,69 @@ impl Delegate {
         }
     }
 
-    fn take_staged_for_install(&self) -> Option<(Staged, Option<&'static str>, DownloadSnapshot)> {
+    fn take_staged_for_install(&self, automatic: bool) -> Option<PreparedUpdate> {
         let mut update = self.ivars().update.borrow_mut();
-        if self.ivars().quitting.get() || !matches!(update.state, State::Ready(..)) {
+        if self.ivars().quitting.get()
+            || !matches!(&update.state, State::Ready(prepared) if prepared.auto_install == automatic)
+        {
             return None;
         }
-        let State::Ready(staged, failure, progress) =
-            std::mem::replace(&mut update.state, State::Installing)
+        let State::Ready(mut prepared) = std::mem::replace(&mut update.state, State::Installing)
         else {
             unreachable!()
         };
-        Some((staged, failure, progress))
+        prepared.cancel_auto_install();
+        Some(prepared)
     }
 
-    fn install_staged_update(&self) {
-        let Some((mut staged, failure, progress)) = self.take_staged_for_install() else {
+    fn automatic_install_allowed(&self) -> Result<(), &'static str> {
+        let snapshot = self.update_install_snapshot()?;
+        if let Some(reason) = snapshot.retained.guidance() {
+            return Err(reason);
+        }
+        if snapshot.file_result.is_some() {
+            return Err(UNSAVED_FILE_RESULT);
+        }
+        if snapshot.cli_result {
+            return Err(
+                "退出会清除命令行转写结果。请先用原操作编号运行 voiceport dictation result 保存文字。",
+            );
+        }
+        Ok(())
+    }
+
+    fn install_staged_update(&self, automatic: bool) {
+        if automatic && let Err(reason) = self.automatic_install_allowed() {
+            let mut update = self.ivars().update.borrow_mut();
+            if let State::Ready(prepared) = &mut update.state
+                && prepared.auto_install
+                && prepared.install_error != Some(reason)
+            {
+                // A blocked restart has not attempted handoff. Keep this
+                // package's authorization until the restart gate allows it.
+                prepared.install_error = Some(reason);
+                drop(update);
+                self.refresh_update_views();
+            }
+            return;
+        }
+        let Some(mut prepared) = self.take_staged_for_install(automatic) else {
             return;
         };
         self.refresh_update_views();
-        if self.confirm_update_install(&staged.version, failure) {
-            let (installed, _) = location();
-            match staged.handoff(Path::new(&installed)) {
+        if automatic
+            || self.confirm_update_install(&prepared.staged.version, prepared.refresh_error)
+        {
+            match prepared.staged.handoff(&location().0) {
                 Ok(commit) => {
                     *self.ivars().update_commit.borrow_mut() = Some(commit);
                     NSApplication::sharedApplication(self.mtm()).terminate(None);
                     return;
                 }
-                Err(error) => self.update_message(
-                    "无法安装更新",
-                    &format!("{error}\n\n可以重试安装或重新检查更新。"),
-                    true,
-                ),
+                Err(error) => prepared.install_error = Some(error),
             }
         }
-        self.ivars().update.borrow_mut().state = State::Ready(staged, failure, progress);
+        self.ivars().update.borrow_mut().state = State::Ready(prepared);
         self.refresh_update_views();
     }
 
@@ -974,6 +1003,11 @@ impl Delegate {
                     None
                 }
             },
+            State::Ready(prepared) if prepared.auto_install => {
+                drop(update);
+                self.install_staged_update(true);
+                return;
+            }
             State::Idle | State::Offered(..) | State::Notice(..) if automatic_due => {
                 drop(update);
                 self.start_update_check(false);
@@ -988,8 +1022,9 @@ impl Delegate {
             }
             return;
         };
-        // The timer drives dictation and IPC as well. Publish state here and
-        // keep dialogs on explicit user actions.
+        // The timer also drives dictation and IPC. Preserve the click's
+        // authorization with its verified package while the restart gate is busy.
+        let mut install_now = false;
         let previous = std::mem::take(&mut update.state);
         update.state = match (finished, previous) {
             (Completion::Check(manual, result), State::Checking { previous, .. }) => {
@@ -1001,12 +1036,22 @@ impl Delegate {
                 State::Downloading {
                     mut offer,
                     progress,
+                    auto_install,
                     ..
                 },
             ) => {
                 let progress = progress.snapshot();
                 match result {
-                    Ok(staged) => State::Ready(staged, offer.refresh_error, progress),
+                    Ok(staged) => {
+                        install_now = auto_install;
+                        State::Ready(PreparedUpdate {
+                            staged,
+                            refresh_error: offer.refresh_error,
+                            install_error: None,
+                            progress,
+                            auto_install,
+                        })
+                    }
                     Err(reason) => {
                         offer.download_error = Some(FailedDownload { reason, progress });
                         State::Offered(offer)
@@ -1016,7 +1061,11 @@ impl Delegate {
             _ => unreachable!("update completion must match its active worker"),
         };
         drop(update);
-        self.refresh_update_views();
+        if install_now {
+            self.install_staged_update(true);
+        } else {
+            self.refresh_update_views();
+        }
     }
 }
 
@@ -1073,17 +1122,26 @@ mod tests {
 
     #[test]
     fn ready_download_remains_refreshable_but_is_not_latest_after_failure() {
-        let ready = State::Ready(Staged::fixture("0.3.14"), None, DownloadSnapshot::default());
+        let ready = State::Ready(PreparedUpdate {
+            staged: Staged::fixture("0.3.14"),
+            refresh_error: None,
+            install_error: Some("启动更新助手失败"),
+            progress: DownloadSnapshot::default(),
+            auto_install: false,
+        });
         assert!(ready.can_refresh());
         assert_eq!(ready.busy(), None);
-        assert_eq!(ready.menu_title("0.3.13"), "v0.3.14 已校验，可安装…");
-        let State::Ready(ready, _, progress) = ready else {
+        assert_eq!(ready.menu_title("0.3.13"), "v0.3.14 已校验，未安装…");
+        let State::Ready(ready) = ready else {
             unreachable!()
         };
         let state = State::checked(
             true,
             Err("无法连接 GitHub。"),
-            Some(Cached::Download(ready, progress)),
+            Some(Cached::Download(ready)),
+        );
+        assert!(
+            matches!(&state, State::Ready(ready) if ready.install_error == Some("启动更新助手失败"))
         );
         assert!(state.can_refresh());
         assert_eq!(

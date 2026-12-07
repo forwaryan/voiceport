@@ -76,12 +76,16 @@ define_class!(
         fn copy(&self, sender: &NSButton) {
             let Some(owner) = self.ivars().load() else { return; };
             let Some(history) = owner.active_quick_history() else { return; };
-            let text = owner.ivars().controller.borrow().as_ref().filter(|c| !c.busy())
-                .and_then(|c| history.claim_copy(sender, c).map(str::to_owned));
-            if let Some(text) = text {
-                let copied = !Delivery::secure_input() && Delivery::copy(&text);
-                history.show_copy_feedback(sender, copied);
-            }
+            owner.with_controller(|c| {
+                if let Some((generation, text)) = history.claim_copy(sender, c) {
+                    let text = text.to_owned();
+                    let copied = !Delivery::secure_input() && owner.copy_dictation_text(&text);
+                    if copied {
+                        c.record_final_copy(generation, &text);
+                    }
+                    history.show_copy_feedback(sender, copied);
+                }
+            });
         }
     }
 );
@@ -307,7 +311,7 @@ impl History {
         }
     }
 
-    fn claim_copy<'a>(&self, sender: &NSButton, c: &'a Controller) -> Option<&'a str> {
+    fn claim_copy<'a>(&self, sender: &NSButton, c: &'a Controller) -> Option<(u64, &'a str)> {
         let detail = self.detail.borrow();
         let detail = detail.as_ref()?;
         if !self.expanded.get()
@@ -317,11 +321,11 @@ impl History {
         {
             return None;
         }
-        let text = c.read_recent_dictation(&detail.id)?;
+        let result = c.recent_dictation_for_copy(&detail.id)?;
         if detail.copy_attempted.replace(true) {
             return None;
         }
-        Some(text)
+        Some(result)
     }
 
     fn show_copy_feedback(&self, sender: &NSButton, copied: bool) {

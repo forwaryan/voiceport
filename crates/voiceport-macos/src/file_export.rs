@@ -127,7 +127,7 @@ pub fn save_batch<'a>(
         .collect()
 }
 
-fn save_in_directory(
+pub(super) fn save_in_directory(
     directory: &Path,
     format: ExportFormat,
     source: &Path,

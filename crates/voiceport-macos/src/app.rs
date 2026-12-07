@@ -504,7 +504,11 @@ define_class!(
         }
         #[unsafe(method(copyDictationResult:))]
         fn copy_dictation_result(&self, _sender: Option<&AnyObject>) {
-            if let Some(page) = self.ivars().dictation_result.get() { page.copy(Delivery::copy); }
+            if let Some(page) = self.ivars().dictation_result.get()
+                && let Some((generation, text)) = page.copy(|text| self.copy_dictation_text(text))
+            {
+                self.with_controller(|c| c.record_final_copy(generation, &text));
+            }
         }
         #[unsafe(method(requestAccessibility:))]
         fn accessibility_action(&self, _sender: Option<&AnyObject>) { Delivery::request_accessibility(); }

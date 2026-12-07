@@ -443,11 +443,12 @@ impl Delegate {
             let card = panel.recovery.visible.borrow();
             controller.as_ref().filter(|c| !c.busy()).and_then(|c| {
                 let card = card.as_ref()?;
-                card.claim_copy(sender, current_presentation(c)?, &panel.recovery.copy_once)
-                    .then(|| c.transcript.clone())
+                let result = current_presentation(c)?;
+                card.claim_copy(sender, result, &panel.recovery.copy_once)
+                    .then(|| (result.generation, c.transcript.clone()))
             })
         };
-        if let Some(transcript) = transcript {
+        if let Some((generation, transcript)) = transcript {
             #[cfg(debug_assertions)]
             let copied = if let Some(board) = panel.recovery.fixture_pasteboard.get() {
                 Delivery::copy_to_fixture_pasteboard(&transcript, board)
@@ -456,6 +457,9 @@ impl Delegate {
             };
             #[cfg(not(debug_assertions))]
             let copied = Delivery::copy(&transcript);
+            if copied {
+                self.with_controller(|c| c.record_final_copy(generation, &transcript));
+            }
             if let Some(card) = panel.recovery.visible.borrow().as_ref()
                 && std::ptr::eq(&*card.copy, sender)
             {

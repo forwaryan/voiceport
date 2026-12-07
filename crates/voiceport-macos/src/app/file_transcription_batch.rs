@@ -60,14 +60,18 @@ fn state_label(state: Option<State>) -> &'static str {
 }
 
 impl Batch {
+    fn operations(&self) -> impl Iterator<Item = (&str, &std::path::Path)> {
+        self.rows
+            .iter()
+            .filter_map(|row| Some((row.operation()?, row.path.as_path())))
+    }
+
     pub(super) fn successful_results<'a>(
         &'a self,
         jobs: &'a service::Jobs,
-    ) -> impl Iterator<Item = (&'a std::path::Path, &'a crate::FileTranscript)> {
-        self.rows.iter().filter_map(move |row| {
-            let result = jobs.export_result(row.operation()?)?;
-            Some((row.path.as_path(), result))
-        })
+    ) -> impl Iterator<Item = &'a crate::FileTranscript> {
+        self.operations()
+            .filter_map(|(operation, _)| jobs.export_result(operation))
     }
 
     pub(super) fn start(&mut self, controller: &mut Controller) {
@@ -182,11 +186,10 @@ impl Page {
         owner.with_controller(|controller| {
             let batch = self.batch.borrow();
             let Some(batch) = batch.as_ref() else { return };
-            let outcomes = file_export::save_batch(
-                &directory,
-                format,
-                batch.successful_results(&controller.file_jobs),
-            );
+            let outcomes =
+                controller
+                    .file_jobs
+                    .export_batch(&directory, format, batch.operations());
             set_label(&self.notice, &export::batch_export_message(&outcomes));
         });
     }

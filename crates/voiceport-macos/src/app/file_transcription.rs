@@ -1066,6 +1066,13 @@ impl Delegate {
         }
     }
 
+    pub(super) fn file_sheet_open(&self) -> bool {
+        self.ivars()
+            .file_page
+            .get()
+            .is_some_and(|page| page.panel.borrow().is_some())
+    }
+
     pub(super) fn close_file_sheet(&self) {
         if let Some(page) = self.ivars().file_page.get() {
             let panel = page.panel.borrow().clone();

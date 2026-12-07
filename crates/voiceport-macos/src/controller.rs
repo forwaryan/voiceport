@@ -318,6 +318,8 @@ pub struct Controller {
     pub transcript: String,
     pub(crate) visible_transcript: Option<VisibleTranscript>,
     pub(crate) raw_transcript: Option<String>,
+    copied_final_generation: Option<u64>,
+    copied_raw_generation: Option<u64>,
     pub(crate) workflows: Workflows,
     recorded_output: OutputPipeline,
     pub message: String,
@@ -485,6 +487,8 @@ impl Controller {
             transcript: String::new(),
             visible_transcript: None,
             raw_transcript: None,
+            copied_final_generation: None,
+            copied_raw_generation: None,
             workflows: Workflows::default(),
             recorded_output: OutputPipeline::default(),
             message: "聚焦输入框，按快捷键开始听写。".into(),
@@ -2094,6 +2098,8 @@ impl Controller {
     }
 
     fn apply_dictation_final(&mut self, text: String) {
+        self.copied_final_generation = None;
+        self.copied_raw_generation = None;
         let corrected = self.recorded_output.process(&text).into_final();
         if corrected == text {
             self.transcript = text;

@@ -199,10 +199,6 @@ impl PersonalInstall {
     }
 }
 
-pub(crate) fn can_install_in_app(path: &Path) -> bool {
-    PersonalInstall::current(path).is_ok()
-}
-
 fn owned_directory(path: &Path, uid: libc::uid_t, private: bool) -> Result<BundleId> {
     let directory = open_directory(path).map_err(|_| MANUAL_ONLY)?;
     let id = owned_directory_fd(&directory, uid, private)?;

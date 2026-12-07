@@ -476,8 +476,25 @@ pub fn isolated_file_transcription_regression(mtm: MainThreadMarker) {
             app.sendAction_to_from(button.action().unwrap(), Some(&owner), Some(button))
         });
     };
+    let assert_pending = || {
+        owner.with_controller(|c| {
+            let (status, text) = c.file_jobs.result(&first_operation).unwrap();
+            assert_eq!(text, Some(TEXT));
+            assert_eq!(c.file_jobs.newest_unexported(), Some(status.generation));
+        });
+    };
+    assert_pending();
+    trigger(&page.save_text); // Cancel the save chooser.
+    assert!(!txt.exists());
+    assert_pending();
+    save(&folder.path().join("missing/result.txt"), &page.save_text);
+    assert_pending();
     save(&txt, &page.save_text);
     assert_eq!(fs::read_to_string(&txt).unwrap(), TEXT);
+    owner.with_controller(|c| {
+        assert_eq!(c.file_jobs.newest_unexported(), None);
+        assert_eq!(c.file_jobs.result(&first_operation).unwrap().1, Some(TEXT));
+    });
     save(&md, &page.save_markdown);
     assert_eq!(
         fs::read_to_string(&md).unwrap(),
@@ -888,6 +905,8 @@ fn local_batch(app: &NSApplication, owner: &Delegate, folder: &Path) {
     act(&page.save_srt);
     let expected_srt = "1\n00:00:00,020 --> 00:00:00,050\nrow 1 中英\n\n";
     assert_eq!(fs::read_to_string(&single_subtitles).unwrap(), expected_srt);
+    let mut earlier_unexported = None;
+    owner.with_controller(|c| earlier_unexported = c.file_jobs.newest_unexported());
     CALLS.lock().unwrap().clear();
     choose(&[&urls[0], &urls[1], &urls[2]]);
     assert!(
@@ -998,8 +1017,20 @@ fn local_batch(app: &NSApplication, owner: &Delegate, folder: &Path) {
     fs::create_dir(&exports).unwrap();
     let previous = exports.join("batch-same.txt");
     fs::write(&previous, b"existing result").unwrap();
+    select(2);
+    let newest = page.export_operation().unwrap();
+    let assert_pending = || {
+        owner.with_controller(|c| {
+            let (status, text) = c.file_jobs.result(&newest).unwrap();
+            assert_eq!(text, Some("row 3"));
+            assert_eq!(c.file_jobs.newest_unexported(), Some(status.generation));
+        })
+    };
+    assert_pending();
+    select(1);
     act(&page.save_batch); // Cancelled picker.
     assert_eq!(fs::read_dir(&exports).unwrap().count(), 1);
+    assert_pending();
     assert!(page.result.string().to_string().contains("完整解码"));
     let export = |folder: &Path, format| {
         page.fixture.borrow_mut().as_mut().unwrap().batch_save = Some((url(folder), format));
@@ -1023,6 +1054,13 @@ fn local_batch(app: &NSApplication, owner: &Delegate, folder: &Path) {
         fs::read_to_string(subtitle_exports.join("batch-same.srt")).unwrap(),
         expected_srt
     );
+    assert_pending();
+    select(2);
+    let last_unsaved = folder.join("last-unsaved.txt");
+    page.fixture.borrow_mut().as_mut().unwrap().save = Some(url(&last_unsaved));
+    act(&page.save_text);
+    assert_eq!(fs::read_to_string(last_unsaved).unwrap(), "row 3");
+    owner.with_controller(|c| assert_eq!(c.file_jobs.newest_unexported(), earlier_unexported));
     select(0);
     assert!(page.save_srt.isEnabled());
     let selected_subtitles = folder.join("selected-batch.srt");

@@ -73,6 +73,46 @@ impl Controller {
         Response::error("not_found", "No eligible final GUI dictation is available.")
     }
 
+    pub(crate) fn has_unretrieved_dictation_text(&self) -> bool {
+        let final_generation = self
+            .visible_transcript
+            .and_then(VisibleTranscript::final_generation);
+        (!self.transcript.trim().is_empty()
+            && (final_generation.is_none() || self.copied_final_generation != final_generation))
+            || (self
+                .raw_transcript
+                .as_deref()
+                .is_some_and(|text| !text.trim().is_empty())
+                && self.copied_raw_generation != Some(self.raw_transcript_generation()))
+    }
+
+    pub(crate) fn record_final_copy(&mut self, generation: u64, copied: &str) {
+        if self.is_current_final_text(generation, copied) {
+            self.copied_final_generation = Some(generation);
+        }
+    }
+
+    fn is_current_final_text(&self, generation: u64, text: &str) -> bool {
+        self.visible_transcript
+            .and_then(VisibleTranscript::final_generation)
+            == Some(generation)
+            && text == self.transcript
+    }
+
+    pub(crate) fn raw_transcript_generation(&self) -> u64 {
+        self.visible_transcript
+            .and_then(VisibleTranscript::final_generation)
+            .unwrap_or_else(|| self.state.generation())
+    }
+
+    pub(crate) fn record_raw_copy(&mut self, generation: u64, copied: &str) {
+        if self.raw_transcript_generation() == generation
+            && self.raw_transcript.as_deref() == Some(copied)
+        {
+            self.copied_raw_generation = Some(generation);
+        }
+    }
+
     pub(crate) fn copy_latest_with(&mut self, copy: impl FnOnce(&str) -> bool) -> Response {
         if let Some(generation) = self.incomplete_result() {
             if !copy(&self.transcript) {
@@ -82,6 +122,7 @@ impl Controller {
                     "Could not copy the incomplete dictation.",
                 );
             }
+            self.copied_final_generation = Some(generation);
             let delivery = self
                 .retained_gui_result()
                 .map(|result| result.receipt.delivery)
@@ -103,9 +144,13 @@ impl Controller {
         };
         let generation = result.generation;
         let possible_duplicate = result.possible_duplicate;
+        let current = self.is_current_final_text(generation, result.text);
         if !copy(result.text) {
             self.latest_feedback("复制失败", "复制失败，请在结果区手动复制文字。");
             return Response::error("clipboard_error", "Could not copy the latest dictation.");
+        }
+        if current {
+            self.copied_final_generation = Some(generation);
         }
         if possible_duplicate {
             self.latest_feedback("已复制 · 粘贴可能重复", format!("文字已复制。{DUPLICATE}"));

@@ -1,10 +1,40 @@
 use super::*;
 use crate::app::update_ui::{UpdateViewPhase, fixture_release};
-use std::sync::mpsc;
+use crate::controller::recent_dictations::fixture::SyntheticDictations;
+use std::{rc::Rc, sync::mpsc};
 
 const WAIT: Duration = Duration::from_secs(2);
 const CURRENT: &str = env!("CARGO_PKG_VERSION");
 const NEWER: &str = "9000.1.0";
+
+impl dictation_page::Page {
+    fn render_fixture_final(&self, c: &crate::controller::Controller) {
+        let generation = c.visible_transcript.unwrap().final_generation().unwrap();
+        self.refresh(dictation_page::Snapshot {
+            attempt: None,
+            retained: None,
+            active_generation: c.state.generation(),
+            origin: Some(dictation_page::TranscriptOrigin {
+                generation,
+                final_text: true,
+                incomplete: false,
+            }),
+            original: &c.transcript,
+            raw_available: false,
+            can_open_raw: false,
+            shortcut: "",
+            activity: dictation_page::Activity {
+                title: None,
+                source_issue: None,
+                recording: false,
+                can_toggle: false,
+                can_cancel: false,
+                can_retry: false,
+                can_transcribe_fragment: false,
+            },
+        });
+    }
+}
 
 pub(super) fn run(panel: &QuickPanel, d: &Delegate, window: &NSWindow, output: &Path) {
     let home = tempfile::tempdir_in("/private/tmp").unwrap();
@@ -132,12 +162,102 @@ pub(super) fn run(panel: &QuickPanel, d: &Delegate, window: &NSWindow, output: &
     progress.verifying();
     refresh(false);
     check_badge("校验中");
+    let mut dictation = SyntheticDictations::new();
+    let (first, _) = dictation.begin(true, false);
+    let previous_controller = d.ivars().controller.borrow_mut().replace(Controller::new());
+    let swap_controller = |fixture: &mut SyntheticDictations| {
+        d.with_controller(|c| std::mem::swap(c, &mut fixture.controller));
+    };
+    swap_controller(&mut dictation);
     done.send(Ok(crate::app_update::Staged::fixture(NEWER)))
         .unwrap();
     d.wait_for_fixture_update(UpdateViewPhase::Ready);
+    assert_eq!(
+        d.update_view_snapshot().reason,
+        Some("正在转写。请等转写完成或取消听写。")
+    );
+    assert!(d.update_view_snapshot().auto_install);
     refresh(false);
-    check_badge("可安装");
+    check_badge("待重启");
     capture(panel, window, output, "dark-update-ready.png");
+
+    let assert_waiting = || {
+        d.update_tick();
+        assert!(d.update_view_snapshot().auto_install);
+        assert!(
+            d.update_view_snapshot()
+                .reason
+                .unwrap()
+                .contains("保留在 VoicePort")
+        );
+        assert!(d.ivars().update_commit.borrow().is_none());
+    };
+    const RESULT: &str = "synthetic retained result";
+    swap_controller(&mut dictation);
+    dictation.finish(first, RESULT);
+    swap_controller(&mut dictation);
+    let page = d.ivars().dictation_result.get().unwrap();
+    let render = || d.with_controller(|c| page.render_fixture_final(c));
+    render();
+    assert_waiting();
+
+    let board = NSPasteboard::pasteboardWithUniqueName();
+    let fail = Rc::new(Cell::new(false));
+    assert!(
+        d.ivars()
+            .latest_output_fixture
+            .set(crate::app::latest_output::Fixture {
+                copy: Box::new({
+                    let board = board.clone();
+                    let fail = fail.clone();
+                    move |text| !fail.get() && Delivery::copy_to_fixture_pasteboard(text, &board)
+                }),
+                capture: Box::new(|_, _| panic!("unexpected paste")),
+            })
+            .is_ok()
+    );
+    let click_copy = || {
+        assert!(page.copy.isEnabled());
+        unsafe { page.copy.performClick(None) };
+    };
+    let clipboard = || {
+        board
+            .stringForType(unsafe { NSPasteboardTypeString })
+            .map(|text| text.to_string())
+    };
+
+    click_copy();
+    assert_eq!(clipboard().as_deref(), Some(RESULT));
+    board.clearContents();
+    // The old view contains identical bytes, so only the origin identifies the stale copy.
+    swap_controller(&mut dictation);
+    let (second, _) = dictation.begin(true, false);
+    dictation.finish(second, RESULT);
+    swap_controller(&mut dictation);
+    click_copy();
+    assert_eq!(clipboard().as_deref(), Some(RESULT));
+    assert_waiting();
+
+    render();
+    board.clearContents();
+    fail.set(true);
+    click_copy();
+    assert_eq!(clipboard(), None);
+    assert_waiting();
+
+    fail.set(false);
+    click_copy();
+    assert_eq!(clipboard().as_deref(), Some(RESULT));
+    d.with_controller(|c| assert_eq!(c.transcript, RESULT));
+    d.update_tick();
+    let failed_handoff = d.update_view_snapshot();
+    assert_eq!(failed_handoff.phase, UpdateViewPhase::Ready);
+    assert!(failed_handoff.reason.unwrap().contains("不能在应用内安装"));
+    assert!(!failed_handoff.auto_install);
+    d.update_tick();
+    assert_eq!(d.update_view_snapshot(), failed_handoff);
+    assert!(d.ivars().update_commit.borrow().is_none());
+    *d.ivars().controller.borrow_mut() = previous_controller;
 
     manual_check()
         .send(Ok(fixture_release(CURRENT, true)))

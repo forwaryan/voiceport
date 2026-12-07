@@ -11,6 +11,7 @@ pub(super) struct Page {
     pub(super) check: Retained<NSButton>,
     pub(super) download: Retained<NSButton>,
     pub(super) install: Retained<NSButton>,
+    pub(super) cancel: Retained<NSButton>,
     pub(super) release: Retained<NSButton>,
     _actions: Retained<PageActions>,
     rendered: RefCell<Option<UpdateViewSnapshot>>,
@@ -33,14 +34,21 @@ define_class!(
         #[unsafe(method(download:))]
         fn download(&self, _sender: &NSButton) {
             if let Some(owner) = self.ivars().load() {
-                owner.offer_update();
+                owner.download_update();
             }
         }
 
         #[unsafe(method(install:))]
         fn install(&self, _sender: &NSButton) {
             if let Some(owner) = self.ivars().load() {
-                owner.install_staged_update();
+                owner.install_staged_update(false);
+            }
+        }
+
+        #[unsafe(method(cancelAutoInstall:))]
+        fn cancel_auto_install(&self, _sender: &NSButton) {
+            if let Some(owner) = self.ivars().load() {
+                owner.cancel_auto_install();
             }
         }
 
@@ -119,7 +127,7 @@ impl Page {
         );
         let download = button(
             "voiceport.update.download",
-            "下载并校验",
+            "下载并重启",
             sel!(download:),
             126.,
             104.,
@@ -129,6 +137,13 @@ impl Page {
             "安装并重启",
             sel!(install:),
             236.,
+            108.,
+        );
+        let cancel = button(
+            "voiceport.update.cancel-auto-install",
+            "取消自动安装",
+            sel!(cancelAutoInstall:),
+            350.,
             108.,
         );
         let release = button(
@@ -148,6 +163,7 @@ impl Page {
             check,
             download,
             install,
+            cancel,
             release,
             _actions: actions,
             rendered: RefCell::new(None),
@@ -192,6 +208,7 @@ impl Page {
             Downloading => "下载中",
             Verifying => "正在校验并暂存…",
             DownloadFailed => "无法准备更新",
+            Ready if snapshot.auto_install => "更新已校验，等待重启",
             Ready => "更新已校验，可以安装",
             Installing => "正在处理更新安装…",
             Quitting => "VoicePort 正在退出…",
@@ -221,6 +238,21 @@ impl Page {
             }
         }
         let mut detail = snapshot.reason.or(guidance).unwrap_or_default().to_owned();
+        let install_guidance = match phase {
+            Available | DownloadFailed => Some("下载并校验后，VoicePort 会自动安装并重启。"),
+            Connecting | Downloading | Verifying if snapshot.auto_install => {
+                Some("校验通过后将自动安装并重启。取消自动安装可保留本次下载。")
+            }
+            Ready if snapshot.auto_install => Some("处理完任务和待保留结果后，将自动安装并重启。"),
+            Ready if snapshot.reason.is_some() => Some("请处理后选择「安装并重启」或重新检查。"),
+            _ => None,
+        };
+        if let Some(guidance) = install_guidance {
+            if !detail.is_empty() {
+                detail.push('\n');
+            }
+            detail.push_str(guidance);
+        }
         if let Some(reason) = snapshot.refresh_error {
             if !detail.is_empty() {
                 detail.push('\n');
@@ -245,12 +277,15 @@ impl Page {
         });
         self.check.setEnabled(phase.can_check());
         self.download.setTitle(if phase == DownloadFailed {
-            ns_string!("重试下载")
+            ns_string!("重试并重启")
         } else {
-            ns_string!("下载并校验")
+            ns_string!("下载并重启")
         });
         self.download.setEnabled(phase.can_download());
-        self.install.setEnabled(phase.can_install());
+        self.install
+            .setEnabled(phase.can_install() && !snapshot.auto_install);
+        self.cancel.setHidden(!snapshot.auto_install);
+        self.cancel.setEnabled(snapshot.auto_install);
         let can_view_release = phase.can_view_release();
         self.release.setHidden(!can_view_release);
         self.release.setEnabled(can_view_release);
@@ -263,14 +298,20 @@ impl Delegate {
     pub(in crate::app) fn build_update_page(
         &self,
         frame: NSRect,
-    ) -> (Retained<NSView>, [Retained<NSView>; 4]) {
+    ) -> (Retained<NSView>, [Retained<NSView>; 5]) {
         let snapshot = self.update_view_snapshot();
         let mut update = self.ivars().update.borrow_mut();
         let page = update.page.get_or_insert_with(|| Page::new(self, frame));
         page.root.setFrame(frame);
         page.render(&snapshot);
-        let key_views = [&page.check, &page.download, &page.install, &page.release]
-            .map(|button| button.clone().into_super().into_super());
+        let key_views = [
+            &page.check,
+            &page.download,
+            &page.install,
+            &page.cancel,
+            &page.release,
+        ]
+        .map(|button| button.clone().into_super().into_super());
         (page.root.clone(), key_views)
     }
 }
