@@ -1,0 +1,41 @@
+name: PR 150 isolated transparency check
+run-name: PR 150 isolated transparency check (${{ github.sha }})
+
+on:
+  push:
+    branches: [ci/pr150-reduce-transparency-68d94a3]
+
+permissions:
+  contents: read
+
+jobs:
+  transparency:
+    if: github.repository == 'forwaryan/voiceport' && github.event.created && !github.event.deleted && github.run_attempt == '1'
+    runs-on: macos-26
+    timeout-minutes: 25
+    env:
+      RUSTUP_TOOLCHAIN: 1.95.0
+      CANDIDATE: 68d94a3408b1941983e8fd82d7577d73c87ba152
+      PROBE: scripts/glass-once
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Check the isolated Aqua environment and accessibility preference
+        id: accessibility
+        run: bash "$PROBE/guest-check.sh" preflight
+      - name: Build the frozen candidate in the isolated guest
+        if: steps.accessibility.outputs.enabled == 'true'
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^)" = "$CANDIDATE"
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+          cargo fetch --locked
+          python3 -I "$PROBE/prepare-probe.py" candidate "$CANDIDATE"
+      - name: Verify native windows with the system setting enabled
+        if: steps.accessibility.outputs.enabled == 'true'
+        run: bash "$PROBE/guest-check.sh" capture
+      - name: Restore the disposable guest preference and read it back
+        if: always()
+        run: bash "$PROBE/guest-check.sh" restore
