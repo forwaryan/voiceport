@@ -380,7 +380,7 @@ fn guarded_dispatch(panel: &QuickPanel, d: &Delegate) {
     let storage = crate::storage::Storage::at(dir.path().join(crate::storage::NAMESPACE));
     let mut c = Controller::new();
     c.automatic = false;
-    let _asr = c.install_audio_fixture(crate::audio::devices::fixture::Backend::new(storage));
+    let asr = c.install_audio_fixture(crate::audio::devices::fixture::Backend::new(storage));
     let generation = c.state.generation();
     render(panel, d, &c);
     let (action, start) = primary(panel);
@@ -406,9 +406,49 @@ fn guarded_dispatch(panel: &QuickPanel, d: &Delegate) {
     d.activate_quick_primary(panel, &start, project);
     d.with_controller(|c| assert_eq!(c.state.generation(), generation));
     d.activate_quick_primary(panel, &current, project);
+    let started = d
+        .ivars()
+        .controller
+        .borrow()
+        .as_ref()
+        .unwrap()
+        .state
+        .generation();
+    assert_ne!(started, generation);
+    let until = |predicate: &mut dyn FnMut(&Controller) -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let mut ready = false;
+            d.with_controller(|c| {
+                c.poll_with_start_gate(|_| true);
+                ready = predicate(c);
+            });
+            if ready {
+                break;
+            }
+            assert!(Instant::now() < deadline, "menu audio fixture timed out");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    until(&mut |c| c.state.phase == Phase::Recording && c.capture_level().is_some());
+    d.with_controller(|c| render(panel, d, c));
+    let (action, stop) = primary(panel);
+    assert_eq!(action, Action::Stop);
+    d.activate_quick_primary(panel, &stop, project);
+    until(&mut |_| asr.complete(started));
+    until(&mut |c| c.state.phase == Phase::Ready && !c.audio_input_busy());
     let c = d.ivars().controller.take().unwrap();
-    assert_ne!(c.state.generation(), generation);
-    assert_eq!(c.state.phase, Phase::Permissions);
+    assert_eq!(c.state.generation(), started);
+    assert_eq!(c.transcript, "Synthetic capture result");
+    assert_eq!(
+        c.gui_dictation_receipt()
+            .unwrap()
+            .delivery
+            .submitted_operations,
+        0
+    );
+    asr.assert_no_job();
+    println!("quick-panel: offscreen start and stop reach synthetic audio and ASR once");
 }
 
 fn automatic_input(

@@ -28,6 +28,42 @@ fn read_deadline() -> Instant {
     Instant::now() + Duration::from_millis(45)
 }
 
+/// Identity and caret only. Opening a menu never reads the field's value.
+pub(crate) struct MenuFocus {
+    focus: OverlayFocus,
+    selection: TextRange,
+}
+
+impl MenuFocus {
+    pub(crate) fn capture(pid: i32) -> Option<Self> {
+        let focus = OverlayFocus::capture(pid)?;
+        focus.window.as_ref()?;
+        let field = focus.field.as_ref()?;
+        let deadline = read_deadline();
+        let role = read(field, "AXRole", deadline)?.string(100)?;
+        let secure = read(field, "AXSubrole", deadline)
+            .and_then(|value| value.string(100))
+            .is_some_and(|value| value == "AXSecureTextField");
+        if secure || !matches!(role.as_str(), "AXTextArea" | "AXTextField" | "AXComboBox") {
+            return None;
+        }
+        let selection = selection_range(&read(field, "AXSelectedTextRange", deadline)?).ok()?;
+        Some(Self { focus, selection })
+    }
+
+    pub(super) fn matches(&self, field: &OwnedCf) -> bool {
+        let Some(original) = self.focus.field.as_ref() else {
+            return false;
+        };
+        let deadline = read_deadline();
+        (unsafe { CFEqual(original.0, field.0) != 0 })
+            && self.focus.matches(deadline)
+            && read(field, "AXSelectedTextRange", deadline)
+                .and_then(|now| selection_range(&now).ok())
+                == Some(self.selection)
+    }
+}
+
 impl OverlayFocus {
     pub(crate) fn capture(pid: i32) -> Option<Self> {
         // Do not start a tree scan, prompt, or read field values. In-process
@@ -42,12 +78,8 @@ impl OverlayFocus {
         (window.is_some() || field.is_some()).then_some(Self { app, window, field })
     }
 
-    pub(crate) fn observe(&self) -> Option<(Option<CGRect>, Option<CGRect>)> {
-        if !trusted() || secure_input() {
-            return None;
-        }
-        let deadline = read_deadline();
-        let matches = [
+    fn matches(&self, deadline: Instant) -> bool {
+        [
             (&self.window, "AXFocusedWindow"),
             (&self.field, "AXFocusedUIElement"),
         ]
@@ -57,8 +89,12 @@ impl OverlayFocus {
                 element(&self.app, key, deadline)
                     .is_some_and(|now| unsafe { CFEqual(original.0, now.0) != 0 })
             })
-        });
-        if !matches {
+        })
+    }
+
+    pub(crate) fn observe(&self) -> Option<(Option<CGRect>, Option<CGRect>)> {
+        let deadline = read_deadline();
+        if !trusted() || secure_input() || !self.matches(deadline) {
             return None;
         }
 

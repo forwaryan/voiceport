@@ -91,7 +91,11 @@ pub(super) fn run(mtm: MainThreadMarker, cli: &Path) {
             let (old, receive) = mpsc::channel();
             device_worker = Some(thread::spawn(move || {
                 thread::sleep(SLOW);
-                old.send(Ok(Some("旧设备".into()))).unwrap();
+                old.send(menu_surface::DeviceResult {
+                    label: Ok(Some("旧设备".into())),
+                    inputs: Ok(Vec::new()),
+                })
+                .unwrap();
             }));
             Ok(receive)
         });
@@ -164,7 +168,12 @@ pub(super) fn run(mtm: MainThreadMarker, cli: &Path) {
             assert_eq!(uid.as_deref(), Some("fixture-b"));
             Ok(receive)
         });
-    fresh.send(Ok(Some("新设备".into()))).unwrap();
+    fresh
+        .send(menu_surface::DeviceResult {
+            label: Ok(Some("新设备".into())),
+            inputs: Ok(Vec::new()),
+        })
+        .unwrap();
     d.ivars()
         .menu_device
         .borrow_mut()

@@ -582,6 +582,7 @@ pub(super) fn capture(
     stop_shortcut: Option<model::StopShortcut>,
     mut original_application: Option<&mut super::OriginalApplication>,
     acceptance: Option<&'static crate::acceptance::Preferences>,
+    menu: Option<(Option<&overlay_focus::MenuFocus>, super::MenuInput)>,
 ) -> Result<Captured, Failure> {
     if !main_thread() {
         return Err(Failure::MainThread);
@@ -599,6 +600,11 @@ pub(super) fn capture(
     if let Some(prefs) = acceptance {
         return acceptance_target::capture(expected, stop_shortcut, prefs);
     }
+    let menu_focus = match menu.as_ref() {
+        Some((Some(focus), _)) if expected.is_some() => Some(*focus),
+        Some(_) => return Err(Failure::Focus),
+        None => None,
+    };
     let app = frontmost_application()?;
     let pid = app.processIdentifier();
     let bundle = bundle_identifier(&app);
@@ -606,7 +612,7 @@ pub(super) fn capture(
     model::verify_application(expected, pid, &bundle)?;
     // One monitor owns the session's immutable stop chord across capability
     // discovery, delayed focus and all clipboard fallback targets.
-    let monitor = UserMonitor::start(stop_shortcut)?;
+    let monitor = UserMonitor::start(stop_shortcut, menu.map(|(_, controls)| controls))?;
     if let Some(original_application) = original_application.as_deref_mut() {
         original_application.name = app
             .localizedName()
@@ -615,7 +621,9 @@ pub(super) fn capture(
             .or_else(|| (!bundle.is_empty()).then(|| bundle.clone()));
     }
     let element = match focused(pid) {
-        Ok(element) => element,
+        Ok(element) if menu_focus.is_none_or(|focus| focus.matches(&element)) => element,
+        Ok(_) => return Err(Failure::FocusElementChanged),
+        Err(failure) if menu_focus.is_some() => return Err(failure),
         Err(failure) if wechat_window_fallback(&bundle, failure) => {
             return clipboard::ClipboardTarget::capture(pid, bundle, None, monitor)
                 .map(|target| Captured::ClipboardPaste(Box::new(target)));
@@ -655,7 +663,7 @@ pub(super) fn capture_repaste(expected: &model::ApplicationTarget) -> Result<Cap
     if expected.pid != pid || expected.bundle != bundle || bundle.is_empty() {
         return Err(Failure::FocusApplicationChanged);
     }
-    let monitor = UserMonitor::start(None)?;
+    let monitor = UserMonitor::start(None, None)?;
     let element = focused(pid)?;
     captured_target(pid, bundle, element, monitor, true)
 }
@@ -1041,6 +1049,25 @@ impl NativeTarget {
     }
 }
 
+fn selection_range(value: &OwnedCf) -> Result<TextRange, Failure> {
+    let mut raw = CFRange {
+        location: -1,
+        length: -1,
+    };
+    unsafe {
+        if CFGetTypeID(value.0) != AXValueGetTypeID()
+            || AXValueGetType(value.0) != AX_CF_RANGE
+            || !AXValueGetValue(value.0, AX_CF_RANGE, (&mut raw as *mut CFRange).cast())
+        {
+            return Err(Failure::Selection);
+        }
+    }
+    Ok(TextRange {
+        location: usize::try_from(raw.location).map_err(|_| Failure::Selection)?,
+        length: usize::try_from(raw.length).map_err(|_| Failure::Selection)?,
+    })
+}
+
 impl NativeTarget {
     fn snapshot(&self) -> Result<Snapshot, Failure> {
         self.validate()?;
@@ -1057,22 +1084,7 @@ impl NativeTarget {
             .ok_or(Failure::Content)?;
         let value =
             attribute(self.element.0, "AXSelectedTextRange").map_err(|_| Failure::Selection)?;
-        let mut raw = CFRange {
-            location: -1,
-            length: -1,
-        };
-        unsafe {
-            if CFGetTypeID(value.0) != AXValueGetTypeID()
-                || AXValueGetType(value.0) != AX_CF_RANGE
-                || !AXValueGetValue(value.0, AX_CF_RANGE, (&mut raw as *mut CFRange).cast())
-            {
-                return Err(Failure::Selection);
-            }
-        }
-        let selection = TextRange {
-            location: usize::try_from(raw.location).map_err(|_| Failure::Selection)?,
-            length: usize::try_from(raw.length).map_err(|_| Failure::Selection)?,
-        };
+        let selection = selection_range(&value)?;
         if require_empty && (!text.is_empty() || selection.location != 0 || selection.length != 0) {
             return Err(Failure::AcceptanceEmpty);
         }
@@ -1288,6 +1300,7 @@ struct InputObservation {
 
 struct InputActivity {
     stop_shortcut: Option<model::StopShortcut>,
+    menu: Option<super::MenuInput>,
     first: Cell<Option<InputObservation>>,
     reported: Cell<bool>,
 }
@@ -1296,6 +1309,26 @@ impl InputActivity {
     fn observe(&self, event: &NSEvent, scope: MonitorScope) {
         if self.first.get().is_some() {
             return;
+        }
+        if scope == MonitorScope::Local
+            && let Some(controls) = &self.menu
+        {
+            let [status, panel] = controls.get();
+            let window = event.windowNumber();
+            if window > 0
+                && ((event.r#type() == NSEventType::LeftMouseDown
+                    && (window == status || window == panel))
+                    || (window == panel
+                        && event.r#type() == NSEventType::KeyDown
+                        && matches!(event.keyCode(), 36 | 48 | 49 | 53 | 76)
+                        && !event.modifierFlags().intersects(
+                            objc2_app_kit::NSEventModifierFlags::Command
+                                | objc2_app_kit::NSEventModifierFlags::Control
+                                | objc2_app_kit::NSEventModifierFlags::Option,
+                        )))
+            {
+                return;
+            }
         }
         let kind = match event.r#type() {
             NSEventType::KeyDown => InputKind::KeyDown,
@@ -1377,12 +1410,16 @@ fn user_input_event_mask() -> NSEventMask {
 }
 
 impl UserMonitor {
-    fn start(stop_shortcut: Option<model::StopShortcut>) -> Result<Self, Failure> {
+    fn start(
+        stop_shortcut: Option<model::StopShortcut>,
+        menu: Option<super::MenuInput>,
+    ) -> Result<Self, Failure> {
         if !main_thread() {
             return Err(Failure::MainThread);
         }
         let activity = Rc::new(InputActivity {
             stop_shortcut,
+            menu,
             first: Cell::new(None),
             reported: Cell::new(false),
         });

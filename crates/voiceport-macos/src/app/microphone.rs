@@ -235,7 +235,7 @@ impl Panel {
     }
 }
 
-fn selection_allowed(owner: &Delegate) -> bool {
+pub(super) fn selection_allowed(owner: &Delegate) -> bool {
     !owner.settings_locked()
         && !owner.ivars().quitting.get()
         && owner.ivars().permission_rx.borrow().is_none()

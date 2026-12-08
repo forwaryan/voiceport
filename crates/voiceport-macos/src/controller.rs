@@ -288,9 +288,15 @@ impl InterruptedRecording {
     }
 }
 
+#[derive(Clone, Copy)]
 enum GuiStartOrigin<'a> {
     Frontmost,
     Shortcut(Option<&'a ApplicationTarget>),
+    Menu {
+        target: Option<&'a ApplicationTarget>,
+        focus: Option<&'a crate::delivery::MenuFocus>,
+        controls: &'a crate::delivery::MenuInput,
+    },
 }
 
 enum StartProfile<'a> {
@@ -322,6 +328,7 @@ pub struct Controller {
     copied_raw_generation: Option<u64>,
     pub(crate) workflows: Workflows,
     recorded_output: OutputPipeline,
+    recorded_from_menu: bool,
     pub message: String,
     pub preview_status: String,
     pub delivery_status: String,
@@ -491,6 +498,7 @@ impl Controller {
             copied_raw_generation: None,
             workflows: Workflows::default(),
             recorded_output: OutputPipeline::default(),
+            recorded_from_menu: false,
             message: "聚焦输入框，按快捷键开始听写。".into(),
             preview_status: "本机预览尚未启动".into(),
             delivery_status: String::new(),
@@ -1009,8 +1017,31 @@ impl Controller {
     pub(crate) fn start_from_shortcut(&mut self, target: Option<&ApplicationTarget>) {
         self.start_gui(GuiStartOrigin::Shortcut(target));
     }
+    pub(crate) fn start_from_menu(
+        &mut self,
+        target: Option<&ApplicationTarget>,
+        focus: Option<&crate::delivery::MenuFocus>,
+        controls: &crate::delivery::MenuInput,
+    ) {
+        if self.capture_permission_status().0 != "authorized" {
+            self.reject_start("麦克风权限需要检查。未开始录音。");
+            return;
+        }
+        self.start_gui(GuiStartOrigin::Menu {
+            target,
+            focus,
+            controls,
+        });
+    }
+
     fn start_gui(&mut self, start: GuiStartOrigin<'_>) {
         let acceptance = self.acceptance;
+        let menu = match start {
+            GuiStartOrigin::Menu {
+                focus, controls, ..
+            } => Some((focus, controls.clone())),
+            _ => None,
+        };
         self.start_gui_with(
             start,
             |c| {
@@ -1019,8 +1050,13 @@ impl Controller {
                     c.accessibility_trusted(),
                 )
             },
-            |delivery, expected, original| {
-                delivery.begin_in_application_reporting(expected, Some(original), acceptance)
+            |delivery, expected, original| match menu {
+                Some((focus, controls)) => {
+                    delivery.begin_from_menu(expected, original, focus, controls)
+                }
+                None => {
+                    delivery.begin_in_application_reporting(expected, Some(original), acceptance)
+                }
             },
             Recorder::request_permissions_for_source,
         );
@@ -1076,9 +1112,12 @@ impl Controller {
         } else {
             objc2_app_kit::NSWorkspace::sharedWorkspace().frontmostApplication()
         };
-        let origin = shortcut_target
-            .map(|target| target.pid)
-            .or_else(|| frontmost.as_ref().map(|app| app.processIdentifier()));
+        let origin = match start {
+            GuiStartOrigin::Menu { target, .. } => target.map(|target| target.pid),
+            _ => shortcut_target
+                .map(|target| target.pid)
+                .or_else(|| frontmost.as_ref().map(|app| app.processIdentifier())),
+        };
         let panel_target =
             if self.workflows.app_rules.enabled && matches!(start, GuiStartOrigin::Frontmost) {
                 frontmost
@@ -1087,7 +1126,7 @@ impl Controller {
             } else {
                 None
             };
-        let start =
+        let prepared =
             self.prepare_gui_start(start, panel_target.as_ref(), capture_target, |target| {
                 if fixture {
                     None
@@ -1095,7 +1134,8 @@ impl Controller {
                     Delivery::history_focus(target)
                 }
             });
-        if let Some((generation, use_speech)) = start {
+        if let Some((generation, use_speech)) = prepared {
+            self.recorded_from_menu = matches!(start, GuiStartOrigin::Menu { .. });
             self.overlay_origin_pid = origin;
             if acceptance.is_some() {
                 self.enqueue_permissions(generation, existing_grants(self) == (true, true), false);
@@ -1367,7 +1407,9 @@ impl Controller {
         panel_focus: impl FnOnce(Option<&ApplicationTarget>) -> Option<crate::delivery::HistoryFocus>,
     ) -> Option<(u64, bool)> {
         let (rule_target, expected) = match start {
-            GuiStartOrigin::Shortcut(target) => (target, target),
+            GuiStartOrigin::Shortcut(target) | GuiStartOrigin::Menu { target, .. } => {
+                (target, target)
+            }
             GuiStartOrigin::Frontmost => {
                 let matched = matches!(
                     self.app_rule_for_target(frontmost),
@@ -1386,7 +1428,7 @@ impl Controller {
         }
         let (generation, _) = prepared?;
         let focus = match start {
-            GuiStartOrigin::Shortcut(None) => None,
+            GuiStartOrigin::Shortcut(None) | GuiStartOrigin::Menu { target: None, .. } => None,
             _ if self.automatic => original.history_focus,
             _ => panel_focus(rule_target),
         };
@@ -1464,6 +1506,7 @@ impl Controller {
             }
         }
         self.discard_recent_dictation_candidate();
+        self.recorded_from_menu = false;
         self.recorded_output = if let Some((context, output)) = gui_settings {
             self.gui_result_context = context;
             output
@@ -1536,6 +1579,17 @@ impl Controller {
         self.submit();
         Some(generation)
     }
+    pub(crate) fn stop_from_menu(&mut self, target_restored: bool) {
+        if self.state.phase != Phase::Recording {
+            return;
+        }
+        if !target_restored && self.gui_owns_delivery {
+            self.delivery.mark_menu_focus_lost();
+            self.gui_diagnostics.abandon_stages();
+        }
+        self.stop();
+    }
+
     pub fn stop(&mut self) {
         if self.opening_microphone() {
             self.cancel();
@@ -1565,7 +1619,7 @@ impl Controller {
     fn finish_capture(&mut self, recording: Result<Arc<Recording>, String>) {
         match recording {
             Ok(recording) => {
-                if self.recorded_output.is_identity() {
+                if !self.recorded_from_menu && self.recorded_output.is_identity() {
                     self.delivery_status = self.delivery.finish_preview();
                 } else if self.allow_delivery && self.delivery.failure_stage().is_none() {
                     self.delivery_status = "文字处理完成后，再输入最终文字。".into();
@@ -2091,8 +2145,10 @@ impl Controller {
         }
         self.transcript = text;
         self.visible_transcript = Some(VisibleTranscript::Preview(generation));
-        // An append-only target cannot undo raw partial text after correction.
-        if self.recorded_output.is_identity() {
+        // Menu recording can temporarily give the popover focus during Stop.
+        // Its final result uses the ordinary delivery guard after that handoff.
+        // An append-only target also cannot undo raw partial text after correction.
+        if !self.recorded_from_menu && self.recorded_output.is_identity() {
             self.delivery_status = self.delivery.preview(&self.transcript);
         }
     }
@@ -3403,6 +3459,22 @@ pub(crate) mod stop_failure_regression {
                 "A用户B",
                 0,
             ),
+            (
+                "menu-final",
+                "测试",
+                DeliveryState::Confirmed,
+                None,
+                "A测试B",
+                1,
+            ),
+            (
+                "menu-target-lost",
+                "测试",
+                DeliveryState::NotSent,
+                Some("focus"),
+                "A|B",
+                0,
+            ),
             ("empty", "", DeliveryState::NotSent, None, "A|B", 0),
             ("whitespace", " \n", DeliveryState::NotSent, None, "A|B", 0),
             (
@@ -3434,7 +3506,14 @@ pub(crate) mod stop_failure_regression {
             assert!(c.transcript.is_empty());
             assert_eq!(receiver.borrow().writes, 0);
 
+            if matches!(case, "menu-final" | "menu-target-lost") {
+                c.recorded_from_menu = true;
+                c.update_dictation_partial(generation, "菜单预览".into());
+                assert_eq!(c.transcript, "菜单预览");
+                assert_eq!(receiver.borrow().writes, 0);
+            }
             match case {
+                "menu-target-lost" => c.delivery.mark_menu_focus_lost(),
                 "focus-change" => receiver.borrow_mut().focused = false,
                 "user-edit" => receiver.borrow_mut().snapshot.text = "A用户B".into(),
                 "unknown-write" => receiver.borrow_mut().write_error = true,

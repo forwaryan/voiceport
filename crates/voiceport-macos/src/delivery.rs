@@ -13,7 +13,10 @@ pub(crate) use native::acceptance_fixture::{
 #[doc(hidden)]
 pub mod model;
 mod native;
-pub(crate) use native::overlay_focus::OverlayFocus;
+pub(crate) use native::overlay_focus::{MenuFocus, OverlayFocus};
+
+/// The status item window and current popover window for one menu recording.
+pub(crate) type MenuInput = std::rc::Rc<std::cell::Cell<[isize; 2]>>;
 
 use model::{
     ChunkedInput, Failure, MenuPaste, OwnedSpan, PasteTarget, Target, Terminal, TerminalTarget,
@@ -142,7 +145,26 @@ impl Delivery {
     ) -> Result<(), String> {
         let shortcut = self.stop_shortcut;
         self.begin_with_capture(|| {
-            native::capture(target, shortcut, original_application, acceptance)
+            native::capture(target, shortcut, original_application, acceptance, None)
+        })
+    }
+
+    pub(crate) fn begin_from_menu(
+        &mut self,
+        target: Option<&model::ApplicationTarget>,
+        original: &mut OriginalApplication,
+        focus: Option<&MenuFocus>,
+        controls: MenuInput,
+    ) -> Result<(), String> {
+        let shortcut = self.stop_shortcut;
+        self.begin_with_capture(|| {
+            native::capture(
+                target,
+                shortcut,
+                Some(original),
+                None,
+                Some((focus, controls)),
+            )
         })
     }
 
@@ -278,6 +300,10 @@ impl Delivery {
     pub fn failure_stage(&self) -> Option<&'static str> {
         self.failure.map(Failure::stage)
     }
+    pub(crate) fn mark_menu_focus_lost(&mut self) {
+        self.failure.get_or_insert(Failure::FocusApplicationChanged);
+    }
+
     pub(crate) fn original_focus_changed(&self) -> bool {
         matches!(
             self.failure,
