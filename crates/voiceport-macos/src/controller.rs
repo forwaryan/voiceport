@@ -4149,6 +4149,146 @@ pub(crate) mod stop_failure_regression {
         }
     }
 
+    fn menu_terminal_stop() {
+        use crate::delivery::{
+            MenuControls, MenuInput,
+            model::{Failure, TerminalTarget},
+        };
+        use std::{cell::RefCell, rc::Rc};
+
+        #[derive(Default)]
+        struct Focus {
+            original: bool,
+            own_frontmost: bool,
+            key_window: Option<isize>,
+            external_input: bool,
+            writes: Vec<String>,
+        }
+        struct Receiver(MenuInput, Rc<RefCell<Focus>>);
+        impl TerminalTarget for Receiver {
+            fn current(&mut self) -> Result<(), Failure> {
+                let focus = self.1.borrow();
+                if focus.external_input {
+                    Err(Failure::UserInput)
+                } else if focus.original {
+                    Ok(())
+                } else {
+                    Err(Failure::FocusApplicationChanged)
+                }
+            }
+            fn idle(&mut self) -> Result<(), Failure> {
+                let focus = self.1.borrow();
+                if self
+                    .0
+                    .holds_idle_focus(focus.own_frontmost, focus.key_window)
+                {
+                    return if focus.external_input {
+                        Err(Failure::UserInput)
+                    } else {
+                        Ok(())
+                    };
+                }
+                drop(focus);
+                self.current()
+            }
+            fn post(&mut self, text: &str) -> Result<(), Failure> {
+                self.current()?;
+                self.1.borrow_mut().writes.push(text.into());
+                Ok(())
+            }
+            fn end(&mut self) {}
+        }
+
+        for (case, failure) in [
+            ("popover-and-handoff", None),
+            ("other-application", Some("focus")),
+            ("other-voiceport-window", Some("focus")),
+            ("external-input", Some("userInput")),
+            ("restore-failed", Some("focus")),
+        ] {
+            let controls = Rc::new(MenuControls::default());
+            let focus = Rc::new(RefCell::new(Focus {
+                original: true,
+                ..Focus::default()
+            }));
+            let mut fixture = Fixture::with_start(Input::Valid, |c| {
+                let (generation, _) = c
+                    .prepare_start_with(StartProfile::Gui(None), true, |delivery| {
+                        delivery.begin_fixture_terminal(Box::new(Receiver(
+                            controls.clone(),
+                            focus.clone(),
+                        )))
+                    })
+                    .unwrap();
+                c.recorded_from_menu = true;
+                generation
+            });
+            let c = &mut fixture.controller;
+            let worker = controlled_worker(c, 1);
+            controls.panel_window.set(10);
+            {
+                let mut focus = focus.borrow_mut();
+                focus.original = false;
+                focus.own_frontmost = case != "other-application";
+                focus.key_window = Some(if case == "other-voiceport-window" {
+                    11
+                } else {
+                    10
+                });
+                focus.external_input = case == "external-input";
+            }
+            c.poll();
+            assert!(focus.borrow().writes.is_empty(), "{case}");
+            if case == "popover-and-handoff" {
+                controls.restoring_for_stop.set(true);
+                controls.panel_window.set(0);
+                focus.borrow_mut().key_window = None;
+                c.poll();
+                assert!(c.delivery.failure_stage().is_none());
+            }
+            controls.panel_window.set(0);
+            controls.restoring_for_stop.set(false);
+            let restored = case != "restore-failed";
+            focus.borrow_mut().original = restored;
+            c.stop_from_menu(restored);
+            assert_eq!(
+                worker.started.recv_timeout(Duration::from_secs(5)).unwrap(),
+                c.state.generation()
+            );
+            worker.reply.send(Ok("终端结果".into())).unwrap();
+            worker
+                .published
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap();
+            c.poll();
+            c.poll();
+            let receipt = c.gui_dictation_receipt().unwrap();
+            assert_eq!(receipt.method.as_deref(), Some("terminal"));
+            assert_eq!(receipt.failure_stage.as_deref(), failure, "{case}");
+            assert_eq!(
+                receipt.delivery.submitted_operations,
+                usize::from(failure.is_none()),
+                "{case}"
+            );
+            assert_eq!(receipt.delivery.confirmed_operations, 0, "{case}");
+            assert_eq!(c.transcript, "终端结果");
+            let writes = &focus.borrow().writes;
+            assert_eq!(
+                writes.concat(),
+                if failure.is_none() {
+                    "终端结果"
+                } else {
+                    ""
+                }
+            );
+            println!(
+                "gui-delivery: menu-terminal {case} writes={} failure={failure:?}",
+                writes.len()
+            );
+            worker.thread.join().unwrap();
+        }
+    }
+
     pub(crate) fn run(case: &str, main_thread: MainThreadMarker) {
         assert!(MainThreadMarker::new().is_some());
         match case {
@@ -4178,6 +4318,7 @@ pub(crate) mod stop_failure_regression {
             }
             "gui-delivery" => {
                 gui_delivery_without_devices();
+                menu_terminal_stop();
                 #[cfg(debug_assertions)]
                 super::dictation_workflow_tests::verify_manual_scene_history_and_repaste(true);
                 #[cfg(all(debug_assertions, target_arch = "aarch64"))]

@@ -19,10 +19,10 @@ use core_foundation::{
     dictionary::CFDictionary,
     string::{CFString, CFStringGetCharacters, CFStringGetLength, CFStringGetTypeID},
 };
-use objc2::{rc::Retained, runtime::AnyObject};
+use objc2::{MainThreadMarker, rc::Retained, runtime::AnyObject};
 use objc2_app_kit::{
-    NSEvent, NSEventMask, NSEventType, NSPasteboard, NSPasteboardTypeString, NSRunningApplication,
-    NSWorkspace,
+    NSApplication, NSEvent, NSEventMask, NSEventType, NSPasteboard, NSPasteboardTypeString,
+    NSRunningApplication, NSWorkspace,
 };
 use objc2_foundation::NSString;
 use std::{
@@ -522,6 +522,7 @@ impl Preparation for FocusPreparation {
                     self.bundle.clone(),
                     None,
                     self.monitor.take().ok_or(Failure::Monitor)?,
+                    None,
                 )
                 .map(|target| Some(Captured::ClipboardPaste(Box::new(target))));
             }
@@ -529,7 +530,7 @@ impl Preparation for FocusPreparation {
         };
         self.check()?;
         let monitor = self.monitor.take().ok_or(Failure::Monitor)?;
-        captured_target(self.pid, self.bundle.clone(), element, monitor, false).map(Some)
+        captured_target(self.pid, self.bundle.clone(), element, monitor, false, None).map(Some)
     }
 }
 
@@ -625,7 +626,7 @@ pub(super) fn capture(
         Ok(_) => return Err(Failure::FocusElementChanged),
         Err(failure) if menu_focus.is_some() => return Err(failure),
         Err(failure) if wechat_window_fallback(&bundle, failure) => {
-            return clipboard::ClipboardTarget::capture(pid, bundle, None, monitor)
+            return clipboard::ClipboardTarget::capture(pid, bundle, None, monitor, None)
                 .map(|target| Captured::ClipboardPaste(Box::new(target)));
         }
         Err(Failure::FocusRead(AX_NO_VALUE)) => {
@@ -635,7 +636,7 @@ pub(super) fn capture(
         Err(failure)
             if generic_clipboard_fallback(&bundle) && clipboard::missing_focus(failure) =>
         {
-            return clipboard::ClipboardTarget::capture(pid, bundle, None, monitor)
+            return clipboard::ClipboardTarget::capture(pid, bundle, None, monitor, None)
                 .map(|target| Captured::ClipboardPaste(Box::new(target)));
         }
         Err(failure) => return Err(failure),
@@ -644,7 +645,7 @@ pub(super) fn capture(
         application.history_focus =
             history_observation(expected, pid, &bundle, history_role_safe(&element));
     }
-    captured_target(pid, bundle, element, monitor, false)
+    captured_target(pid, bundle, element, monitor, false, menu_focus)
 }
 
 /// An explicit paste must prove the field and selection during the action.
@@ -665,7 +666,7 @@ pub(super) fn capture_repaste(expected: &model::ApplicationTarget) -> Result<Cap
     }
     let monitor = UserMonitor::start(None, None)?;
     let element = focused(pid)?;
-    captured_target(pid, bundle, element, monitor, true)
+    captured_target(pid, bundle, element, monitor, true, None)
 }
 
 fn captured_target(
@@ -674,6 +675,7 @@ fn captured_target(
     element: OwnedCf,
     monitor: UserMonitor,
     repaste: bool,
+    menu_focus: Option<&overlay_focus::MenuFocus>,
 ) -> Result<Captured, Failure> {
     // An unreadable Orca description cannot safely distinguish an editor from
     // its hidden terminal transport, so never fall back to document writes.
@@ -695,8 +697,14 @@ fn captured_target(
     // keyboard/terminal validation with a less specific clipboard target.
     if !repaste && generic_clipboard_fallback(&bundle) && clipboard::needs_compatibility(&element)?
     {
-        return clipboard::ClipboardTarget::capture(pid, bundle, Some(element), monitor)
-            .map(|target| Captured::ClipboardPaste(Box::new(target)));
+        return clipboard::ClipboardTarget::capture(
+            pid,
+            bundle,
+            Some(element),
+            monitor,
+            menu_focus,
+        )
+        .map(|target| Captured::ClipboardPaste(Box::new(target)));
     }
     let mut target = NativeTarget {
         pid,
@@ -1252,6 +1260,31 @@ impl TerminalTarget for NativeTarget {
         Ok(())
     }
 
+    fn idle(&mut self) -> Result<(), Failure> {
+        let monitor = self.monitor.as_ref().ok_or(Failure::Monitor)?;
+        if let Some(controls) = &monitor.activity.menu
+            && let Some(mtm) = MainThreadMarker::new()
+            && (controls.panel_window.get() > 0 || controls.restoring_for_stop.get())
+        {
+            let own_app_frontmost = NSWorkspace::sharedWorkspace()
+                .frontmostApplication()
+                .is_some_and(|app| app.processIdentifier() == unsafe { libc::getpid() });
+            let key_window = NSApplication::sharedApplication(mtm)
+                .keyWindow()
+                .map(|window| window.windowNumber());
+            if controls.holds_idle_focus(own_app_frontmost, key_window) {
+                if !trusted() {
+                    return Err(Failure::Accessibility);
+                }
+                if secure_input() {
+                    return Err(Failure::SecureInput);
+                }
+                return monitor.check("terminal");
+            }
+        }
+        self.current()
+    }
+
     fn post(&mut self, raw: &str) -> Result<(), Failure> {
         self.current()?;
         let (_source, down, up) = unicode_events(raw)?;
@@ -1313,7 +1346,8 @@ impl InputActivity {
         if scope == MonitorScope::Local
             && let Some(controls) = &self.menu
         {
-            let [status, panel] = controls.get();
+            let status = controls.status_window;
+            let panel = controls.panel_window.get();
             let window = event.windowNumber();
             if window > 0
                 && ((event.r#type() == NSEventType::LeftMouseDown

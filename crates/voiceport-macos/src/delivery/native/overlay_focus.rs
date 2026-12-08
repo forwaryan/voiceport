@@ -51,6 +51,19 @@ impl MenuFocus {
         Some(Self { focus, selection })
     }
 
+    pub(super) fn selection_in(&self, window: &OwnedCf) -> Result<TextRange, Failure> {
+        if self
+            .focus
+            .window
+            .as_ref()
+            .is_some_and(|original| unsafe { CFEqual(original.0, window.0) != 0 })
+        {
+            Ok(self.selection)
+        } else {
+            Err(Failure::FocusElementChanged)
+        }
+    }
+
     pub(super) fn matches(&self, field: &OwnedCf) -> bool {
         let Some(original) = self.focus.field.as_ref() else {
             return false;

@@ -630,8 +630,8 @@ impl Delegate {
             if let Some(controller) = panel.popover.contentViewController()
                 && let Some(window) = controller.view().window()
             {
-                window.makeKeyAndOrderFront(None);
                 panel.dictation.panel_window(window.windowNumber());
+                window.makeKeyAndOrderFront(None);
                 if let Some(c) = self.ivars().controller.borrow().as_ref() {
                     self.refresh_quick_panel(c, true);
                 }

@@ -2,7 +2,7 @@
 //! input position observed before the status item presented the popover.
 use super::*;
 use crate::{
-    delivery::{MenuFocus, MenuInput},
+    delivery::{MenuControls, MenuFocus, MenuInput},
     input_target::{self, ApplicationTarget, StartRoute},
 };
 use std::rc::Rc;
@@ -117,9 +117,7 @@ impl Dictation {
 
     pub(super) fn panel_window(&self, window: isize) {
         if let Some(recording) = self.recording.borrow().as_ref() {
-            recording
-                .controls
-                .set([recording.controls.get()[0], window]);
+            recording.controls.panel_window.set(window);
         }
     }
 
@@ -198,6 +196,13 @@ impl Dictation {
             return;
         };
         let route = origin.route(wait.since);
+        if action == Action::Stop
+            && route == StartRoute::RestoreCapturedApplication
+            && let Some(recording) = self.recording.borrow().as_ref()
+            && recording.generation == generation
+        {
+            recording.controls.restoring_for_stop.set(true);
+        }
         d.close_quick_panel();
         match route {
             StartRoute::RestoreCapturedApplication if origin.activate(d.mtm()) => {
@@ -216,7 +221,8 @@ impl Dictation {
                         || !matches!(c.state.phase, Phase::Permissions | Phase::Recording)
                 });
                 if finished && let Some(recording) = self.recording.take() {
-                    recording.controls.set([0, 0]);
+                    recording.controls.panel_window.set(0);
+                    recording.controls.restoring_for_stop.set(false);
                 }
             });
         }
@@ -249,7 +255,8 @@ impl Dictation {
             if action == Action::Stop {
                 let menu_recording = self.recording.take().filter(|r| r.generation == generation);
                 if let Some(recording) = &menu_recording {
-                    recording.controls.set([0, 0]);
+                    recording.controls.panel_window.set(0);
+                    recording.controls.restoring_for_stop.set(false);
                 }
                 c.stop_from_menu(restored || menu_recording.is_none());
                 return;
@@ -263,7 +270,10 @@ impl Dictation {
                 .and_then(|item| item.button(d.mtm()))
                 .and_then(|button| button.window())
                 .map_or(0, |window| window.windowNumber());
-            let controls = Rc::new(Cell::new([status, 0]));
+            let controls = Rc::new(MenuControls {
+                status_window: status,
+                ..MenuControls::default()
+            });
             let focus = origin.as_ref().filter(|_| restored).and_then(|origin| origin.focus.as_ref());
             let target = origin.as_ref().map(|origin| &origin.target);
             *d.ivars().last_start_trace.borrow_mut() = Some(serde_json::json!({

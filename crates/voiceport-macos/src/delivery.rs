@@ -15,8 +15,27 @@ pub mod model;
 mod native;
 pub(crate) use native::overlay_focus::{MenuFocus, OverlayFocus};
 
-/// The status item window and current popover window for one menu recording.
-pub(crate) type MenuInput = std::rc::Rc<std::cell::Cell<[isize; 2]>>;
+/// The controls for one menu recording, shared with the input monitor.
+pub(crate) type MenuInput = std::rc::Rc<MenuControls>;
+
+#[derive(Default)]
+pub(crate) struct MenuControls {
+    pub status_window: isize,
+    pub panel_window: std::cell::Cell<isize>,
+    pub restoring_for_stop: std::cell::Cell<bool>,
+}
+
+impl MenuControls {
+    pub(crate) fn holds_idle_focus(
+        &self,
+        own_app_frontmost: bool,
+        key_window: Option<isize>,
+    ) -> bool {
+        let panel = self.panel_window.get();
+        own_app_frontmost
+            && (self.restoring_for_stop.get() || (panel > 0 && key_window == Some(panel)))
+    }
+}
 
 use model::{
     ChunkedInput, Failure, MenuPaste, OwnedSpan, PasteTarget, Target, Terminal, TerminalTarget,
@@ -179,6 +198,14 @@ impl Delivery {
     /// caller supplies the whole target boundary, so native capture is skipped.
     pub(crate) fn begin_fixture(&mut self, target: Box<dyn Target>) -> Result<(), String> {
         self.begin_with_capture(|| Ok(native::Captured::Ordinary(target)))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn begin_fixture_terminal(
+        &mut self,
+        target: Box<dyn TerminalTarget>,
+    ) -> Result<(), String> {
+        self.begin_with_capture(|| Ok(native::Captured::Terminal(target)))
     }
 
     #[cfg(debug_assertions)]
