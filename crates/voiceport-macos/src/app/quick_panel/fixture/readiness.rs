@@ -651,7 +651,7 @@ fn settings_values(
     let device_fits = fits(&panel.device);
     let language_fits = fits(&panel.language);
     assert_eq!((present, device_fits, language_fits), (3, true, true));
-    let disclosure: &objc2::runtime::AnyObject = &*panel.disclosure;
+    let disclosure: &objc2::runtime::AnyObject = &panel.disclosure;
     assert!(
         children
             .iter()
