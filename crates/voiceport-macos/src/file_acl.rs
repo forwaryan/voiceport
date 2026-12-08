@@ -1,4 +1,4 @@
-//! Darwin extended ACL inspection on the directory that will be used.
+//! Darwin extended ACL inspection on an open file or directory.
 use std::io;
 use std::os::fd::RawFd;
 use std::ptr::NonNull;
@@ -110,7 +110,6 @@ pub(crate) fn has_no_extended_acl(fd: RawFd) -> io::Result<bool> {
 mod tests {
     use super::*;
     use std::ffi::CStr;
-    use std::os::fd::AsRawFd;
 
     unsafe extern "C" {
         fn acl_from_text(text: *const libc::c_char) -> *mut libc::c_void;
@@ -122,8 +121,10 @@ mod tests {
 
     #[test]
     fn absent_and_deny_only_acls_are_eligible() {
+        use std::os::fd::AsRawFd;
+
         let directory = tempfile::tempdir_in("/private/tmp").unwrap();
-        let descriptor = super::super::open_directory(directory.path()).unwrap();
+        let descriptor = std::fs::File::open(directory.path()).unwrap();
         assert!(has_no_acl_grants(descriptor.as_raw_fd()).unwrap());
         let acl = memory_acl(
             c"!#acl 1\ngroup:ABCDEFAB-CDEF-ABCD-EFAB-CDEF0000000C:everyone:12:deny:delete\n",
