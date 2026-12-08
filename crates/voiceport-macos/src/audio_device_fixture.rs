@@ -44,9 +44,11 @@ struct State {
     default_details_gate: QueryGate,
     final_id_gate: QueryGate,
     explicit_attach_gate: QueryGate,
-    #[cfg(test)]
     matches_gate: QueryGate,
     sample_gate: QueryGate,
+    first_write_gate: QueryGate,
+    rejected_binding_gate: QueryGate,
+    final_recovery_check_gate: QueryGate,
     tap_clock_ms: AtomicU32,
     valid_host_time: AtomicBool,
     default_admission: Mutex<Weak<DefaultAdmission>>,
@@ -95,9 +97,11 @@ impl Backend {
             default_details_gate: Mutex::default(),
             final_id_gate: Mutex::default(),
             explicit_attach_gate: Mutex::default(),
-            #[cfg(test)]
             matches_gate: Mutex::default(),
             sample_gate: Mutex::default(),
+            first_write_gate: Mutex::default(),
+            rejected_binding_gate: Mutex::default(),
+            final_recovery_check_gate: Mutex::default(),
             tap_clock_ms: AtomicU32::new(0),
             valid_host_time: AtomicBool::new(true),
             default_admission: Mutex::default(),
@@ -173,6 +177,26 @@ impl Backend {
         block_query(&self.0.sample_gate)
     }
 
+    pub(crate) fn block_first_frame_write(&self) -> (mpsc::SyncSender<()>, mpsc::Receiver<()>) {
+        block_query(&self.0.first_write_gate)
+    }
+
+    pub(in crate::audio) fn after_first_frame_write(&self) {
+        pause_query(&self.0.first_write_gate);
+    }
+
+    pub(crate) fn block_rejected_binding(&self) -> (mpsc::SyncSender<()>, mpsc::Receiver<()>) {
+        block_query(&self.0.rejected_binding_gate)
+    }
+
+    pub(crate) fn block_final_recovery_check(&self) -> (mpsc::SyncSender<()>, mpsc::Receiver<()>) {
+        block_query(&self.0.final_recovery_check_gate)
+    }
+
+    pub(in crate::audio) fn before_final_recovery_check(&self) {
+        pause_query(&self.0.final_recovery_check_gate);
+    }
+
     pub(crate) fn block_next_default_query(&self) -> (mpsc::SyncSender<()>, mpsc::Receiver<()>) {
         block_query(&self.0.default_gate)
     }
@@ -193,10 +217,7 @@ impl Backend {
         pause_query(&self.0.explicit_attach_gate);
     }
 
-    #[cfg(test)]
-    pub(in crate::audio) fn block_next_matches(
-        &self,
-    ) -> (mpsc::SyncSender<()>, mpsc::Receiver<()>) {
+    pub(crate) fn block_next_matches(&self) -> (mpsc::SyncSender<()>, mpsc::Receiver<()>) {
         block_query(&self.0.matches_gate)
     }
 
@@ -313,16 +334,24 @@ impl Backend {
         check()?;
         // Synthetic equivalent of inputNode returning after a blocked hardware
         // initialization. The same open/commit guards run before device use.
-        let gate = self.0.open_gates.lock().unwrap().pop_front();
-        self.0.opens.fetch_add(1, Ordering::Release);
-        if gate.is_some_and(|gate| gate.recv() != Ok(true)) {
-            return Err(OpenError::Unavailable(
-                "Synthetic input initialization failed.".into(),
-            ));
+        {
+            let _input_node = capture_trace::enter(Stage::InputNode);
+            let gate = self.0.open_gates.lock().unwrap().pop_front();
+            self.0.opens.fetch_add(1, Ordering::Release);
+            if gate.is_some_and(|gate| gate.recv() != Ok(true)) {
+                return Err(OpenError::Unavailable(
+                    "Synthetic input initialization failed.".into(),
+                ));
+            }
         }
         check()?;
-        if let Some(code) = self.0.next_binding_status.lock().unwrap().pop_front() {
-            binding_status(code)?;
+        let binding = self.0.next_binding_status.lock().unwrap().pop_front();
+        if let Some(code) = binding {
+            let result = binding_status(code);
+            if result.is_err() {
+                pause_query(&self.0.rejected_binding_gate);
+            }
+            result?;
         }
         let sample_rate = if device.id == 1 {
             self.0.first_input_rate.load(Ordering::Acquire) as f64
@@ -448,7 +477,6 @@ impl Input {
     }
 
     pub(super) fn matches(&self) -> bool {
-        #[cfg(test)]
         pause_query(&self.backend.0.matches_gate);
         self.healthy()
     }

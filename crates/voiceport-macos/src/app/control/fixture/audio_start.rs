@@ -1,7 +1,7 @@
 //! Real AppKit timer, local socket and CLI with a synthetic input and ASR worker.
 use super::*;
 use crate::{
-    audio::{devices::fixture::Backend, inline_open_fixture},
+    audio::{capture_trace::journal_path, devices::fixture::Backend, inline_open_fixture},
     hotkey::{HotKeyEvent, KeyPress, Stroke},
     local_models::{CHATGPT, Catalog},
     shortcut::ShortcutMode,
@@ -9,6 +9,7 @@ use crate::{
     storage::{NAMESPACE, Storage},
 };
 use objc2_foundation::NSDate;
+use std::{collections::BTreeSet, os::unix::fs::PermissionsExt};
 
 mod hold_reconfiguration;
 mod performance;
@@ -20,7 +21,7 @@ pub(super) fn pump() {
     NSRunLoop::currentRunLoop().runUntilDate(&end);
 }
 
-fn until(mut predicate: impl FnMut() -> bool) {
+pub(super) fn until(mut predicate: impl FnMut() -> bool) {
     let deadline = Instant::now() + LIMIT;
     while !predicate() {
         assert!(Instant::now() < deadline, "audio fixture deadline elapsed");
@@ -58,7 +59,7 @@ fn sampled(fixture: &Fixture<'_>) {
     });
 }
 
-fn cli_start(fixture: &Fixture<'_>) -> String {
+pub(super) fn cli_start(fixture: &Fixture<'_>) -> String {
     let reply = fixture.call(&["dictation", "start", "--source", CHATGPT], 0);
     assert_eq!(reply["data"]["state"], "permissions");
     assert_eq!(reply["data"]["delivery"], "none");
@@ -89,12 +90,67 @@ fn binding_retry(
             .unwrap();
     };
     owner.with_controller(|c| c.microphone_uid = None);
+    for revoke_permission in [true, false] {
+        let before = backend.counts();
+        backend.reject_next_binding(REJECTED);
+        let (resume, rejected) = backend.block_rejected_binding();
+        let operation = cli_start(fixture);
+        until(|| rejected.try_recv().is_ok());
+        if revoke_permission {
+            backend.set_authorized(false);
+        } else {
+            backend.set_default(2);
+        }
+        resume.send(()).unwrap();
+        phase(fixture, Phase::Failed);
+        released(fixture);
+        assert_eq!(
+            backend.counts(),
+            (before.0 + 1, before.1, before.2, before.3)
+        );
+        let status = fixture.call(&["status"], 0);
+        let capture = &status["data"]["audio_capture"];
+        let result = fixture.call(&["dictation", "result", &operation], 1);
+        assert_eq!(result["data"]["capture_failure"]["fault"], capture["fault"]);
+        assert!(capture["fault"].get("system_error").is_none());
+        let row = journal(&fixture.socket)
+            .into_iter()
+            .find(|row| row["attempt"] == capture["attempt"] && row["event"] == "failure")
+            .unwrap();
+        assert!(row.get("system_error").is_none());
+        owner.with_controller(|c| {
+            assert!(c.message.contains(if revoke_permission {
+                "麦克风权限"
+            } else {
+                "麦克风已变化"
+            }));
+        });
+        backend.set_authorized(true);
+        backend.set_default(1);
+        asr.assert_no_job();
+    }
+    println!(
+        "audio-start binding retry: permission and identity verification omit the earlier native error"
+    );
     backend.reject_next_binding(REJECTED);
     backend.reject_next_binding(REJECTED);
     let before = backend.counts();
     press();
+    until(|| backend.counts().0 == before.0 + 2);
     phase(fixture, Phase::Failed);
     released(fixture);
+    let status = fixture.call(&["status"], 0);
+    let capture = &status["data"]["audio_capture"];
+    let fault = &capture["fault"];
+    assert_eq!(fault["stage"], "opening");
+    assert_eq!(fault["outcome"], "failed");
+    assert_eq!(fault["system_error"]["domain"], "NSOSStatusErrorDomain");
+    assert_eq!(fault["system_error"]["code"], REJECTED);
+    let logged = journal(&fixture.socket)
+        .into_iter()
+        .find(|record| record["attempt"] == capture["attempt"] && record["event"] == "failure")
+        .unwrap();
+    assert_eq!(logged["system_error"], fault["system_error"]);
     assert_eq!(
         backend.counts(),
         (before.0 + 2, before.1, before.2, before.3)
@@ -194,6 +250,49 @@ fn baseline_comparison(fixture: &Fixture<'_>, backend: &Backend) {
     fixture.call(&["status"], 0);
 }
 
+pub(super) fn journal(socket: &Path) -> Vec<Value> {
+    let path = journal_path(socket);
+    let metadata = std::fs::symlink_metadata(&path).unwrap();
+    assert!(metadata.is_file());
+    assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
+    assert!(metadata.len() <= 64 * 1024);
+    std::fs::read_to_string(path)
+        .unwrap()
+        .split_inclusive('\n')
+        .filter(|line| line.ends_with('\n'))
+        .map(|line| {
+            let record: Value = serde_json::from_str(line).unwrap();
+            let fields = record.as_object().unwrap();
+            let mut expected = BTreeSet::from([
+                "schema",
+                "event",
+                "attempt",
+                "generation",
+                "origin",
+                "stage",
+                "elapsed_ms",
+                "lane_held",
+                "outcome",
+            ]);
+            if let Some(error) = fields.get("system_error") {
+                expected.insert("system_error");
+                assert_eq!(error.as_object().unwrap().len(), 2);
+                assert_eq!(error["domain"], "NSOSStatusErrorDomain");
+                assert!(error["code"].as_i64().is_some());
+                assert_eq!(record["event"], "failure");
+                assert_eq!(record["outcome"], "failed");
+            }
+            assert_eq!(
+                fields.keys().map(String::as_str).collect::<BTreeSet<_>>(),
+                expected
+            );
+            assert_eq!(record["schema"], 1);
+            assert!(uuid::Uuid::parse_str(record["attempt"].as_str().unwrap()).is_ok());
+            record
+        })
+        .collect()
+}
+
 fn quit_during_release(cli: &Path) {
     let folder = tempfile::tempdir_in("/tmp").unwrap();
     let root = folder.path().canonicalize().unwrap();
@@ -242,9 +341,20 @@ fn quit_during_release(cli: &Path) {
     assert_eq!(std::fs::read(other.path()).unwrap(), payload);
     assert!(other.path().with_file_name("session.json").is_file());
     assert!(other.path().with_file_name("lease").is_file());
-    assert!(!root.join("ipc/control.sock").exists());
+    let socket = root.join("ipc/control.sock");
+    assert!(!socket.exists());
+    let records = journal(&socket);
+    assert_eq!(records.len(), 1);
+    let record = &records[0];
+    assert_eq!(record["event"], "failure");
+    assert_eq!(record["stage"], "releasing");
+    assert_eq!(record["outcome"], "timeout");
+    assert_eq!(record["lane_held"], true);
+    let restarted_socket = Server::bind(&socket).unwrap();
+    assert_eq!(journal(&socket), records);
+    drop(restarted_socket);
     println!(
-        "audio-start Quit parent: child exit={exit}, elapsed={:?}, disk before cleanup={remaining:?}",
+        "audio-start Quit parent: child exit={exit}, elapsed={:?}; private journal survived exit and socket rebind with no release event",
         started.elapsed()
     );
     drop(other);
@@ -289,8 +399,9 @@ pub fn isolated_audio_start_regression(
     };
     controller.transcript = "Previous result".into();
     let asr = controller.install_audio_fixture(backend.clone());
-    owner.ivars().controller.replace(Some(controller));
     owner.ivars().control.borrow_mut().server = Some(Server::bind(&socket).unwrap());
+    controller.set_audio_capture_socket(&socket);
+    owner.ivars().controller.replace(Some(controller));
     owner.install_timer();
     let fixture = Fixture { cli, socket, owner };
     if quit_child_root.is_some() {
@@ -311,8 +422,13 @@ pub fn isolated_audio_start_regression(
         assert_eq!(status["data"]["state"], "transcribing");
         assert_eq!(std::fs::read_dir(storage.path()).unwrap().count(), 3);
         asr.assert_no_job();
+        phase(&fixture, Phase::Failed);
+        let status = fixture.call(&["status"], 0);
+        let capture = &status["data"]["audio_capture"];
+        assert_eq!(capture["fault"]["stage"], "releasing");
+        assert_eq!(capture["lane_held"], true);
         println!(
-            "audio-start Quit child: Stop succeeded, release blocked, IPC={status_latency:?}; requesting AppKit termination"
+            "audio-start Quit child: Stop timed out in release, IPC={status_latency:?}; requesting AppKit termination"
         );
         app.setDelegate(Some(ProtocolObject::from_ref(&*fixture.owner)));
         app.terminate(None);
@@ -388,6 +504,7 @@ pub fn isolated_audio_start_regression(
         let latency = started.elapsed();
         assert!(latency < Duration::from_secs(2));
         assert_eq!(status["data"]["opening_microphone"], true);
+        assert_eq!(status["data"]["audio_capture"]["stage"], "starting");
         let (expected, stage) = if cancel {
             assert_eq!(
                 fixture.call(&["dictation", "stop", &operation], 0)["data"]["state"],
@@ -400,10 +517,13 @@ pub fn isolated_audio_start_regression(
             (Phase::Idle, "cancel")
         } else {
             phase(&fixture, Phase::Failed);
+            let result = fixture.call(&["dictation", "result", &operation], 1);
+            assert_eq!(result["data"]["retry_available"], false);
             assert_eq!(
-                fixture.call(&["dictation", "result", &operation], 1)["data"]["retry_available"],
-                false
+                result["data"]["capture_failure"]["fault"]["stage"],
+                "starting"
             );
+            assert_eq!(result["error"]["message"], "启动录音超时，本轮未开始录音。");
             (Phase::Failed, "timeout")
         };
         assert_eq!(
@@ -501,21 +621,109 @@ pub fn isolated_audio_start_regression(
     asr.assert_no_job();
     println!("audio-start Toggle: second shortcut cancelled during initialization");
 
-    // Panel toggle and actual startup deadline, including an occupied lane after expiry.
+    // Same shortcut, no return until after the real startup deadline. v0.3.32
+    // only surfaced its generic wait error, even with the audio lane still held.
+    use crate::audio::capture_trace::Stage as AudioStage;
     let first = backend.counts();
     let resume = backend.block_next_open();
-    owner.toggle_action(sel!(toggle:), None);
+    edges.send(toggle()).unwrap();
     until(|| backend.counts().0 > first.0);
+    let opening = fixture.call(&["status"], 0);
+    assert_eq!(opening["data"]["audio_capture"]["stage"], "input_node");
+    assert_eq!(opening["data"]["audio_capture"]["origin"], "shortcut");
+    assert_eq!(opening["data"]["permissions"]["microphone"], "authorized");
+    let attempt = opening["data"]["audio_capture"]["attempt"]
+        .as_str()
+        .unwrap();
     phase(&fixture, Phase::Failed);
+    let failed = fixture.call(&["status"], 0);
+    let failure = &failed["data"]["audio_capture"];
+    assert_eq!(failed["data"]["busy"], false);
+    assert_eq!(failed["data"]["audio_input_busy"], true);
+    assert_eq!(failure["attempt"], attempt);
+    assert_eq!(failure["fault"]["stage"], "input_node");
+    assert_eq!(failure["fault"]["outcome"], "timeout");
+    assert!(failure["fault"].get("system_error").is_none());
+    let path = journal_path(&fixture.socket);
+    assert_eq!(failed["data"]["audio_capture_log"].as_str(), path.to_str());
+    let records = || {
+        journal(&fixture.socket)
+            .into_iter()
+            .filter(|record| record["attempt"] == attempt)
+            .collect::<Vec<_>>()
+    };
+    let blocked = records();
+    assert_eq!(blocked.len(), 1);
+    assert_eq!(blocked[0]["event"], "failure");
+    assert_eq!(blocked[0]["stage"], "input_node");
+    assert_eq!(blocked[0]["origin"], "shortcut");
+    assert_eq!(blocked[0]["lane_held"], true);
+    assert_eq!(blocked[0]["outcome"], "timeout");
+    assert_eq!(blocked[0]["elapsed_ms"], failure["fault"]["elapsed_ms"]);
     owner.with_controller(|c| {
-        assert!(c.message.contains("等待麦克风超时"));
-        assert!(c.audio_input_busy());
+        assert_eq!(
+            Some(c.message.as_str()),
+            failure["fault"]["message"].as_str()
+        );
+        assert!(c.message.contains("系统尚未返回输入节点"));
+        assert_eq!(
+            c.overlay_snapshot().stage,
+            Some(Stage::CaptureFailed(AudioStage::InputNode))
+        );
+        assert!(c.audio_release_notice().is_some());
         assert_eq!(c.transcript, "Previous result");
     });
+    edges.send(toggle()).unwrap();
+    until(|| {
+        let mut refused = false;
+        owner.with_controller(|c| refused = c.message == crate::audio::worker::AUDIO_BUSY);
+        refused
+    });
+    assert_eq!(backend.counts().0, first.0 + 1);
+    assert_eq!(
+        fixture.call(&["microphone", "list"], 4)["error"]["code"],
+        "busy"
+    );
     resume.send(true).unwrap();
     released(&fixture);
+    let released_status = fixture.call(&["status"], 0);
+    let released_capture = &released_status["data"]["audio_capture"];
+    assert_eq!(released_capture["attempt"], attempt);
+    assert_eq!(released_capture["stage"], "released");
+    assert_eq!(released_capture["lane_held"], false);
+    assert_eq!(released_capture["fault"], failure["fault"]);
+    until(|| records().len() == 2);
+    let finished = records();
+    assert_eq!(finished[0], blocked[0]);
+    assert_eq!(finished[1]["event"], "released");
+    assert_eq!(finished[1]["stage"], "released");
+    assert_eq!(finished[1]["lane_held"], false);
+    assert!(finished[1]["elapsed_ms"].as_u64() >= blocked[0]["elapsed_ms"].as_u64());
+    owner.with_controller(|c| assert!(c.audio_release_notice().is_none()));
     assert_eq!(backend.counts().2, first.2);
     asr.assert_no_job();
+    println!("audio-start diagnosed input-node stall and late release; attempt={attempt}");
+
+    backend.set_authorized(false);
+    edges.send(toggle()).unwrap();
+    until(|| {
+        let mut denied = false;
+        owner.with_controller(|c| {
+            denied = c
+                .audio_capture_fault()
+                .is_some_and(|f| f.stage == AudioStage::Permission)
+        });
+        denied
+    });
+    let denied = fixture.call(&["status"], 0);
+    assert_eq!(
+        denied["data"]["audio_capture"]["fault"]["outcome"],
+        "denied"
+    );
+    assert_eq!(denied["data"]["audio_input_busy"], false);
+    assert_ne!(denied["data"]["audio_capture"]["attempt"], attempt);
+    assert_eq!(backend.counts().0, first.0 + 1);
+    backend.set_authorized(true);
 
     hold_reconfiguration::regression(&fixture, &backend, &asr);
     hold_reconfiguration::stop_while_reopening(&fixture, &backend, &asr);
@@ -809,11 +1017,17 @@ pub fn isolated_audio_start_regression(
         "transcribing"
     );
     phase(&fixture, Phase::Failed);
-    owner.with_controller(|c| assert!(c.message.contains("等待麦克风停止超时")));
-    assert_eq!(
-        fixture.call(&["dictation", "result", &operation], 1)["data"]["retry_available"],
-        false
-    );
+    let result = fixture.call(&["dictation", "result", &operation], 1);
+    let stage = &result["data"]["capture_failure"]["fault"]["stage"];
+    assert_eq!(stage, "releasing");
+    assert_eq!(result["data"]["retry_available"], false);
+    owner.with_controller(|c| {
+        assert_eq!(
+            Some(c.message.as_str()),
+            result["error"]["message"].as_str()
+        );
+        assert!(c.message.contains("等待麦克风释放超时"));
+    });
     assert_eq!(std::fs::read_dir(storage.path()).unwrap().count(), 1);
     resume.send(true).unwrap();
     released(&fixture);
@@ -825,6 +1039,26 @@ pub fn isolated_audio_start_regression(
 
     backend.disconnect(0);
     backend.set_default(1);
+    let operation = cli_start(&fixture);
+    phase(&fixture, Phase::Recording);
+    sampled(&fixture);
+    let (resume_check, checking) = backend.block_next_matches();
+    until(|| checking.try_recv().is_ok());
+    let status = fixture.call(&["status"], 0);
+    assert_eq!(status["data"]["audio_capture"]["stage"], "checking_input");
+    phase(&fixture, Phase::Failed);
+    let result = fixture.call(&["dictation", "result", &operation], 1);
+    let fault = &result["data"]["capture_failure"]["fault"];
+    assert_eq!(fault["stage"], "checking_input");
+    assert_eq!(fault["outcome"], "timeout");
+    owner.with_controller(|c| assert!(c.audio_input_busy()));
+    resume_check.send(()).unwrap();
+    released(&fixture);
+    asr.assert_no_job();
+    println!(
+        "audio-start input check: timed out before recovery; released after the check returned"
+    );
+
     let operation = cli_start(&fixture);
     phase(&fixture, Phase::Recording);
     let first = backend.counts();
@@ -839,6 +1073,11 @@ pub fn isolated_audio_start_regression(
     );
     phase(&fixture, Phase::Failed);
     owner.with_controller(|c| assert!(c.message.contains("等待麦克风恢复超时")));
+    let error = fixture.call(&["dictation", "result", &operation], 1);
+    assert_eq!(
+        error["data"]["capture_failure"]["fault"]["stage"],
+        "recovering"
+    );
     resume.send(true).unwrap();
     released(&fixture);
     assert_eq!(backend.counts().2, first.2);
@@ -1445,6 +1684,23 @@ pub fn isolated_audio_start_regression(
 
     prepare();
     backend.set_samples(0, 0.);
+    let operation = cli_start(&fixture);
+    phase(&fixture, Phase::Recording);
+    let status = fixture.call(&["status"], 0);
+    assert_eq!(status["data"]["audio_capture"]["stage"], "first_frame");
+    phase(&fixture, Phase::Failed);
+    let result = fixture.call(&["dictation", "result", &operation], 1);
+    assert_eq!(
+        result["data"]["capture_failure"]["fault"]["stage"],
+        "first_frame"
+    );
+    assert_eq!(
+        result["data"]["capture_failure"]["fault"]["outcome"],
+        "timeout"
+    );
+    released(&fixture);
+    asr.assert_no_job();
+
     let first = backend.counts();
     let operation = cli_start(&fixture);
     phase(&fixture, Phase::Recording);
@@ -1460,9 +1716,124 @@ pub fn isolated_audio_start_regression(
     assert_eq!(result["data"]["fragment_available"], false);
     assert_eq!(cache_count(), 1);
     asr.assert_no_job();
-    backend.set_samples(1024, 0.125);
+    assert_eq!(
+        result["data"]["capture_failure"]["fault"]["outcome"],
+        "failed"
+    );
     println!("audio-start immediate stop: admitted input with zero frames did not submit ASR");
 
+    prepare();
+    backend.set_samples(1024, 0.125);
+    let (finish_write, writing) = backend.block_first_frame_write();
+    let operation = cli_start(&fixture);
+    until(|| writing.try_recv().is_ok());
+    let started = Instant::now();
+    let status = fixture.call(&["status"], 0);
+    assert!(started.elapsed() < Duration::from_secs(2));
+    assert_eq!(status["data"]["audio_capture"]["stage"], "checking_input");
+    phase(&fixture, Phase::Failed);
+    let result = fixture.call(&["dictation", "result", &operation], 1);
+    assert_eq!(
+        result["data"]["capture_failure"]["fault"]["stage"],
+        "first_frame"
+    );
+    assert_eq!(
+        result["data"]["capture_failure"]["fault"]["outcome"],
+        "timeout"
+    );
+    assert_eq!(
+        fixture.call(&["status"], 0)["data"]["audio_capture"]["lane_held"],
+        true
+    );
+    assert_eq!(cache_count(), 1);
+    finish_write.send(()).unwrap();
+    released(&fixture);
+    assert_eq!(cache_count(), 1);
+    asr.assert_no_job();
+    println!(
+        "audio-start blocked first write: controller timed out, late return did not publish first PCM or submit ASR"
+    );
+
+    prepare();
+    let first = backend.counts();
+    let (finish_write, writing) = backend.block_first_frame_write();
+    let operation = cli_start(&fixture);
+    until(|| writing.try_recv().is_ok());
+    backend.notify_engine_configuration();
+    finish_write.send(()).unwrap();
+    // Take no Stop action. Recovery must settle instead of opening a new
+    // tap on a recording whose first write could not be committed.
+    phase(&fixture, Phase::Failed);
+    released(&fixture);
+    assert_eq!(
+        backend.counts(),
+        (first.0 + 1, first.1 + 1, first.2 + 1, first.3 + 1)
+    );
+    let result = fixture.call(&["dictation", "result", &operation], 1);
+    assert_eq!(
+        result["data"]["capture_failure"]["fault"]["stage"],
+        "recovering"
+    );
+    assert_eq!(
+        result["data"]["capture_failure"]["fault"]["outcome"],
+        "failed"
+    );
+    assert_eq!(result["data"]["fragment_available"], false);
+    assert_eq!(result["data"]["retry_available"], false);
+    assert_eq!(cache_count(), 1);
+    asr.assert_no_job();
+    println!(
+        "audio-start first-write reconfiguration: failed before opening a replacement, without Stop or ASR"
+    );
+
+    use objc2_core_audio::kAudioHardwareIllegalOperationError as REJECTED;
+    for revoke_permission in [true, false] {
+        prepare();
+        let operation = cli_start(&fixture);
+        phase(&fixture, Phase::Recording);
+        sampled(&fixture);
+        let before = backend.counts();
+        backend.reject_next_binding(REJECTED);
+        let (resume, entered) = backend.block_final_recovery_check();
+        backend.set_default(2);
+        backend.disconnect(1);
+        until(|| entered.try_recv().is_ok());
+        assert_eq!(backend.counts().0, before.0 + 1);
+        if revoke_permission {
+            backend.set_authorized(false);
+        }
+        resume.send(()).unwrap();
+        phase(&fixture, Phase::Failed);
+        released(&fixture);
+        assert_eq!(backend.counts().2, before.2);
+        let status = fixture.call(&["status"], 0);
+        let capture = &status["data"]["audio_capture"];
+        assert_eq!(capture["fault"]["stage"], "recovering");
+        assert_eq!(capture["fault"]["outcome"], "failed");
+        let result = fixture.call(&["dictation", "result", &operation], 1);
+        assert_eq!(result["data"]["capture_failure"]["fault"], capture["fault"]);
+        assert_eq!(result["data"]["fragment_available"], false);
+        let record = journal(&fixture.socket)
+            .into_iter()
+            .find(|row| row["attempt"] == capture["attempt"] && row["event"] == "failure")
+            .unwrap();
+        if revoke_permission {
+            owner.with_controller(|c| assert!(c.message.contains("麦克风权限"), "{}", c.message));
+            assert!(capture["fault"].get("system_error").is_none());
+            assert!(record.get("system_error").is_none());
+        } else {
+            let system_error = json!({"domain": "NSOSStatusErrorDomain", "code": REJECTED});
+            assert_eq!(capture["fault"]["system_error"], system_error);
+            assert_eq!(record["system_error"], system_error);
+        }
+        assert_eq!(cache_count(), 1);
+        asr.assert_no_job();
+    }
+    println!(
+        "audio-start recovery verification: final permission failure had no native code, final binding rejection retained it"
+    );
+
+    prepare();
     ready_cue::exercise(&fixture, &backend, &asr, alert_probe, alert_count);
 
     prepare();
@@ -1473,6 +1844,22 @@ pub fn isolated_audio_start_regression(
     let _keep_init_blocked_until_process_exit = backend.block_next_open();
     cli_start(&fixture);
     until(|| backend.counts().0 > first.0);
+    phase(&fixture, Phase::Failed);
+    let status = fixture.call(&["status"], 0);
+    let capture = &status["data"]["audio_capture"];
+    assert_eq!(capture["fault"]["stage"], "input_node");
+    assert_eq!(capture["lane_held"], true);
+    let records: Vec<_> = journal(&fixture.socket)
+        .into_iter()
+        .filter(|record| record["attempt"] == capture["attempt"])
+        .collect();
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0]["event"], "failure");
+    assert_eq!(records[0]["lane_held"], true);
+    println!(
+        "audio-start quitting with unreleased input-node stall; attempt={}",
+        capture["attempt"].as_str().unwrap()
+    );
     assert_eq!(
         owner.should_terminate(sel!(applicationShouldTerminate:), &app),
         NSApplicationTerminateReply::TerminateNow

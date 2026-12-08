@@ -80,6 +80,8 @@ voiceport --json sources probe-cancel OPERATION
 
 ## GUI 听写失败或没有文字
 
+排查录音故障时，先看 `data.audio_capture.fault`、`data.audio_capture.lane_held` 和 `data.audio_input_busy`。`data.audio_capture_log` 提供退出后仍可读取的文件路径。详见[本机录音诊断](MICROPHONE.md#录音故障与本机诊断)。
+
 使用同一个 `--socket` 执行 `voiceport --json status`，将 `data.input.gui_diagnostics` 的 `session`、`generation` 与 `data.input.gui_receipt` 及正在排查的 GUI 尝试对齐。`capture.signal` 可用于区分未采到帧、静音、低电平以及已采到信号。需要打开下一步页面时，使用 `app open microphone` 查看输入设备和测试控件，或用 `app open settings` 查看来源与识别语言。页面内的操作仍由使用者触发。[信号档位和结果页规则](INPUT_DELIVERY.md#听写结果的投递详情)
 
 ## 已识别但未输入

@@ -1,8 +1,13 @@
 //! Independent offscreen AppKit processes sharing only a private history profile.
 use super::*;
-use crate::app::recent_dictations::workbench::verify_restored_history;
-use crate::controller::recent_dictations::MAX_ENTRY_BYTES;
-use crate::delivery::model::Failure;
+use crate::{
+    app::recent_dictations::workbench::verify_restored_history,
+    audio::{capture_trace::journal_path, devices::fixture::Backend},
+    controller::recent_dictations::MAX_ENTRY_BYTES,
+    delivery::model::Failure,
+    local_models::{CHATGPT, Catalog},
+    storage::Storage,
+};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
 const BUNDLE: &str = "com.example.VoicePortFixture";
@@ -139,6 +144,7 @@ pub fn isolated_history_restart_regression(mtm: MainThreadMarker, cli: &Path, ph
         fs::write(&history_file, serde_json::to_vec(&seed).unwrap()).unwrap();
     }
     let mut controller = Delegate::load_controller_preferences(&defaults.store);
+    controller.set_audio_capture_socket(&socket);
     controller.load_recent_dictations();
     let mut rig = SyntheticDictations::with_controller(controller);
     owner
@@ -277,6 +283,7 @@ pub fn isolated_history_restart_regression(mtm: MainThreadMarker, cli: &Path, ph
                 );
                 latest_output::verify_restored_repaste(&mut rig.controller, CONFIRMED);
             });
+            verify_history_during_audio_fault(&fixture, &mut rig, root, &entries);
             let (generation, target) = with_rig(&fixture, &mut rig, |rig| {
                 let (generation, target) = rig.begin_in_application(BUNDLE, true);
                 target.borrow_mut().confirm = false;
@@ -311,6 +318,16 @@ pub fn isolated_history_restart_regression(mtm: MainThreadMarker, cli: &Path, ph
         "empty" => {
             assert_eq!(list(), json!([]));
             assert_empty_snapshot(&history_file);
+            let old_socket = suite.join("restore-and-clear/control.sock");
+            assert!(!old_socket.exists());
+            let records = audio_start::journal(&old_socket);
+            assert_eq!(records.len(), 2);
+            assert_eq!(records[0]["attempt"], records[1]["attempt"]);
+            assert_eq!(records[0]["event"], "failure");
+            assert_eq!(records[1]["event"], "released");
+            println!(
+                "PASS restored profile: cleared history stayed empty and prior audio diagnostics survived exit"
+            );
         }
         "fault" => {
             assert_eq!(list(), json!([]));
@@ -640,6 +657,82 @@ pub fn isolated_history_restart_regression(mtm: MainThreadMarker, cli: &Path, ph
         "PASS history restart phase {phase} (pid {})",
         std::process::id()
     );
+}
+
+fn verify_history_during_audio_fault(
+    fixture: &Fixture<'_>,
+    rig: &mut SyntheticDictations,
+    root: &Path,
+    entries: &Value,
+) {
+    let backend = Backend::new(Storage::at(root.join("capture")));
+    with_rig(fixture, rig, |rig| {
+        rig.install_audio_input(backend.clone());
+        rig.controller.catalog = Catalog {
+            entries: vec![Entry {
+                id: CHATGPT.into(),
+                title: "Synthetic source".into(),
+                detail: String::new(),
+                source: Ok(SessionSource::ChatGpt),
+            }],
+        };
+    });
+    let status = || fixture.call(&["status"], 0)["data"].clone();
+    let repaste = status()["input"]["repaste"].clone();
+    assert_eq!(repaste["delivery"]["state"], "confirmed");
+    let list = || fixture.call(&["history", "list"], 0)["data"]["entries"].clone();
+    let history_file = root.join(HISTORY_FILE);
+    let stored = fs::read(&history_file).unwrap();
+    let resume = backend.block_next_open();
+    let operation = audio_start::cli_start(fixture);
+    let poll_until = |matches: &dyn Fn(&Controller) -> bool| {
+        audio_start::until(|| {
+            let mut done = false;
+            fixture.owner.with_controller(|c| {
+                c.poll_with_start_gate(|_| true);
+                done = matches(c);
+            });
+            done
+        });
+    };
+    poll_until(&|_| backend.counts().0 == 1);
+    let opening = status();
+    assert_eq!(opening["state"], "permissions");
+    assert_eq!(opening["audio_capture"]["stage"], "input_node");
+    assert_eq!(opening["input"]["repaste"], repaste);
+    assert_eq!(&list(), entries);
+
+    poll_until(&|c| c.state.phase == Phase::Failed);
+    let failed = status();
+    let capture = &failed["audio_capture"];
+    assert_eq!(failed["busy"], false);
+    assert_eq!(failed["audio_input_busy"], true);
+    assert_eq!(failed["input"]["repaste"], repaste);
+    assert_eq!(capture["attempt"], opening["audio_capture"]["attempt"]);
+    assert_eq!(capture["fault"]["stage"], "input_node");
+    assert_eq!(capture["fault"]["outcome"], "timeout");
+    assert_eq!(capture["lane_held"], true);
+    let path = journal_path(&fixture.socket);
+    assert_eq!(failed["audio_capture_log"].as_str(), path.to_str());
+    let result = fixture.call(&["dictation", "result", &operation], 1);
+    assert_eq!(result["data"]["capture_failure"]["fault"], capture["fault"]);
+    assert_eq!(&list(), entries);
+    assert_eq!(fs::read(&history_file).unwrap(), stored);
+
+    resume.send(true).unwrap();
+    audio_start::until(|| audio_start::journal(&fixture.socket).len() == 2);
+    let released = status();
+    assert_eq!(released["audio_input_busy"], false);
+    assert_eq!(released["audio_capture"]["stage"], "released");
+    assert_eq!(released["audio_capture"]["attempt"], capture["attempt"]);
+    assert_eq!(released["audio_capture"]["fault"], capture["fault"]);
+    let records = audio_start::journal(&fixture.socket);
+    assert_eq!(records[0]["attempt"], capture["attempt"]);
+    assert_eq!(records[1]["attempt"], capture["attempt"]);
+    assert_eq!(records[0]["event"], "failure");
+    assert_eq!(records[1]["event"], "released");
+    assert_eq!(backend.counts(), (1, 0, 0, 0));
+    println!("PASS restored profile: status, repaste receipt, history and audio failure coexist");
 }
 
 fn assert_empty_snapshot(path: &Path) {

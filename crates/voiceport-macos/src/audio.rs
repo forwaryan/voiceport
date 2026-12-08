@@ -23,11 +23,13 @@ use std::marker::PhantomData;
 use std::path::Path;
 use std::ptr::NonNull;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Instant;
 
+#[path = "audio_capture_trace.rs"]
+pub(crate) mod capture_trace;
 #[path = "audio_diagnostics.rs"]
 pub(crate) mod diagnostics;
 use diagnostics::{
@@ -35,7 +37,7 @@ use diagnostics::{
 };
 #[path = "audio_devices.rs"]
 pub(crate) mod devices;
-use devices::{InitialInput, OpenError, OpenInput, Route};
+use devices::{FirstFrameStep, InitialInput, OpenError, OpenInput, PublishFirstFrame, Route};
 #[path = "audio_level.rs"]
 pub(crate) mod level;
 #[path = "audio_recovery_pcm.rs"]
@@ -330,7 +332,14 @@ impl Recorder {
                 verify()?;
                 let bridge = recovery_pcm::FormatBridge::new(&input.format, &format)?;
                 let activity = activity.clone();
-                sink.attach(route, input, &verify, move || activity.accepting(), bridge)
+                sink.attach(
+                    route,
+                    input,
+                    &verify,
+                    move || activity.accepting(),
+                    bridge,
+                    true,
+                )
             })?;
             self.input = Some(input);
             self.route = Some(route);
@@ -382,7 +391,10 @@ impl Recorder {
         let confirmed_loss = input.revoke_and_confirm_loss(route);
         self.fragment_ownership_verified &= confirmed_loss;
         self.route = None;
-        self.input.take(); // Drain and revoke old tap access before opening another one.
+        {
+            let _release = capture_trace::enter(capture_trace::Stage::Releasing);
+            self.input.take(); // Drain and revoke old tap access before opening another one.
+        }
         check()?;
         let stop_during_loss = || {
             let reason = "麦克风在结束录音前已断开。";
@@ -408,15 +420,19 @@ impl Recorder {
         };
         let format = {
             let mut state = sink.state.lock().map_err(|_| "录音写入锁失效。")?;
-            // The old tap has drained and no replacement can deliver yet.
-            // Keep the capture diagnostics, but don't smooth across inputs.
+            // The old tap has drained. If reconfiguration revoked a first
+            // frame during its write, the existing file cannot be delivered.
+            if !state.valid {
+                return Err("无法写入完整录音，请重新录音。".into());
+            }
             state.diagnostics.clear_live_level();
             state.format.clone()
         };
         let verify_recovery = || {
-            check()?;
-            Self::check_microphone()?;
             check()
+                .and_then(|()| Self::check_microphone())
+                .and_then(|()| check())
+                .inspect_err(|_| capture_trace::clear_system_error())
         };
         let prepare =
             |new_format: &AVAudioFormat| recovery_pcm::FormatBridge::new(new_format, &format);
@@ -436,6 +452,10 @@ impl Recorder {
             Err(error) => {
                 // No replacement tap was admitted. An ordinary availability
                 // failure is distinct from failed identity or permission checks.
+                #[cfg(debug_assertions)]
+                if let Some(backend) = devices::fixture::current() {
+                    backend.before_final_recovery_check();
+                }
                 verify_recovery()?;
                 let unavailable = matches!(error, devices::OpenError::Unavailable(_));
                 let reason = format!("麦克风已断开，无法继续本轮录音：{}", error.message());
@@ -462,6 +482,7 @@ impl Recorder {
                     &verify_recovery,
                     move || activity.accepting(),
                     bridge,
+                    false,
                 )
             },
         );
@@ -580,7 +601,10 @@ impl Recorder {
         if let Some(events) = self.events.take() {
             events.active.store(false, Ordering::Release);
         }
-        self.input.take();
+        {
+            let _release = capture_trace::enter(capture_trace::Stage::Releasing);
+            self.input.take();
+        }
         self.published_level = None;
         if let Some(sink) = self.sink.take() {
             let (result, diagnostics) = sink.finish();
@@ -803,16 +827,41 @@ fn resolve_locale(language: &str, supported: &[String], preferred: &[String]) ->
     candidates.into_iter().next()
 }
 
-/// A one-shot signal from the sink, valid only while its original tap is live.
+/// One accepted frame is reported independently of whether the ready cue played.
+/// Expiry competes with the sink's first accepted frame, not with cue consumption.
 pub(crate) struct InitialFrames {
-    first_frame: Arc<AtomicBool>,
+    first_frame: Arc<AtomicU8>,
     tap: Weak<devices::TapGate>,
 }
 
 impl InitialFrames {
+    const WAITING: u8 = 0;
+    const RECEIVED: u8 = 1;
+    const CUE_CONSUMED: u8 = 2;
+
     fn take(&self) -> bool {
-        self.first_frame.swap(false, Ordering::AcqRel)
+        self.first_frame
+            .compare_exchange(
+                Self::RECEIVED,
+                Self::CUE_CONSUMED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
             && self.tap.upgrade().is_some_and(|tap| tap.is_valid())
+    }
+
+    fn received(&self) -> bool {
+        matches!(
+            self.first_frame.load(Ordering::Acquire),
+            Self::RECEIVED | Self::CUE_CONSUMED
+        )
+    }
+
+    fn expire(&self, now: Instant) -> bool {
+        self.tap
+            .upgrade()
+            .is_some_and(|tap| tap.expire_initial_at(now))
     }
 }
 
@@ -830,7 +879,7 @@ impl CaptureMeter {
 }
 
 struct Sink {
-    first_frame: Arc<AtomicBool>,
+    first_frame: Arc<AtomicU8>,
     state: Mutex<SinkState>,
     events: Arc<Events>,
     speech_active: Arc<AtomicBool>,
@@ -861,16 +910,23 @@ impl Sink {
         check: &impl Fn() -> Result<(), String>,
         accepting: impl Fn() -> bool + Send + Sync + 'static,
         bridge: Option<recovery_pcm::FormatBridge>,
+        initial_recording: bool,
     ) -> Result<(), OpenError> {
         let sink = self.clone();
-        if let Some(bridge) = bridge {
-            let bridge = Mutex::new(bridge);
-            input.attach(route, check, accepting, move |buffer| {
-                sink.consume_replacement(&bridge, buffer);
-            })
-        } else {
-            input.attach(route, check, accepting, move |buffer| sink.consume(buffer))
-        }
+        let bridge = bridge.map(Mutex::new);
+        input.attach_consumer(
+            route,
+            check,
+            accepting,
+            initial_recording,
+            move |buffer, publish| {
+                if let Some(bridge) = &bridge {
+                    sink.consume_replacement(bridge, buffer, publish);
+                } else {
+                    sink.consume_pcm(buffer, true, publish);
+                }
+            },
+        )
     }
 
     fn fail_route_conversion(&self, error: String) {
@@ -890,6 +946,7 @@ impl Sink {
         &self,
         bridge: &Mutex<recovery_pcm::FormatBridge>,
         buffer: &AVAudioPCMBuffer,
+        publish: PublishFirstFrame<'_>,
     ) {
         let level = {
             let Ok(mut state) = self.state.lock() else {
@@ -915,7 +972,7 @@ impl Sink {
             .map_err(|_| "备用麦克风转换锁失效。".to_owned())
             .and_then(|mut bridge| {
                 bridge.convert(buffer, |output| {
-                    let written = self.consume_pcm(output, false);
+                    let written = self.consume_pcm(output, false, publish);
                     accepted = Some(accepted.unwrap_or(true) && written);
                 })
             });
@@ -929,10 +986,16 @@ impl Sink {
             state.diagnostics.publish_live_level(level);
         }
     }
+    #[cfg(test)]
     fn consume(&self, buffer: &AVAudioPCMBuffer) {
-        self.consume_pcm(buffer, true);
+        self.consume_pcm(buffer, true, None);
     }
-    fn consume_pcm(&self, buffer: &AVAudioPCMBuffer, observe: bool) -> bool {
+    fn consume_pcm(
+        &self,
+        buffer: &AVAudioPCMBuffer,
+        observe: bool,
+        publish: PublishFirstFrame<'_>,
+    ) -> bool {
         let (event, accepted) = {
             let Ok(mut state) = self.state.lock() else {
                 self.events
@@ -946,29 +1009,41 @@ impl Sink {
                 state.diagnostics.callback();
             }
             let previous_frames = state.frames;
-            let event =
-                match state.consume(buffer, self.speech_active.load(Ordering::Acquire), observe) {
-                    Ok(false)
-                        if previous_frames == 0
-                            && state.frames > 0
-                            && state.local_error.is_none() =>
-                    {
-                        self.first_frame.store(true, Ordering::Release);
-                        None
-                    }
-                    Ok(true) => Some(AudioEvent::LimitReached),
-                    Ok(false) => state.local_error.take().map(AudioEvent::Failed),
-                    Err(error) => {
-                        state.valid = false;
-                        state.accepting = false;
-                        state.diagnostics.unavailable();
-                        Some(AudioEvent::Failed(format!(
-                            "录音写入失败，请重新录音：{error}"
-                        )))
-                    }
-                };
+            let event = match state.consume(
+                buffer,
+                self.speech_active.load(Ordering::Acquire),
+                observe,
+                publish,
+            ) {
+                Ok(false)
+                    if previous_frames == 0 && state.frames > 0 && state.local_error.is_none() =>
+                {
+                    let _ = self.first_frame.compare_exchange(
+                        InitialFrames::WAITING,
+                        InitialFrames::RECEIVED,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    );
+                    None
+                }
+                Ok(true) => Some(AudioEvent::LimitReached),
+                Ok(false) => state.local_error.take().map(AudioEvent::Failed),
+                Err(error) => {
+                    state.valid = false;
+                    state.accepting = false;
+                    state.diagnostics.unavailable();
+                    Some(AudioEvent::Failed(format!(
+                        "录音写入失败，请重新录音：{error}"
+                    )))
+                }
+            };
             if event.is_some() {
-                self.first_frame.store(false, Ordering::Release);
+                let _ = self.first_frame.compare_exchange(
+                    InitialFrames::RECEIVED,
+                    InitialFrames::CUE_CONSUMED,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                );
                 state.diagnostics.clear_live_level();
             }
             let accepted = event.is_none() && state.frames > previous_frames;
@@ -1032,6 +1107,7 @@ impl SinkState {
         buffer: &AVAudioPCMBuffer,
         speech_active: bool,
         observe: bool,
+        publish: PublishFirstFrame<'_>,
     ) -> Result<bool, String> {
         unsafe {
             if buffer.format() != self.format
@@ -1060,10 +1136,24 @@ impl SinkState {
                 buffer
             };
             let packet = self.local.as_ref().map(|_| copy_pcm(input)).transpose()?;
+            if publish.is_some_and(|admit| !admit(FirstFrameStep::Check)) {
+                return Ok(false);
+            }
             self.writer
                 .as_mut()
                 .ok_or("录音写入器已关闭。")?
                 .write(input)?;
+            #[cfg(debug_assertions)]
+            if publish.is_some()
+                && self.frames == 0
+                && let Some(backend) = devices::fixture::current()
+            {
+                backend.after_first_frame_write();
+            }
+            if publish.is_some_and(|admit| !admit(FirstFrameStep::Check)) {
+                self.valid = false;
+                return Ok(false);
+            }
             if let (Some(local), Some(packet)) = (&self.local, packet)
                 && let Err(error) = local.send(packet)
             {
@@ -1076,6 +1166,10 @@ impl SinkState {
             }
             if let Some(request) = &self.request {
                 request.appendAudioPCMBuffer(input);
+            }
+            if publish.is_some_and(|admit| !admit(FirstFrameStep::Publish)) {
+                self.valid = false;
+                return Ok(false);
             }
             self.frames += count;
             if self.frames == self.maximum_frames {
@@ -1954,7 +2048,7 @@ mod tests {
             let (result, diagnostics) = sink.finish();
             let frames_observed = frames.unwrap_or(0);
             assert_eq!(
-                sink.first_frame.load(Ordering::Acquire),
+                sink.first_frame.load(Ordering::Acquire) == InitialFrames::RECEIVED,
                 frames_observed > 0,
                 "{case}"
             );
@@ -2198,7 +2292,7 @@ mod tests {
                     .unwrap()
                     .admit(&check, |route, input| {
                         let bridge = recovery_pcm::FormatBridge::new(&input.format, &target)?;
-                        sink.attach(route, input, &check, || true, bridge)
+                        sink.attach(route, input, &check, || true, bridge, false)
                     })
                     .unwrap();
                 assert_eq!(level.read(Instant::now), None);
@@ -2248,7 +2342,7 @@ mod tests {
         let bridge = recovery_pcm::FormatBridge::new(&replacement, &original)
             .unwrap()
             .unwrap();
-        sink.consume_replacement(&Mutex::new(bridge), &incoming);
+        sink.consume_replacement(&Mutex::new(bridge), &incoming, None);
         let (result, diagnostics) = sink.finish();
         result.unwrap();
         assert_eq!(diagnostics.signal, InputSignal::Signal);

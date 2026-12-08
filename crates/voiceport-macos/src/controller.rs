@@ -2,6 +2,9 @@
 use crate::{
     audio::{
         AudioEvent, Recorder,
+        capture_trace::{
+            self, Origin, Outcome as AudioOutcome, Stage as AudioStage, Trace as AudioTrace,
+        },
         diagnostics::{CaptureDiagnostics, InputSignal, StageTimer, StageTimings},
         worker::{self as audio, Capture, Reply as CaptureReply},
     },
@@ -33,6 +36,7 @@ use latest_output::LatestOutput;
 
 use std::sync::Mutex;
 use std::{
+    path::Path,
     sync::{
         Arc,
         mpsc::{self, Receiver, Sender, SyncSender, TryRecvError, TrySendError},
@@ -347,6 +351,9 @@ pub struct Controller {
     recorder: Recorder,
     audio_lane: audio::Lane,
     capture: Option<Capture>,
+    capture_trace: Option<AudioTrace>,
+    audio_capture_log: Option<Arc<capture_trace::Journal>>,
+    capture_failure_until: Option<Instant>,
     capture_incoming: Option<Incoming>,
     capture_route: Option<String>,
     capture_recovered: bool,
@@ -517,6 +524,9 @@ impl Controller {
             recorder: Recorder::new(),
             audio_lane: audio::Lane::default(),
             capture: None,
+            capture_trace: None,
+            audio_capture_log: None,
+            capture_failure_until: None,
             capture_incoming: None,
             capture_route: None,
             capture_recovered: false,
@@ -677,20 +687,44 @@ impl Controller {
             .gui_receipt
             .as_ref()
             .filter(|_| !self.gui_owns_delivery || !self.delivery.original_focus_changed());
-        crate::status_overlay::Snapshot::project(
+        let mut snapshot = crate::status_overlay::Snapshot::project(
             &self.state,
             attempt.map(|receipt| (receipt.generation, receipt.transcription)),
             self.gui_owns_delivery && self.delivery.has_pending(),
             self.overlay_origin_pid,
             self.capture_stage(),
-        )
+        );
+        if attempt.is_some_and(|receipt| self.state.accepts(receipt.generation))
+            && matches!(self.state.phase, Phase::Failed | Phase::Stopping)
+            && self
+                .capture_failure_until
+                .is_some_and(|until| Instant::now() < until)
+            && let Some(fault) = self.audio_capture_fault()
+        {
+            snapshot.stage = Some(crate::status_overlay::Stage::CaptureFailed(fault.stage));
+        }
+        snapshot
     }
 
     pub(crate) fn capture_stage(&self) -> Option<crate::status_overlay::CaptureStage> {
         use crate::status_overlay::CaptureStage;
-        self.capture.as_ref()?;
+        let capture = self.capture.as_ref()?;
         match self.state.phase {
+            Phase::Permissions
+                if self
+                    .audio_capture_status()
+                    .is_some_and(|s| s.stage == AudioStage::Starting) =>
+            {
+                Some(CaptureStage::Starting)
+            }
             Phase::Permissions => Some(CaptureStage::Opening),
+            Phase::Recording
+                if !self.capture_recovered
+                    && self.capture_route.is_some()
+                    && capture.waiting_for_first_frame() =>
+            {
+                Some(CaptureStage::FirstFrame)
+            }
             Phase::Recording => Some(
                 match (self.capture_route.is_some(), self.capture_recovered) {
                     (true, false) => CaptureStage::Recording,
@@ -900,6 +934,58 @@ impl Controller {
     pub(crate) fn audio_input_busy(&self) -> bool {
         self.audio_lane.busy()
     }
+
+    pub(crate) fn set_audio_capture_socket(&mut self, path: &Path) {
+        self.audio_capture_log = Some(capture_trace::Journal::for_socket(path));
+    }
+
+    pub(crate) fn audio_capture_log(&self) -> Option<&Path> {
+        self.audio_capture_log
+            .as_deref()
+            .map(capture_trace::Journal::path)
+    }
+
+    fn current_capture_trace(&self) -> Option<&AudioTrace> {
+        self.capture_trace
+            .as_ref()
+            .filter(|trace| self.state.accepts(trace.generation()))
+    }
+
+    pub(crate) fn audio_capture_status(&self) -> Option<capture_trace::Snapshot<'_>> {
+        Some(self.current_capture_trace()?.snapshot())
+    }
+
+    pub(crate) fn audio_capture_fault(&self) -> Option<capture_trace::Fault> {
+        self.audio_capture_status()?.fault
+    }
+
+    fn note_audio_fault(
+        &mut self,
+        stage: Option<AudioStage>,
+        outcome: AudioOutcome,
+    ) -> Option<capture_trace::Fault> {
+        let fault = self.current_capture_trace()?.failure(stage, outcome);
+        self.capture_failure_until = Some(Instant::now() + audio::WAIT);
+        Some(fault)
+    }
+
+    fn describe_audio_failure(
+        &mut self,
+        detail: String,
+        stage: Option<AudioStage>,
+        outcome: AudioOutcome,
+    ) -> String {
+        match self.note_audio_fault(stage, outcome) {
+            Some(fault)
+                if outcome != AudioOutcome::Failed || fault.stage == AudioStage::FirstFrame =>
+            {
+                fault.message.into()
+            }
+            Some(fault) => format!("{}。{detail}", fault.message),
+            None => detail,
+        }
+    }
+
     pub(crate) fn read_microphones(&self) -> Result<audio::Inventory, String> {
         self.audio_lane.inventory()
     }
@@ -1135,6 +1221,16 @@ impl Controller {
                 }
             });
         if let Some((generation, use_speech)) = prepared {
+            self.capture_trace = Some(AudioTrace::new(
+                generation,
+                match start {
+                    GuiStartOrigin::Shortcut(_) => Origin::Shortcut,
+                    GuiStartOrigin::Menu { .. } => Origin::Menu,
+                    GuiStartOrigin::Frontmost => Origin::Window,
+                },
+                self.audio_capture_log.clone(),
+            ));
+            self.capture_failure_until = None;
             self.recorded_menu = match start {
                 GuiStartOrigin::Menu { controls, .. } => Some(controls.clone()),
                 _ => None,
@@ -1231,6 +1327,12 @@ impl Controller {
         permissions: impl FnOnce() -> (&'static str, &'static str),
     ) -> Option<u64> {
         let (generation, use_speech) = self.prepare_start(source, language, automatic)?;
+        self.capture_trace = Some(AudioTrace::new(
+            generation,
+            Origin::Pinned,
+            self.audio_capture_log.clone(),
+        ));
+        self.capture_failure_until = None;
         // CLI operations consume existing grants only. Speech is optional;
         // an undecided grant must not open an authorization dialog.
         let (microphone, speech) = permissions();
@@ -1614,7 +1716,14 @@ impl Controller {
                     self.state.transcribe();
                     self.message = "正在停止麦克风并完成录音…".into();
                 }
-                Err(error) => self.fail_capture(error),
+                Err(error) => {
+                    let message = self.describe_audio_failure(
+                        error,
+                        Some(AudioStage::Stopping),
+                        AudioOutcome::Failed,
+                    );
+                    self.fail_capture(message);
+                }
             }
             return;
         }
@@ -2181,8 +2290,13 @@ impl Controller {
 
     pub(crate) fn poll_with_start_gate(&mut self, start_allowed: impl FnMut(u64) -> bool) {
         self.poll_inner(start_allowed, |c, speech, generation, local| {
+            let trace = c.current_capture_trace().cloned().unwrap_or_else(|| {
+                AudioTrace::new(generation, Origin::Other, c.audio_capture_log.clone())
+            });
+            c.capture_trace = Some(trace.clone());
             c.capture = Some(Capture::begin(
                 &c.audio_lane,
+                trace,
                 audio::Start {
                     generation,
                     events: c.events_tx.clone(),
@@ -2288,6 +2402,14 @@ impl Controller {
             return;
         }
         let now = Instant::now();
+        if self.state.phase == Phase::Recording
+            && !capture.input_lost()
+            && capture.expire_first_frame(now)
+        {
+            let fault = self.note_audio_fault(Some(AudioStage::FirstFrame), AudioOutcome::Timeout);
+            self.fail_capture(fault.expect("native capture has a trace").message.into());
+            return;
+        }
         if opening {
             if !start_allowed(generation) {
                 self.cancel_released_shortcut();
@@ -2298,19 +2420,34 @@ impl Controller {
                 return;
             }
             if now >= capture.deadline {
-                self.fail_start(audio::START_TIMEOUT.into());
+                let fault = self.note_audio_fault(None, AudioOutcome::Timeout);
+                self.fail_start(
+                    fault
+                        .map_or(audio::START_TIMEOUT, |fault| fault.message)
+                        .into(),
+                );
                 return;
             }
         } else if let Some(deadline) = self.capture_stop {
             if now >= deadline {
-                self.fail_capture(audio::STOP_TIMEOUT.into());
+                let fault = self.note_audio_fault(None, AudioOutcome::Timeout);
+                self.fail_capture(
+                    fault
+                        .map_or(audio::STOP_TIMEOUT, |fault| fault.message)
+                        .into(),
+                );
                 return;
             }
         } else if let Some(check) = capture.checking() {
             match self.input_check {
                 Some((current, deadline)) if current == check => {
                     if now >= deadline {
-                        self.fail_capture(audio::RECOVERY_TIMEOUT.into());
+                        let fault = self.note_audio_fault(None, AudioOutcome::Timeout);
+                        self.fail_capture(
+                            fault
+                                .map_or(audio::RECOVERY_TIMEOUT, |fault| fault.message)
+                                .into(),
+                        );
                         return;
                     }
                 }
@@ -2329,6 +2466,7 @@ impl Controller {
         match reply {
             CaptureReply::Prepared if opening => {
                 if let Err(message) = capture.commit() {
+                    self.note_audio_fault(None, AudioOutcome::Failed);
                     self.fail_start(message);
                 }
             }
@@ -2364,7 +2502,18 @@ impl Controller {
                 result,
                 diagnostics,
             } if self.capture_stop.take().is_some() => {
-                let recording = result.and_then(|()| capture.take_finalized());
+                let recording = result
+                    .and_then(|()| capture.take_finalized())
+                    .map_err(|message| {
+                        let stage = if diagnostics.is_some_and(|d| {
+                            matches!(d.signal, InputSignal::NoCallbacks | InputSignal::NoFrames)
+                        }) {
+                            AudioStage::FirstFrame
+                        } else {
+                            AudioStage::Stopping
+                        };
+                        self.describe_audio_failure(message, Some(stage), AudioOutcome::Failed)
+                    });
                 self.seal_gui_capture(diagnostics);
                 if recording.is_ok() {
                     self.capture = None;
@@ -2380,12 +2529,35 @@ impl Controller {
                 self.capture = None;
                 self.seal_gui_capture(diagnostics);
                 match fragment {
-                    Ok(fragment) => self.settle_capture_failure(reason, Some(fragment)),
+                    Ok(fragment) => {
+                        let stage = if self.capture_stop.is_some() {
+                            AudioStage::Stopping
+                        } else {
+                            AudioStage::Recovering
+                        };
+                        let message =
+                            self.describe_audio_failure(reason, Some(stage), AudioOutcome::Failed);
+                        self.settle_capture_failure(message, Some(fragment));
+                    }
                     Err(message) => self.fail_capture(message),
                 }
             }
-            CaptureReply::Failed(message) if opening => self.fail_start(message),
-            CaptureReply::Failed(message) => self.fail_capture(message),
+            CaptureReply::Failed(message) => {
+                let outcome = if matches!(
+                    message.as_str(),
+                    audio::START_TIMEOUT | audio::RECOVERY_TIMEOUT
+                ) {
+                    AudioOutcome::Timeout
+                } else {
+                    AudioOutcome::Failed
+                };
+                let message = self.describe_audio_failure(message, None, outcome);
+                if opening {
+                    self.fail_start(message);
+                } else {
+                    self.fail_capture(message);
+                }
+            }
             _ => {}
         }
     }
@@ -2518,6 +2690,7 @@ impl Controller {
                         continue;
                     }
                     if !microphone {
+                        self.note_audio_fault(Some(AudioStage::Permission), AudioOutcome::Denied);
                         self.state.permissions(generation, false);
                         self.discard_recording();
                         self.message = "请在系统设置中允许 VoicePort 使用麦克风。".into();
@@ -2555,7 +2728,14 @@ impl Controller {
                             let lease = None;
                             self.capture_started(generation, preview, lease, incoming);
                         }
-                        Err(message) => self.fail_start(message),
+                        Err(message) => {
+                            let message = self.describe_audio_failure(
+                                message,
+                                Some(AudioStage::Opening),
+                                AudioOutcome::Failed,
+                            );
+                            self.fail_start(message);
+                        }
                     }
                 }
                 AudioEvent::Partial(text) if self.state.phase == Phase::Recording => {
@@ -2578,7 +2758,11 @@ impl Controller {
                     }
                 }
                 AudioEvent::Failed(message) if self.state.phase == Phase::Recording => {
-                    self.message = message;
+                    self.message = self.describe_audio_failure(
+                        message,
+                        Some(AudioStage::Recording),
+                        AudioOutcome::Failed,
+                    );
                     self.state.phase = Phase::Failed;
                     self.started = None;
                     self.cancel_capture();

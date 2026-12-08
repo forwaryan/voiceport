@@ -1,5 +1,6 @@
 //! CoreAudio input inventory and verified, per-engine input routing. Never sets
 //! the Mac's default device. HAL object IDs are transient; only UIDs are saved.
+use super::capture_trace::{self, Stage};
 use core_foundation::{
     base::TCFType,
     string::{CFString, CFStringRef},
@@ -240,17 +241,23 @@ fn open_route<T>(
             error
         }
     };
-    check()?;
-    // Start observing before the HAL captures the ID for the combined lookup.
-    let admission = Arc::new(DefaultAdmission::default());
-    let listener = inventory.observe_default(&admission)?;
-    check()?;
-    let device = inventory.default_candidate()?.ok_or_else(|| {
-        failed(OpenError::Unavailable(
-            "macOS 当前没有可用的系统输入。".into(),
-        ))
-    })?;
-    check()?;
+    let default = || -> Result<_, OpenError> {
+        check()?;
+        // Start observing before the HAL captures the ID for the combined lookup.
+        let admission = Arc::new(DefaultAdmission::default());
+        let listener = inventory.observe_default(&admission)?;
+        check()?;
+        let device = inventory.default_candidate()?.ok_or_else(|| {
+            failed(OpenError::Unavailable(
+                "macOS 当前没有可用的系统输入。".into(),
+            ))
+        })?;
+        check()?;
+        Ok((device, admission, listener))
+    };
+    // If this fails we are not returning the earlier preferred-device error.
+    let (device, admission, listener) =
+        default().inspect_err(|_| capture_trace::clear_system_error())?;
     if let Some((preferred, error)) = rejected
         && device.same_input(&preferred)
     {
@@ -264,12 +271,14 @@ fn open_route<T>(
     let input = match open(&device, Some(&watch)).map_err(failed) {
         Err(error @ OpenError::Unavailable(_)) if recovered => {
             let still_default = inventory
-                .default_candidate()?
+                .default_candidate()
+                .inspect_err(|_| capture_trace::clear_system_error())?
                 .is_some_and(|current| device.same_input(&current));
-            check()?;
+            check().inspect_err(|_| capture_trace::clear_system_error())?;
             return Err(if still_default && watch.verify(inventory, check).is_ok() {
                 error
             } else {
+                capture_trace::clear_system_error();
                 OpenError::Unverified(INPUT_CHANGED.into())
             });
         }
@@ -491,6 +500,7 @@ pub(super) fn system_input_preview() -> Result<Device, String> {
 
 fn binding_status(code: i32) -> Result<(), OpenError> {
     status(code).map_err(|message| {
+        capture_trace::native_failed(Some(code as isize));
         if code == kAudioHardwareIllegalOperationError {
             OpenError::BindingRejected(message)
         } else {
@@ -500,15 +510,15 @@ fn binding_status(code: i32) -> Result<(), OpenError> {
 }
 
 fn engine_start_error(error: Retained<NSError>) -> OpenError {
-    if error.code() == kAudioHardwareIllegalOperationError as isize
-        && &*error.domain() == unsafe { NSOSStatusErrorDomain }
-    {
+    let os_status = (&*error.domain() == unsafe { NSOSStatusErrorDomain }).then(|| error.code());
+    capture_trace::native_failed(os_status);
+    if os_status == Some(kAudioHardwareIllegalOperationError as isize) {
         OpenError::EngineStartRejected(format!(
             "启动麦克风时系统音频拒绝操作（CoreAudio {}）。",
             error.code()
         ))
     } else {
-        OpenError::Unavailable(super::native_error(error))
+        OpenError::Unavailable("系统未能启动麦克风。".into())
     }
 }
 
@@ -535,7 +545,14 @@ fn unit_device(node: &AVAudioInputNode) -> Result<u32, String> {
     Ok(id)
 }
 
-type Consumer = dyn Fn(&AVAudioPCMBuffer) + Send + Sync;
+#[derive(Clone, Copy)]
+pub(super) enum FirstFrameStep {
+    Check,
+    Publish,
+}
+
+pub(super) type PublishFirstFrame<'a> = Option<&'a dyn Fn(FirstFrameStep) -> bool>;
+type Consumer = dyn Fn(&AVAudioPCMBuffer, PublishFirstFrame<'_>) + Send + Sync;
 
 // The first configuration notification can suspend a tap that has yet to
 // deliver a frame. Revalidation is one-shot; other invalidations are permanent.
@@ -543,6 +560,7 @@ type Consumer = dyn Fn(&AVAudioPCMBuffer) + Send + Sync;
 pub(super) struct TapGate {
     consumer: Mutex<Option<Box<Consumer>>>,
     state: AtomicU8,
+    initial_deadline: OnceLock<Instant>,
     verified: OnceLock<VerifiedTap>,
 }
 
@@ -558,12 +576,44 @@ impl TapGate {
     const ADMITTING: u8 = 3;
     const STREAMING: u8 = 4;
     const CLOSED: u8 = 5;
+    const INITIAL_ADMITTING: u8 = 6;
+    const INITIAL_EXPIRED: u8 = 7;
 
     pub(super) fn is_valid(&self) -> bool {
         matches!(
             self.state_at(tap_now),
-            Self::STARTING | Self::VERIFIED | Self::ADMITTING | Self::STREAMING
+            Self::STARTING
+                | Self::INITIAL_ADMITTING
+                | Self::VERIFIED
+                | Self::ADMITTING
+                | Self::STREAMING
         )
+    }
+
+    fn initial_expired(&self) -> bool {
+        self.state.load(Ordering::Acquire) == Self::INITIAL_EXPIRED
+    }
+
+    /// The original tap shares this deadline with the Controller. Keep expiry
+    /// latched even when the callback detects it before the Controller polls.
+    /// Reconfigured taps retain the existing verified-frame deadline.
+    pub(super) fn expire_initial_at(&self, now: Instant) -> bool {
+        if self
+            .initial_deadline
+            .get()
+            .is_some_and(|deadline| now >= *deadline)
+        {
+            return match self
+                .state
+                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |state| {
+                    matches!(state, Self::STARTING | Self::INITIAL_ADMITTING)
+                        .then_some(Self::INITIAL_EXPIRED)
+                }) {
+                Ok(_) | Err(Self::INITIAL_EXPIRED) => true,
+                Err(_) => false,
+            };
+        }
+        self.initial_expired()
     }
 
     fn awaiting_first_frame(state: u8) -> bool {
@@ -596,12 +646,10 @@ impl TapGate {
     fn configuration_changed(&self) {
         let _ = self
             .state
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |state| {
-                Some(if state == Self::STARTING {
-                    Self::SUSPENDED
-                } else {
-                    Self::CLOSED
-                })
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |state| match state {
+                Self::STARTING => Some(Self::SUSPENDED),
+                Self::INITIAL_EXPIRED => None,
+                _ => Some(Self::CLOSED),
             });
     }
 
@@ -640,10 +688,17 @@ impl TapGate {
         buffer: &AVAudioPCMBuffer,
         expected_format: &AVAudioFormat,
         host_time: impl FnOnce() -> Option<u64>,
-        now: impl FnOnce() -> Instant,
+        now: impl Fn() -> Instant,
     ) {
         let mut state = self.state.load(Ordering::Acquire);
-        if matches!(state, Self::SUSPENDED | Self::ADMITTING | Self::CLOSED) {
+        if matches!(
+            state,
+            Self::SUSPENDED
+                | Self::ADMITTING
+                | Self::INITIAL_ADMITTING
+                | Self::CLOSED
+                | Self::INITIAL_EXPIRED
+        ) {
             return;
         }
         // A native callback can deliver buffered PCM captured while admission
@@ -659,6 +714,63 @@ impl TapGate {
             && let Some(consume) = slot.as_ref()
         {
             let nonempty = unsafe { buffer.frameLength() } != 0;
+            if state == Self::STARTING && self.initial_deadline.get().is_some() {
+                if !nonempty {
+                    if !self.expire_initial_at(now()) && self.state.load(Ordering::Acquire) == state
+                    {
+                        consume(buffer, None);
+                    }
+                    return;
+                }
+                if self
+                    .state
+                    .compare_exchange(
+                        state,
+                        Self::INITIAL_ADMITTING,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    )
+                    .is_err()
+                {
+                    return;
+                }
+                if !self.expire_initial_at(now())
+                    && self.state.load(Ordering::Acquire) == Self::INITIAL_ADMITTING
+                {
+                    // Commit from inside the consumer, only after its potentially
+                    // blocking work. Expiry can still revoke the pending claim.
+                    consume(
+                        buffer,
+                        Some(&|step| {
+                            if self.expire_initial_at(now()) {
+                                return false;
+                            }
+                            match step {
+                                FirstFrameStep::Check => matches!(
+                                    self.state.load(Ordering::Acquire),
+                                    Self::INITIAL_ADMITTING | Self::STREAMING
+                                ),
+                                FirstFrameStep::Publish => matches!(
+                                    self.state.compare_exchange(
+                                        Self::INITIAL_ADMITTING,
+                                        Self::STREAMING,
+                                        Ordering::AcqRel,
+                                        Ordering::Acquire,
+                                    ),
+                                    Ok(_) | Err(Self::STREAMING)
+                                ),
+                            }
+                        }),
+                    );
+                }
+                let _ = self.state.compare_exchange(
+                    Self::INITIAL_ADMITTING,
+                    Self::STARTING,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                );
+                return;
+            }
             if state == Self::VERIFIED && nonempty {
                 // Claim admission after qualifying the buffer. A subsequent
                 // pre-deadline sample proves the claim was timely. Until it
@@ -683,7 +795,7 @@ impl TapGate {
                 .compare_exchange(state, next, Ordering::AcqRel, Ordering::Acquire)
                 .is_ok()
             {
-                consume(buffer);
+                consume(buffer, None);
             }
         }
     }
@@ -856,12 +968,18 @@ impl ReopenBudget {
             {
                 return Err(error.without_startup_retry());
             }
-            verify()?;
+            if let Err(verification) = verify() {
+                // The original native rejection did not cause this returned
+                // error: no second native operation was attempted.
+                capture_trace::clear_system_error();
+                return Err(verification);
+            }
             if self.remaining == 0 {
                 return Err(error.without_startup_retry());
             }
             self.retry_startup_rejection &= !rejection;
             self.remaining -= 1;
+            capture_trace::clear_system_error();
             result = open();
         }
     }
@@ -1077,6 +1195,8 @@ impl OpenInput {
             }
             Ok(())
         };
+        capture_trace::clear_system_error();
+        let _opening = capture_trace::enter(Stage::Opening);
         check_admission()?;
         if crate::acceptance::current().is_some() {
             let pinned = verify_acceptance_input(device);
@@ -1101,7 +1221,10 @@ impl OpenInput {
         check()?;
         let engine = unsafe { AVAudioEngine::new() };
         check()?;
-        let node = unsafe { engine.inputNode() };
+        let node = {
+            let _input_node = capture_trace::enter(Stage::InputNode);
+            unsafe { engine.inputNode() }
+        };
         check()?;
         let unit = unsafe { node.audioUnit() };
         if unit.is_null() {
@@ -1183,9 +1306,12 @@ impl OpenInput {
             InputEngine::Synthetic(_) => unreachable!(),
         };
         check()?;
-        unsafe { native.engine.prepare() };
-        check()?;
-        let started = unsafe { native.engine.startAndReturnError() }.map_err(engine_start_error);
+        let started = {
+            let _starting = capture_trace::enter(Stage::Starting);
+            unsafe { native.engine.prepare() };
+            check()?;
+            unsafe { native.engine.startAndReturnError() }.map_err(engine_start_error)
+        };
         input.verify_opened(device, check, started)?;
         Ok((input, prepared))
     }
@@ -1196,13 +1322,15 @@ impl OpenInput {
         check: &impl Fn() -> Result<(), String>,
         started: Result<(), OpenError>,
     ) -> Result<(), OpenError> {
-        check()?;
+        let verify = || check().inspect_err(|_| capture_trace::clear_system_error());
+        verify()?;
         let matches = started.map(|()| self.matches(device));
-        check()?;
+        verify()?;
         // A started engine can be provisionally prepared with its tap closed.
         // The route (including the default listener) is checked before admission.
         if !(self.gate.is_valid() || self.gate.suspended() && matches!(matches.as_ref(), Ok(true)))
         {
+            capture_trace::clear_system_error();
             return Err(OpenError::Reconfigured);
         }
         if !matches? {
@@ -1250,6 +1378,19 @@ impl OpenInput {
         accepting: impl Fn() -> bool + Send + Sync + 'static,
         consume: impl Fn(&AVAudioPCMBuffer) + Send + Sync + 'static,
     ) -> Result<(), OpenError> {
+        self.attach_consumer(route, check, accepting, false, move |buffer, _| {
+            consume(buffer)
+        })
+    }
+
+    pub(super) fn attach_consumer(
+        &self,
+        route: &Route,
+        check: &impl Fn() -> Result<(), String>,
+        accepting: impl Fn() -> bool + Send + Sync + 'static,
+        initial_recording: bool,
+        consume: impl Fn(&AVAudioPCMBuffer, PublishFirstFrame<'_>) + Send + Sync + 'static,
+    ) -> Result<(), OpenError> {
         check()?;
         if let Some(watch) = &self.default_watch {
             // Details/UID and Speech setup can block. Read only the default ID
@@ -1284,9 +1425,19 @@ impl OpenInput {
         if !accepting() {
             return Err(OpenError::AdmissionClosed);
         }
-        *slot = Some(Box::new(move |buffer| {
+        if initial_recording {
+            // Publish the one shared cutoff before the tap can run the sink.
+            self.gate
+                .initial_deadline
+                .set(Instant::now() + super::worker::WAIT)
+                .unwrap();
+        }
+        *slot = Some(Box::new(move |buffer, publish| {
             if accepting() {
-                consume(buffer);
+                match publish {
+                    Some(publish) => consume(buffer, Some(&|step| accepting() && publish(step))),
+                    None => consume(buffer, None),
+                }
             }
         }));
         #[cfg(debug_assertions)]
@@ -1385,7 +1536,8 @@ impl OpenInput {
 
     pub fn healthy(&mut self, route: &Route, force: bool) -> bool {
         if !self.gate.is_valid() {
-            return false;
+            // First-frame expiry is a failed attempt, not an input disconnect.
+            return !force && self.gate.initial_expired();
         }
         #[cfg(debug_assertions)]
         if let InputEngine::Synthetic(input) = &self.native {
@@ -1402,6 +1554,7 @@ impl OpenInput {
 
 impl Drop for OpenInput {
     fn drop(&mut self) {
+        let _release = capture_trace::enter(Stage::Releasing);
         self.gate.close();
         match &self.native {
             InputEngine::Native(input) => unsafe {
@@ -1518,7 +1671,7 @@ mod tests {
         let gate = TapGate::default();
         let callbacks = Arc::new(AtomicUsize::new(0));
         let observed = callbacks.clone();
-        *gate.consumer.lock().unwrap() = Some(Box::new(move |_| {
+        *gate.consumer.lock().unwrap() = Some(Box::new(move |_, _| {
             observed.fetch_add(1, Ordering::Relaxed);
         }));
 
@@ -1541,6 +1694,78 @@ mod tests {
     }
 
     #[test]
+    fn original_tap_does_not_deliver_pcm_at_or_after_its_deadline() {
+        use std::sync::atomic::AtomicU32;
+
+        let (format, buffer) = super::super::tests::synthetic_buffer(48_000., 1, 32);
+        let (_, empty) = super::super::tests::synthetic_buffer(48_000., 1, 1);
+        unsafe { empty.setFrameLength(0) };
+        let deadline = Instant::now() + super::super::worker::WAIT;
+        let before = deadline - Duration::from_nanos(1);
+        for at in [before, deadline, deadline + Duration::from_millis(60)] {
+            let gate = TapGate::default();
+            gate.initial_deadline.set(deadline).unwrap();
+            let frames = Arc::new(AtomicU32::new(0));
+            let observed = frames.clone();
+            *gate.consumer.lock().unwrap() = Some(Box::new(move |pcm, admit| {
+                let length = unsafe { pcm.frameLength() };
+                if length != 0 && admit.unwrap()(FirstFrameStep::Publish) {
+                    observed.fetch_add(length, Ordering::Release);
+                }
+            }));
+            gate.consume_at(&empty, &format, || None, || before);
+            assert_eq!(frames.load(Ordering::Acquire), 0);
+            gate.consume_at(&buffer, &format, || None, || at);
+            assert_eq!(
+                frames.load(Ordering::Acquire),
+                if at == before { 32 } else { 0 }
+            );
+            assert_eq!(gate.expire_initial_at(deadline), at != before);
+        }
+    }
+
+    #[test]
+    fn original_first_frame_publication_can_be_revoked_during_consume() {
+        use std::sync::mpsc;
+
+        let gate = TapGate::default();
+        let deadline = Instant::now() + super::super::worker::WAIT;
+        gate.initial_deadline.set(deadline).unwrap();
+        let (entered, wait_entered) = mpsc::channel();
+        let (resume, wait_resume) = mpsc::channel();
+        let (accepted, wait_result) = mpsc::channel();
+        let wait_resume = Mutex::new(wait_resume);
+        *gate.consumer.lock().unwrap() = Some(Box::new(move |_, admit| {
+            let admit = admit.unwrap();
+            entered.send(()).unwrap();
+            wait_resume
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(2))
+                .unwrap();
+            accepted.send(admit(FirstFrameStep::Publish)).unwrap();
+        }));
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                autoreleasepool(|_| {
+                    let (format, pcm) = super::super::tests::synthetic_buffer(48_000., 1, 32);
+                    gate.consume_at(
+                        &pcm,
+                        &format,
+                        || None,
+                        || deadline - Duration::from_nanos(1),
+                    );
+                })
+            });
+            wait_entered.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert!(gate.expire_initial_at(deadline));
+            assert!(!gate.is_valid());
+            resume.send(()).unwrap();
+            assert!(!wait_result.recv_timeout(Duration::from_secs(2)).unwrap());
+        });
+    }
+
+    #[test]
     fn only_a_qualifying_first_block_can_win_before_the_resume_deadline() {
         use std::sync::atomic::AtomicUsize;
         let (format, buffer) = super::super::tests::synthetic_buffer(48_000., 1, 32);
@@ -1559,7 +1784,7 @@ mod tests {
             let gate = TapGate::default();
             let frames = Arc::new(AtomicUsize::new(0));
             let observed = frames.clone();
-            *gate.consumer.lock().unwrap() = Some(Box::new(move |buffer| {
+            *gate.consumer.lock().unwrap() = Some(Box::new(move |buffer, _| {
                 observed.fetch_add(unsafe { buffer.frameLength() } as usize, Ordering::Relaxed);
             }));
             gate.configuration_changed();
@@ -1868,7 +2093,7 @@ mod tests {
         let frames = Arc::new(AtomicUsize::new(0));
         let monitor = |gate: &TapGate| {
             let frames = frames.clone();
-            *gate.consumer.lock().unwrap() = Some(Box::new(move |_| {
+            *gate.consumer.lock().unwrap() = Some(Box::new(move |_, _| {
                 frames.fetch_add(1, Ordering::Relaxed);
             }));
         };
@@ -2006,6 +2231,39 @@ mod tests {
             drop(input);
             fixture::set_current(None);
         });
+    }
+
+    #[test]
+    fn fallback_lookup_reports_its_own_failure_without_the_preferred_native_code() {
+        use capture_trace::{Origin, Outcome, Trace};
+
+        for default_available in [true, false] {
+            let mock = Fake {
+                devices: Ok(vec![device(1, "saved")]),
+                default: if default_available {
+                    Ok(device(1, "saved"))
+                } else {
+                    Err("default lookup failed".into())
+                },
+            };
+            let trace = Trace::new(1, Origin::Shortcut, None);
+            trace.set_current();
+            trace.set_stage(Stage::Opening);
+            let mut opens = 0;
+            let code = kAudioHardwareIllegalOperationError;
+            let result = open_route(&mock, Some("saved"), false, &|| Ok(()), |_, _| {
+                opens += 1;
+                binding_status(code)
+            });
+            assert!(result.is_err());
+            let fault = serde_json::to_value(trace.failure(None, Outcome::Failed)).unwrap();
+            if default_available {
+                assert_eq!(fault["system_error"]["code"], code);
+            } else {
+                assert!(fault.get("system_error").is_none());
+            }
+            assert_eq!(opens, 1);
+        }
     }
 
     #[test]
