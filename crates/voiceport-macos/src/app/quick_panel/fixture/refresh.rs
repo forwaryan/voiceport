@@ -259,7 +259,19 @@ fn source_switch(
         c.microphone_uid = None;
     });
     d.prepare_quick_panel(panel);
-    assert_eq!(panel.disclosure.title().to_string(), "当前来源：ChatGPT");
+    assert_eq!(panel.disclosure.title().to_string(), "切换来源：ChatGPT");
+    d.with_controller(|c| {
+        c.automatic = true;
+        let snapshot = menu_surface::Snapshot::read(d, c, true);
+        let readiness = panel.dictation.readiness(c, &snapshot);
+        panel.refresh_contents(d, c, &snapshot, &readiness);
+        assert_eq!(
+            panel.reason.stringValue().to_string(),
+            "无法确认原输入位置，文字将保留在面板。"
+        );
+        assert!(!panel.disclosure.isHidden() && panel.disclosure.isEnabled());
+        c.automatic = false;
+    });
     let render_open = || d.with_controller(|c| d.refresh_quick_panel(c, true));
     panel.expanded.set(true);
     render_open();
@@ -288,9 +300,14 @@ fn source_switch(
     render_open();
     assert_eq!(
         panel.disclosure.title().to_string(),
-        format!("当前来源：{}", title(PARAFORMER))
+        format!("切换来源：{}", title(PARAFORMER))
     );
+    assert!(panel.sources.isHidden() && !panel.disclosure.isAccessibilityExpanded());
+    panel.toggle_source_list();
+    render_open();
+    assert!(!panel.sources.isHidden());
     d.prepare_quick_panel(panel);
+    assert!(panel.sources.isHidden() && !panel.disclosure.isAccessibilityExpanded());
     assert_eq!(
         Delegate::load_controller_preferences(&defaults.store).source_id,
         PARAFORMER
@@ -349,7 +366,7 @@ fn source_switch(
         CHATGPT
     );
     d.prepare_quick_panel(panel);
-    assert_eq!(panel.disclosure.title().to_string(), "当前来源：ChatGPT");
+    assert_eq!(panel.disclosure.title().to_string(), "切换来源：ChatGPT");
     println!(
         "source switch: native row, stale selection, isolated preferences, settings picker, CLI parity and next synthetic dictation passed"
     );

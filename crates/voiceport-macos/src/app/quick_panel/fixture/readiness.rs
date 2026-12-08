@@ -229,6 +229,7 @@ pub(super) fn run(panel: &QuickPanel, d: &Delegate, window: &NSWindow) {
         );
         c.catalog.entries[1].source = local_source;
         check_local(&c, "app-local", "就绪", Action::Start);
+        assert!(panel.disclosure.isHidden() && panel.sources.isHidden());
         assert!(
             panel
                 .current
@@ -603,7 +604,6 @@ fn settings_values(
     render(c);
 
     let fields = [
-        (&panel.current, "当前来源："),
         (&panel.language, "语言：Bahasa Indonesia"),
         (&panel.shortcut, "快捷键："),
         (
@@ -650,7 +650,23 @@ fn settings_values(
     };
     let device_fits = fits(&panel.device);
     let language_fits = fits(&panel.language);
-    assert_eq!((present, device_fits, language_fits), (4, true, true));
+    assert_eq!((present, device_fits, language_fits), (3, true, true));
+    let disclosure: &objc2::runtime::AnyObject = &*panel.disclosure;
+    assert!(
+        children
+            .iter()
+            .any(|child| std::ptr::eq(&*child, disclosure))
+    );
+    assert_eq!(
+        panel.disclosure.accessibilityRole().as_deref(),
+        Some(ns_string!("AXButton"))
+    );
+    assert_eq!(
+        NSAccessibility::accessibilityLabel(&*panel.disclosure)
+            .unwrap()
+            .to_string(),
+        "切换转写来源，当前来源：ChatGPT"
+    );
     assert_eq!(panel.document.frame().size, normal_size);
     assert_eq!(window.firstResponder().as_deref(), Some(&****panel.manage));
     let bare_captions = ["快捷键", "麦克风"];
