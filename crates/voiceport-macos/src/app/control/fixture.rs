@@ -112,10 +112,19 @@ impl Fixture<'_> {
     }
 
     fn finish_gui(&self, rig: &mut SyntheticDictations, text: &str) -> usize {
+        self.finish_gui_in_application(rig, "com.example.VoicePortFixture", text)
+    }
+
+    fn finish_gui_in_application(
+        &self,
+        rig: &mut SyntheticDictations,
+        application: &str,
+        text: &str,
+    ) -> usize {
         let mut slot = self.owner.ivars().controller.borrow_mut();
         let c = slot.as_mut().unwrap();
         std::mem::swap(c, &mut rig.controller);
-        let (generation, receiver) = rig.begin_in_application("com.example.VoicePortFixture", true);
+        let (generation, receiver) = rig.begin_in_application(application, true);
         rig.finish(generation, text);
         std::mem::swap(c, &mut rig.controller);
         receiver.borrow().writes
@@ -290,11 +299,22 @@ fn synthetic_audio(folder: &Path) -> [PathBuf; 3] {
 
 pub fn isolated_control_regression(mtm: MainThreadMarker, cli: &Path) {
     let app = NSApplication::sharedApplication(mtm);
+    app.setActivationPolicy(NSApplicationActivationPolicy::Prohibited);
+    assert_eq!(
+        app.activationPolicy(),
+        NSApplicationActivationPolicy::Prohibited
+    );
     let folder = tempfile::tempdir_in("/tmp").unwrap();
     let folder = folder.path().canonicalize().unwrap();
     let socket = folder.join("ipc/control.sock");
     let owner = Delegate::new(mtm);
-    let mut rig = SyntheticDictations::new();
+    let defaults = Defaults::new();
+    defaults
+        .store
+        .setBool_forKey(false, ns_string!("keepRecentDictations"));
+    let mut rig = SyntheticDictations::with_controller(Delegate::load_controller_preferences(
+        &defaults.store,
+    ));
     owner
         .ivars()
         .controller
@@ -302,6 +322,37 @@ pub fn isolated_control_regression(mtm: MainThreadMarker, cli: &Path) {
     owner.ivars().control.borrow_mut().server = Some(Server::bind(&socket).unwrap());
     let fixture = Fixture { cli, socket, owner };
     let call = |words: &[&str], exit| fixture.call(words, exit);
+    let capabilities = call(&["app", "capabilities"], 0);
+    assert_eq!(
+        capabilities["data"]["app_open_workbench"],
+        json!(["file", "history", "updates"])
+    );
+    assert_eq!(
+        capabilities["data"]["history_filters"],
+        json!(["query", "delivery", "application"])
+    );
+    let update_before_open = call(&["app", "update", "status"], 0);
+    for (name, page) in [
+        ("history", workbench::Page::History),
+        ("updates", workbench::Page::Updates),
+    ] {
+        assert_eq!(
+            call(&["app", "open", name], 0)["data"],
+            json!({"shown":true,"page":name})
+        );
+        assert_eq!(
+            fixture
+                .owner
+                .ivars()
+                .workbench
+                .get()
+                .unwrap()
+                .selected_page(),
+            Some(page)
+        );
+        assert!(!fixture.owner.ivars().window.get().unwrap().isVisible());
+    }
+    assert_eq!(call(&["app", "update", "status"], 0), update_before_open);
     assert_eq!(
         call(&["history", "list"], 0)["data"],
         json!({"enabled":true,"entries":[]})
@@ -355,7 +406,7 @@ pub fn isolated_control_regression(mtm: MainThreadMarker, cli: &Path) {
     for n in 0..4 {
         fixture.finish_gui(&mut rig, &format!("bounded entry {n}"));
     }
-    fixture.finish_gui(&mut rig, "bounded entry 4 AS marker");
+    fixture.finish_gui_in_application(&mut rig, "com.example.Editor", "bounded entry 4 AS marker");
     assert_eq!(
         call(&["history", "show", &oldest], 6)["error"]["code"],
         "not_found"
@@ -415,6 +466,31 @@ pub fn isolated_control_regression(mtm: MainThreadMarker, cli: &Path) {
             call(&words, 0)["data"],
             json!({"enabled":true,"entries":[]})
         );
+    }
+    for (bundle, expected) in [
+        (
+            "com.example.Editor",
+            vec![history["data"]["entries"][2].clone()],
+        ),
+        ("com.example.editor", vec![]),
+    ] {
+        let filtered = call(
+            &[
+                "history",
+                "list",
+                "--limit",
+                "1",
+                "--application",
+                bundle,
+                "--query",
+                "bounded",
+                "--delivery",
+                "confirmed",
+            ],
+            0,
+        );
+        assert_eq!(filtered["data"], json!({"enabled":true,"entries":expected}));
+        assert!(!filtered.to_string().contains("AS marker"));
     }
     for query in ["bounded", "as"] {
         let older = call(&["history", "list", "--limit", "1", "--query", query], 0);

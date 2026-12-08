@@ -316,7 +316,41 @@ Check `data.exported:true`. The App preserves existing paths. If an export reply
 
 ## Use recent dictation without copying text implicitly
 
-`history list` retrieves metadata for the current App process. For example, `history list --query 'weekly notes' --delivery failed` finds a matching clear failure before writing. Use `--delivery uncertain` to inspect unverified or partial outcomes separately and `--delivery not-sent` to find results that stayed in VoicePort without a recorded delivery failure. Use `history show ID` only on request to disclose the selected text. `history clear --confirm` clears retained results. The current macOS App continues collecting eligible new GUI dictations after a clear. Deleted and evicted IDs cannot be recovered from this command family.
+`history list` retrieves metadata for the current App process. Use an exact `applicationBundleId` from a prior unfiltered list when `app capabilities` includes `application` in `data.history_filters`. For example, this finds up to three matches in TextEdit with a clear failure before writing.
+
+```sh
+vp_same && vp history list --application com.apple.TextEdit --query 'weekly notes' --delivery failed --limit 3
+```
+
+Use `--delivery uncertain` for unverified or partial outcomes and `--delivery not-sent` for results without a recorded failure or write. Use `vp_same && vp history show "$ENTRY"` only when asked to disclose the selected entry; set `ENTRY` to its returned `id`. On request, `vp_same && vp app open history` opens the native list. `history clear --confirm` clears retained entries and new eligible GUI dictations continue to accrue on the always-on App. Check older builds with their installed `history --help` before relying on these settings and filters.
+
+## Inspect microphone and update settings
+
+```sh
+vp_same && vp microphone list
+vp_same && vp microphone status
+vp_same && vp preferences get
+vp_same && vp app update status
+```
+
+Compare `preferred_uid` with `active_route`. When asked to change the next recording's input, use `vp_same && vp microphone select --device "$MIC_UID"` with the chosen UID from `microphone list`, or `vp_same && vp microphone select --system` to use the macOS default. A microphone level test requires an existing grant and the user's explicit approval. Use `app open microphone` for native controls when requested.
+
+When asked to check for a release, verify that `data.app_update` includes `check`, run `vp_same && vp app update check` once, and read `app update status` for `last_check_state` and `reason`. To show the GUI for the user's confirmation of download or install, use `vp_same && vp app open updates` when `data.app_open_workbench` includes `updates`. This foregrounds the app.
+
+## Install the matching Skill
+
+For a fresh Claude Code install using the default App location, keep the complete Skill directory together:
+
+```sh
+APP="$HOME/Applications/VoicePort.app"
+SRC="$APP/Contents/Resources/skills/voiceport"
+SKILLS="$HOME/.claude/skills"
+test -f "$SRC/SKILL.md" && test -d "$SRC/references" &&
+  mkdir -p "$SKILLS" && mkdir "$SKILLS/voiceport" &&
+  cp -R "$SRC/." "$SKILLS/voiceport/"
+```
+
+For Codex, set `SKILLS="$HOME/.codex/skills"`. Use the actual bundle path if installed elsewhere, or set `SRC` to `skills/voiceport` in the matching checkout. The example stops if a destination folder already exists. Inspect any existing installation before replacing it. The `skills get` commands also work directly from the installed CLI without copying files.
 
 ## Build or verify a test ZIP
 

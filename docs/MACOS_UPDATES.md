@@ -196,7 +196,7 @@ python3 -I scripts/macos_artifacts.py verify /absolute/attachments \
 
 运行 `voiceport --json app capabilities` 检查当前 App 是否公布 `app_update`，然后用同一控制端点执行 `voiceport --json app update status`。这是进程内快照，只读当前版本、最近一次验证的发行版本及检查结果。新查询正在运行或失败时，如果仍有上次已知版本，`latest_version_stale` 为 `true`。启动后尚无成功查询时，`latest_version` 为 `null`。快照随 App 退出清除。
 
-需要重新查询时，明确执行一次 `voiceport --json app update check`，随后用 `app update status` 查看结果。退出码 0 表示请求已接收或快照已读取，查询结论见 `last_check_state` 和 `reason`。忙碌时检查请求返回退出码 4，并带有当前快照。两条命令与 App 的软件更新页共用状态。软件更新页提供下载和安装入口，重启前会检查任务与待保留结果。完整字段见 [CLI 命令参考](../skills/voiceport/references/cli.md#app-commands-macos)。
+需要重新查询时，明确执行一次 `voiceport --json app update check`，随后用 `app update status` 查看结果。退出码 0 表示请求已接收或快照已读取，查询结论见 `last_check_state` 和 `reason`。忙碌时检查请求返回退出码 4，并带有当前快照。两条命令与 App 的软件更新页共用状态。`app capabilities` 的 `app_open_workbench` 含 `updates` 时，可用 `voiceport app open updates` 直达。该命令只打开页面。用户在页面内确认下载和安装，重启前 App 会检查任务与待保留结果。完整字段见 [CLI 命令参考](../skills/voiceport/references/cli.md#app-commands-macos)。
 
 ## 安装到同一个位置
 

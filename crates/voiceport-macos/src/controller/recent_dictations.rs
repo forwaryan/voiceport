@@ -148,9 +148,15 @@ impl RecentDictations {
     }
 }
 
+pub(crate) enum ApplicationFilter<'a> {
+    Any,
+    Unknown,
+    Bundle(&'a str),
+}
+
 impl Controller {
     pub(crate) fn list_recent_dictations(&self, limit: usize) -> Vec<RecentDictationMetadata> {
-        self.search_recent_dictations(limit, "", None)
+        self.search_recent_dictations(limit, "", None, ApplicationFilter::Any)
     }
 
     pub(crate) fn has_recent_dictations(&self) -> bool {
@@ -162,6 +168,7 @@ impl Controller {
         limit: usize,
         query: &str,
         delivery: Option<HistoryDelivery>,
+        application: ApplicationFilter<'_>,
     ) -> Vec<RecentDictationMetadata> {
         let query = query.trim();
         let query = (!query.is_empty()).then(|| NSString::from_str(query));
@@ -170,6 +177,13 @@ impl Controller {
             .iter()
             .filter(|entry| {
                 delivery.is_none_or(|filter| entry.metadata.delivery_filter() == filter)
+            })
+            .filter(|entry| match application {
+                ApplicationFilter::Any => true,
+                ApplicationFilter::Unknown => entry.metadata.application_bundle_id.is_none(),
+                ApplicationFilter::Bundle(id) => {
+                    entry.metadata.application_bundle_id.as_deref() == Some(id)
+                }
             })
             .filter(|entry| {
                 query.as_ref().is_none_or(|query| {
