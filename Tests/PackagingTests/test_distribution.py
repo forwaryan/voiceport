@@ -173,7 +173,8 @@ class NotarizationTests(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.folder = pathlib.Path(self.temp.name).resolve()
         (self.folder / 'notarization-upload.zip').write_bytes(b'signed candidate')
-        prepared = patch.object(release, 'check_prepared', return_value={'schema_version': 1, 'team_id': TEAM})
+        prepared = patch.object(release, 'check_prepared', return_value={
+            'schema_version': 1, 'team_id': TEAM, 'archive_sha256': release.sha(self.folder / 'notarization-upload.zip')})
         prepared.start()
         self.addCleanup(prepared.stop)
 
@@ -181,7 +182,8 @@ class NotarizationTests(unittest.TestCase):
         with patch.object(release.subprocess, 'run', side_effect=subprocess.TimeoutExpired('notarytool', 600)) as run:
             with self.assertRaisesRegex(ValueError, 'result unknown'):
                 release.submit(self.folder, 'profile', None)
-            self.assertTrue((self.folder / 'submit-intent.json').exists())
+            intent = release.read_json(self.folder / 'submit-intent.json')
+            self.assertEqual(intent['archive_sha256'], release.sha(self.folder / 'notarization-upload.zip'))
             with self.assertRaisesRegex(ValueError, 'already attempted'):
                 release.submit(self.folder, 'profile', None)
             self.assertEqual(run.call_count, 1)
@@ -229,6 +231,8 @@ class NotarizationTests(unittest.TestCase):
         receipt = json.loads((self.folder / 'release.json').read_text())
         self.assertEqual(receipt['notarization_status'], 'Accepted')
         self.assertEqual(receipt['release_sha256'], release.sha(self.folder / 'VoicePort-macos-arm64.zip'))
+        completed = json.loads((self.folder / 'journal.jsonl').read_text().splitlines()[-1])
+        self.assertEqual(completed, {'stage': 'release', 'state': 'completed', 'sha256': receipt['release_sha256']})
 
     def test_gatekeeper_failure_prevents_distributable_zip(self):
         def run(folder, stage, argv, **kwargs):
@@ -244,9 +248,11 @@ class NotarizationTests(unittest.TestCase):
 
     def test_changed_candidate_cannot_be_submitted(self):
         release.write_new(self.folder / 'prepared.json', {'schema_version': 1, 'team_id': TEAM, 'archive_sha256': '0' * 64})
-        # Use the actual implementation rather than the fixture patch for this case.
-        with self.assertRaisesRegex(ValueError, 'archive changed'):
-            ORIGINAL_CHECK(self.folder)
+        with patch.object(release, 'check_prepared', ORIGINAL_CHECK), patch.object(release, 'run') as run:
+            with self.assertRaisesRegex(ValueError, 'archive changed'):
+                release.submit(self.folder, 'profile', None)
+            run.assert_not_called()
+        self.assertFalse((self.folder / 'submit-intent.json').exists())
 
     def test_release_paths_reject_symlink_ancestors(self):
         alias = self.folder / 'linked'

@@ -72,7 +72,7 @@ Run on native arm64 macOS with a preinstalled Rust toolchain, a cached Cargo reg
 
 ```sh
 python3 -I scripts/preview_macos.py dist/preview-run \
-  --source HEAD --previous-source "$PREVIOUS_COMMIT" \
+  --source "$MAIN_SHA" --previous-source "$PREVIOUS_COMMIT" \
   --previous-zip "$PREVIOUS_ZIP" --previous-sha256 "$PREVIOUS_SHA256" \
   --identity "$CERTIFICATE_SHA1" --signing-home "$HOME" \
   --rust-bin "$(dirname "$(rustup which rustc)")"
@@ -80,9 +80,11 @@ python3 -I scripts/preview_macos.py dist/preview-run \
 
 Use an unused run directory with an existing parent. The command holds the host and checkout verification locks and exports both committed source trees under a private directory in `/private/tmp`. Cargo uses its own HOME, registry copy and separate targets. The command rejects Cargo configuration in staging ancestors and records any configuration shipped at either frozen source root. Use `--cargo-registry` if the cache is outside the caller's Cargo home. Only the native certificate lookup and the selected fingerprint's native signature calls use the explicit login HOME. `preview.json` and private logs record the actual signature probe and strict verification before any cold build. Inspect the original probe receipt if it fails or times out. Keychain authorization stays with macOS and the operator.
 
-The candidate source's frozen verifier and dependencies check both ZIPs. After verifying the candidate's App/CLI versions and scanning for host paths, the command runs the exact updater test from the commit or tag corresponding to the previous ZIP. The fixture checks private staging, signed replacement, busy IPC refusal and rollback after a synthetic process exit. `preview.json` binds the test exit and logs to both source commits, versions, signer and ZIP hashes.
+For publication, set `MAIN_SHA` to the confirmed full commit on remote `main` and check that `preview.json` reports the same `source.commit`. Use the [release acceptance checks](LOOP_EXECUTION.md#发布包隐私扫描与重新验签) for the PR, draft and public download.
 
-The deliverable requires `status: ready` in `preview.json` and a fresh SHA-256 readback of all three files under `attachments/` against that same receipt. The three files are the versioned arm64 ZIP, `INSTALL.zh-CN.md` and `SHA256SUMS.txt`. Preserve the original directory and receipt after an interrupted or failed run. Use a new directory for a retry. See [preview signing and trust](MACOS_UPDATES.md#本机签名预览).
+The frozen verifier checks both ZIPs and retains the verified candidate App in the private staging directory for executable correspondence and the CLI version check. The command also scans the candidate attachments for host paths and runs the exact updater test from the previous ZIP's source. That fixture checks private staging, signed replacement, busy IPC refusal and rollback after a synthetic process exit.
+
+Use `preview.json` with `status: ready` as the local acceptance receipt. Match a fresh readback of `attachments/` to its `attachments` records for the versioned arm64 ZIP, `INSTALL.zh-CN.md` and `SHA256SUMS.txt`. The receipt links the checked files to the source commits, signer and upgrade test result. Preserve the run directory after a failure and use a new directory for a retry. See [preview signing and trust](MACOS_UPDATES.md#本机签名预览).
 
 ## Private same-bundle macOS acceptance
 

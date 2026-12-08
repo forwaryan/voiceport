@@ -89,11 +89,16 @@ class ArtifactTests(unittest.TestCase):
         params = dict(version=info['CFBundleShortVersionString'], build=info['CFBundleVersion'], signature='test')
         command = [sys.executable, '-I', str(ROOT / 'scripts/macos_artifacts.py'), 'verify', str(self.attachments),
                    '--manifest-sha256', digest, '--version', params['version'], '--build', params['build'], '--signature', 'test']
-        result = subprocess.run(command, capture_output=True, text=True)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(artifacts.verify(self.attachments, digest, **params)['status'], 'verified')
+        retained = self.root / 'retained.app'
         with self.assertRaisesRegex(ValueError, 'CFBundleVersion mismatch'):
-            artifacts.verify(self.attachments, digest, **dict(params, build='999'))
+            artifacts.verify(self.attachments, digest, **dict(params, build='999'), extract_to=retained)
+        self.assertFalse(retained.exists())
+        result = subprocess.run([*command, '--extract-to', retained], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((retained / cli.relative_to(app)).read_bytes(), cli.read_bytes())
+        with self.assertRaises(FileExistsError):
+            artifacts.verify(self.attachments, digest, **params, extract_to=retained)
+        self.assertEqual(artifacts.verify(self.attachments, digest, **params)['status'], 'verified')
         with self.assertRaisesRegex(ValueError, 'CFBundleShortVersionString mismatch'):
             artifacts.verify(self.attachments, digest, **dict(params, version='99.9.9'))
         with self.assertRaisesRegex(ValueError, 'manifest SHA-256 mismatch'):

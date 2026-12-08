@@ -118,12 +118,16 @@ def signing_probe(stage, source, env, login_home, identity, check):
     return signing_env, {'architecture': architecture, 'before_sha256': before, 'signed_sha256': after}
 
 
-def verify_zip(directory, archive, attachment_names, info, identity, check, name, env, *, source, source_pin):
+def verify_zip(directory, archive, attachment_names, info, identity, check, name, env, *, source, source_pin,
+               extract_to=None):
     check_frozen(source, source_pin)
     manifest = artifacts.write_manifest(directory, archive, attachment_names)
-    output = check(name, [sys.executable, '-I', source / 'scripts/macos_artifacts.py', 'verify', directory,
-                          '--manifest-sha256', manifest, '--version', info['version'], '--build', info['build'],
-                          '--signature', 'preview', '--certificate-sha1', identity], cwd=source, env=env, read_stdout=True)
+    command = [sys.executable, '-I', source / 'scripts/macos_artifacts.py', 'verify', directory,
+               '--manifest-sha256', manifest, '--version', info['version'], '--build', info['build'],
+               '--signature', 'preview', '--certificate-sha1', identity]
+    if extract_to is not None:
+        command.extend(['--extract-to', extract_to])
+    output = check(name, command, cwd=source, env=env, read_stdout=True)
     (directory / artifacts.MANIFEST).unlink()
     return json.loads(output)
 
@@ -146,7 +150,7 @@ def scan_attachments(directory, data, private_paths):
         scan((directory / name).read_bytes())
 
 
-def make_attachments(directory, archive, version):
+def make_attachments(directory, archive, archive_sha256, version):
     (directory / INSTALL).write_text(f'''# VoicePort {version} macOS arm64 本机预览
 
 适用于 Apple 芯片 Mac，系统须为 macOS 13.0 或更新版本。此预览使用本机证书签名，未提交 Apple 公证，macOS 可能阻止打开。
@@ -155,8 +159,8 @@ def make_attachments(directory, archive, version):
 2. 将 `{archive}` 解压到独立目录。加载或安装前，先确认包的来源与签名身份。
 3. 更新已有安装时，先保存听写结果并正常退出 VoicePort。使用原安装位置和相同签名身份。安装步骤见项目的《macOS 更新与权限身份》。
 ''', encoding='utf-8')
-    (directory / SUMS).write_text(''.join(f"{artifacts.read_file(directory / name)['sha256']}  {name}\n"
-                                          for name in (archive, INSTALL)), encoding='ascii')
+    install_sha256 = artifacts.read_file(directory / INSTALL)['sha256']
+    (directory / SUMS).write_text(f'{archive_sha256}  {archive}\n{install_sha256}  {INSTALL}\n', encoding='ascii')
 
 
 def prepare(args):
@@ -242,14 +246,13 @@ def prepare(args):
                                   '--keepParent', app, candidate], env=env)
                 data = artifacts.read_file(candidate, artifacts.MAX_ZIP)
                 candidate_sha = artifacts.sha256(data)
-                extracted = stage / 'extracted-preview'
-                extracted.mkdir()
-                final_app = artifacts.extract_zip(data, extracted, APP)
-                make_attachments(attachments, archive, version)
-                scan_attachments(attachments, data, (ROOT, login_home, stage, output, rust_bin, registry))
+                final_app = stage / 'extracted-preview' / APP
+                final_app.parent.mkdir()
+                make_attachments(attachments, archive, candidate_sha, version)
                 verified = verify_zip(attachments, archive, [INSTALL, SUMS], release, identity, check, 'verify-preview', env,
-                                      source=source, source_pin=release)
+                                      source=source, source_pin=release, extract_to=final_app)
                 require(verified['files'][archive]['sha256'] == candidate_sha, 'ZIP differs from the verified archive')
+                scan_attachments(attachments, data, (ROOT, login_home, stage, output, rust_bin, registry))
                 for name, key in [('voiceport-app', 'main_sha256'), ('voiceport', 'cli_sha256')]:
                     require(artifacts.read_file(final_app / 'Contents/MacOS' / name)['sha256']
                             == receipt['package_correspondence'][key], 'archived executable differs from the checked package')
@@ -268,8 +271,7 @@ def prepare(args):
                                '--lib', UPDATE_TEST, '--', '--exact', '--ignored'], cwd=previous_source,
                                env=update_env, timeout=900, marker=f'test {UPDATE_TEST} ... ok', read_stdout=True)
                 require(b'1 passed; 0 failed; 0 ignored' in result, 'exact previous updater fixture did not pass')
-                require(artifacts.read_file(old_zip)['sha256'] == args.previous_sha256
-                        and artifacts.read_file(candidate)['sha256'] == candidate_sha, 'upgrade fixture ZIP changed')
+                require(artifacts.read_file(old_zip)['sha256'] == args.previous_sha256, 'upgrade fixture ZIP changed')
                 for directory, pin in ((source, release), (previous_source, previous)):
                     check_frozen(directory, pin)
 

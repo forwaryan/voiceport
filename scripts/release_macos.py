@@ -151,12 +151,12 @@ def submission_id(value):
 
 def submit(folder, profile, keychain):
     with lock(folder):
-        check_prepared(folder)
-        auth = credentials(profile, keychain)
         # Persisted intent fences duplicate uploads even after a crash or lost reply.
         if (folder / 'submit-intent.json').exists():
             raise ValueError('submission already attempted; use resume with the saved ID, never submit again')
-        write_new(folder / 'submit-intent.json', {'state': 'intent', 'archive_sha256': sha(folder / 'notarization-upload.zip')})
+        prepared = check_prepared(folder)
+        auth = credentials(profile, keychain)
+        write_new(folder / 'submit-intent.json', {'state': 'intent', 'archive_sha256': prepared['archive_sha256']})
         output = run(folder, 'notary-submit', ['/usr/bin/xcrun', 'notarytool', 'submit',
                      folder / 'notarization-upload.zip', *auth, '--output-format', 'json'], timeout=600)
         result = json.loads(output)
@@ -219,10 +219,11 @@ def complete(folder, identifier, auth):
     if archive.exists():
         raise ValueError('final archive already exists; inspect it instead of overwriting')
     run(folder, 'archive-final', ['/usr/bin/ditto', '-c', '-k', '--sequesterRsrc', '--keepParent', app, archive])
+    archive_sha256 = sha(archive)
     write_new(folder / 'release.json', {**prepared, 'notarization_id': identifier, 'notarization_status': 'Accepted',
               'stapled': True, 'gatekeeper_accepted': True, 'release_archive': archive.name,
-              'release_sha256': sha(archive)})
-    record(folder, {'stage': 'release', 'state': 'completed', 'sha256': sha(archive)})
+              'release_sha256': archive_sha256})
+    record(folder, {'stage': 'release', 'state': 'completed', 'sha256': archive_sha256})
 
 
 def resume(folder, profile, keychain):

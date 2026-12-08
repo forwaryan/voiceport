@@ -91,26 +91,15 @@ VoicePort 的推荐流程是：取得可用的 Developer ID Application 身份�
 
 需要 Apple Developer Program 成员资格、Keychain 中包含私钥的 Developer ID Application 证书，以及 Apple 公证凭据。GitHub 仓库、免费构建额度或普通 Apple ID 不会自动提供这些资格。由有权限的团队成员在 [Apple 开发者账户](https://developer.apple.com/account/)中创建或管理证书；不要将私钥、密码、`.p12` 或 `.p8` 发进聊天或提交到 Git。当前脚本不会创建开发者账号、购买资格、导出私钥或修改本机信任。
 
-选择该证书的真实 SHA1，并按上文保存 `signing.json`；Team ID 是该证书所属团队的 10 位标识。正式打包显式核验这两个条件，不能用 Apple Development、自签名或 ad-hoc 替代：
-
-```sh
-export VOICEPORT_TEAM_ID='你的10位TeamID'
-# 已保存指纹时不必再设置 VOICEPORT_CODESIGN_IDENTITY。
-VOICEPORT_APP_DIRECTORY="$PWD/dist/signed/VoicePort.app" \
-  bash scripts/package_app.sh --distribution --skip-build
-```
+选择该证书的真实 SHA1，并按上文保存 `signing.json`。将证书所属团队的 10 位标识设为 `VOICEPORT_TEAM_ID`。发行入口 `prepare` 会调用打包脚本并核验 Developer ID Application 身份。
 
 GUI 与 CLI 均带 hardened runtime 和安全时间戳。主程序带 `audio-input` 与 `disable-library-validation` 两项 entitlement，CLI 只带 `disable-library-validation`。该项允许本地模型后端加载另行安装、签名身份不同的 sherpa/ONNX 动态库；仍复用引擎路径、版本和架构检查。CLI 本地文件转写不用麦克风权限。两者都不启用 JIT、调试或不受限可执行内存。依据：[Apple hardened runtime](https://developer.apple.com/documentation/xcode/configuring-the-hardened-runtime)、[audio-input](https://developer.apple.com/documentation/bundleresources/entitlements/com.apple.security.device.audio-input)、[library validation](https://developer.apple.com/documentation/bundleresources/entitlements/com.apple.security.cs.disable-library-validation)。这些 entitlement 不自动授予 TCC 权限。
 
-完整发行使用以下三个入口；输出目录必须尚不存在：
+从已确认的远端 `main` 提交的干净工作区打包，使用一个尚不存在的输出目录。首次在本机交互运行 `xcrun notarytool store-credentials voiceport-notary`，按提示输入凭据。后续复用该 Keychain profile。
 
 ```sh
-python3 -I scripts/release_macos.py prepare dist/release-0.3.3 \
-  --team-id "$VOICEPORT_TEAM_ID" --skip-build
-# 在本机交互配置公证凭据；按工具提示在终端输入，不写进命令或源码。
-xcrun notarytool store-credentials voiceport-notary
-python3 -I scripts/release_macos.py submit dist/release-0.3.3 \
-  --notary-profile voiceport-notary
+python3 -I scripts/release_macos.py prepare dist/release-run --team-id "$VOICEPORT_TEAM_ID"
+python3 -I scripts/release_macos.py submit dist/release-run --notary-profile voiceport-notary
 ```
 
 `prepare` 只构建/签名并生成提交候选；代码签名的安全时间戳会访问 Apple，尚不会上传 App 公证。`submit` 将该候选提交 Apple，记录原始回执与 submission UUID，再等待 Accepted，执行 staple、票据校验和 Gatekeeper assessment。全部通过后才生成 `VoicePort-macos-arm64.zip` 与带 SHA256 的 `release.json`，供人工检查及分发。`notarization-upload.zip` 是恢复候选，不能当成已验收发行包。流程不会安装、退出或启动日常 App，也不录音、不上传音频或触发输入。
@@ -118,7 +107,7 @@ python3 -I scripts/release_macos.py submit dist/release-0.3.3 \
 中断后从原目录按已保存 ID 恢复，不重新提交：
 
 ```sh
-python3 -I scripts/release_macos.py resume dist/release-0.3.3 \
+python3 -I scripts/release_macos.py resume dist/release-run \
   --notary-profile voiceport-notary
 ```
 

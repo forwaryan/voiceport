@@ -233,7 +233,8 @@ def validate_identity_options(version, build, signature, certificate, team_id):
         require(re.fullmatch(r'[0-9A-Fa-f]{40}', certificate), 'expected a 40-digit certificate SHA-1 fingerprint')
 
 
-def verify(directory, digest, *, version, build, signature, certificate=None, team_id=None, legacy_cli=False):
+def verify(directory, digest, *, version, build, signature, certificate=None, team_id=None, legacy_cli=False,
+           extract_to=None):
     validate_identity_options(version, build, signature, certificate, team_id)
     archive, files = read_manifest(directory, digest)
     allowed = {TEST_ARCHIVE} if signature == 'test' else {
@@ -247,10 +248,13 @@ def verify(directory, digest, *, version, build, signature, certificate=None, te
         require(actual['bytes'] == record['bytes'], f'attachment size mismatch: {name}')
         require(actual['sha256'] == record['sha256'], f'attachment SHA-256 mismatch: {name}')
     root = (bundle.TEST_NAME if signature == 'test' else bundle.APP_NAME) + '.app'
-    with tempfile.TemporaryDirectory(prefix='voiceport-artifact-check-') as temp:
+    with tempfile.TemporaryDirectory(prefix='voiceport-artifact-check-',
+                                     dir=extract_to.parent if extract_to is not None else None) as temp:
         app = extract_zip(data, Path(temp), root)
         verify_app(app, version=version, build=build, signature=signature, certificate=certificate,
                    team_id=team_id, legacy_cli=legacy_cli)
+        if extract_to is not None:
+            publish_new_directory(app, extract_to)
     return {'status': 'verified', 'manifest_sha256': digest, 'archive': archive, 'files': files,
             'version': version, 'build': build, 'signature': signature}
 
@@ -307,6 +311,7 @@ def main():
     verification.add_argument('--signature', choices=['test', 'preview', 'distribution'], required=True)
     verification.add_argument('--certificate-sha1')
     verification.add_argument('--team-id')
+    verification.add_argument('--extract-to', type=Path, help='retain the verified App at this unused path')
     verification.add_argument('--legacy-distribution-cli', action='store_true',
                               help='expect an empty CLI entitlement set for a known historical distribution')
     args = parser.parse_args()
@@ -321,7 +326,7 @@ def main():
         else:
             report = verify(args.directory, args.manifest_sha256, version=args.version, build=args.build,
                             signature=args.signature, certificate=args.certificate_sha1, team_id=args.team_id,
-                            legacy_cli=args.legacy_distribution_cli)
+                            legacy_cli=args.legacy_distribution_cli, extract_to=args.extract_to)
         print(json.dumps(report, sort_keys=True))
     except (OSError, ValueError, AssertionError, zipfile.BadZipFile, subprocess.SubprocessError) as error:
         if isinstance(error, subprocess.CalledProcessError) and error.stderr:
