@@ -358,7 +358,9 @@ define_class!(
                         c.discard_recent_dictation_candidate();
                         c.cancel();
                     }
-                    if c.busy() { return NSApplicationTerminateReply::TerminateLater; }
+                    if c.busy() || !c.finish_recent_dictation_saves() {
+                        return NSApplicationTerminateReply::TerminateLater;
+                    }
                 }
                 if self.settings_locked() { return NSApplicationTerminateReply::TerminateLater; }
                 self.ivars().control.borrow_mut().server.take();
@@ -692,8 +694,11 @@ impl Delegate {
             && self
                 .ivars()
                 .controller
-                .try_borrow()
-                .is_ok_and(|slot| slot.as_ref().is_none_or(|c| !c.busy()));
+                .try_borrow_mut()
+                .is_ok_and(|mut slot| {
+                    slot.as_mut()
+                        .is_none_or(|c| !c.busy() && c.finish_recent_dictation_saves())
+                });
         if stopped && !self.settings_locked() && self.ivars().cli_quit_at.get().is_none() {
             self.ivars().control.borrow_mut().server.take();
             NSApplication::sharedApplication(self.mtm()).replyToApplicationShouldTerminate(true);

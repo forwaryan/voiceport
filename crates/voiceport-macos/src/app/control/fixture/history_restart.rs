@@ -10,6 +10,10 @@ const CONFIRMED: &str = "Restart fixture confirmed 聽寫 🙂";
 const OVERSIZE: &str = "Restart fixture oversized body";
 const HISTORY_FILE: &str = "recent-dictations-v1.json";
 const POST_CLEAR: &str = "New dictation after independent clear";
+const CONTESTED: &str = "Synthetic dictation settled while the profile was locked";
+const RESUMED: &str = "Synthetic dictation settled after the lock was released";
+const QUITTING: &str = "Synthetic dictation saved during graceful quit";
+const DAMAGED: &[u8] = b"{bad synthetic tombstone";
 
 fn run_phase(cli: &Path, profile: &Path, phase: &str) {
     let status = Command::new(std::env::current_exe().unwrap())
@@ -32,10 +36,14 @@ pub fn isolated_history_restart_regression(mtm: MainThreadMarker, cli: &Path, ph
         "restore-and-clear",
         "empty",
         "fault",
+        "legacy-damaged-clear",
+        "damaged-clear",
         "concurrent",
         "repaste-storage-fault",
         "repaste-concurrent",
         "repaste-readback",
+        "lock-contention",
+        "lock-readback",
     ];
     let Some(phase) = phase else {
         let suite = tempfile::Builder::new()
@@ -82,6 +90,17 @@ pub fn isolated_history_restart_regression(mtm: MainThreadMarker, cli: &Path, ph
     if phase == "fault" {
         fs::write(&history_file, b"{bad synthetic JSON").unwrap();
         fs::set_permissions(&history_file, fs::Permissions::from_mode(0o600)).unwrap();
+    } else if matches!(phase, "legacy-damaged-clear" | "damaged-clear") {
+        assert_empty_snapshot(&history_file);
+        let entries: Value =
+            serde_json::from_slice(&fs::read(suite.join("pre-clear-fixture.json")).unwrap())
+                .unwrap();
+        let seed = if phase == "legacy-damaged-clear" {
+            entries
+        } else {
+            json!({"clearId": null, "entries": entries})
+        };
+        fs::write(&history_file, serde_json::to_vec(&seed).unwrap()).unwrap();
     }
     let mut controller = Delegate::load_controller_preferences(&defaults.store);
     controller.load_recent_dictations();
@@ -94,6 +113,7 @@ pub fn isolated_history_restart_regression(mtm: MainThreadMarker, cli: &Path, ph
     let fixture = Fixture { cli, socket, owner };
     let snapshot = root.join("expected.json");
     let list = || fixture.call(&["history", "list"], 0)["data"]["entries"].clone();
+    let mut held_lock = None;
     match phase {
         "write" => {
             assert!(!history_file.exists());
@@ -170,6 +190,13 @@ pub fn isolated_history_restart_regression(mtm: MainThreadMarker, cli: &Path, ph
                 assert!(!bytes.contains(marker));
             }
             fs::write(snapshot, serde_json::to_vec(entries).unwrap()).unwrap();
+            let durable: Value = serde_json::from_str(&bytes).unwrap();
+            let seed = &durable["entries"].as_array().unwrap()[..2];
+            fs::write(
+                suite.join("pre-clear-fixture.json"),
+                serde_json::to_vec(seed).unwrap(),
+            )
+            .unwrap();
         }
         "restore-and-clear" => {
             let entries = list();
@@ -283,6 +310,43 @@ pub fn isolated_history_restart_regression(mtm: MainThreadMarker, cli: &Path, ph
             );
             assert_empty_snapshot(&history_file);
         }
+        "legacy-damaged-clear" | "damaged-clear" => {
+            let original = list();
+            assert_eq!(original.as_array().unwrap().len(), 2);
+            let id = original[0]["id"].as_str().unwrap();
+            assert_eq!(
+                fixture.call(&["history", "show", id], 0)["data"]["text"],
+                CONFIRMED
+            );
+            let target = with_rig(&fixture, &mut rig, |rig| {
+                let (generation, target) = rig.begin_in_application(BUNDLE, true);
+                target.borrow_mut().confirm = false;
+                rig.finish(generation, "Never persist pre-clear late receipt");
+                target
+            });
+            run_phase(cli, root, "peer-clear");
+            fs::write(&history_file, DAMAGED).unwrap();
+            target.borrow_mut().confirm = true;
+            with_rig(&fixture, &mut rig, |rig| rig.poll());
+            assert_eq!(fs::read(&history_file).unwrap(), DAMAGED);
+            // A new dictation can repair the damaged store, but not revive the old epoch.
+            assert_eq!(
+                fixture.finish_gui(&mut rig, "New synthetic dictation after repair"),
+                1
+            );
+            let mut fresh = Controller::new();
+            fresh.load_recent_dictations();
+            let entries = fresh.list_recent_dictations(5);
+            assert_eq!(entries.len(), 1);
+            assert_eq!(
+                fresh.read_recent_dictation(&entries[0].id),
+                Some("New synthetic dictation after repair")
+            );
+            assert_eq!(
+                fixture.call(&["history", "clear", "--confirm"], 0)["data"]["removed"],
+                4
+            );
+        }
         "concurrent" => {
             assert_eq!(fixture.finish_gui(&mut rig, "Old synthetic dictation"), 1);
             let before = list();
@@ -347,9 +411,60 @@ pub fn isolated_history_restart_regression(mtm: MainThreadMarker, cli: &Path, ph
             let peer = || run_phase(cli, root, "peer-repaste");
             latest_output::verify_persistent_menu(&fixture, root, POST_CLEAR, phase, peer);
         }
+        "lock-contention" => {
+            let lock = fs::File::open(root).unwrap();
+            lock.try_lock().unwrap();
+            let before = fs::read(&history_file).unwrap();
+            assert_eq!(fixture.finish_gui(&mut rig, CONTESTED), 1);
+            let entries = list();
+            let id = entries[0]["id"].as_str().unwrap();
+            assert_eq!(
+                fixture.call(&["history", "show", id], 0)["data"]["text"],
+                CONTESTED
+            );
+            assert_eq!(
+                fixture.call(&["history", "clear", "--confirm"], 1)["error"]["code"],
+                "storage_error"
+            );
+            assert_eq!(fs::read(&history_file).unwrap(), before);
+            drop(lock);
+            assert_eq!(fixture.finish_gui(&mut rig, RESUMED), 1);
+            let lock = fs::File::open(root).unwrap();
+            lock.try_lock().unwrap();
+            let before_quit = fs::read_to_string(&history_file).unwrap();
+            assert!(before_quit.contains(CONTESTED) && before_quit.contains(RESUMED));
+            assert_eq!(fixture.finish_gui(&mut rig, QUITTING), 1);
+            assert_eq!(fs::read_to_string(&history_file).unwrap(), before_quit);
+            held_lock = Some(lock);
+        }
+        "lock-readback" => {
+            let entries = list();
+            assert_eq!(entries.as_array().unwrap().len(), 4);
+            for (entry, text) in entries
+                .as_array()
+                .unwrap()
+                .iter()
+                .zip([QUITTING, RESUMED, CONTESTED, POST_CLEAR])
+            {
+                let id = entry["id"].as_str().unwrap();
+                assert_eq!(
+                    fixture.call(&["history", "show", id], 0)["data"]["text"],
+                    text
+                );
+            }
+        }
         _ => panic!("unknown history restart phase"),
     }
     assert_eq!(fixture.call(&["app", "quit"], 0)["data"]["quitting"], true);
+    if let Some(lock) = held_lock {
+        assert_eq!(
+            fixture
+                .owner
+                .should_terminate(sel!(applicationShouldTerminate:), &app),
+            NSApplicationTerminateReply::TerminateLater
+        );
+        drop(lock);
+    }
     assert_eq!(
         fixture
             .owner

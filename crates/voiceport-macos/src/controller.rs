@@ -2467,6 +2467,7 @@ impl Controller {
             Option<crate::local_audio::Input>,
         ) -> Result<Option<bool>, String>,
     ) {
+        self.flush_recent_dictations();
         self.file_jobs.poll();
         self.poll_microphone_test();
         let was_testing = self.source_tests.busy();

@@ -23,8 +23,18 @@ pub(super) type ClearId = Option<String>;
 #[derive(Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct Snapshot {
+    #[serde(deserialize_with = "Deserialize::deserialize")]
     pub(super) clear_id: ClearId,
     pub(super) entries: VecDeque<Entry>,
+}
+
+impl Snapshot {
+    fn cleared() -> Self {
+        Self {
+            clear_id: Some(Uuid::new_v4().to_string()),
+            entries: VecDeque::new(),
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -83,8 +93,21 @@ impl Store {
     pub(super) fn clear_id(&self) -> io::Result<ClearId> {
         match self.load() {
             Ok(snapshot) => Ok(snapshot.clear_id),
-            // A newly settled dictation can replace a malformed snapshot.
-            Err(error) if error.kind() == io::ErrorKind::InvalidData => Ok(None),
+            Err(error) if error.kind() == io::ErrorKind::InvalidData => {
+                // Recover only at the start of a fresh dictation. Never treat
+                // unreadable data as the epoch from before the first clear.
+                let directory = self.open_directory()?;
+                directory.try_lock()?;
+                match Self::read(&directory) {
+                    Ok(snapshot) => Ok(snapshot.clear_id),
+                    Err(error) if error.kind() == io::ErrorKind::InvalidData => {
+                        let snapshot = Snapshot::cleared();
+                        self.replace(&directory, &snapshot)?;
+                        Ok(snapshot.clear_id)
+                    }
+                    Err(error) => Err(error),
+                }
+            }
             Err(error) => Err(error),
         }
     }
@@ -132,6 +155,13 @@ impl Store {
             },
             Err(error) => return Err(io::Error::new(io::ErrorKind::InvalidData, error)),
         };
+        if snapshot
+            .clear_id
+            .as_deref()
+            .is_some_and(|id| Uuid::parse_str(id).is_err())
+        {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
         sanitize(&mut snapshot.entries);
         Ok(snapshot)
     }
@@ -153,12 +183,7 @@ impl Store {
         };
         // Lock the directory inode because every successful edit replaces the file.
         directory.try_lock()?;
-        let mut snapshot = match Self::read(&directory) {
-            Err(error) if create && error.kind() == io::ErrorKind::InvalidData => {
-                Snapshot::default()
-            }
-            result => result?,
-        };
+        let mut snapshot = Self::read(&directory)?;
         let (changed, result) = update(&mut snapshot);
         if changed {
             enforce_limits(&mut snapshot.entries);
@@ -171,13 +196,7 @@ impl Store {
         let directory = self.open_directory()?;
         directory.try_lock()?;
         // An empty snapshot durably invalidates candidates started before this clear.
-        self.replace(
-            &directory,
-            &Snapshot {
-                clear_id: Some(Uuid::new_v4().to_string()),
-                entries: VecDeque::new(),
-            },
-        )
+        self.replace(&directory, &Snapshot::cleared())
     }
 
     fn replace(&self, directory: &File, snapshot: &Snapshot) -> io::Result<()> {

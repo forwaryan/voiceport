@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashSet, VecDeque},
     io,
-    time::SystemTime,
+    time::{Duration, Instant, SystemTime},
 };
 use voiceport_control::{DeliveryReceipt, DeliveryState, HistoryDelivery};
 
@@ -79,10 +79,18 @@ struct Entry {
     awaiting_delivery: bool,
     #[serde(skip)]
     clear_id: Option<ClearId>,
+    #[serde(skip)]
+    pending_save: Option<SaveEntry>,
     metadata: RecentDictationMetadata,
     text: Option<String>,
     possible_duplicate: bool,
     repasted: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SaveEntry {
+    Insert,
+    Update,
 }
 
 struct Candidate {
@@ -100,6 +108,7 @@ pub(super) struct RecentDictations {
     entries: VecDeque<Entry>,
     store: Option<Store>,
     load_failed: bool,
+    shutdown_deadline: Option<Instant>,
     #[cfg(any(test, debug_assertions))]
     fixture_focus_safe: Option<bool>,
 }
@@ -118,35 +127,64 @@ impl RecentDictations {
         history
     }
 
-    fn save_entry(&mut self, index: usize, insert: bool) {
-        let entry = &self.entries[index];
-        let (Some(store), Some(clear_id)) = (&self.store, &entry.clear_id) else {
-            return;
+    fn save_entry(&mut self, index: usize, update: SaveEntry) {
+        let entry = &mut self.entries[index];
+        if entry.clear_id.is_some() && entry.pending_save != Some(SaveEntry::Insert) {
+            entry.pending_save = Some(update);
+        }
+        self.flush();
+    }
+
+    /// The bounded in-memory list is also the retry queue. Never queue a
+    /// tentative result or replay an entire view of the disk snapshot.
+    fn flush(&mut self) -> bool {
+        let Some(store) = &self.store else {
+            return true;
         };
-        match store.edit(insert, |snapshot| {
-            if snapshot.clear_id != *clear_id {
-                return (false, ());
+        if !self
+            .entries
+            .iter()
+            .any(|entry| entry.pending_save.is_some())
+        {
+            return true;
+        }
+        let create = self
+            .entries
+            .iter()
+            .any(|entry| entry.pending_save == Some(SaveEntry::Insert));
+        match store.edit(create, |snapshot| {
+            let mut changed = false;
+            for entry in self.entries.iter().rev() {
+                let Some(update) = entry.pending_save else {
+                    continue;
+                };
+                if entry.clear_id.as_ref() != Some(&snapshot.clear_id) {
+                    continue;
+                }
+                if let Some(saved) = snapshot
+                    .entries
+                    .iter_mut()
+                    .find(|saved| saved.metadata.id == entry.metadata.id)
+                {
+                    let repasted = saved.repasted || entry.repasted;
+                    *saved = entry.clone();
+                    saved.repasted = repasted;
+                    changed = true;
+                } else if update == SaveEntry::Insert {
+                    snapshot.entries.push_front(entry.clone());
+                    changed = true;
+                }
             }
-            let entries = &mut snapshot.entries;
-            let changed = if let Some(saved) = entries
-                .iter_mut()
-                .find(|saved| saved.metadata.id == entry.metadata.id)
-            {
-                let repasted = saved.repasted || entry.repasted;
-                *saved = entry.clone();
-                saved.repasted = repasted;
-                true
-            } else if insert {
-                entries.push_front(entry.clone());
-                true
-            } else {
-                false
-            };
             (changed, ())
         }) {
             Ok(()) => self.load_failed = false,
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => return false,
             Err(_) => eprintln!("VoicePort could not save recent dictations."),
         }
+        for entry in &mut self.entries {
+            entry.pending_save = None;
+        }
+        true
     }
 
     fn clear(&mut self) -> io::Result<usize> {
@@ -193,6 +231,7 @@ impl RecentDictations {
             generation: Some(generation),
             awaiting_delivery,
             clear_id: candidate.clear_id,
+            pending_save: None,
             metadata: RecentDictationMetadata {
                 id: uuid::Uuid::new_v4().to_string(),
                 created_at_unix_ms,
@@ -209,7 +248,7 @@ impl RecentDictations {
         });
         enforce_limits(&mut self.entries);
         if !awaiting_delivery {
-            self.save_entry(0, true);
+            self.save_entry(0, SaveEntry::Insert);
         }
     }
 
@@ -353,6 +392,28 @@ impl Controller {
             .find(|entry| entry.metadata.id == id)
     }
 
+    pub(super) fn flush_recent_dictations(&mut self) {
+        self.recent_dictations.flush();
+    }
+
+    pub(crate) fn finish_recent_dictation_saves(&mut self) -> bool {
+        let history = &mut self.recent_dictations;
+        if history.flush() {
+            return true;
+        }
+        // The existing termination poll can retry a busy profile without
+        // blocking the main thread or letting a stuck lock prevent quitting.
+        let now = Instant::now();
+        let deadline = history
+            .shutdown_deadline
+            .get_or_insert(now + Duration::from_secs(1));
+        if now < *deadline {
+            return false;
+        }
+        eprintln!("VoicePort quit before it could save recent dictations.");
+        true
+    }
+
     pub(crate) fn can_clear_recent_dictations(&self) -> bool {
         let history = &self.recent_dictations;
         history.candidate.is_some() || history.load_failed || !history.entries.is_empty()
@@ -477,7 +538,14 @@ impl Controller {
             metadata.method = receipt.method;
             metadata.failure_stage = receipt.failure_stage;
             if changed && !awaiting_delivery {
-                self.recent_dictations.save_entry(index, settled_now);
+                self.recent_dictations.save_entry(
+                    index,
+                    if settled_now {
+                        SaveEntry::Insert
+                    } else {
+                        SaveEntry::Update
+                    },
+                );
             }
             return;
         }
