@@ -1,32 +1,15 @@
-use super::{Controller, Delegate, Response, busy, err, missing};
+use super::{Controller, Response, err, missing};
 use serde_json::json;
 use voiceport_control::HistoryRequest;
 
-impl Delegate {
-    pub(super) fn set_control_history(&self, enabled: bool, confirm: bool) -> Response {
-        if !enabled && !confirm {
-            return err(
-                "confirmation_required",
-                "Confirm disabling and clearing recent dictations with --confirm.",
-            );
-        }
-        if self.set_recent_dictations_enabled(enabled) {
-            Response::ok(json!({"enabled":enabled}))
-        } else {
-            busy()
-        }
-    }
-}
-
 pub(super) fn dispatch(c: &mut Controller, request: HistoryRequest) -> Response {
-    let enabled = c.recent_dictations_enabled();
     match request {
         HistoryRequest::List {
             limit,
             query,
             delivery,
         } if (1..=100).contains(&limit) => Response::ok(json!({
-            "enabled":enabled,
+            "enabled":true,
             "entries":c.search_recent_dictations(usize::from(limit), query.as_deref().unwrap_or(""), delivery),
         })),
         HistoryRequest::List { .. } => err(
@@ -46,17 +29,19 @@ pub(super) fn dispatch(c: &mut Controller, request: HistoryRequest) -> Response 
             }
         }
         HistoryRequest::Clear { confirm: true } => {
-            Response::ok(json!({"enabled":enabled,"removed":c.clear_recent_dictations()}))
+            Response::ok(json!({"enabled":true,"removed":c.clear_recent_dictations()}))
         }
         HistoryRequest::Clear { confirm: false } => err(
             "confirmation_required",
             "Confirm clearing recent dictations with --confirm.",
         ),
-        HistoryRequest::Settings { enabled: None, .. } => Response::ok(json!({"enabled":enabled})),
         HistoryRequest::Settings {
-            enabled: Some(_), ..
-        } => {
-            unreachable!("Delegate owns preference commits")
-        }
+            enabled: Some(false),
+            ..
+        } => err(
+            "invalid_request",
+            "Recent dictation is always on. Use history clear --confirm to remove retained entries.",
+        ),
+        HistoryRequest::Settings { .. } => Response::ok(json!({"enabled":true})),
     }
 }

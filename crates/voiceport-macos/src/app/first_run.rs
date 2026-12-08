@@ -1097,7 +1097,6 @@ fn trial_fixture(delegate: &Delegate, panel: Panel, close_phase: Phase) {
     let mut c = Controller::new();
     let asr = c.install_audio_fixture(backend.clone());
     c.transcript = "Previous dictation".into();
-    c.set_recent_dictations_enabled(true);
     let render = |c: &Controller| panel.render_trial(c, c.capture_permission_status().0, true);
     let shown = || panel.trial_text.string().to_string();
     let compact = panel.window.frame();

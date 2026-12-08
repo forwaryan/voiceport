@@ -170,8 +170,7 @@ impl History {
 
     /// Returns document height and whether AppKit's key-view chain needs relinking.
     pub(super) fn update(&self, d: &Delegate, c: &Controller, unlocked: bool) -> (f64, bool) {
-        let enabled = c.recent_dictations_enabled() && !d.ivars().quitting.get();
-        if !enabled {
+        if d.ivars().quitting.get() {
             self.reset();
             self.view.setHidden(true);
             return (0., false);
@@ -283,7 +282,7 @@ impl History {
     }
 
     fn select(&self, d: &Delegate, sender: &NSButton, c: &Controller) {
-        if !self.expanded.get() || !sender.isEnabled() || !c.recent_dictations_enabled() {
+        if d.ivars().quitting.get() || !self.expanded.get() || !sender.isEnabled() {
             return;
         }
         let id = self

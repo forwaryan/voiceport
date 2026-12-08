@@ -3,7 +3,7 @@ use super::*;
 use objc2_foundation::NSDictionary;
 use std::{io::Write, path::Path, time::Instant};
 
-pub(super) fn capture_view(window: &NSWindow, view: &NSView, path: &Path) -> Instant {
+pub(in crate::app) fn capture_view(window: &NSWindow, view: &NSView, path: &Path) -> Instant {
     let app = NSApplication::sharedApplication(window.mtm());
     let target = NSApplicationActivationPolicy::Prohibited;
     let assert_owned_hidden_view = |phase: &str| {

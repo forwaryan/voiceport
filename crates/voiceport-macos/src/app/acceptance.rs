@@ -63,7 +63,6 @@ pub(super) fn run(run_id: &str) -> Result<(), String> {
     controller.language = "en".into();
     controller.automatic = true;
     controller.microphone_uid = Some(config.preferences.microphone_uid.clone());
-    controller.set_recent_dictations_enabled(false);
     *delegate.ivars().controller.borrow_mut() = Some(controller);
     delegate.ivars().shortcut_mode.set(ShortcutMode::Toggle);
     delegate.ivars().shortcut_binding.set(Shortcut::DEFAULT);

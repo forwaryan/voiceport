@@ -153,8 +153,11 @@ pub(super) fn verify(fixture: &Fixture<'_>, rig: &mut SyntheticDictations) {
     assert_eq!(captures.get(), 0);
     assert_eq!(fixture.finish_gui(rig, TEXT), 1);
     assert_eq!(
-        call(&["history", "list"], 0)["data"],
-        json!({"enabled":false,"entries":[]})
+        call(&["history", "list"], 0)["data"]["entries"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
     );
 
     // The native menu takes the exact final text from the same result as CLI.
@@ -285,10 +288,7 @@ pub(super) fn verify(fixture: &Fixture<'_>, rig: &mut SyntheticDictations) {
 
     // Confirmed preview writes from a failed ASR do not confirm the retry's
     // final text. The original preview still makes another paste ambiguous.
-    assert_eq!(
-        call(&["history", "settings", "on"], 0)["data"]["enabled"],
-        true
-    );
+    call(&["history", "clear", "--confirm"], 0);
     editor.borrow_mut().snapshot = Snapshot {
         text: "left|right".into(),
         selection: TextRange {
@@ -355,7 +355,7 @@ pub(super) fn verify(fixture: &Fixture<'_>, rig: &mut SyntheticDictations) {
         true
     );
     assert_eq!(clipboard.borrow().as_str(), "Final from retry");
-    call(&["history", "settings", "off", "--confirm"], 0);
+    call(&["history", "clear", "--confirm"], 0);
     assert_eq!(
         call(&["dictation", "copy-last"], 6)["error"]["code"],
         "not_found"
@@ -403,7 +403,6 @@ pub(super) fn verify(fixture: &Fixture<'_>, rig: &mut SyntheticDictations) {
     );
 
     // Changing settings after capture leaves the result tied to its original output rules.
-    call(&["history", "settings", "on"], 0);
     let original_target = {
         let mut slot = fixture.owner.ivars().controller.borrow_mut();
         let controller = slot.as_mut().unwrap();
@@ -444,7 +443,7 @@ pub(super) fn verify(fixture: &Fixture<'_>, rig: &mut SyntheticDictations) {
     assert_eq!(editor.borrow().snapshot.text, "AFirst SecondB");
     assert_eq!(editor.borrow().writes, writes + 2);
     assert_eq!(call(&processed_search, 0), processed_history);
-    call(&["history", "settings", "off", "--confirm"], 0);
+    call(&["history", "clear", "--confirm"], 0);
     println!(
         "PASS history searches processed text and preserves the original receipt across repaste"
     );

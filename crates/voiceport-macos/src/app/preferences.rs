@@ -77,7 +77,7 @@ impl Delegate {
         page.addSubview(&scroll);
         let groups = [
             (
-                276.,
+                234.,
                 "听写与快捷键",
                 ns_string!("voiceport.settings.dictation"),
                 Self::build_dictation_preferences as fn(&Self, &NSView),
@@ -152,28 +152,6 @@ impl Delegate {
         let right = section.bounds().size.width - 16.;
         let popup_x = right - POPUP_WIDTH;
         let caption_width = popup_x - 28.;
-        self.label(section, "保留最近听写", rect(16., 213., 280., 20.), 13.);
-        self.caption(
-            section,
-            "仅在本次运行中保留，关闭时清空。",
-            rect(16., 196., 295., 17.),
-        );
-        let history = NSSwitch::initWithFrame(
-            NSSwitch::alloc(self.mtm()),
-            rect(right - 42., 200., 42., 28.),
-        );
-        pin_right(&history);
-        unsafe {
-            history.setTarget(Some(self));
-            history.setAction(Some(sel!(setRecentDictationsPreference:)));
-        }
-        history.setAccessibilityLabel(Some(ns_string!("保留最近听写")));
-        history.setAccessibilityHelp(Some(ns_string!("仅在本次运行中保留，关闭时清空")));
-        history
-            .setAccessibilityIdentifier(Some(ns_string!("voiceport.settings.recent-dictations")));
-        section.addSubview(&history);
-        let _ = self.ivars().recent_dictations_switch.set(history);
-
         self.label(section, "录音就绪提示音", rect(16., 171., 280., 20.), 13.);
         self.caption(
             section,

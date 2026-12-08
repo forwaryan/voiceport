@@ -67,6 +67,10 @@ impl SyntheticDictations {
     pub(crate) fn new() -> Self {
         let mut controller = Controller::new();
         controller.language = "zh".into();
+        Self::with_controller(controller)
+    }
+
+    pub(crate) fn with_controller(mut controller: Controller) -> Self {
         let (completions, results) = mpsc::channel();
         let (jobs, _) = mpsc::sync_channel(1);
         controller.worker = Some(Worker { jobs, results });

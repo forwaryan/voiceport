@@ -212,7 +212,7 @@ pub(in crate::app) fn isolated_regression(mtm: MainThreadMarker) {
             0.,
             "first opening scroll offset"
         );
-        assert_visible(controls.recent_dictations_switch.get().unwrap());
+        assert_visible(controls.recording_ready_cue_switch.get().unwrap());
         assert_visible(controls.automatic.get().unwrap());
 
         let scroll_to_bottom = || {

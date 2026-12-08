@@ -31,13 +31,15 @@ SCENES = {
     'light-result-edit': '原生听写页编辑临时副本',
 }
 LEGACY_SCENES = tuple(SCENES)[:5]
-PREVIOUS_EXTENDED_SCENES = tuple(SCENES)
+PREVIOUS_EXTENDED_SCENES = [tuple(SCENES)]
 SCENES.update({
     'light-update-current': '最新版时快捷面板收起更新提示',
     'light-update-available': '浅色快捷面板显示有新版小标',
     'dark-update-downloading': '深色短视口显示下载中小标',
     'dark-update-ready': '深色短视口显示待重启小标',
 })
+PREVIOUS_EXTENDED_SCENES.append(tuple(SCENES))
+SCENES["workbench-history"] = "升级后在工作台查看最近听写和选中正文"
 MARKERS = (
     'stable IDs, disabled reason, key-view links and scroll-to-last focus',
     'waiting recovery and once-per-generation copy verified',
@@ -114,7 +116,7 @@ def compare_baseline(path, report):
             or baseline.get('mode') != report['mode']):
         raise ValueError('expected a passing native UI baseline report in the same mode')
     old_scenes = baseline['scenes']
-    if set(old_scenes) not in (set(LEGACY_SCENES), set(PREVIOUS_EXTENDED_SCENES), set(SCENES)):
+    if set(old_scenes) not in map(set, (LEGACY_SCENES, *PREVIOUS_EXTENDED_SCENES, SCENES)):
         raise ValueError('baseline has an unrecognized or incomplete scene set')
     new_scenes = report['scenes']
     differences = {}

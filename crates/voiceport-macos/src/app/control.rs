@@ -10,8 +10,8 @@ use std::{
     sync::mpsc::{self, Receiver},
 };
 use voiceport_control::{
-    Action, AppRulesRequest, DictionaryRequest, FileRequest, HistoryRequest, Page,
-    PreferencesRequest, Response, ScenesRequest,
+    Action, AppRulesRequest, DictionaryRequest, FileRequest, Page, PreferencesRequest, Response,
+    ScenesRequest,
     readiness::Hotkey,
     transport::{Pending, Server},
 };
@@ -558,21 +558,6 @@ impl Delegate {
                 "Provide a target PID and bundle identifier.",
             ),
             Action::History { .. } if self.ivars().quitting.get() => busy(),
-            Action::History {
-                request:
-                    HistoryRequest::Settings {
-                        enabled: Some(enabled),
-                        confirm,
-                    },
-            } => {
-                if unavailable || c.busy() {
-                    busy()
-                } else {
-                    drop(slot);
-                    pending.respond(self.set_control_history(enabled, confirm));
-                    return;
-                }
-            }
             Action::History { request } => history::dispatch(c, request),
             Action::File { .. } if self.ivars().quitting.get() => busy(),
             Action::File {

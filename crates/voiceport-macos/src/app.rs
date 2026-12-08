@@ -222,12 +222,9 @@ struct Ivars {
     #[cfg(debug_assertions)]
     dictionary_fixture_defaults: OnceCell<Retained<NSUserDefaults>>,
     automatic: OnceCell<Retained<NSSwitch>>,
-    recent_dictations_switch: OnceCell<Retained<NSSwitch>>,
     recording_ready_cue_switch: OnceCell<Retained<NSSwitch>>,
     #[cfg(debug_assertions)]
     recording_ready_cue_fixture: OnceCell<recording_ready_cue::Fixture>,
-    #[cfg(debug_assertions)]
-    recent_dictations_fixture_defaults: OnceCell<Retained<NSUserDefaults>>,
     language: OnceCell<Retained<NSPopUpButton>>,
     source: OnceCell<Retained<NSPopUpButton>>,
     source_rows: RefCell<Vec<(String, String)>>,
@@ -355,7 +352,7 @@ define_class!(
                 if let Some(c) = slot.as_mut() {
                     c.file_jobs.cancel_for_shutdown();
                     if !self.ivars().shutdown_started.replace(true) {
-                        c.set_recent_dictations_enabled(false);
+                        c.clear_recent_dictations();
                         c.cancel();
                     }
                     if c.busy() { return NSApplicationTerminateReply::TerminateLater; }
@@ -518,12 +515,6 @@ define_class!(
             status_overlay::set_enabled(!status_overlay::enabled());
             self.refresh();
         }
-        #[unsafe(method(setRecentDictationsPreference:))]
-        fn recent_dictations_preference_action(&self, sender: &NSSwitch) {
-            if self.ivars().recent_dictations_switch.get().is_some_and(|control| std::ptr::eq(&**control, sender)) {
-                self.set_recent_dictations_enabled(sender.state() == NSControlStateValueOn);
-            }
-        }
         #[unsafe(method(setRecordingReadyCue:))]
         fn recording_ready_cue_action(&self, sender: &NSSwitch) {
             if self.ivars().quitting.get() || self.settings_locked() { return; }
@@ -636,7 +627,7 @@ define_class!(
             if opening_at_entry { self.poll_toggle_shortcut(); }
             self.with_controller(|c| {
                 if self.ivars().quitting.get() && !self.ivars().shutdown_started.get() {
-                    c.set_recent_dictations_enabled(false);
+                    c.clear_recent_dictations();
                     c.file_jobs.cancel_for_shutdown();
                     c.cancel(); self.ivars().shutdown_started.set(true);
                 }
@@ -911,14 +902,12 @@ impl Delegate {
         button.setContentTintColor(tint.as_deref());
         self.ivars().status_appearance.set(Some(appearance));
     }
-    fn initialize(&self) {
-        let defaults = NSUserDefaults::standardUserDefaults();
+    fn load_controller_preferences(defaults: &NSUserDefaults) -> Controller {
         let mut controller = Controller::new();
         if test_build::active() {
             controller.automatic = false;
         }
-        controller.microphone_uid = microphone::preference(&defaults);
-        controller.set_recent_dictations_enabled(recent_dictations::preference(&defaults));
+        controller.microphone_uid = microphone::preference(defaults);
         if defaults
             .objectForKey(ns_string!("automaticPaste"))
             .is_some()
@@ -934,7 +923,13 @@ impl Delegate {
             .stringForKey(ns_string!("transcriptionSource"))
             .map(|s| s.to_string())
             .unwrap_or_else(|| crate::local_models::CHATGPT.into());
-        dictation_workflows::load(&mut controller, &defaults);
+        dictation_workflows::load(&mut controller, defaults);
+        controller
+    }
+
+    fn initialize(&self) {
+        let defaults = NSUserDefaults::standardUserDefaults();
+        let mut controller = Self::load_controller_preferences(&defaults);
         controller.catalog = crate::local_models::Catalog::pending(&controller.source_id);
         controller.refresh_catalog();
         let saved = defaults
@@ -1128,7 +1123,6 @@ impl Delegate {
             Page::Settings,
             &settings,
             &[
-                iv.recent_dictations_switch.get().unwrap(),
                 iv.recording_ready_cue_switch.get().unwrap(),
                 iv.shortcut_mode_control.get().unwrap(),
                 iv.shortcut.get().unwrap(),
@@ -1437,13 +1431,6 @@ impl Delegate {
             if control.isEnabled() != idle {
                 control.setEnabled(idle);
             }
-        }
-        if let Some(control) = self.ivars().recent_dictations_switch.get() {
-            let state = status_overlay::checked(c.recent_dictations_enabled());
-            if control.state() != state {
-                control.setState(state);
-            }
-            control.setEnabled(!self.ivars().quitting.get());
         }
         if let Some(control) = self.ivars().recording_ready_cue_switch.get() {
             control.setEnabled(idle && !c.discovering());

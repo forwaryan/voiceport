@@ -752,7 +752,6 @@ pub(super) fn verify_manual_scene_history_and_repaste(on_main: bool) {
         ..manual.clone()
     };
     let c = &mut rig.controller;
-    c.set_recent_dictations_enabled(true);
     c.workflows.rules = parse_rules("vp → VoicePort").unwrap();
     c.workflows.add_preset(manual.clone()).unwrap();
     c.workflows.add_preset(bound).unwrap();

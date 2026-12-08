@@ -4,6 +4,7 @@ use std::{path::Path, time::Instant};
 
 #[path = "visual_fixture.rs"]
 mod visual;
+pub(in crate::app) use visual::capture_view;
 pub(super) use visual::result_scene;
 
 mod readiness;
@@ -304,7 +305,7 @@ pub(in crate::app) fn run(
     render(&panel, &d, &c);
     assert!(!panel.reason.isHidden());
     let (recovery, show, copy) = panel.fixture_recovery(&d, false);
-    panel.position(panel.layout_for(0, 0., recovery));
+    panel.position(panel.layout_for(0, panel.history.view.frame().size.height, recovery));
     panel.relink_key_views();
     panel.scroll_to_top();
     assert_eq!(panel.scroll.bounds().size.height, 236.);
@@ -327,7 +328,7 @@ pub(in crate::app) fn run(
         window.setAppearance(Some(&dark));
     }
     let (recovery, _, copy) = panel.fixture_recovery(&d, true);
-    panel.position(panel.layout_for(0, 0., recovery));
+    panel.position(panel.layout_for(0, panel.history.view.frame().size.height, recovery));
     panel.relink_key_views();
     assert!(window.makeFirstResponder(Some(&copy)));
     check_viewport(&panel, &copy);
@@ -368,7 +369,7 @@ pub(in crate::app) fn run(
         refresh::run(mtm, cli);
     }
     if !quick_panel_only {
-        crate::app::recent_dictations::workbench::run_fixture(mtm);
+        crate::app::recent_dictations::workbench::run_fixture(mtm, output);
     }
     println!("native-ui: owned, non-presented AppKit captures completed without activation");
 }
