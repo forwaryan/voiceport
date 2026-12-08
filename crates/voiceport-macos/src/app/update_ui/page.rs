@@ -1,6 +1,10 @@
 use super::*;
 use objc2::rc::Weak;
 
+const ACTION_LEFT: f64 = 16.;
+const ACTION_WIDTH: f64 = 108.;
+const ACTION_GAP: f64 = 6.;
+
 pub(super) struct Page {
     root: Retained<NSView>,
     pub(super) versions: Retained<NSTextField>,
@@ -85,13 +89,16 @@ impl Page {
             NSFontWeightSemibold
         })));
         heading.setAutoresizingMask(stretch);
-        let versions = label("voiceport.update.versions", 70., 22., 13.);
+        let versions = label("voiceport.update.versions", 90., 42., 13.);
         versions.setTextColor(Some(&NSColor::secondaryLabelColor()));
-        let status = label("voiceport.update.status", 110., 24., 16.);
-        let metrics = label("voiceport.update.metrics", 139., 23., 13.);
+        let status = label("voiceport.update.status", 120., 25., 16.);
+        status.setFont(Some(&NSFont::systemFontOfSize_weight(16., unsafe {
+            NSFontWeightSemibold
+        })));
+        let metrics = label("voiceport.update.metrics", 192., 23., 13.);
         let progress = NSProgressIndicator::initWithFrame(
             NSProgressIndicator::alloc(mtm),
-            rect(16., top - 156., width, 12.),
+            rect(16., top - 207., width, 12.),
         );
         progress.setStyle(NSProgressIndicatorStyle::Bar);
         progress.setControlSize(NSControlSize::Small);
@@ -101,9 +108,9 @@ impl Page {
         progress.setAutoresizingMask(stretch);
         progress.setAccessibilityLabel(Some(ns_string!("软件下载进度")));
         root.addSubview(&progress);
-        let detail = label("voiceport.update.detail", 220., 56., 13.);
+        let detail = label("voiceport.update.detail", 308., 92., 13.);
         detail.setTextColor(Some(&NSColor::secondaryLabelColor()));
-        let button = |id: &str, title: &str, action, x, width| {
+        let button = |id: &str, title: &str, action| {
             let button = unsafe {
                 NSButton::buttonWithTitle_target_action(
                     &NSString::from_str(title),
@@ -112,47 +119,29 @@ impl Page {
                     mtm,
                 )
             };
-            button.setFrame(rect(x, top - 261., width, 32.));
+            button.setFrame(rect(ACTION_LEFT, top - 158., ACTION_WIDTH, 32.));
             button.setAutoresizingMask(anchor);
             button.setAccessibilityIdentifier(Some(&NSString::from_str(id)));
-            root.addSubview(&button);
             button
         };
-        let check = button(
-            "voiceport.update.check",
-            "检查更新",
-            sel!(check:),
-            16.,
-            104.,
-        );
-        let download = button(
-            "voiceport.update.download",
-            "下载并重启",
-            sel!(download:),
-            126.,
-            104.,
-        );
-        let install = button(
-            "voiceport.update.install",
-            "安装并重启",
-            sel!(install:),
-            236.,
-            108.,
-        );
+        let check = button("voiceport.update.check", "检查更新", sel!(check:));
+        let download = button("voiceport.update.download", "下载并重启", sel!(download:));
+        let install = button("voiceport.update.install", "安装并重启", sel!(install:));
         let cancel = button(
             "voiceport.update.cancel-auto-install",
             "取消自动安装",
             sel!(cancelAutoInstall:),
-            350.,
-            108.,
         );
         let release = button(
             "voiceport.update.release",
             "查看发布页",
             sel!(openReleasePage:),
-            350.,
-            108.,
         );
+        // Install and download are mutually exclusive. Cancel precedes recheck while
+        // an automatic restart is pending. The key loop follows this same order.
+        for action in [&download, &install, &cancel, &check, &release] {
+            root.addSubview(action);
+        }
         Self {
             root,
             versions,
@@ -167,6 +156,64 @@ impl Page {
             release,
             _actions: actions,
             rendered: RefCell::new(None),
+        }
+    }
+
+    pub(super) fn actions(&self) -> [&Retained<NSButton>; 5] {
+        [
+            &self.download,
+            &self.install,
+            &self.cancel,
+            &self.check,
+            &self.release,
+        ]
+    }
+
+    fn render_actions(&self, snapshot: &UpdateViewSnapshot) {
+        let phase = snapshot.phase;
+        let actions = self.actions();
+        let available = [
+            phase.can_download(),
+            phase.can_install() && !snapshot.auto_install,
+            snapshot.auto_install,
+            phase.can_check(),
+            phase.can_view_release(),
+        ];
+        let focused = self.root.window().and_then(|window| {
+            let responder = window.firstResponder()?;
+            actions
+                .iter()
+                .zip(available)
+                .any(|(button, available)| {
+                    let view: &NSResponder = button;
+                    !available && std::ptr::eq(view, &*responder)
+                })
+                .then_some(window)
+        });
+        let mut x = ACTION_LEFT;
+        for (button, available) in actions.into_iter().zip(available) {
+            if available {
+                let mut frame = button.frame();
+                if frame.origin.x != x {
+                    frame.origin.x = x;
+                    button.setFrame(frame);
+                }
+                x += ACTION_WIDTH + ACTION_GAP;
+            }
+            if button.isEnabled() != available {
+                button.setEnabled(available);
+                button.setHidden(!available);
+            }
+        }
+        if let Some(window) = focused {
+            let next = actions
+                .into_iter()
+                .find(|button| button.isEnabled())
+                .map(|button| -> &NSResponder { button });
+            if next.is_none() || !window.makeFirstResponder(next) {
+                let sidebar = window.initialFirstResponder();
+                window.makeFirstResponder(sidebar.as_deref().map(|view| -> &NSResponder { view }));
+            }
         }
     }
 
@@ -259,15 +306,31 @@ impl Page {
             }
             detail.push_str(&format!("重新检查失败：{reason}"));
         }
-        self.versions
-            .setStringValue(&NSString::from_str(&version_text));
+        let version_text = NSString::from_str(&version_text);
+        self.versions.setStringValue(&version_text);
+        self.versions.setToolTip(Some(&version_text));
         self.status.setStringValue(&NSString::from_str(status));
         self.metrics.setStringValue(&NSString::from_str(&metrics));
         self.progress.setHidden(percent.is_none());
         if let Some(percent) = percent {
             self.progress.setDoubleValue(percent as f64);
         }
-        self.detail.setStringValue(&NSString::from_str(&detail));
+        let detail_top = if percent.is_some() {
+            216.
+        } else if !metrics.is_empty() {
+            196.
+        } else {
+            167.
+        };
+        let mut frame = self.detail.frame();
+        frame.origin.y = self.root.bounds().size.height - detail_top - frame.size.height;
+        if frame != self.detail.frame() {
+            self.detail.setFrame(frame);
+        }
+        let detail = NSString::from_str(&detail);
+        self.detail.setStringValue(&detail);
+        self.detail
+            .setToolTip((!detail.is_empty()).then_some(&detail));
         self.check.setTitle(if snapshot.latest_version.is_some() {
             ns_string!("重新检查")
         } else if phase == CheckFailed {
@@ -275,20 +338,12 @@ impl Page {
         } else {
             ns_string!("检查更新")
         });
-        self.check.setEnabled(phase.can_check());
         self.download.setTitle(if phase == DownloadFailed {
             ns_string!("重试并重启")
         } else {
             ns_string!("下载并重启")
         });
-        self.download.setEnabled(phase.can_download());
-        self.install
-            .setEnabled(phase.can_install() && !snapshot.auto_install);
-        self.cancel.setHidden(!snapshot.auto_install);
-        self.cancel.setEnabled(snapshot.auto_install);
-        let can_view_release = phase.can_view_release();
-        self.release.setHidden(!can_view_release);
-        self.release.setEnabled(can_view_release);
+        self.render_actions(snapshot);
         *rendered = Some(snapshot.clone());
     }
 }
@@ -304,14 +359,9 @@ impl Delegate {
         let page = update.page.get_or_insert_with(|| Page::new(self, frame));
         page.root.setFrame(frame);
         page.render(&snapshot);
-        let key_views = [
-            &page.check,
-            &page.download,
-            &page.install,
-            &page.cancel,
-            &page.release,
-        ]
-        .map(|button| button.clone().into_super().into_super());
+        let key_views = page
+            .actions()
+            .map(|button| button.clone().into_super().into_super());
         (page.root.clone(), key_views)
     }
 }
