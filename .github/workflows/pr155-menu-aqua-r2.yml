@@ -1,0 +1,38 @@
+name: PR 155 isolated menu acceptance r2
+run-name: PR 155 isolated menu acceptance r2 (${{ github.sha }})
+
+on:
+  push:
+    branches: [ci/pr155-menu-aqua-aef728b-r2]
+
+permissions:
+  contents: read
+
+jobs:
+  synthetic-menu:
+    if: github.repository == 'forwaryan/voiceport' && github.event.created && !github.event.deleted && github.run_attempt == '1'
+    runs-on: macos-26
+    timeout-minutes: 18
+    env:
+      RUSTUP_TOOLCHAIN: 1.95.0
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Fetch the locked compiler and build inputs
+        run: |
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+          cargo fetch --locked
+      - name: Run Regular Launch Services positive control then the pinned menu scenes
+        run: |
+          umask 077
+          python3 -I scripts/menu-aqua-r2/hosted-menu.py
+      - name: Retain only the bounded synthetic receipt
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: pr155-menu-aqua-r2-${{ github.run_id }}
+          path: ${{ runner.temp }}/voiceport-menu-aqua-receipt/report.json
+          retention-days: 3
+          if-no-files-found: warn
