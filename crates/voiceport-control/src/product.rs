@@ -19,6 +19,8 @@ pub enum Page {
     QuickPanel,
     File,
     AppRules,
+    History,
+    Updates,
 }
 
 #[derive(Clone, Copy, Deserialize, Serialize)]
@@ -199,6 +201,8 @@ pub enum HistoryRequest {
         query: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         delivery: Option<HistoryDelivery>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        application: Option<String>,
     },
     Show {
         id: String,

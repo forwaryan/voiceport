@@ -13,6 +13,8 @@ fn offline_help_and_invalid_arguments_never_connect() {
     for bin in binaries() {
         for (group, usage) in [
             ("app", "app open files"),
+            ("app", "app open history"),
+            ("app", "app open updates"),
             ("preferences", "preferences set language"),
             ("models", "models recommend [--language CODE|auto]"),
             ("microphone", "microphone test-start"),
@@ -20,6 +22,7 @@ fn offline_help_and_invalid_arguments_never_connect() {
             ("scenes", "scenes apply"),
             ("app-rules", "app-rules match"),
             ("history", "history list [--query TEXT]"),
+            ("history", "--application BUNDLE_ID"),
             ("history", "history clear"),
             ("dictation", "dictation paste-last"),
             ("file", "file export"),
@@ -36,7 +39,10 @@ fn offline_help_and_invalid_arguments_never_connect() {
                 .unwrap();
             assert!(output.status.success(), "{group}: {:?}", output.status);
             let reply: Value = serde_json::from_slice(&output.stdout).unwrap();
-            assert!(reply["data"]["text"].as_str().unwrap().contains(usage));
+            assert!(
+                reply["data"]["text"].as_str().unwrap().contains(usage),
+                "{group} help is missing {usage:?}"
+            );
         }
         for args in [
             vec!["app", "update", "--help"],
@@ -82,6 +88,8 @@ fn offline_help_and_invalid_arguments_never_connect() {
             vec!["file", "plan", "relative.wav", "--source", "chatgpt"],
             vec!["history", "list", "--limit", "0"],
             vec!["history", "list", "--query"],
+            vec!["history", "list", "--application"],
+            vec!["history", "list", "--application", ""],
             vec!["history", "list", "--delivery", "submitted"],
             vec!["history", "list", "--query", "one", "--query", "two"],
             vec!["dictation", "copy-last", "--confirm"],
@@ -179,6 +187,16 @@ fn real_binaries_and_transport_carry_product_requests_and_mock_receipts() {
         Example {
             args: &["file", "open"],
             wire: json!({"command":"open", "page":"file"}),
+            stdin: None,
+        },
+        Example {
+            args: &["app", "open", "history"],
+            wire: json!({"command":"open", "page":"history"}),
+            stdin: None,
+        },
+        Example {
+            args: &["app", "open", "updates"],
+            wire: json!({"command":"open", "page":"updates"}),
             stdin: None,
         },
         Example {
@@ -507,11 +525,13 @@ fn real_binaries_and_transport_carry_product_requests_and_mock_receipts() {
                 "--socket",
                 "--delivery",
                 "not-sent",
+                "--application",
+                "com.example.Editor",
                 "--limit",
                 "2",
             ],
             "history",
-            json!({"action":"list", "limit":2, "query":"--socket", "delivery":"not-sent"}),
+            json!({"action":"list", "limit":2, "query":"--socket", "delivery":"not-sent", "application":"com.example.Editor"}),
         ),
         example(
             &["history", "show", "fixture-entry"],

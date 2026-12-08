@@ -774,12 +774,13 @@ pub(super) fn verify_manual_scene_history_and_repaste(on_main: bool) {
     let c = &mut rig.controller;
     assert_eq!(c.transcript, FINAL);
     assert_eq!(c.raw_transcript.as_deref(), Some(RAW));
-    let entries = c.search_recent_dictations(5, "voiceport", Some(HistoryDelivery::NotSent));
+    use super::recent_dictations::ApplicationFilter::Any;
+    let entries = c.search_recent_dictations(5, "voiceport", Some(HistoryDelivery::NotSent), Any);
     assert_eq!(entries.len(), 1);
     assert_eq!(c.read_recent_dictation(&entries[0].id), Some(FINAL));
-    assert!(c.search_recent_dictations(5, "vp", None).is_empty());
+    assert!(c.search_recent_dictations(5, "vp", None, Any).is_empty());
     assert!(
-        c.search_recent_dictations(5, "voiceport", Some(HistoryDelivery::Confirmed))
+        c.search_recent_dictations(5, "voiceport", Some(HistoryDelivery::Confirmed), Any)
             .is_empty()
     );
 
@@ -811,7 +812,7 @@ pub(super) fn verify_manual_scene_history_and_repaste(on_main: bool) {
     assert_eq!(c.repaste_receipt().as_ref(), Some(&repaste.data));
     assert_eq!(c.gui_dictation_receipt().unwrap(), original_receipt);
     assert_eq!(
-        c.search_recent_dictations(5, "voiceport", Some(HistoryDelivery::NotSent))[0].id,
+        c.search_recent_dictations(5, "voiceport", Some(HistoryDelivery::NotSent), Any)[0].id,
         entries[0].id
     );
 

@@ -653,6 +653,8 @@ impl Delegate {
                             | Page::Microphone
                             | Page::QuickPanel
                             | Page::File
+                            | Page::History
+                            | Page::Updates
                     ) || (matches!(page, Page::Models)
                         && self.ivars().model_manager.borrow().is_some())
                         || (matches!(page, Page::Sources)

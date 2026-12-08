@@ -92,6 +92,14 @@ impl Delegate {
                 self.show_file_transcription();
                 user_action(page, "choose_audio_file")
             }
+            Page::History => {
+                self.show_workbench_page(workbench::Page::History);
+                shown(page)
+            }
+            Page::Updates => {
+                self.show_workbench_page(workbench::Page::Updates);
+                shown(page)
+            }
             Page::Dictionary | Page::Scenes | Page::AppRules => {
                 pending.respond(user_action(page, "complete_native_dialog"));
                 match page {
@@ -560,6 +568,8 @@ pub(super) fn capabilities() -> Response {
         "control_schema":voiceport_control::VERSION, "version":env!("CARGO_PKG_VERSION"),
         "user_scope":"effective_user", "platform":"macos",
         "app_update":updates,
+        "app_open_workbench":[Page::File, Page::History, Page::Updates],
+        "history_filters":["query","delivery","application"],
         "dictionary_exchange":["import","import-preview","import-apply","import-cancel","export"],
         "dictionary_output":["show","set","preview"],
         "dictation_output":["copy-last","paste-last"],

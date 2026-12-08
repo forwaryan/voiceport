@@ -1,6 +1,6 @@
 ---
 name: voiceport
-description: Operates the installed VoicePort CLI for dictation, file transcription and export, recent dictation, source and plugin setup, microphone and models, preferences, dictionary and scenes, and input delivery diagnostics. Use for 听写、来源配置、文件转写、最近听写 or 已识别但未输入.
+description: Operates the VoicePort CLI for dictation, file transcription and export, recent dictation, workbench navigation and updates, sources and plugins, microphone and models, preferences, dictionary and scenes, and delivery diagnostics. Use for 听写、来源配置、文件转写、最近听写、软件更新 or 已识别但未输入.
 ---
 
 # VoicePort
@@ -16,14 +16,15 @@ Choose the command for the question:
 | Learn this installed version's commands | `--help`, `sources --help`, `skills get cli` | Offline, version-matched instructions |
 | Identify the running App and its configuration | `status`, `app capabilities`, `sources list`, `sources destination ID` | Instance, supported groups, and sanitized audio destination |
 | Practice recording and transcription | `app open first-run`, `status --expect-bundle ABSOLUTE_APP` | The user focuses the practice control and uses Space in their selected hold or toggle mode. Verify the global shortcut through ordinary dictation. |
-| Inspect App updates | `app update status`, `app update check` | Read the current snapshot first. Request a release lookup only when asked. The user confirms downloads and installations in the workbench’s Software Updates page. |
-| Inspect hardware and settings | `microphone list/status`, `models list`, `preferences get` | Selected and available devices/models, language, shortcut registration and delivery preferences |
+| Inspect App updates | `app update status`, `app update check`, `app open updates` | Read the current snapshot first. Check for a release on request. The user confirms downloads and installations in Software Updates. |
+| Inspect or change the input device and settings | `microphone list/status/select`, `models list`, `preferences get/set` | Available devices, saved selection and active route, models, language, shortcut registration and delivery preferences |
 | Suggest a local model | `models recommend [--language CODE\|auto] [--preview any\|live\|after-stop]` | Read-only recommendation based on language, preview mode and download size. A null result means no compatible model. |
 | Edit or exchange the personal dictionary | `dictionary show/set/preview`, `dictionary import/import-preview/import-apply/import-cancel/export` | Local post-transcription replacements. Review before applying. For exact readback, start at `dictionary show --offset 0` and follow `next_offset` with the returned `revision`. |
 | Configure or preview dictation output | `dictionary show/set/preview`, `dictionary output show/set/preview`, `scenes list/add/remove/apply` | Local settings and panel-only sample preview. Applying a scene requires native confirmation |
 | Configure or check application output rules | `app-rules list/enable/set/remove/match` | Saved Bundle ID bindings and matching; enabling verifies opted-in local sources |
 | Copy or repaste an existing GUI result | `dictation copy-last`, `dictation paste-last --target-pid PID --target-bundle ID` | Explicit clipboard or focused-field action with content-free receipts |
-| Examine recent GUI dictation | `history list`, then explicitly requested `history show ID` | Process-local metadata with optional application Bundle ID and actual source. Read text only on request. |
+| Examine recent GUI dictation | `history list`, `history show ID`, `app open history` | Process-local metadata with source and optional Bundle ID. Filter by application, query or delivery. Read the selected text only on request. |
+| Read the current GUI dictation after a specific attempt | `dictation gui-result GENERATION [--original]` | Explicit text read tied to the generation in `status`, including its delivery receipt |
 | Transcribe a file locally without the App | `transcribe-local AUDIO --model ID` | Final text from one explicitly chosen installed model; no socket, network, or download |
 | Transcribe and export a chosen audio file using the App | `app open files`, `file sources/plan/start/status/result/export` | Reviewable source/destination, operation ID, explicit text and new export file |
 | Check a QQ installation | `qq doctor [--qq ABSOLUTE_APP_PATH]` | Read-only installation report; inspect `data.blockers`, not just exit 0; no bridge or transcription proof |
@@ -74,7 +75,7 @@ For offline-only transcription with a user-chosen installed model, skip App stat
 
 For App-based transcription and export, use `file sources` and `file plan` to identify the selected file's source and destination. After planning, verify the active destination and review the full live HTTP endpoint before seeking consent. Discard the proposal and approval if the destination changed or cannot be verified. Submit `file start OPERATION --confirm` only for the reviewed file, language and destination. `file status` accepts the saved proposal ID even after a lost start reply. Read `data.state` and any `data.error` even when the status command exits 0. Cancel the matching operation with `file cancel OPERATION` when asked, then check the state. Retrieve text with `file result` or write it with `file export` only when requested and ready. [File workflow](references/workflows.md#transcribe-a-selected-file)
 
-Use `history list` with `--query TEXT` and `--delivery STATE` as needed to find metadata. Use `history show ID` only when the user asks to read the selected retained text. Clearing history and disabling collection both require explicit confirmation.
+Use `history list` with `--application BUNDLE_ID`, `--query TEXT` or `--delivery STATE` to find metadata. Use `history show ID` only when the user asks to read that entry. Recent dictation is always on in current builds, even with an old saved off setting. `history settings on` is a compatibility no-op and `history settings off` is rejected. Clear retained entries only on explicit request with `history clear --confirm`. Older installed builds such as the public v0.3.29 App may still have an opt-in switch. Follow that binary's `history --help`. Check the [workflow](references/workflows.md#use-recent-dictation-without-copying-text-implicitly) for the current App’s capability and an example.
 
 For native permissions or a physical shortcut, open `app open first-run` or `app open shortcut` and let the user complete the indicated `next` action. For a recommendation, report the matching language, preview mode, download size and availability or explain the null result. Treat accuracy and performance as unmeasured. With user approval, prepare an installation proposal and run `models start OPERATION --confirm`, then use `models status` and `models details` to verify installation. Run `sources select ID` only after the user confirms the source switch. `models open` presents the native manager. A local microphone level test requires an existing grant and explicit acceptance with `microphone test-start --confirm`.
 
@@ -107,4 +108,6 @@ Parse `error.code`, not localized messages. Do not log transcript-bearing result
 | Probe `completed` with `all_passed:false` | Report failed/timed-out/cancelled rows as failed diagnostics, even though exit 0 returned a report |
 | Timeout or lost mutation reply | Outcome may be committed; inspect status/config/results before deciding on a new user-requested action; never blindly replay |
 
-Installing this Skill grants no recording, upload, delivery, account or permission authorization. App control is macOS-only; offline help/QQ platform errors and portable file commands retain their documented behavior. Detailed syntax, JSON schema and exits: [references/cli.md](references/cli.md).
+The installed App contains the complete `Contents/Resources/skills/voiceport/` directory. Keep `SKILL.md` and `references/` together when installing it in `~/.claude/skills/voiceport` or `~/.codex/skills/voiceport`. See the [manual Skill installation](references/workflows.md#install-the-matching-skill).
+
+Installing this Skill grants no recording, upload, delivery, account or permission authorization. App control requires a running macOS App, standalone local transcription requires Apple Silicon macOS, and the portable CLI keeps offline help and its original commands on Windows. For detailed syntax and exits, use [references/cli.md](references/cli.md).

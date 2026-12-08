@@ -1,6 +1,6 @@
 //! Native workbench page for the controller's process-local recent dictations.
 use super::*;
-use crate::controller::recent_dictations::MAX_ENTRIES;
+use crate::controller::recent_dictations::{ApplicationFilter, MAX_ENTRIES};
 use objc2::{Message, rc::Weak};
 use voiceport_control::HistoryDelivery;
 
@@ -365,15 +365,12 @@ impl HistoryPage {
         let history = c.list_recent_dictations(MAX_ENTRIES);
         let application = self.refresh_applications(&history);
         controls.application.setEnabled(has_history);
-        let mut summaries = c.search_recent_dictations(MAX_ENTRIES, &query, delivery);
-        summaries.retain(|entry| {
-            application == ALL_APPLICATIONS
-                || application
-                    == entry
-                        .application_bundle_id
-                        .as_deref()
-                        .unwrap_or(UNKNOWN_APPLICATION)
-        });
+        let filter = match application.as_str() {
+            ALL_APPLICATIONS => ApplicationFilter::Any,
+            UNKNOWN_APPLICATION => ApplicationFilter::Unknown,
+            id => ApplicationFilter::Bundle(id),
+        };
+        let summaries = c.search_recent_dictations(MAX_ENTRIES, &query, delivery, filter);
         let mut entries = self.ivars().entries.borrow_mut();
         if *entries != summaries {
             let focused_id = entries

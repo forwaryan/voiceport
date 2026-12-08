@@ -39,6 +39,8 @@ pub(super) fn parse(words: &[&str]) -> Result<Action, Response> {
                 "app-rules" => Page::AppRules,
                 "quick-panel" => Page::QuickPanel,
                 "file" | "files" => Page::File,
+                "history" => Page::History,
+                "updates" => Page::Updates,
                 _ => return Err(invalid()),
             },
         },
@@ -409,7 +411,7 @@ fn history(words: &[&str]) -> Result<HistoryRequest, Response> {
     use HistoryRequest::*;
     Ok(match words {
         ["list", filters @ ..] => {
-            let (mut limit, mut query, mut delivery) = (None, None, None);
+            let (mut limit, mut query, mut delivery, mut application) = (None, None, None, None);
             for pair in filters.chunks(2) {
                 match pair {
                     ["--limit", value] if limit.is_none() => {
@@ -422,6 +424,9 @@ fn history(words: &[&str]) -> Result<HistoryRequest, Response> {
                         );
                     }
                     ["--query", value] if query.is_none() => query = Some((*value).into()),
+                    ["--application", value] if application.is_none() && positional(value) => {
+                        application = Some((*value).into());
+                    }
                     ["--delivery", value] if delivery.is_none() => {
                         delivery = Some(match *value {
                             "confirmed" => HistoryDelivery::Confirmed,
@@ -439,6 +444,7 @@ fn history(words: &[&str]) -> Result<HistoryRequest, Response> {
                 limit: limit.unwrap_or(20),
                 query,
                 delivery,
+                application,
             }
         }
         ["show", id] if positional(id) => Show { id: (*id).into() },
