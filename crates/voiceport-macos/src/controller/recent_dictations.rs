@@ -145,6 +145,10 @@ impl RecentDictations {
     fn clear(&mut self) -> std::io::Result<usize> {
         if let Some(store) = &self.store {
             store.clear()?;
+        } else if self.load_failed {
+            // An unresolved profile can still have history on disk. Do not
+            // report it cleared when we couldn't even locate its snapshot.
+            return Err(std::io::ErrorKind::NotFound.into());
         }
         self.candidate = None;
         self.load_failed = false;
@@ -228,6 +232,7 @@ impl Controller {
         {
             self.recent_dictations = RecentDictations::open(store);
         } else {
+            self.recent_dictations.load_failed = true;
             eprintln!("VoicePort could not locate the recent dictation store.");
         }
     }

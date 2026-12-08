@@ -516,6 +516,8 @@ pub(in crate::app) fn run(mtm: MainThreadMarker, output: &Path) {
     with_controller(&owner, &mut source, || click(&controls.clear));
     let (generation, _) = source.begin(true, false);
     source.finish(generation, "清空后新收录的听写");
+    let retained = source.controller.list_recent_dictations(MAX_ENTRIES);
+    assert_eq!(retained.len(), 1);
     page.refresh(&source.controller);
     with_controller(&owner, &mut source, || {
         click(&controls.rows[0]);
@@ -526,11 +528,9 @@ pub(in crate::app) fn run(mtm: MainThreadMarker, output: &Path) {
         assert_eq!(reply, NSApplicationTerminateReply::TerminateNow);
     });
     page.refresh(&source.controller);
-    assert!(
-        source
-            .controller
-            .list_recent_dictations(MAX_ENTRIES)
-            .is_empty()
+    assert_eq!(
+        source.controller.list_recent_dictations(MAX_ENTRIES),
+        retained
     );
     assert!(controls.text.string().is_empty() && controls.detail.isHidden());
     assert!(controls.rows.iter().all(|row| row.isHidden()));
@@ -553,6 +553,6 @@ pub(in crate::app) fn run(mtm: MainThreadMarker, output: &Path) {
     defaults.removePersistentDomainForName(&domain);
     assert!(defaults.persistentDomainForName(&domain).is_none());
     println!(
-        "workbench recent dictations: fresh and legacy false preferences, five rows, receipt update, clear then recollect, empty on controller restart, local keyboard focus, isolated defaults removed"
+        "workbench recent dictations: fresh and legacy false preferences, five rows, receipt update, clear then recollect, quit hides retained history, local keyboard focus, isolated defaults removed"
     );
 }

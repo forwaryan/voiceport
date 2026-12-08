@@ -232,6 +232,15 @@ pub fn isolated_history_restart_regression(mtm: MainThreadMarker, cli: &Path, ph
                 fixture.finish_gui(&mut rig, "rewrote malformed synthetic history"),
                 1
             );
+            // A startup that cannot resolve this profile must not claim to
+            // clear its existing snapshot. The synthetic profile is repairable.
+            fs::create_dir(&sources).unwrap();
+            let mut unavailable = Controller::new();
+            unavailable.load_recent_dictations();
+            assert!(unavailable.clear_recent_dictations().is_err());
+            assert!(history_file.is_file());
+            fs::remove_dir(&sources).unwrap();
+
             let durable = root.join("displaced-snapshot.json");
             fs::rename(&history_file, &durable).unwrap();
             fs::create_dir(&history_file).unwrap();
