@@ -62,20 +62,7 @@ fn verify_transitions(mtm: MainThreadMarker, narrow: bool, theme: &NSString) {
     let sidebar = window.initialFirstResponder().unwrap();
     let sidebar: &NSResponder = &sidebar;
     let full_keyboard = NSApplication::sharedApplication(mtm).isFullKeyboardAccessEnabled();
-    let live = || {
-        // An unshown workbench does not receive the visible-page refresh. Paint
-        // the snapshot from the real updater at the same transition boundary.
-        let snapshot = owner.update_view_snapshot();
-        owner
-            .ivars()
-            .update
-            .borrow()
-            .page
-            .as_ref()
-            .unwrap()
-            .render(&snapshot);
-        snapshot
-    };
+    let current = || owner.update_view_snapshot();
     let hit = |point| {
         root.hitTest(point)
             .and_then(|view| view.downcast::<NSButton>().ok())
@@ -123,7 +110,7 @@ fn verify_transitions(mtm: MainThreadMarker, narrow: bool, theme: &NSString) {
         }
     };
 
-    assert_eq!(live().phase, Idle);
+    assert_eq!(current().phase, Idle);
     assert_eq!(press(center(&check)).as_deref(), Some(&*check));
     check_reply
         .recv_timeout(WAIT)
@@ -133,20 +120,20 @@ fn verify_transitions(mtm: MainThreadMarker, narrow: bool, theme: &NSString) {
     owner.wait_for_fixture_update(Available);
     let download_point = center(&download);
     let start_download = |phase, title| {
-        assert_eq!(live().phase, phase);
+        assert_eq!(current().phase, phase);
         assert_eq!(download.title().to_string(), title);
         assert_eq!(center(&download), download_point);
         focus(&download);
         assert_eq!(press(download_point).as_deref(), Some(&*download));
         let finish = download_reply.recv_timeout(WAIT).unwrap();
-        let connecting = live();
+        let connecting = current();
         assert_eq!(connecting.phase, Connecting);
         assert!(connecting.auto_install);
         assert!(
             press(download_point).is_none(),
             "a second press hit another action"
         );
-        assert!(live().auto_install);
+        assert!(current().auto_install);
         assert_eq!(count_installs(), 0);
         assert_next(&cancel);
         finish
@@ -159,17 +146,17 @@ fn verify_transitions(mtm: MainThreadMarker, narrow: bool, theme: &NSString) {
         .send(Ok(Staged::fixture(NEWER)))
         .unwrap();
     owner.wait_for_fixture_update(Ready);
-    assert!(live().auto_install);
+    assert!(current().auto_install);
 
     let cancel_point = center(&cancel);
     focus(&cancel);
     assert_eq!(press(cancel_point).as_deref(), Some(&*cancel));
-    assert!(!live().auto_install);
+    assert!(!current().auto_install);
     assert!(
         press(cancel_point).is_none(),
         "a second press hit another action"
     );
-    assert_eq!(live().phase, Ready);
+    assert_eq!(current().phase, Ready);
     assert_eq!(count_installs(), 0);
     assert_next(&check);
     if full_keyboard {

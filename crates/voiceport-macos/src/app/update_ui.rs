@@ -460,8 +460,18 @@ impl Delegate {
     fn refresh_update_views(&self) {
         self.update_menu();
         let update = self.ivars().update.borrow();
-        if let Some(page) = update.page.as_ref().filter(|page| page.is_visible()) {
-            page.render(&update.view_snapshot(self.ivars().quitting.get(), Instant::now()));
+        if let Some(page) = &update.page {
+            let visible = page.is_visible();
+            // The fixture keeps its own window unshown and exercises synchronous action repaint.
+            #[cfg(debug_assertions)]
+            let visible = visible
+                || (update.workbench_fixture.is_some()
+                    && self.ivars().workbench.get().is_some_and(|shell| {
+                        shell.selected_page() == Some(workbench::Page::Updates)
+                    }));
+            if visible {
+                page.render(&update.view_snapshot(self.ivars().quitting.get(), Instant::now()));
+            }
         }
     }
 

@@ -2,8 +2,7 @@ use super::*;
 use objc2::rc::Weak;
 
 const ACTION_LEFT: f64 = 16.;
-const ACTION_WIDTH: f64 = 100.;
-const ACTION_GAP: f64 = 8.;
+const ACTION_WIDTH: f64 = 108.;
 
 pub(super) struct Page {
     root: Retained<NSView>,
@@ -120,7 +119,7 @@ impl Page {
                 )
             };
             // Leave a hidden action's space empty so another action cannot receive a repeated press.
-            let x = ACTION_LEFT + f64::from(slot) * (ACTION_WIDTH + ACTION_GAP);
+            let x = ACTION_LEFT + f64::from(slot) * ACTION_WIDTH;
             button.setFrame(rect(x, top - 158., ACTION_WIDTH, 32.));
             button.setAutoresizingMask(anchor);
             button.setAccessibilityIdentifier(Some(&NSString::from_str(id)));

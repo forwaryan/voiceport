@@ -41,6 +41,10 @@ fn verify_workbench_actions(window: &NSWindow, page: &page::Page, idle: &UpdateV
     let sidebar = window.initialFirstResponder().unwrap();
     let sidebar: &NSResponder = &sidebar;
     let action_frames = page.actions().map(|button| button.frame());
+    for pair in action_frames.windows(2) {
+        let (left, right) = (pair[0], pair[1]);
+        assert!(left.origin.x + left.size.width <= right.origin.x);
+    }
     let cases: [(UpdateViewPhase, bool, &[&NSButton]); 9] = [
         (Idle, false, &[&page.check]),
         (Checking, false, &[]),
@@ -76,10 +80,6 @@ fn verify_workbench_actions(window: &NSWindow, page: &page::Page, idle: &UpdateV
                     .collect::<Vec<_>>();
                 assert_eq!(visible, expected, "wrong AppKit actions for {phase:?}");
                 assert_eq!(page.actions().map(|button| button.frame()), action_frames);
-                for pair in visible.windows(2) {
-                    let (left, right) = (pair[0].frame(), pair[1].frame());
-                    assert!(left.origin.x + left.size.width < right.origin.x);
-                }
                 for button in visible {
                     let frame = button.frame();
                     let status = page.status.frame();
@@ -88,7 +88,13 @@ fn verify_workbench_actions(window: &NSWindow, page: &page::Page, idle: &UpdateV
                     assert!(
                         frame.origin.x + frame.size.width <= status.origin.x + status.size.width
                     );
-                    assert!(button.cell().unwrap().cellSize().width <= frame.size.width);
+                    let required = button.cell().unwrap().cellSize().width;
+                    assert!(
+                        required <= frame.size.width,
+                        "{} in {phase:?} requires {required} pt, has {} pt",
+                        button.title(),
+                        frame.size.width,
+                    );
                 }
                 if phase == DownloadFailed {
                     assert!(
