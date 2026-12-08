@@ -14,6 +14,7 @@ const CONTESTED: &str = "Synthetic dictation settled while the profile was locke
 const RESUMED: &str = "Synthetic dictation settled after the lock was released";
 const QUITTING: &str = "Synthetic dictation saved during graceful quit";
 const DAMAGED: &[u8] = b"{bad synthetic tombstone";
+const PEER_TIME_MS: u64 = 2_000;
 
 fn run_phase(cli: &Path, profile: &Path, phase: &str) {
     let status = Command::new(std::env::current_exe().unwrap())
@@ -36,14 +37,19 @@ pub fn isolated_history_restart_regression(mtm: MainThreadMarker, cli: &Path, ph
         "restore-and-clear",
         "empty",
         "fault",
+        "legacy-migration",
         "legacy-damaged-clear",
         "damaged-clear",
+        "legacy-missing-clear",
+        "missing-clear",
         "concurrent",
         "repaste-storage-fault",
         "repaste-concurrent",
         "repaste-readback",
         "lock-contention",
         "lock-readback",
+        "queue-merge",
+        "queue-readback",
     ];
     let Some(phase) = phase else {
         let suite = tempfile::Builder::new()
@@ -58,7 +64,13 @@ pub fn isolated_history_restart_regression(mtm: MainThreadMarker, cli: &Path, ph
         }
         return;
     };
-    assert!(PHASES.contains(&phase) || matches!(phase, "peer-add" | "peer-clear" | "peer-repaste"));
+    assert!(
+        PHASES.contains(&phase)
+            || matches!(
+                phase,
+                "peer-add" | "peer-clear" | "peer-repaste" | "peer-newer"
+            )
+    );
     let sources = crate::plugins::default_path().unwrap();
     let root = sources.parent().unwrap();
     let suite = root.parent().unwrap();
@@ -90,12 +102,19 @@ pub fn isolated_history_restart_regression(mtm: MainThreadMarker, cli: &Path, ph
     if phase == "fault" {
         fs::write(&history_file, b"{bad synthetic JSON").unwrap();
         fs::set_permissions(&history_file, fs::Permissions::from_mode(0o600)).unwrap();
-    } else if matches!(phase, "legacy-damaged-clear" | "damaged-clear") {
+    } else if matches!(
+        phase,
+        "legacy-migration"
+            | "legacy-damaged-clear"
+            | "damaged-clear"
+            | "legacy-missing-clear"
+            | "missing-clear"
+    ) {
         assert_empty_snapshot(&history_file);
         let entries: Value =
             serde_json::from_slice(&fs::read(suite.join("pre-clear-fixture.json")).unwrap())
                 .unwrap();
-        let seed = if phase == "legacy-damaged-clear" {
+        let seed = if phase.starts_with("legacy-") {
             entries
         } else {
             json!({"clearId": null, "entries": entries})
@@ -191,10 +210,14 @@ pub fn isolated_history_restart_regression(mtm: MainThreadMarker, cli: &Path, ph
             }
             fs::write(snapshot, serde_json::to_vec(entries).unwrap()).unwrap();
             let durable: Value = serde_json::from_str(&bytes).unwrap();
-            let seed = &durable["entries"].as_array().unwrap()[..2];
+            let mut seed = durable["entries"].as_array().unwrap()[..2].to_vec();
+            for row in &mut seed {
+                row.as_object_mut().unwrap().remove("completionOrder");
+                row["metadata"]["createdAtUnixMs"] = json!(1_000);
+            }
             fs::write(
                 suite.join("pre-clear-fixture.json"),
-                serde_json::to_vec(seed).unwrap(),
+                serde_json::to_vec(&seed).unwrap(),
             )
             .unwrap();
         }
@@ -310,7 +333,26 @@ pub fn isolated_history_restart_regression(mtm: MainThreadMarker, cli: &Path, ph
             );
             assert_empty_snapshot(&history_file);
         }
-        "legacy-damaged-clear" | "damaged-clear" => {
+        "legacy-migration" => {
+            let old = list();
+            assert_eq!(old.as_array().unwrap().len(), 2);
+            assert_eq!(old[0]["createdAtUnixMs"], old[1]["createdAtUnixMs"]);
+            assert_eq!(
+                fixture.finish_gui(&mut rig, "New synthetic entry after legacy load"),
+                1
+            );
+            let mut fresh = Controller::new();
+            fresh.load_recent_dictations();
+            let entries = fresh.list_recent_dictations(5);
+            assert_eq!(entries.len(), 3);
+            assert_eq!(serde_json::to_value(&entries[1..]).unwrap(), old);
+            assert_eq!(fresh.read_recent_dictation(&entries[1].id), Some(CONFIRMED));
+            assert_eq!(
+                fixture.call(&["history", "clear", "--confirm"], 0)["data"]["removed"],
+                3
+            );
+        }
+        "legacy-damaged-clear" | "damaged-clear" | "legacy-missing-clear" | "missing-clear" => {
             let original = list();
             assert_eq!(original.as_array().unwrap().len(), 2);
             let id = original[0]["id"].as_str().unwrap();
@@ -325,10 +367,24 @@ pub fn isolated_history_restart_regression(mtm: MainThreadMarker, cli: &Path, ph
                 target
             });
             run_phase(cli, root, "peer-clear");
-            fs::write(&history_file, DAMAGED).unwrap();
+            let inode = fs::metadata(root).unwrap().ino();
+            let missing = phase.ends_with("missing-clear");
+            if missing {
+                fs::remove_file(&history_file).unwrap();
+            } else {
+                fs::write(&history_file, DAMAGED).unwrap();
+            }
             target.borrow_mut().confirm = true;
             with_rig(&fixture, &mut rig, |rig| rig.poll());
-            assert_eq!(fs::read(&history_file).unwrap(), DAMAGED);
+            assert_eq!(fs::metadata(root).unwrap().ino(), inode);
+            if missing {
+                assert_eq!(
+                    fs::read(&history_file).unwrap_err().kind(),
+                    std::io::ErrorKind::NotFound
+                );
+            } else {
+                assert_eq!(fs::read(&history_file).unwrap(), DAMAGED);
+            }
             // A new dictation can repair the damaged store, but not revive the old epoch.
             assert_eq!(
                 fixture.finish_gui(&mut rig, "New synthetic dictation after repair"),
@@ -450,6 +506,63 @@ pub fn isolated_history_restart_regression(mtm: MainThreadMarker, cli: &Path, ph
                 assert_eq!(
                     fixture.call(&["history", "show", id], 0)["data"]["text"],
                     text
+                );
+            }
+        }
+        "queue-merge" => {
+            for queued_time in [PEER_TIME_MS - 1, PEER_TIME_MS] {
+                fixture.call(&["history", "clear", "--confirm"], 0);
+                let lock = fs::File::open(root).unwrap();
+                lock.try_lock().unwrap();
+                with_rig(&fixture, &mut rig, |rig| {
+                    rig.set_completion_time(Duration::from_millis(queued_time))
+                });
+                assert_eq!(
+                    fixture.finish_gui(&mut rig, "Older synthetic queued result"),
+                    1
+                );
+                let queued = list();
+                assert_eq!(queued[0]["createdAtUnixMs"], queued_time);
+                let id = queued[0]["id"].as_str().unwrap();
+                assert_eq!(
+                    fixture.call(&["history", "show", id], 0)["data"]["text"],
+                    "Older synthetic queued result"
+                );
+                assert_empty_snapshot(&history_file);
+                drop(lock);
+                run_phase(cli, root, "peer-newer");
+                let peer_bytes = fs::read(&history_file).unwrap();
+                let peer: Value = serde_json::from_slice(&peer_bytes).unwrap();
+                let rows = peer["entries"].as_array().unwrap();
+                assert_eq!(rows.len(), 5);
+                for (i, row) in rows.iter().rev().enumerate() {
+                    assert_eq!(row["metadata"]["createdAtUnixMs"], PEER_TIME_MS);
+                    assert_eq!(row["text"], format!("Newer independent result {i}"));
+                }
+                with_rig(&fixture, &mut rig, |rig| rig.poll());
+                assert_eq!(fs::read(&history_file).unwrap(), peer_bytes);
+            }
+        }
+        "peer-newer" => {
+            with_rig(&fixture, &mut rig, |rig| {
+                rig.set_completion_time(Duration::from_millis(PEER_TIME_MS))
+            });
+            for i in 0..5 {
+                assert_eq!(
+                    fixture.finish_gui(&mut rig, &format!("Newer independent result {i}")),
+                    1
+                );
+            }
+        }
+        "queue-readback" => {
+            let entries = list();
+            let entries = entries.as_array().unwrap();
+            assert_eq!(entries.len(), 5);
+            for (i, entry) in entries.iter().rev().enumerate() {
+                let id = entry["id"].as_str().unwrap();
+                assert_eq!(
+                    fixture.call(&["history", "show", id], 0)["data"]["text"],
+                    format!("Newer independent result {i}")
                 );
             }
         }

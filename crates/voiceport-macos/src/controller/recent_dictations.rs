@@ -82,9 +82,19 @@ struct Entry {
     #[serde(skip)]
     pending_save: Option<SaveEntry>,
     metadata: RecentDictationMetadata,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    completion_order: Option<CompletionOrder>,
     text: Option<String>,
     possible_duplicate: bool,
     repasted: bool,
+}
+
+#[derive(Clone, Copy, Deserialize, Serialize, PartialOrd, Ord, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+struct CompletionOrder {
+    nanos_within_ms: u32,
+    // Shared by processes on this Mac, for equal wall-clock readings.
+    host_tick: u64,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -109,6 +119,8 @@ pub(super) struct RecentDictations {
     store: Option<Store>,
     load_failed: bool,
     shutdown_deadline: Option<Instant>,
+    #[cfg(debug_assertions)]
+    fixture_completion_time: Option<Duration>,
     #[cfg(any(test, debug_assertions))]
     fixture_focus_safe: Option<bool>,
 }
@@ -148,13 +160,9 @@ impl RecentDictations {
         {
             return true;
         }
-        let create = self
-            .entries
-            .iter()
-            .any(|entry| entry.pending_save == Some(SaveEntry::Insert));
-        match store.edit(create, |snapshot| {
+        match store.edit(|snapshot| {
             let mut changed = false;
-            for entry in self.entries.iter().rev() {
+            for entry in &self.entries {
                 let Some(update) = entry.pending_save else {
                     continue;
                 };
@@ -171,7 +179,7 @@ impl RecentDictations {
                     saved.repasted = repasted;
                     changed = true;
                 } else if update == SaveEntry::Insert {
-                    snapshot.entries.push_front(entry.clone());
+                    snapshot.entries.push_back(entry.clone());
                     changed = true;
                 }
             }
@@ -222,11 +230,14 @@ impl RecentDictations {
             return;
         }
         let text = (text.len() <= MAX_ENTRY_BYTES).then(|| text.to_owned());
-        let created_at_unix_ms = SystemTime::UNIX_EPOCH
-            .elapsed()
-            .ok()
-            .and_then(|elapsed| elapsed.as_millis().try_into().ok())
-            .unwrap_or_default();
+        let elapsed = SystemTime::UNIX_EPOCH.elapsed().unwrap_or_default();
+        #[cfg(debug_assertions)]
+        let elapsed = self.fixture_completion_time.unwrap_or(elapsed);
+        let created_at_unix_ms = elapsed.as_millis().try_into().unwrap_or_default();
+        let completion_order = CompletionOrder {
+            nanos_within_ms: elapsed.subsec_nanos() % 1_000_000,
+            host_tick: host_clock_nanos(),
+        };
         self.entries.push_front(Entry {
             generation: Some(generation),
             awaiting_delivery,
@@ -242,6 +253,7 @@ impl RecentDictations {
                 application_bundle_id: candidate.application_bundle_id,
                 source: source.map(str::to_owned),
             },
+            completion_order: Some(completion_order),
             text,
             possible_duplicate,
             repasted: false,
@@ -257,7 +269,7 @@ impl RecentDictations {
         if !entry.awaiting_delivery
             && let Some(store) = &self.store
             && store
-                .edit(false, |snapshot| {
+                .edit(|snapshot| {
                     let before = snapshot.entries.len();
                     snapshot
                         .entries
@@ -286,6 +298,27 @@ fn sanitize(entries: &mut VecDeque<Entry>) {
             .filter(|text| !text.trim().is_empty() && text.len() <= MAX_ENTRY_BYTES);
         entry.metadata.text_available = entry.text.is_some();
         true
+    });
+    order_and_limit(entries);
+}
+
+fn host_clock_nanos() -> u64 {
+    let mut time = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC_RAW, &mut time) } == 0 {
+        time.tv_sec as u64 * 1_000_000_000 + time.tv_nsec as u64
+    } else {
+        0
+    }
+}
+
+fn order_and_limit(entries: &mut VecDeque<Entry>) {
+    // Stable sort retains the original order for legacy records sharing a
+    // millisecond, or records with identical completion readings.
+    entries.make_contiguous().sort_by_key(|entry| {
+        std::cmp::Reverse((entry.metadata.created_at_unix_ms, entry.completion_order))
     });
     enforce_limits(entries);
 }
@@ -455,7 +488,7 @@ impl Controller {
                 clear_id: history
                     .store
                     .as_ref()
-                    .and_then(|store| store.clear_id().ok()),
+                    .and_then(|store| store.begin_dictation().ok()),
             });
     }
 
@@ -651,7 +684,7 @@ impl Controller {
             return Ok(true);
         };
         store
-            .edit(false, |snapshot| {
+            .edit(|snapshot| {
                 let Some(entry) = snapshot.entries.iter_mut().find(|e| e.metadata.id == id) else {
                     return (false, None);
                 };
@@ -667,7 +700,7 @@ impl Controller {
     pub(super) fn release_repaste(&self, id: &str) {
         if let Some(store) = &self.recent_dictations.store
             && store
-                .edit(false, |snapshot| {
+                .edit(|snapshot| {
                     let entry = snapshot.entries.iter_mut().find(|e| e.metadata.id == id);
                     if let Some(entry) = entry {
                         entry.repasted = false;

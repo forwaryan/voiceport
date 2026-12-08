@@ -111,6 +111,10 @@ impl SyntheticDictations {
         );
     }
 
+    pub(crate) fn set_completion_time(&mut self, elapsed: std::time::Duration) {
+        self.controller.recent_dictations.fixture_completion_time = Some(elapsed);
+    }
+
     pub(crate) fn set_focus_safe(&mut self, safe: bool) {
         self.controller.recent_dictations.fixture_focus_safe = Some(safe);
     }

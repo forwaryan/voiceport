@@ -1,5 +1,5 @@
 //! A private, bounded snapshot in the same profile as the source configuration.
-use super::{Entry, enforce_limits, sanitize};
+use super::{Entry, order_and_limit, sanitize};
 use crate::file_acl::has_no_extended_acl;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -79,10 +79,13 @@ impl Store {
     }
 
     pub(super) fn load(&self) -> io::Result<Snapshot> {
-        match self.open_directory() {
-            Ok(directory) => Self::read(&directory),
-            Err(error) if self.new_profile(&error) => Ok(Snapshot::default()),
-            Err(error) => Err(error),
+        let directory = match self.open_directory() {
+            Err(error) if self.new_profile(&error) => return Ok(Snapshot::default()),
+            result => result?,
+        };
+        match Self::read(&directory) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Snapshot::default()),
+            result => result,
         }
     }
 
@@ -90,23 +93,37 @@ impl Store {
         self.directory_id.get().is_none() && error.kind() == io::ErrorKind::NotFound
     }
 
-    pub(super) fn clear_id(&self) -> io::Result<ClearId> {
-        match self.load() {
+    pub(super) fn begin_dictation(&self) -> io::Result<ClearId> {
+        let directory = match self.open_directory() {
+            Err(error) if self.new_profile(&error) => {
+                DirBuilder::new()
+                    .recursive(true)
+                    .mode(0o700)
+                    .create(&self.parent)?;
+                self.open_directory()?
+            }
+            result => result?,
+        };
+        let needs_epoch = |error: &io::Error| {
+            matches!(
+                error.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::InvalidData
+            )
+        };
+        match Self::read(&directory) {
+            Ok(snapshot) => return Ok(snapshot.clear_id),
+            Err(error) if !needs_epoch(&error) => return Err(error),
+            Err(_) => {}
+        }
+        // Establish the epoch at start, never at completion. Missing data
+        // is not the epoch of an existing legacy or un-cleared snapshot.
+        directory.try_lock()?;
+        match Self::read(&directory) {
             Ok(snapshot) => Ok(snapshot.clear_id),
-            Err(error) if error.kind() == io::ErrorKind::InvalidData => {
-                // Recover only at the start of a fresh dictation. Never treat
-                // unreadable data as the epoch from before the first clear.
-                let directory = self.open_directory()?;
-                directory.try_lock()?;
-                match Self::read(&directory) {
-                    Ok(snapshot) => Ok(snapshot.clear_id),
-                    Err(error) if error.kind() == io::ErrorKind::InvalidData => {
-                        let snapshot = Snapshot::cleared();
-                        self.replace(&directory, &snapshot)?;
-                        Ok(snapshot.clear_id)
-                    }
-                    Err(error) => Err(error),
-                }
+            Err(error) if needs_epoch(&error) => {
+                let snapshot = Snapshot::cleared();
+                self.replace(&directory, &snapshot)?;
+                Ok(snapshot.clear_id)
             }
             Err(error) => Err(error),
         }
@@ -121,12 +138,7 @@ impl Store {
             )
         };
         if fd < 0 {
-            let error = io::Error::last_os_error();
-            return if error.kind() == io::ErrorKind::NotFound {
-                Ok(Snapshot::default())
-            } else {
-                Err(error)
-            };
+            return Err(io::Error::last_os_error());
         }
         let file = unsafe { File::from_raw_fd(fd) };
         let metadata = file.metadata()?;
@@ -166,27 +178,14 @@ impl Store {
         Ok(snapshot)
     }
 
-    pub(super) fn edit<R>(
-        &self,
-        create: bool,
-        update: impl FnOnce(&mut Snapshot) -> (bool, R),
-    ) -> io::Result<R> {
-        let directory = match self.open_directory() {
-            Err(error) if create && self.new_profile(&error) => {
-                DirBuilder::new()
-                    .recursive(true)
-                    .mode(0o700)
-                    .create(&self.parent)?;
-                self.open_directory()?
-            }
-            result => result?,
-        };
+    pub(super) fn edit<R>(&self, update: impl FnOnce(&mut Snapshot) -> (bool, R)) -> io::Result<R> {
+        let directory = self.open_directory()?;
         // Lock the directory inode because every successful edit replaces the file.
         directory.try_lock()?;
         let mut snapshot = Self::read(&directory)?;
         let (changed, result) = update(&mut snapshot);
         if changed {
-            enforce_limits(&mut snapshot.entries);
+            order_and_limit(&mut snapshot.entries);
             self.replace(&directory, &snapshot)?;
         }
         Ok(result)
