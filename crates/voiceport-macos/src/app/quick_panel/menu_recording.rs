@@ -126,9 +126,26 @@ impl Dictation {
     }
 
     pub(super) fn cancel(&self) -> bool {
-        self.waiting
-            .take()
+        let mut waiting = self.waiting.borrow_mut();
+        if waiting
+            .as_ref()
             .is_some_and(|wait| wait.action == Action::Start)
+        {
+            waiting.take();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn stop_focus_allowed(&self, d: &Delegate, generation: u64) -> bool {
+        let key_window = NSApplication::sharedApplication(d.mtm())
+            .keyWindow()
+            .map(|window| window.windowNumber());
+        self.recording.borrow().as_ref().is_some_and(|recording| {
+            recording.generation == generation
+                && recording.controls.holds_idle_focus(true, key_window)
+        })
     }
 
     pub(super) fn readiness<'a>(
@@ -203,9 +220,25 @@ impl Dictation {
         {
             recording.controls.restoring_for_stop.set(true);
         }
+        let route = if route == StartRoute::RestoreCapturedApplication
+            && action == Action::Stop
+            && !self.stop_focus_allowed(d, generation)
+        {
+            StartRoute::Reject("different_voiceport_window")
+        } else {
+            route
+        };
         d.close_quick_panel();
+        let route = if route == StartRoute::RestoreCapturedApplication {
+            origin.route(wait.since)
+        } else {
+            route
+        };
         match route {
-            StartRoute::RestoreCapturedApplication if origin.activate(d.mtm()) => {
+            StartRoute::RestoreCapturedApplication
+                if (action != Action::Stop || self.stop_focus_allowed(d, generation))
+                    && origin.activate(d.mtm()) =>
+            {
                 self.waiting.replace(Some(wait));
             }
             StartRoute::Direct => self.complete(d, wait, true),
@@ -218,7 +251,8 @@ impl Dictation {
             d.with_controller(|c| {
                 let finished = self.recording.borrow().as_ref().is_some_and(|recording| {
                     recording.generation != c.state.generation()
-                        || !matches!(c.state.phase, Phase::Permissions | Phase::Recording)
+                        || (!recording.controls.restoring_for_stop.get()
+                            && !matches!(c.state.phase, Phase::Permissions | Phase::Recording))
                 });
                 if finished && let Some(recording) = self.recording.take() {
                     recording.controls.panel_window.set(0);
@@ -230,7 +264,9 @@ impl Dictation {
             return;
         };
         let route = wait.origin.as_ref().map(|origin| origin.route(wait.since));
-        if route == Some(StartRoute::RestoreCapturedApplication) {
+        if route == Some(StartRoute::RestoreCapturedApplication)
+            && (wait.action != Action::Stop || self.stop_focus_allowed(d, wait.generation))
+        {
             self.waiting.replace(Some(wait));
         } else {
             self.complete(d, wait, route == Some(StartRoute::Direct));
@@ -245,7 +281,7 @@ impl Dictation {
             settings,
             ..
         } = wait;
-        if d.ivars().quitting.get() {
+        if action == Action::Start && d.ivars().quitting.get() {
             return;
         }
         d.with_controller(|c| {
@@ -258,7 +294,7 @@ impl Dictation {
                     recording.controls.panel_window.set(0);
                     recording.controls.restoring_for_stop.set(false);
                 }
-                c.stop_from_menu(restored || menu_recording.is_none());
+                c.stop_from_menu(restored || origin.is_none());
                 return;
             }
             let snapshot = menu_surface::Snapshot::read(d, c, c.accessibility_trusted());

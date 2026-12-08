@@ -33,7 +33,8 @@ impl MenuControls {
     ) -> bool {
         let panel = self.panel_window.get();
         own_app_frontmost
-            && (self.restoring_for_stop.get() || (panel > 0 && key_window == Some(panel)))
+            && ((panel > 0 && key_window == Some(panel))
+                || (self.restoring_for_stop.get() && key_window.is_none()))
     }
 }
 

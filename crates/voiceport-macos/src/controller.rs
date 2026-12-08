@@ -328,7 +328,7 @@ pub struct Controller {
     copied_raw_generation: Option<u64>,
     pub(crate) workflows: Workflows,
     recorded_output: OutputPipeline,
-    recorded_from_menu: bool,
+    recorded_menu: Option<crate::delivery::MenuInput>,
     pub message: String,
     pub preview_status: String,
     pub delivery_status: String,
@@ -498,7 +498,7 @@ impl Controller {
             copied_raw_generation: None,
             workflows: Workflows::default(),
             recorded_output: OutputPipeline::default(),
-            recorded_from_menu: false,
+            recorded_menu: None,
             message: "聚焦输入框，按快捷键开始听写。".into(),
             preview_status: "本机预览尚未启动".into(),
             delivery_status: String::new(),
@@ -1135,7 +1135,10 @@ impl Controller {
                 }
             });
         if let Some((generation, use_speech)) = prepared {
-            self.recorded_from_menu = matches!(start, GuiStartOrigin::Menu { .. });
+            self.recorded_menu = match start {
+                GuiStartOrigin::Menu { controls, .. } => Some(controls.clone()),
+                _ => None,
+            };
             self.overlay_origin_pid = origin;
             if acceptance.is_some() {
                 self.enqueue_permissions(generation, existing_grants(self) == (true, true), false);
@@ -1506,7 +1509,7 @@ impl Controller {
             }
         }
         self.discard_recent_dictation_candidate();
-        self.recorded_from_menu = false;
+        self.recorded_menu = None;
         self.recorded_output = if let Some((context, output)) = gui_settings {
             self.gui_result_context = context;
             output
@@ -1580,14 +1583,19 @@ impl Controller {
         Some(generation)
     }
     pub(crate) fn stop_from_menu(&mut self, target_restored: bool) {
-        if self.state.phase != Phase::Recording {
-            return;
+        if let Some(controls) = &self.recorded_menu {
+            controls.restoring_for_stop.set(false);
         }
-        if !target_restored && self.gui_owns_delivery {
+        if !target_restored
+            && self.gui_owns_delivery
+            && matches!(self.state.phase, Phase::Recording | Phase::Transcribing)
+        {
             self.delivery.mark_menu_focus_lost();
             self.gui_diagnostics.abandon_stages();
         }
-        self.stop();
+        if self.state.phase == Phase::Recording {
+            self.stop();
+        }
     }
 
     pub fn stop(&mut self) {
@@ -1619,7 +1627,7 @@ impl Controller {
     fn finish_capture(&mut self, recording: Result<Arc<Recording>, String>) {
         match recording {
             Ok(recording) => {
-                if !self.recorded_from_menu && self.recorded_output.is_identity() {
+                if self.recorded_menu.is_none() && self.recorded_output.is_identity() {
                     self.delivery_status = self.delivery.finish_preview();
                 } else if self.allow_delivery && self.delivery.failure_stage().is_none() {
                     self.delivery_status = "文字处理完成后，再输入最终文字。".into();
@@ -2148,7 +2156,7 @@ impl Controller {
         // Menu recording can temporarily give the popover focus during Stop.
         // Its final result uses the ordinary delivery guard after that handoff.
         // An append-only target also cannot undo raw partial text after correction.
-        if !self.recorded_from_menu && self.recorded_output.is_identity() {
+        if self.recorded_menu.is_none() && self.recorded_output.is_identity() {
             self.delivery_status = self.delivery.preview(&self.transcript);
         }
     }
@@ -2588,7 +2596,14 @@ impl Controller {
         if self.state.phase == Phase::Recording && self.seconds() >= 180 {
             self.stop();
         }
-        let completion = if self.capture_stop.is_some() {
+        // A limit or shortcut can stop capture before the menu restores focus.
+        // Keep the result queued until that generation's Stop handoff settles.
+        let menu_stop_pending = matches!(self.state.phase, Phase::Recording | Phase::Transcribing)
+            && self
+                .recorded_menu
+                .as_ref()
+                .is_some_and(|controls| controls.restoring_for_stop.get());
+        let completion = if self.capture_stop.is_some() || menu_stop_pending {
             None
         } else if self.deferred_completion.is_some() {
             self.deferred_completion.take()
@@ -3507,7 +3522,7 @@ pub(crate) mod stop_failure_regression {
             assert_eq!(receiver.borrow().writes, 0);
 
             if matches!(case, "menu-final" | "menu-target-lost") {
-                c.recorded_from_menu = true;
+                c.recorded_menu = Some(Default::default());
                 c.update_dictation_partial(generation, "菜单预览".into());
                 assert_eq!(c.transcript, "菜单预览");
                 assert_eq!(receiver.borrow().writes, 0);
@@ -4203,8 +4218,12 @@ pub(crate) mod stop_failure_regression {
             ("popover-and-handoff", None),
             ("other-application", Some("focus")),
             ("other-voiceport-window", Some("focus")),
+            ("other-voiceport-window-during-handoff", Some("focus")),
             ("external-input", Some("userInput")),
             ("restore-failed", Some("focus")),
+            ("limit-expired", Some("focus")),
+            ("toggle-expired", Some("focus")),
+            ("toggle-restored", None),
         ] {
             let controls = Rc::new(MenuControls::default());
             let focus = Rc::new(RefCell::new(Focus {
@@ -4220,7 +4239,7 @@ pub(crate) mod stop_failure_regression {
                         )))
                     })
                     .unwrap();
-                c.recorded_from_menu = true;
+                c.recorded_menu = Some(controls.clone());
                 generation
             });
             let c = &mut fixture.controller;
@@ -4239,27 +4258,64 @@ pub(crate) mod stop_failure_regression {
             }
             c.poll();
             assert!(focus.borrow().writes.is_empty(), "{case}");
-            if case == "popover-and-handoff" {
+            let competing_stop =
+                matches!(case, "limit-expired" | "toggle-expired" | "toggle-restored");
+            if competing_stop
+                || matches!(
+                    case,
+                    "popover-and-handoff" | "other-voiceport-window-during-handoff"
+                )
+            {
                 controls.restoring_for_stop.set(true);
                 controls.panel_window.set(0);
-                focus.borrow_mut().key_window = None;
+                focus.borrow_mut().key_window =
+                    (case == "other-voiceport-window-during-handoff").then_some(11);
                 c.poll();
-                assert!(c.delivery.failure_stage().is_none());
+                assert_eq!(
+                    c.delivery.failure_stage(),
+                    focus.borrow().key_window.map(|_| "focus")
+                );
+            }
+            let generation = c.state.generation();
+            let publish_result = || {
+                assert_eq!(
+                    worker.started.recv_timeout(Duration::from_secs(5)).unwrap(),
+                    generation
+                );
+                worker.reply.send(Ok("终端结果".into())).unwrap();
+                worker
+                    .published
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap();
+            };
+            if competing_stop {
+                if case == "limit-expired" {
+                    c.events_tx
+                        .send((generation, AudioEvent::LimitReached))
+                        .unwrap();
+                    c.poll();
+                } else {
+                    c.stop();
+                }
+                assert_eq!(c.state.phase, Phase::Transcribing);
+                assert!(controls.restoring_for_stop.get());
+            }
+            let early_completion = case == "toggle-restored";
+            if early_completion {
+                focus.borrow_mut().original = true;
+                publish_result();
+                c.poll();
+                assert_eq!(c.state.phase, Phase::Transcribing);
+                assert!(focus.borrow().writes.is_empty());
             }
             controls.panel_window.set(0);
-            controls.restoring_for_stop.set(false);
-            let restored = case != "restore-failed";
-            focus.borrow_mut().original = restored;
+            let restored = !matches!(case, "restore-failed" | "limit-expired" | "toggle-expired");
             c.stop_from_menu(restored);
-            assert_eq!(
-                worker.started.recv_timeout(Duration::from_secs(5)).unwrap(),
-                c.state.generation()
-            );
-            worker.reply.send(Ok("终端结果".into())).unwrap();
-            worker
-                .published
-                .recv_timeout(Duration::from_secs(5))
-                .unwrap();
+            assert!(!controls.restoring_for_stop.get());
+            focus.borrow_mut().original = true;
+            if !early_completion {
+                publish_result();
+            }
             c.poll();
             c.poll();
             let receipt = c.gui_dictation_receipt().unwrap();
