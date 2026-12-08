@@ -40,8 +40,8 @@ const SCREEN_MARGIN: f64 = 24.; // popover arrow and screen-edge clearance
 struct PanelLayout {
     document_height: f64,
     viewport_height: f64,
-    toolbar_y: f64,
     history_y: f64,
+    sources_y: f64,
     recovery_y: f64,
     header_y: f64,
 }
@@ -55,9 +55,9 @@ impl PanelLayout {
         recovery: f64,
         visible_screen_height: f64,
     ) -> Self {
-        let toolbar_y = rows as f64 * ROW_HEIGHT;
-        let history_y = toolbar_y + toolbar_height;
-        let recovery_y = history_y + history;
+        let history_y = toolbar_height;
+        let sources_y = history_y + history;
+        let recovery_y = sources_y + rows as f64 * ROW_HEIGHT;
         let header_y = recovery_y + recovery;
         let document_height = header_y + header_height;
         let preferred_height =
@@ -65,8 +65,8 @@ impl PanelLayout {
         Self {
             document_height,
             viewport_height: preferred_height.min((visible_screen_height - SCREEN_MARGIN).max(1.)),
-            toolbar_y,
             history_y,
+            sources_y,
             recovery_y,
             header_y,
         }
@@ -123,8 +123,14 @@ define_class!(
             if let Some(owner) = self.ivars().load()
                 && let Some(panel) = owner.ivars().quick_panel.get()
                 && panel.popover.isShown()
+                && !panel.disclosure.isHidden()
                 && std::ptr::eq(&*panel.disclosure, sender)
             {
+                if panel.expanded.get() {
+                    for row in panel.rows.borrow().iter() {
+                        panel.move_focus(&row.button, &panel.disclosure);
+                    }
+                }
                 panel.expanded.set(!panel.expanded.get());
                 owner.refresh();
             }
@@ -315,8 +321,9 @@ impl QuickPanel {
         let background = self.settings.frame().size;
         self.settings
             .setFrameSize(NSSize::new(background.width, background.height + delta));
-        let shifted: [&NSView; 7] = [
+        let shifted: [&NSView; 8] = [
             &self.current,
+            &self.disclosure,
             &self.language,
             &self.shortcut_caption,
             &self.shortcut,
@@ -431,23 +438,26 @@ impl QuickPanel {
             controls.push(self.update.clone().into_super().into_super());
         }
         controls.push(self.open.clone().into_super().into_super());
+        if !self.disclosure.isHidden() {
+            controls.push(self.disclosure.clone().into_super().into_super());
+            if self.expanded.get() {
+                controls.extend(
+                    self.rows
+                        .borrow()
+                        .iter()
+                        .map(|row| row.button.clone().into_super().into_super()),
+                );
+            }
+        }
         if !self.device_caption.isHidden() {
             controls.push(self.device_caption.clone().into_super().into_super());
         }
         self.append_recovery_key_views(&mut controls);
         self.history.append_key_views(&mut controls);
-        for button in [&self.files, &self.manage, &self.disclosure] {
+        for button in [&self.files, &self.manage] {
             if !button.isHidden() {
                 controls.push(button.clone().into_super().into_super());
             }
-        }
-        if self.expanded.get() {
-            controls.extend(
-                self.rows
-                    .borrow()
-                    .iter()
-                    .map(|row| row.button.clone().into_super().into_super()),
-            );
         }
         for (view, next) in controls.iter().zip(controls.iter().cycle().skip(1)) {
             // All next views are retained by this panel's view hierarchy.
@@ -493,15 +503,17 @@ impl QuickPanel {
         let from_top = cached.as_ref().map_or(0., |previous| {
             (previous.document_height - visible.origin.y - visible.size.height).max(0.)
         });
-        self.sources
-            .setFrameSize(NSSize::new(WIDTH, layout.toolbar_y));
-        self.toolbar
-            .setFrameOrigin(NSPoint::new(0., layout.toolbar_y));
+        self.sources.setFrame(rect(
+            0.,
+            layout.sources_y,
+            WIDTH,
+            layout.recovery_y - layout.sources_y,
+        ));
         self.history.view.setFrame(rect(
             0.,
             layout.history_y,
             WIDTH,
-            layout.recovery_y - layout.history_y,
+            layout.sources_y - layout.history_y,
         ));
         self.recovery_slot.setFrame(rect(
             0.,
@@ -657,7 +669,13 @@ impl Delegate {
         let Some(panel) = self.ivars().quick_panel.get() else {
             return;
         };
-        if !panel.popover.isShown() || !panel.expanded.get() || !self.quick_actions_unlocked() {
+        if panel.popover.isShown() {
+            self.choose_quick_source(panel, sender);
+        }
+    }
+
+    fn choose_quick_source(&self, panel: &QuickPanel, sender: &NSButton) {
+        if !panel.expanded.get() || !self.quick_actions_unlocked() {
             return;
         }
         let Some(id) = panel.source_for_sender(sender) else {
@@ -668,7 +686,7 @@ impl Delegate {
             .controller
             .borrow()
             .as_ref()
-            .is_some_and(|c| can_select(c, &id, false, false, false));
+            .is_some_and(|c| can_select(c, &id));
         if can_select_source {
             self.request_dictation_source(&id);
             if self
@@ -936,7 +954,7 @@ impl Delegate {
             &toolbar,
             "转写音频文件…",
             sel!(showFileTranscription:),
-            rect(12., 4., 98., 28.),
+            rect(12., 4., 148., 28.),
         );
         files.setAccessibilityIdentifier(Some(ns_string!("voiceport.quick.files")));
         let manage = panel_button(
@@ -944,20 +962,27 @@ impl Delegate {
             &toolbar,
             "添加转写方式…",
             sel!(quickManageSources:),
-            rect(111., 4., 98., 28.),
+            rect(160., 4., 148., 28.),
         );
         manage.setAccessibilityIdentifier(Some(ns_string!("voiceport.quick.add")));
-        let disclosure = panel_button(
-            self,
-            &toolbar,
-            "",
-            sel!(toggleQuickSources:),
-            rect(210., 4., 98., 28.),
-        );
-        for button in [&open, &files, &manage, &disclosure] {
+        for button in [&open, &files, &manage] {
             button.setBordered(false);
             button.setContentTintColor(Some(&NSColor::labelColor()));
         }
+        let disclosure = panel_button(
+            self,
+            &header,
+            "",
+            sel!(toggleQuickSources:),
+            rect(SETTINGS_INSET - 4., 43., 174., 20.),
+        );
+        disclosure.setBezelStyle(NSBezelStyle::AccessoryBarAction);
+        disclosure.setAlignment(NSTextAlignment::Left);
+        disclosure.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
+        disclosure.setFont(Some(&NSFont::systemFontOfSize(11.)));
+        disclosure.setImagePosition(NSCellImagePosition::ImageRight);
+        disclosure.setImage(symbol_image("chevron.down", 9.).as_deref());
+        disclosure.setHidden(true);
         disclosure.setAccessibilityIdentifier(Some(ns_string!("voiceport.quick.more-sources")));
         disclosure.setAccessibilityHelp(Some(ns_string!("展开后用 Tab 或滚动查看其他来源")));
         unsafe { disclosure.setTarget(Some(&*actions)) };
@@ -1113,7 +1138,8 @@ impl QuickPanel {
         set_button_enabled(&self.device_caption, device_enabled);
         let recovery_height = self.update_recovery(d, c, snapshot.idle);
         let (history_height, history_changed) = self.history.update(d, c, snapshot.idle);
-        let (caption, title, language) = if let Some((title, language)) = c.active_app_source() {
+        let active_source = c.active_app_source();
+        let (caption, title, language) = if let Some((title, language)) = active_source {
             ("本轮来源", title, language)
         } else if c.discovering() {
             ("当前来源", "检查中", c.language.as_str())
@@ -1145,9 +1171,7 @@ impl QuickPanel {
                 );
             (caption, title, language)
         };
-        if set_label_text(&self.current, &format!("{caption}：{title}")) {
-            set_setting_name(&self.current, Some(&self.current.stringValue()));
-        }
+        let current_changed = set_label_text(&self.current, &format!("{caption}：{title}"));
         if set_label_text(
             &self.language,
             &format!("语言：{}", language_name(language)),
@@ -1165,6 +1189,8 @@ impl QuickPanel {
             self.language.setFrame(rect(left, y, width, SETTING_HEIGHT));
             self.current
                 .setFrameSize(NSSize::new(left - SETTINGS_INSET - 4., SETTING_HEIGHT));
+            self.disclosure
+                .setFrameSize(NSSize::new(left - SETTINGS_INSET, 20.));
         }
         use voiceport_control::readiness::Hotkey;
         let shortcut_help = match d.hotkey_registration() {
@@ -1203,43 +1229,48 @@ impl QuickPanel {
             .iter()
             .filter(|entry| entry.id != c.source_id)
             .count();
-        let disclosure_changed = self.disclosure.isHidden() != (row_count == 0);
-        if row_count == 0 {
-            let fallback = if self.manage.isHidden() || !self.manage.isEnabled() {
-                &self.open
-            } else {
-                &self.manage
-            };
-            self.move_focus(&self.disclosure, fallback);
-            if self.expanded.get() {
+        let show_selector = row_count > 0
+            && active_source.is_none()
+            && readiness.local_preset.is_none()
+            && readiness.action != Some(Action::AppRule);
+        let disclosure_changed = self.disclosure.isHidden() == show_selector;
+        if !show_selector {
+            self.move_focus(&self.disclosure, &self.open);
+            if self.expanded.replace(false) {
                 for row in self.rows.borrow().iter() {
-                    self.move_focus(&row.button, fallback);
+                    self.move_focus(&row.button, &self.open);
                 }
             }
         }
-        if row_count == 0 {
-            self.expanded.set(false);
+        let source_name = self.current.stringValue();
+        if self.current.isHidden() != show_selector || (!show_selector && current_changed) {
+            set_setting_name(&self.current, (!show_selector).then_some(&source_name));
+        }
+        if disclosure_changed {
+            self.disclosure.setHidden(!show_selector);
+        }
+        if show_selector && !self.disclosure.title().isEqualToString(&source_name) {
+            self.disclosure.setTitle(&source_name);
+            self.disclosure.setToolTip(Some(&source_name));
+            self.disclosure
+                .setAccessibilityLabel(Some(&NSString::from_str(&format!(
+                    "{source_name}，切换转写来源"
+                ))));
         }
         let expanded = self.expanded.get();
         let changed = expanded && self.update_source_rows(d, c, row_count, lock_reason);
         if self.sources.isHidden() == expanded {
             self.sources.setHidden(!expanded);
         }
-        if disclosure_changed {
-            self.disclosure.setHidden(row_count == 0);
-        }
-        let disclosure_title = if expanded {
-            "收起来源".to_owned()
-        } else {
-            format!("更多来源（{row_count}）")
-        };
-        let title = NSString::from_str(&disclosure_title);
-        if !self.disclosure.title().isEqualToString(&title) {
-            self.disclosure.setTitle(&title);
-            self.disclosure.setAccessibilityLabel(Some(&title));
-        }
         if self.disclosure.isAccessibilityExpanded() != expanded {
             self.disclosure.setAccessibilityExpanded(expanded);
+            let symbol = if expanded {
+                "chevron.up"
+            } else {
+                "chevron.down"
+            };
+            self.disclosure
+                .setImage(symbol_image(symbol, 9.).as_deref());
         }
 
         let layout = self.layout_for(
@@ -1302,10 +1333,16 @@ impl QuickPanel {
             }
         }
         for (index, (row, entry)) in rows.iter_mut().zip(alternatives).enumerate() {
-            if row.button.isEnabled() && (lock_reason.is_some() || entry.source.is_err()) {
+            let unavailable = source_unavailable(entry, &c.language);
+            if row.button.isEnabled() && (lock_reason.is_some() || unavailable.is_some()) {
                 self.move_focus(&row.button, &self.disclosure);
             }
-            row.update(entry, (count - index - 1) as f64 * ROW_HEIGHT, lock_reason);
+            row.update(
+                entry,
+                (count - index - 1) as f64 * ROW_HEIGHT,
+                unavailable,
+                lock_reason,
+            );
         }
         reordered
     }
@@ -1345,10 +1382,10 @@ impl SourceRow {
         &mut self,
         entry: &crate::local_models::Entry,
         y: f64,
+        unavailable: Option<&str>,
         lock_reason: Option<&'static str>,
     ) {
-        let unavailable = entry.source.as_ref().err();
-        if self.title != entry.title || self.unavailable.as_ref() != unavailable {
+        if self.title != entry.title || self.unavailable.as_deref() != unavailable {
             self.button.setTitle(&NSString::from_str(&entry.title));
             let label = if unavailable.is_some() {
                 format!("{}，不可用", entry.title)
@@ -1366,10 +1403,10 @@ impl SourceRow {
         }
         if self.title != entry.title
             || self.detail != entry.detail
-            || self.unavailable.as_ref() != unavailable
+            || self.unavailable.as_deref() != unavailable
             || self.lock_reason != lock_reason
         {
-            let reason = unavailable.map(String::as_str).or(lock_reason);
+            let reason = unavailable.or(lock_reason);
             set_button_enabled(&self.button, reason.is_none());
             let tooltip = format!("{}\n{}", entry.title, reason.unwrap_or(&entry.detail));
             self.button.setToolTip(Some(&NSString::from_str(&tooltip)));
@@ -1377,7 +1414,7 @@ impl SourceRow {
                 .setAccessibilityHelp(reason.map(NSString::from_str).as_deref());
             self.title.clone_from(&entry.title);
             self.detail.clone_from(&entry.detail);
-            self.unavailable = unavailable.cloned();
+            self.unavailable = unavailable.map(str::to_owned);
             self.lock_reason = lock_reason;
         }
         let button_y = y + if unavailable.is_some() { 16. } else { 7. };
@@ -1445,17 +1482,27 @@ fn set_button_enabled(button: &NSButton, enabled: bool) {
     }
 }
 
-fn can_select(c: &Controller, id: &str, preparing: bool, managing: bool, quitting: bool) -> bool {
+fn source_unavailable<'a>(
+    entry: &'a crate::local_models::Entry,
+    language: &str,
+) -> Option<&'a str> {
+    match &entry.source {
+        Err(error) => Some(error),
+        Ok(source) if !source_page::supports_language(source, language) => {
+            Some("不支持当前听写语言，请在设置中更改语言。")
+        }
+        Ok(_) => None,
+    }
+}
+
+fn can_select(c: &Controller, id: &str) -> bool {
     !c.busy()
         && !c.discovering()
         && !c.catalog_refresh_failed()
-        && !preparing
-        && !managing
-        && !quitting
         && c.catalog
             .entries
             .iter()
-            .any(|e| e.id == id && e.source.is_ok())
+            .any(|entry| entry.id == id && source_unavailable(entry, &c.language).is_none())
 }
 
 #[cfg(test)]
@@ -1479,7 +1526,8 @@ mod tests {
         let small = PanelLayout::new(40, HEADER_HEIGHT, TOOLBAR_HEIGHT, 0., 104., 260.);
         assert_eq!(small.viewport_height, 260. - SCREEN_MARGIN);
         assert_eq!(small.header_y, small.recovery_y + 104.);
-        assert_eq!(small.recovery_y, small.toolbar_y + TOOLBAR_HEIGHT);
+        assert_eq!(small.sources_y, TOOLBAR_HEIGHT);
+        assert_eq!(small.recovery_y, small.sources_y + 40. * ROW_HEIGHT);
         assert!(small.viewport_height >= HEADER_HEIGHT);
     }
 
@@ -1527,9 +1575,11 @@ mod tests {
                 "当前模型不支持「中文」，可改选「English」。".into()
             ))
         );
+        assert!(!can_select(&c, crate::local_models::CHATGPT));
         for language in ["en", ""] {
             c.language = language.into();
             assert!(source_guidance(&c).is_none());
+            assert!(can_select(&c, crate::local_models::CHATGPT));
         }
         assert_eq!(language_name(""), "自动检测");
     }
@@ -1540,13 +1590,10 @@ mod tests {
         let mut other = c.catalog.entries[0].clone();
         other.id = "other".into();
         c.catalog.entries.push(other);
-        assert!(can_select(&c, "other", false, false, false));
-        assert!(!can_select(&c, "missing", false, false, false));
-        assert!(!can_select(&c, "other", true, false, false));
-        assert!(!can_select(&c, "other", false, true, false));
-        assert!(!can_select(&c, "other", false, false, true));
+        assert!(can_select(&c, "other"));
+        assert!(!can_select(&c, "missing"));
         c.catalog.entries[1].source = Err("disabled".into());
-        assert!(!can_select(&c, "other", false, false, false));
+        assert!(!can_select(&c, "other"));
         c.source_id = "other".into();
         assert_eq!(selected_title(&c), c.catalog.entries[1].title);
         c.catalog.entries[1].title = "Renamed source".into();
@@ -1554,12 +1601,6 @@ mod tests {
         c.source_id = "removed".into();
         assert_eq!(selected_title(&c), "removed");
         c.state.phase = Phase::Recording;
-        assert!(!can_select(
-            &c,
-            crate::local_models::CHATGPT,
-            false,
-            false,
-            false
-        ));
+        assert!(!can_select(&c, crate::local_models::CHATGPT));
     }
 }

@@ -20,6 +20,8 @@ mod dictionary;
 mod files;
 #[cfg(debug_assertions)]
 mod fixture;
+#[cfg(all(debug_assertions, target_arch = "aarch64"))]
+pub(super) use fixture::Defaults as FixtureDefaults;
 #[cfg(debug_assertions)]
 pub use fixture::{
     isolated_audio_start_regression, isolated_control_regression,
@@ -302,14 +304,21 @@ impl Delegate {
         Ok(())
     }
     pub(super) fn set_source(&self, c: &mut Controller, id: String) {
+        let defaults = NSUserDefaults::standardUserDefaults();
+        #[cfg(debug_assertions)]
+        let defaults = self
+            .ivars()
+            .source_defaults_fixture
+            .get()
+            .unwrap_or(&defaults);
         c.source_id = id;
         unsafe {
-            NSUserDefaults::standardUserDefaults().setObject_forKey(
+            defaults.setObject_forKey(
                 Some(&NSString::from_str(&c.source_id)),
                 ns_string!("transcriptionSource"),
             );
         }
-        NSUserDefaults::standardUserDefaults().synchronize();
+        defaults.synchronize();
     }
     pub(super) fn poll_control(&self) {
         // First settle an owned operation, before a later GUI session can expose a new transcript.

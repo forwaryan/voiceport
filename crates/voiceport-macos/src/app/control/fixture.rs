@@ -28,12 +28,12 @@ const HISTORY_TEXT: &str = "Synthetic GUI selection 聽寫 ΟΔΟΣ Straße AßB
 const FILE_TEXT: &str = "Synthetic file result";
 const LIMIT: Duration = Duration::from_secs(8);
 
-struct Defaults {
+pub(in crate::app) struct Defaults {
     name: Retained<NSString>,
-    store: Retained<NSUserDefaults>,
+    pub(in crate::app) store: Retained<NSUserDefaults>,
 }
 impl Defaults {
-    fn new() -> Self {
+    pub(in crate::app) fn new() -> Self {
         let name = NSString::from_str(&format!(
             "voiceport.control.fixture.{}",
             uuid::Uuid::new_v4()
