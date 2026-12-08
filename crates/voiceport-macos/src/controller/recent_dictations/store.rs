@@ -104,26 +104,40 @@ impl Store {
             }
             result => result?,
         };
-        let needs_epoch = |error: &io::Error| {
-            matches!(
-                error.kind(),
-                io::ErrorKind::NotFound | io::ErrorKind::InvalidData
-            )
-        };
         match Self::read(&directory) {
             Ok(snapshot) => return Ok(snapshot.clear_id),
-            Err(error) if !needs_epoch(&error) => return Err(error),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return self.initialize_missing(&directory);
+            }
+            Err(error) if error.kind() != io::ErrorKind::InvalidData => return Err(error),
             Err(_) => {}
         }
-        // Establish the epoch at start, never at completion. Missing data
-        // is not the epoch of an existing legacy or un-cleared snapshot.
+        // Replacing a damaged file (unlike creating a missing one) must
+        // synchronize with other writers. Recheck in case it was repaired.
         directory.try_lock()?;
         match Self::read(&directory) {
             Ok(snapshot) => Ok(snapshot.clear_id),
-            Err(error) if needs_epoch(&error) => {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                self.initialize_missing(&directory)
+            }
+            Err(error) if error.kind() == io::ErrorKind::InvalidData => {
                 let snapshot = Snapshot::cleared();
-                self.replace(&directory, &snapshot)?;
+                self.publish(&directory, &snapshot, 0)?;
                 Ok(snapshot.clear_id)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    fn initialize_missing(&self, directory: &File) -> io::Result<ClearId> {
+        // Only a fresh dictation may initialize a missing snapshot. Publish
+        // empty data without waiting for the lock, but never replace a peer's
+        // snapshot (including a clear marker) published in the meantime.
+        let snapshot = Snapshot::cleared();
+        match self.publish(directory, &snapshot, libc::RENAME_EXCL) {
+            Ok(()) => Ok(snapshot.clear_id),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                Self::read(directory).map(|snapshot| snapshot.clear_id)
             }
             Err(error) => Err(error),
         }
@@ -186,7 +200,7 @@ impl Store {
         let (changed, result) = update(&mut snapshot);
         if changed {
             order_and_limit(&mut snapshot.entries);
-            self.replace(&directory, &snapshot)?;
+            self.publish(&directory, &snapshot, 0)?;
         }
         Ok(result)
     }
@@ -195,10 +209,15 @@ impl Store {
         let directory = self.open_directory()?;
         directory.try_lock()?;
         // An empty snapshot durably invalidates candidates started before this clear.
-        self.replace(&directory, &Snapshot::cleared())
+        self.publish(&directory, &Snapshot::cleared(), 0)
     }
 
-    fn replace(&self, directory: &File, snapshot: &Snapshot) -> io::Result<()> {
+    fn publish(
+        &self,
+        directory: &File,
+        snapshot: &Snapshot,
+        rename_flags: libc::c_uint,
+    ) -> io::Result<()> {
         let bytes = serde_json::to_vec(snapshot)?;
         if bytes.len() > MAX_FILE_BYTES {
             return Err(io::ErrorKind::InvalidData.into());
@@ -225,7 +244,10 @@ impl Store {
             temporary.write_all(&bytes)?;
             temporary.sync_all()?;
             self.open_directory()?;
-            if unsafe { libc::renameat(dir, name.as_ptr(), dir, FILE_NAME.as_ptr()) } != 0 {
+            if unsafe {
+                libc::renameatx_np(dir, name.as_ptr(), dir, FILE_NAME.as_ptr(), rename_flags)
+            } != 0
+            {
                 return Err(io::Error::last_os_error());
             }
             Ok(())
@@ -235,5 +257,31 @@ impl Store {
         }
         result?;
         directory.sync_all()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn exclusive_initialization_keeps_an_intervening_clear_marker() {
+        use super::*;
+        use std::fs;
+
+        let profile = tempfile::tempdir().unwrap();
+        let store = Store::for_sources(&profile.path().join("sources.json")).unwrap();
+        let peer = Store::for_sources(&profile.path().join("sources.json")).unwrap();
+        let directory = store.open_directory().unwrap();
+        assert_eq!(
+            Store::read(&directory).err().unwrap().kind(),
+            io::ErrorKind::NotFound
+        );
+        peer.clear().unwrap();
+        let path = profile.path().join(FILE_NAME.to_str().unwrap());
+        let inode = fs::metadata(&path).unwrap().ino();
+        let clear_id = peer.load().unwrap().clear_id;
+        assert!(clear_id.is_some());
+        assert_eq!(store.initialize_missing(&directory).unwrap(), clear_id);
+        assert_eq!(fs::metadata(&path).unwrap().ino(), inode);
+        assert_eq!(fs::read_dir(profile.path()).unwrap().count(), 1);
     }
 }

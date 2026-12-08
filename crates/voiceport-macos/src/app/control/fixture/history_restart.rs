@@ -15,6 +15,7 @@ const RESUMED: &str = "Synthetic dictation settled after the lock was released";
 const QUITTING: &str = "Synthetic dictation saved during graceful quit";
 const DAMAGED: &[u8] = b"{bad synthetic tombstone";
 const PEER_TIME_MS: u64 = 2_000;
+const FIRST_UNDER_LOCK: &str = "First synthetic result in a profile initialized while locked";
 
 fn run_phase(cli: &Path, profile: &Path, phase: &str) {
     let status = Command::new(std::env::current_exe().unwrap())
@@ -29,6 +30,14 @@ fn run_phase(cli: &Path, profile: &Path, phase: &str) {
         .status()
         .unwrap();
     assert!(status.success(), "history restart phase {phase}: {status}");
+}
+
+fn profile_dir(phase: &str) -> &str {
+    if phase.starts_with("first-profile-") {
+        "fresh-profile"
+    } else {
+        "profile"
+    }
 }
 
 pub fn isolated_history_restart_regression(mtm: MainThreadMarker, cli: &Path, phase: Option<&str>) {
@@ -50,17 +59,22 @@ pub fn isolated_history_restart_regression(mtm: MainThreadMarker, cli: &Path, ph
         "lock-readback",
         "queue-merge",
         "queue-readback",
+        "first-profile-lock",
+        "first-profile-readback",
     ];
     let Some(phase) = phase else {
         let suite = tempfile::Builder::new()
             .prefix("vp-history-")
             .tempdir_in("/tmp")
             .unwrap();
-        let profile = suite.path().canonicalize().unwrap().join("profile");
-        fs::create_dir(&profile).unwrap();
-        fs::set_permissions(&profile, fs::Permissions::from_mode(0o700)).unwrap();
+        let suite = suite.path().canonicalize().unwrap();
+        for name in ["profile", "fresh-profile"] {
+            let path = suite.join(name);
+            fs::create_dir(&path).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        }
         for phase in PHASES {
-            run_phase(cli, &profile, phase);
+            run_phase(cli, &suite.join(profile_dir(phase)), phase);
         }
         return;
     };
@@ -82,7 +96,10 @@ pub fn isolated_history_restart_regression(mtm: MainThreadMarker, cli: &Path, ph
             .to_string_lossy()
             .starts_with("vp-history-")
     );
-    assert_eq!(sources, suite.join("profile/fixture-sources.json"));
+    assert_eq!(
+        sources,
+        suite.join(profile_dir(phase)).join("fixture-sources.json")
+    );
     let metadata = fs::symlink_metadata(root).unwrap();
     assert!(metadata.is_dir() && metadata.uid() == unsafe { libc::geteuid() });
     assert_eq!(metadata.mode() & 0o777, 0o700);
@@ -563,6 +580,40 @@ pub fn isolated_history_restart_regression(mtm: MainThreadMarker, cli: &Path, ph
                 assert_eq!(
                     fixture.call(&["history", "show", id], 0)["data"]["text"],
                     format!("Newer independent result {i}")
+                );
+            }
+        }
+        "first-profile-lock" => {
+            assert!(!history_file.exists());
+            let lock = fs::File::open(root).unwrap();
+            lock.try_lock().unwrap();
+            let (generation, target) = with_rig(&fixture, &mut rig, |rig| {
+                rig.begin_in_application(BUNDLE, true)
+            });
+            assert_empty_snapshot(&history_file);
+            assert_eq!(list(), json!([]));
+            drop(lock);
+            with_rig(&fixture, &mut rig, |rig| {
+                rig.finish(generation, FIRST_UNDER_LOCK)
+            });
+            assert_eq!(target.borrow().writes, 1);
+            let entries = list();
+            let id = entries[0]["id"].as_str().unwrap();
+            assert_eq!(
+                fixture.call(&["history", "show", id], 0)["data"]["text"],
+                FIRST_UNDER_LOCK
+            );
+            assert_eq!(fixture.finish_gui(&mut rig, RESUMED), 1);
+        }
+        "first-profile-readback" => {
+            let entries = list();
+            let entries = entries.as_array().unwrap();
+            assert_eq!(entries.len(), 2);
+            for (entry, text) in entries.iter().zip([RESUMED, FIRST_UNDER_LOCK]) {
+                let id = entry["id"].as_str().unwrap();
+                assert_eq!(
+                    fixture.call(&["history", "show", id], 0)["data"]["text"],
+                    text
                 );
             }
         }
