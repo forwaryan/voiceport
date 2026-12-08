@@ -1,6 +1,9 @@
 use super::*;
 use serde_json::json;
 
+mod workbench_actions;
+pub(super) use workbench_actions::WorkbenchActions;
+
 pub(in crate::app) fn release(version: &str, with_asset: bool) -> Vec<u8> {
     let assets = if with_asset {
         json!([{
@@ -22,6 +25,129 @@ pub(in crate::app) fn release(version: &str, with_asset: bool) -> Vec<u8> {
     .unwrap()
 }
 
+fn verify_workbench_actions(window: &NSWindow, page: &page::Page, idle: &UpdateViewSnapshot) {
+    use UpdateViewPhase::*;
+    let original_appearance = window.appearance();
+    let default_size = window.contentView().unwrap().bounds().size;
+    let long_version = "0.3.33+".to_owned() + &"synthetic-build-metadata.".repeat(4) + "local";
+    const LONG_ERROR: &str = "合成夹具：更新包校验失败。文件已删除，可以重新下载同一候选版本。如果再次失败，请检查下载连接后打开发布页查看手动安装说明。此处使用长文字验收换行和错误反馈。";
+    let snapshot = |phase, auto_install| UpdateViewSnapshot {
+        phase,
+        auto_install,
+        latest_version: (phase != Idle && phase != Checking).then(|| long_version.clone()),
+        reason: (phase == DownloadFailed).then_some(LONG_ERROR),
+        ..idle.clone()
+    };
+    let sidebar = window.initialFirstResponder().unwrap();
+    let sidebar: &NSResponder = &sidebar;
+    let action_frames = page.actions().map(|button| button.frame());
+    for pair in action_frames.windows(2) {
+        let (left, right) = (pair[0], pair[1]);
+        assert!(left.origin.x + left.size.width <= right.origin.x);
+    }
+    let cases: [(UpdateViewPhase, bool, &[&NSButton]); 9] = [
+        (Idle, false, &[&page.check]),
+        (Checking, false, &[]),
+        (Available, false, &[&page.check, &page.download]),
+        (Downloading, true, &[&page.cancel]),
+        (Downloading, false, &[]),
+        (Ready, true, &[&page.check, &page.cancel]),
+        (Ready, false, &[&page.check, &page.install]),
+        (CheckFailed, false, &[&page.check, &page.release]),
+        (
+            DownloadFailed,
+            false,
+            &[&page.check, &page.download, &page.release],
+        ),
+    ];
+    for size in [default_size, window.contentMinSize()] {
+        window.setContentSize(size);
+        for theme in unsafe { [NSAppearanceNameAqua, NSAppearanceNameDarkAqua] } {
+            let appearance = NSAppearance::appearanceNamed(theme).unwrap();
+            window.setAppearance(Some(&appearance));
+            assert_eq!(page.status.effectiveAppearance().name(), appearance.name());
+            for (phase, auto_install, expected) in cases {
+                let snapshot = snapshot(phase, auto_install);
+                page.render(&snapshot);
+                let visible = page
+                    .actions()
+                    .map(|button| &**button)
+                    .into_iter()
+                    .filter(|button| {
+                        assert_eq!(button.isEnabled(), !button.isHidden());
+                        !button.isHidden()
+                    })
+                    .collect::<Vec<_>>();
+                assert_eq!(visible, expected, "wrong AppKit actions for {phase:?}");
+                assert_eq!(page.actions().map(|button| button.frame()), action_frames);
+                for button in visible {
+                    let frame = button.frame();
+                    let status = page.status.frame();
+                    assert!(frame.origin.y + frame.size.height <= status.origin.y);
+                    assert!(status.origin.y - (frame.origin.y + frame.size.height) <= 8.);
+                    assert!(
+                        frame.origin.x + frame.size.width <= status.origin.x + status.size.width
+                    );
+                    let required = button.cell().unwrap().cellSize().width;
+                    assert!(
+                        required <= frame.size.width,
+                        "{} in {phase:?} requires {required} pt, has {} pt",
+                        button.title(),
+                        frame.size.width,
+                    );
+                }
+                if phase == DownloadFailed {
+                    assert!(
+                        page.versions
+                            .stringValue()
+                            .to_string()
+                            .contains(&long_version)
+                    );
+                    assert_eq!(
+                        page.versions.toolTip().as_deref(),
+                        Some(&*page.versions.stringValue())
+                    );
+                    assert!(page.detail.stringValue().to_string().contains(LONG_ERROR));
+                    let detail = page.detail.frame();
+                    assert!(
+                        page.detail.cell().unwrap().cellSizeForBounds(detail).height
+                            <= detail.size.height
+                    );
+                }
+            }
+            if NSApplication::sharedApplication(window.mtm()).isFullKeyboardAccessEnabled() {
+                window.makeFirstResponder(Some(sidebar));
+                for button in [&page.check, &page.download, &page.release] {
+                    window.selectNextKeyView(None);
+                    let responder: &NSResponder = button;
+                    assert_eq!(window.firstResponder().as_deref(), Some(responder));
+                }
+                window.selectPreviousKeyView(None);
+                let download: &NSResponder = &page.download;
+                assert_eq!(window.firstResponder().as_deref(), Some(download));
+            }
+        }
+    }
+    let check: &NSResponder = &page.check;
+    assert!(window.makeFirstResponder(Some(check)));
+    assert_eq!(window.firstResponder().as_deref(), Some(check));
+    page.render(&snapshot(Checking, false));
+    assert_eq!(window.firstResponder().as_deref(), Some(sidebar));
+    page.render(&snapshot(Downloading, true));
+    let cancel: &NSResponder = &page.cancel;
+    assert!(window.makeFirstResponder(Some(cancel)));
+    page.render(&snapshot(Ready, false));
+    assert_eq!(window.firstResponder().as_deref(), Some(sidebar));
+    window.makeFirstResponder(Some(sidebar));
+    window.setContentSize(default_size);
+    window.setAppearance(original_appearance.as_deref());
+    page.render(idle);
+    println!(
+        "workbench_update_actions: both appearances/sizes, long values, AppKit controls and focus transfer passed; Full Keyboard Access={}",
+        NSApplication::sharedApplication(window.mtm()).isFullKeyboardAccessEnabled()
+    );
+}
+
 impl Delegate {
     pub(in crate::app) fn click_fixture_update_check(&self) {
         let snapshot = self.update_view_snapshot();
@@ -34,9 +160,15 @@ impl Delegate {
                 self.ivars().window.get().map(|w| &**w)
             );
             page.render(&snapshot);
+            if snapshot.phase == UpdateViewPhase::Idle {
+                verify_workbench_actions(self.ivars().window.get().unwrap(), page, &snapshot);
+            }
             assert!(page.check.isEnabled());
             page.check.clone()
         };
+        if snapshot.phase == UpdateViewPhase::Idle {
+            workbench_actions::verify(self.mtm());
+        }
         unsafe { check.performClick(None) };
     }
 

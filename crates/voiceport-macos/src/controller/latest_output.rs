@@ -11,6 +11,8 @@ const DUPLICATE: &str = "之前的投递可能已写入，重贴可能重复。�
 pub(super) struct LatestOutput {
     delivery: Delivery,
     generation: Option<u64>,
+    history_id: Option<String>,
+    repaste_reserved: bool,
     notice: Option<&'static str>,
 }
 
@@ -58,9 +60,8 @@ impl Controller {
     }
 
     pub(crate) fn repaste_receipt(&self) -> Option<Value> {
-        self.latest_output
-            .generation
-            .map(|_| self.latest_output.receipt())
+        let output = &self.latest_output;
+        (output.generation.is_some() || output.history_id.is_some()).then(|| output.receipt())
     }
 
     fn latest_feedback(&mut self, notice: &'static str, message: impl Into<String>) {
@@ -144,13 +145,13 @@ impl Controller {
         };
         let generation = result.generation;
         let possible_duplicate = result.possible_duplicate;
-        let current = self.is_current_final_text(generation, result.text);
+        let current = generation.is_some_and(|g| self.is_current_final_text(g, result.text));
         if !copy(result.text) {
             self.latest_feedback("复制失败", "复制失败，请在结果区手动复制文字。");
             return Response::error("clipboard_error", "Could not copy the latest dictation.");
         }
         if current {
-            self.copied_final_generation = Some(generation);
+            self.copied_final_generation = generation;
         }
         if possible_duplicate {
             self.latest_feedback("已复制 · 粘贴可能重复", format!("文字已复制。{DUPLICATE}"));
@@ -188,22 +189,50 @@ impl Controller {
         };
         let generation = result.generation;
         if result.possible_duplicate {
-            self.latest_feedback("重贴可能重复 · 请检查输入框", DUPLICATE);
-            let mut response = Response::error(
-                "possible_duplicate",
-                "An earlier delivery may have written this result. Inspect the target before copying and pasting manually.",
-            );
-            response.data = json!({"generation":generation,"possible_duplicate":true});
-            return response;
+            return self.reject_duplicate_repaste(generation);
         }
         let text = result.text.to_owned();
-        self.latest_output.generation = Some(generation);
-        let delivery = &mut self.latest_output.delivery;
-        let message = match capture(delivery) {
-            Ok(()) => delivery.deliver(&text, true),
-            Err(message) => message,
-        };
+        let history_id = result.history_id.map(str::to_owned);
+        self.latest_output.history_id = history_id.clone();
+        self.latest_output.generation = generation;
+        if let Err(message) = capture(&mut self.latest_output.delivery) {
+            return self.repaste_feedback(message);
+        }
+        if let Some(id) = &history_id {
+            match self.reserve_repaste(id) {
+                Ok(true) => self.latest_output.repaste_reserved = true,
+                Ok(false) => {
+                    self.latest_output.delivery.clear();
+                    self.mark_repasted(generation, Some(id));
+                    return self.reject_duplicate_repaste(generation);
+                }
+                Err(_) => {
+                    self.latest_output.delivery.clear();
+                    self.latest_feedback(
+                        "未重贴 · 无法保存防重复状态",
+                        format!("无法保存最近听写的防重复状态。{COPY_MANUALLY}"),
+                    );
+                    let mut response = Response::error(
+                        "storage_error",
+                        "Could not secure the local history against duplicate pastes. Copy the result for manual paste.",
+                    );
+                    response.data = self.latest_output.receipt();
+                    return response;
+                }
+            }
+        }
+        let message = self.latest_output.delivery.deliver(&text, true);
         self.repaste_feedback(message)
+    }
+
+    fn reject_duplicate_repaste(&mut self, generation: Option<u64>) -> Response {
+        self.latest_feedback("重贴可能重复 · 请检查输入框", DUPLICATE);
+        let mut response = Response::error(
+            "possible_duplicate",
+            "An earlier delivery may have written this result. Inspect the target before copying and pasting manually.",
+        );
+        response.data = json!({"generation":generation,"possible_duplicate":true});
+        response
     }
 
     pub(crate) fn reject_repaste_without_target(&mut self) {
@@ -215,7 +244,7 @@ impl Controller {
 
     fn repaste_feedback(&mut self, message: String) -> Response {
         let output = &self.latest_output;
-        let generation = output.generation.expect("active or settled explicit paste");
+        let generation = output.generation;
         let receipt = output.delivery.receipt();
         let data = output.receipt();
         let pending = output.has_pending();
@@ -223,7 +252,14 @@ impl Controller {
             || (!pending && receipt.state != DeliveryState::Confirmed);
         let writes = may_have_written(receipt);
         if writes {
-            self.mark_repasted(generation);
+            let history_id = output.history_id.clone();
+            self.latest_output.repaste_reserved = false;
+            self.mark_repasted(generation, history_id.as_deref());
+        } else if !pending && self.latest_output.repaste_reserved {
+            self.latest_output.repaste_reserved = false;
+            if let Some(id) = &self.latest_output.history_id {
+                self.release_repaste(id);
+            }
         }
         if pending {
             self.latest_feedback("正在确认重贴", message);

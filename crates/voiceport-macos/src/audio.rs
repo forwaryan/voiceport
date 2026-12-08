@@ -420,15 +420,19 @@ impl Recorder {
         };
         let format = {
             let mut state = sink.state.lock().map_err(|_| "录音写入锁失效。")?;
-            // The old tap has drained and no replacement can deliver yet.
-            // Keep the capture diagnostics, but don't smooth across inputs.
+            // The old tap has drained. If reconfiguration revoked a first
+            // frame during its write, the existing file cannot be delivered.
+            if !state.valid {
+                return Err("无法写入完整录音，请重新录音。".into());
+            }
             state.diagnostics.clear_live_level();
             state.format.clone()
         };
         let verify_recovery = || {
-            check()?;
-            Self::check_microphone()?;
             check()
+                .and_then(|()| Self::check_microphone())
+                .and_then(|()| check())
+                .inspect_err(|_| capture_trace::clear_system_error())
         };
         let prepare =
             |new_format: &AVAudioFormat| recovery_pcm::FormatBridge::new(new_format, &format);
@@ -448,6 +452,10 @@ impl Recorder {
             Err(error) => {
                 // No replacement tap was admitted. An ordinary availability
                 // failure is distinct from failed identity or permission checks.
+                #[cfg(debug_assertions)]
+                if let Some(backend) = devices::fixture::current() {
+                    backend.before_final_recovery_check();
+                }
                 verify_recovery()?;
                 let unavailable = matches!(error, devices::OpenError::Unavailable(_));
                 let reason = format!("麦克风已断开，无法继续本轮录音：{}", error.message());

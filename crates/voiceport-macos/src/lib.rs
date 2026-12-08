@@ -20,6 +20,8 @@ mod dictation_workflows;
 #[cfg(target_os = "macos")]
 mod dictionary_exchange;
 #[cfg(target_os = "macos")]
+mod file_acl;
+#[cfg(target_os = "macos")]
 mod file_transcript;
 #[cfg(target_os = "macos")]
 pub use file_transcript::FileTranscript;
@@ -79,7 +81,7 @@ pub use app::run;
 pub use app::{
     isolated_audio_start_regression, isolated_control_regression,
     isolated_dictionary_exchange_regression, isolated_file_transcription_regression,
-    isolated_performance_baseline,
+    isolated_history_restart_regression, isolated_performance_baseline,
 };
 #[cfg(target_os = "macos")]
 pub mod audio;

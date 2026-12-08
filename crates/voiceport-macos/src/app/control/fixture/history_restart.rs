@@ -1,0 +1,757 @@
+//! Independent offscreen AppKit processes sharing only a private history profile.
+use super::*;
+use crate::{
+    app::recent_dictations::workbench::verify_restored_history,
+    audio::{capture_trace::journal_path, devices::fixture::Backend},
+    controller::recent_dictations::MAX_ENTRY_BYTES,
+    delivery::model::Failure,
+    local_models::{CHATGPT, Catalog},
+    storage::Storage,
+};
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+const BUNDLE: &str = "com.example.VoicePortFixture";
+const CONFIRMED: &str = "Restart fixture confirmed 聽寫 🙂";
+const OVERSIZE: &str = "Restart fixture oversized body";
+const HISTORY_FILE: &str = "recent-dictations-v1.json";
+const POST_CLEAR: &str = "New dictation after independent clear";
+const CONTESTED: &str = "Synthetic dictation settled while the profile was locked";
+const RESUMED: &str = "Synthetic dictation settled after the lock was released";
+const QUITTING: &str = "Synthetic dictation saved during graceful quit";
+const DAMAGED: &[u8] = b"{bad synthetic tombstone";
+const PEER_TIME_MS: u64 = 2_000;
+const FIRST_UNDER_LOCK: &str = "First synthetic result in a profile initialized while locked";
+
+fn run_phase(cli: &Path, profile: &Path, phase: &str) {
+    let status = Command::new(std::env::current_exe().unwrap())
+        .arg(cli)
+        .args(["--history-restart", phase])
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env(
+            "VOICEPORT_SOURCES_PATH",
+            profile.join("fixture-sources.json"),
+        )
+        .status()
+        .unwrap();
+    assert!(status.success(), "history restart phase {phase}: {status}");
+}
+
+fn profile_dir(phase: &str) -> &str {
+    if phase.starts_with("first-profile-") {
+        "fresh-profile"
+    } else {
+        "profile"
+    }
+}
+
+pub fn isolated_history_restart_regression(mtm: MainThreadMarker, cli: &Path, phase: Option<&str>) {
+    const PHASES: &[&str] = &[
+        "write",
+        "restore-and-clear",
+        "empty",
+        "fault",
+        "legacy-migration",
+        "legacy-damaged-clear",
+        "damaged-clear",
+        "legacy-missing-clear",
+        "missing-clear",
+        "concurrent",
+        "repaste-storage-fault",
+        "repaste-concurrent",
+        "repaste-readback",
+        "lock-contention",
+        "lock-readback",
+        "queue-merge",
+        "queue-readback",
+        "first-profile-lock",
+        "first-profile-readback",
+    ];
+    let Some(phase) = phase else {
+        let suite = tempfile::Builder::new()
+            .prefix("vp-history-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let suite = suite.path().canonicalize().unwrap();
+        for name in ["profile", "fresh-profile"] {
+            let path = suite.join(name);
+            fs::create_dir(&path).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        for phase in PHASES {
+            run_phase(cli, &suite.join(profile_dir(phase)), phase);
+        }
+        return;
+    };
+    assert!(
+        PHASES.contains(&phase)
+            || matches!(
+                phase,
+                "peer-add" | "peer-clear" | "peer-repaste" | "peer-newer"
+            )
+    );
+    let sources = crate::plugins::default_path().unwrap();
+    let root = sources.parent().unwrap();
+    let suite = root.parent().unwrap();
+    assert_eq!(suite.parent(), Some(Path::new("/private/tmp")));
+    assert!(
+        suite
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with("vp-history-")
+    );
+    assert_eq!(
+        sources,
+        suite.join(profile_dir(phase)).join("fixture-sources.json")
+    );
+    let metadata = fs::symlink_metadata(root).unwrap();
+    assert!(metadata.is_dir() && metadata.uid() == unsafe { libc::geteuid() });
+    assert_eq!(metadata.mode() & 0o777, 0o700);
+    let app = NSApplication::sharedApplication(mtm);
+    app.setActivationPolicy(NSApplicationActivationPolicy::Prohibited);
+    assert_eq!(
+        app.activationPolicy(),
+        NSApplicationActivationPolicy::Prohibited
+    );
+    let socket = suite.join(format!("{phase}/control.sock"));
+    let owner = Delegate::new(mtm);
+    let defaults = Defaults::new();
+    defaults
+        .store
+        .setBool_forKey(false, ns_string!("keepRecentDictations"));
+    let history_file = root.join(HISTORY_FILE);
+    if phase == "fault" {
+        fs::write(&history_file, b"{bad synthetic JSON").unwrap();
+        fs::set_permissions(&history_file, fs::Permissions::from_mode(0o600)).unwrap();
+    } else if matches!(
+        phase,
+        "legacy-migration"
+            | "legacy-damaged-clear"
+            | "damaged-clear"
+            | "legacy-missing-clear"
+            | "missing-clear"
+    ) {
+        assert_empty_snapshot(&history_file);
+        let entries: Value =
+            serde_json::from_slice(&fs::read(suite.join("pre-clear-fixture.json")).unwrap())
+                .unwrap();
+        let seed = if phase.starts_with("legacy-") {
+            entries
+        } else {
+            json!({"clearId": null, "entries": entries})
+        };
+        fs::write(&history_file, serde_json::to_vec(&seed).unwrap()).unwrap();
+    }
+    let mut controller = Delegate::load_controller_preferences(&defaults.store);
+    controller.set_audio_capture_socket(&socket);
+    controller.load_recent_dictations();
+    let mut rig = SyntheticDictations::with_controller(controller);
+    owner
+        .ivars()
+        .controller
+        .replace(Some(std::mem::take(&mut rig.controller)));
+    owner.ivars().control.borrow_mut().server = Some(Server::bind(&socket).unwrap());
+    let fixture = Fixture { cli, socket, owner };
+    let snapshot = root.join("expected.json");
+    let list = || fixture.call(&["history", "list"], 0)["data"]["entries"].clone();
+    let mut held_lock = None;
+    match phase {
+        "write" => {
+            assert!(!history_file.exists());
+            assert_eq!(list(), json!([]));
+            let n = |i| format!("Restart fixture {i}");
+            for i in 0..5 {
+                fixture.finish_gui(&mut rig, &n(i));
+            }
+            fixture.finish_gui(
+                &mut rig,
+                &OVERSIZE.repeat(MAX_ENTRY_BYTES / OVERSIZE.len() + 1),
+            );
+            with_rig(&fixture, &mut rig, |rig| {
+                rig.set_focus_safe(false);
+                let (unsafe_focus, _) = rig.begin(true, false);
+                rig.finish(unsafe_focus, "excluded secure focus");
+                rig.set_focus_safe(true);
+                let (cli_session, _) = rig.begin(false, false);
+                rig.finish(cli_session, "excluded CLI result");
+                let (blank, _) = rig.begin(true, false);
+                rig.finish(blank, " \n");
+                let (cancelled, _) = rig.begin(true, false);
+                rig.controller.cancel();
+                rig.finish(cancelled, "excluded cancelled result");
+                let (sensitive, target) = rig.begin_in_application(BUNDLE, true);
+                target.borrow_mut().confirm = false;
+                rig.finish(sensitive, "excluded late sensitivity");
+                assert!(
+                    !fs::read_to_string(&history_file)
+                        .unwrap()
+                        .contains("excluded")
+                );
+                {
+                    let mut target = target.borrow_mut();
+                    target.confirm = true;
+                    target.failure = Some(Failure::Sensitive);
+                }
+                rig.poll();
+                assert!(
+                    rig.controller
+                        .search_recent_dictations(
+                            5,
+                            "excluded",
+                            None,
+                            crate::controller::recent_dictations::ApplicationFilter::Any,
+                        )
+                        .is_empty()
+                );
+                let (confirmed, target) = rig.begin_in_application(BUNDLE, true);
+                target.borrow_mut().confirm = false;
+                rig.finish(confirmed, CONFIRMED);
+                assert!(
+                    !fs::read_to_string(&history_file)
+                        .unwrap()
+                        .contains(CONFIRMED)
+                );
+                target.borrow_mut().confirm = true;
+                rig.poll();
+            });
+            let entries = list();
+            let entries = entries.as_array().unwrap();
+            assert_eq!(entries.len(), 5);
+            assert_eq!(entries[0]["delivery"]["state"], "confirmed");
+            assert_eq!(entries[0]["applicationBundleId"], BUNDLE);
+            assert!(entries[0]["source"].as_str().is_some());
+            assert_eq!(entries[1]["textAvailable"], false);
+            assert_eq!(
+                fs::metadata(&history_file).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+            let bytes = fs::read_to_string(&history_file).unwrap();
+            assert!(bytes.contains(CONFIRMED));
+            for marker in ["excluded", OVERSIZE, "Restart fixture 1", "generation"] {
+                assert!(!bytes.contains(marker));
+            }
+            fs::write(snapshot, serde_json::to_vec(entries).unwrap()).unwrap();
+            let durable: Value = serde_json::from_str(&bytes).unwrap();
+            let mut seed = durable["entries"].as_array().unwrap()[..2].to_vec();
+            for row in &mut seed {
+                row.as_object_mut().unwrap().remove("completionOrder");
+                row["metadata"]["createdAtUnixMs"] = json!(1_000);
+            }
+            fs::write(
+                suite.join("pre-clear-fixture.json"),
+                serde_json::to_vec(&seed).unwrap(),
+            )
+            .unwrap();
+        }
+        "restore-and-clear" => {
+            let entries = list();
+            assert_eq!(
+                entries,
+                serde_json::from_slice::<Value>(&fs::read(snapshot).unwrap()).unwrap()
+            );
+            let id = entries[0]["id"].as_str().unwrap();
+            let shown = fixture.call(&["history", "show", id], 0);
+            assert_eq!(shown["data"]["text"], CONFIRMED);
+            assert_eq!(
+                fixture.call(
+                    &[
+                        "history",
+                        "list",
+                        "--query",
+                        "CONFIRMED",
+                        "--delivery",
+                        "confirmed",
+                        "--application",
+                        BUNDLE
+                    ],
+                    0
+                )["data"]["entries"],
+                json!([entries[0]])
+            );
+            fixture.call(&["app", "open", "history"], 0);
+            verify_restored_history(&fixture.owner, &entries, CONFIRMED);
+            with_rig(&fixture, &mut rig, |rig| {
+                assert_eq!(
+                    rig.controller.recent_dictation_for_copy(id),
+                    Some((None, CONFIRMED))
+                );
+                let copied = rig.controller.copy_latest_with(|text| text == CONFIRMED);
+                assert_eq!(
+                    copied.data,
+                    json!({"generation":null,"copied":true,"possible_duplicate":false})
+                );
+                latest_output::verify_restored_repaste(&mut rig.controller, CONFIRMED);
+            });
+            verify_history_during_audio_fault(&fixture, &mut rig, root, &entries);
+            let (generation, target) = with_rig(&fixture, &mut rig, |rig| {
+                let (generation, target) = rig.begin_in_application(BUNDLE, true);
+                target.borrow_mut().confirm = false;
+                rig.finish(generation, "clear before late delivery receipt");
+                (generation, target)
+            });
+            let pending = list();
+            assert_eq!(pending[0]["delivery"]["state"], "awaitingConfirmation");
+            assert!(
+                entries
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .all(|old| old["id"] != pending[0]["id"])
+            );
+            assert_eq!(pending[1]["id"], id);
+            let cleared = fixture.call(&["history", "clear", "--confirm"], 0);
+            assert_eq!(cleared["data"]["removed"], 5);
+            assert_empty_snapshot(&history_file);
+            target.borrow_mut().confirm = true;
+            with_rig(&fixture, &mut rig, |rig| {
+                rig.poll();
+                assert!(
+                    rig.controller
+                        .gui_dictation_receipt()
+                        .is_some_and(|r| r.generation == generation)
+                );
+            });
+            assert_eq!(list(), json!([]));
+            assert_empty_snapshot(&history_file);
+        }
+        "empty" => {
+            assert_eq!(list(), json!([]));
+            assert_empty_snapshot(&history_file);
+            let old_socket = suite.join("restore-and-clear/control.sock");
+            assert!(!old_socket.exists());
+            let records = audio_start::journal(&old_socket);
+            assert_eq!(records.len(), 2);
+            assert_eq!(records[0]["attempt"], records[1]["attempt"]);
+            assert_eq!(records[0]["event"], "failure");
+            assert_eq!(records[1]["event"], "released");
+            println!(
+                "PASS restored profile: cleared history stayed empty and prior audio diagnostics survived exit"
+            );
+        }
+        "fault" => {
+            assert_eq!(list(), json!([]));
+            assert_eq!(fs::read(&history_file).unwrap(), b"{bad synthetic JSON");
+            assert_eq!(
+                fixture.finish_gui(&mut rig, "rewrote malformed synthetic history"),
+                1
+            );
+            // A startup that cannot resolve this profile must not claim to
+            // clear its existing snapshot. The synthetic profile is repairable.
+            fs::create_dir(&sources).unwrap();
+            let mut unavailable = Controller::new();
+            unavailable.load_recent_dictations();
+            assert!(unavailable.clear_recent_dictations().is_err());
+            assert!(history_file.is_file());
+            fs::remove_dir(&sources).unwrap();
+
+            let durable = root.join("displaced-snapshot.json");
+            fs::rename(&history_file, &durable).unwrap();
+            fs::create_dir(&history_file).unwrap();
+            assert_eq!(
+                fixture.finish_gui(&mut rig, "synthetic write failure stays usable"),
+                1
+            );
+            let entries = list();
+            assert_eq!(entries.as_array().unwrap().len(), 2);
+            assert_eq!(
+                fixture.call(&["history", "clear", "--confirm"], 1)["error"]["code"],
+                "storage_error"
+            );
+            assert_eq!(list(), entries);
+            fs::remove_dir(&history_file).unwrap();
+            fs::rename(durable, &history_file).unwrap();
+            assert_eq!(
+                fixture.call(&["history", "clear", "--confirm"], 0)["data"]["removed"],
+                2
+            );
+            assert_empty_snapshot(&history_file);
+        }
+        "legacy-migration" => {
+            let old = list();
+            assert_eq!(old.as_array().unwrap().len(), 2);
+            assert_eq!(old[0]["createdAtUnixMs"], old[1]["createdAtUnixMs"]);
+            assert_eq!(
+                fixture.finish_gui(&mut rig, "New synthetic entry after legacy load"),
+                1
+            );
+            let mut fresh = Controller::new();
+            fresh.load_recent_dictations();
+            let entries = fresh.list_recent_dictations(5);
+            assert_eq!(entries.len(), 3);
+            assert_eq!(serde_json::to_value(&entries[1..]).unwrap(), old);
+            assert_eq!(fresh.read_recent_dictation(&entries[1].id), Some(CONFIRMED));
+            assert_eq!(
+                fixture.call(&["history", "clear", "--confirm"], 0)["data"]["removed"],
+                3
+            );
+        }
+        "legacy-damaged-clear" | "damaged-clear" | "legacy-missing-clear" | "missing-clear" => {
+            let original = list();
+            assert_eq!(original.as_array().unwrap().len(), 2);
+            let id = original[0]["id"].as_str().unwrap();
+            assert_eq!(
+                fixture.call(&["history", "show", id], 0)["data"]["text"],
+                CONFIRMED
+            );
+            let target = with_rig(&fixture, &mut rig, |rig| {
+                let (generation, target) = rig.begin_in_application(BUNDLE, true);
+                target.borrow_mut().confirm = false;
+                rig.finish(generation, "Never persist pre-clear late receipt");
+                target
+            });
+            run_phase(cli, root, "peer-clear");
+            let inode = fs::metadata(root).unwrap().ino();
+            let missing = phase.ends_with("missing-clear");
+            if missing {
+                fs::remove_file(&history_file).unwrap();
+            } else {
+                fs::write(&history_file, DAMAGED).unwrap();
+            }
+            target.borrow_mut().confirm = true;
+            with_rig(&fixture, &mut rig, |rig| rig.poll());
+            assert_eq!(fs::metadata(root).unwrap().ino(), inode);
+            if missing {
+                assert_eq!(
+                    fs::read(&history_file).unwrap_err().kind(),
+                    std::io::ErrorKind::NotFound
+                );
+            } else {
+                assert_eq!(fs::read(&history_file).unwrap(), DAMAGED);
+            }
+            // A new dictation can repair the damaged store, but not revive the old epoch.
+            assert_eq!(
+                fixture.finish_gui(&mut rig, "New synthetic dictation after repair"),
+                1
+            );
+            let mut fresh = Controller::new();
+            fresh.load_recent_dictations();
+            let entries = fresh.list_recent_dictations(5);
+            assert_eq!(entries.len(), 1);
+            assert_eq!(
+                fresh.read_recent_dictation(&entries[0].id),
+                Some("New synthetic dictation after repair")
+            );
+            assert_eq!(
+                fixture.call(&["history", "clear", "--confirm"], 0)["data"]["removed"],
+                4
+            );
+        }
+        "concurrent" => {
+            assert_eq!(fixture.finish_gui(&mut rig, "Old synthetic dictation"), 1);
+            let before = list();
+            let detached = suite.join("detached-profile");
+            fs::rename(root, &detached).unwrap();
+            assert_eq!(
+                fixture.call(&["history", "clear", "--confirm"], 1)["error"]["code"],
+                "storage_error"
+            );
+            fs::create_dir(root).unwrap();
+            assert_eq!(
+                fixture.call(&["history", "clear", "--confirm"], 1)["error"]["code"],
+                "storage_error"
+            );
+            fs::remove_dir(root).unwrap();
+            fs::rename(detached, root).unwrap();
+            assert_eq!(list(), before);
+            let mut fresh = Controller::new();
+            fresh.load_recent_dictations();
+            assert_eq!(
+                serde_json::to_value(fresh.list_recent_dictations(5)).unwrap(),
+                before
+            );
+
+            run_phase(cli, root, "peer-add");
+            let target = with_rig(&fixture, &mut rig, |rig| {
+                let (generation, target) = rig.begin_in_application(BUNDLE, true);
+                target.borrow_mut().confirm = false;
+                rig.finish(generation, "Old pending dictation");
+                target
+            });
+            run_phase(cli, root, "peer-clear");
+            target.borrow_mut().confirm = true;
+            with_rig(&fixture, &mut rig, |rig| rig.poll());
+            assert_empty_snapshot(&history_file);
+            assert_eq!(fixture.finish_gui(&mut rig, POST_CLEAR), 1);
+            let mut fresh = Controller::new();
+            fresh.load_recent_dictations();
+            let entries = fresh.list_recent_dictations(5);
+            assert_eq!(entries.len(), 1);
+            assert_eq!(
+                fresh.read_recent_dictation(&entries[0].id),
+                Some(POST_CLEAR)
+            );
+        }
+        "peer-add" => {
+            assert_eq!(list().as_array().unwrap().len(), 1);
+            assert_eq!(
+                fixture.finish_gui(&mut rig, "Independent peer dictation"),
+                1
+            );
+        }
+        "peer-clear" => {
+            assert_eq!(
+                fixture.call(&["history", "clear", "--confirm"], 0)["data"]["removed"],
+                2
+            );
+            assert_empty_snapshot(&history_file);
+        }
+        "repaste-storage-fault" | "repaste-concurrent" | "peer-repaste" | "repaste-readback" => {
+            assert_eq!(list().as_array().unwrap().len(), 1);
+            let peer = || run_phase(cli, root, "peer-repaste");
+            latest_output::verify_persistent_menu(&fixture, root, POST_CLEAR, phase, peer);
+        }
+        "lock-contention" => {
+            let lock = fs::File::open(root).unwrap();
+            lock.try_lock().unwrap();
+            let before = fs::read(&history_file).unwrap();
+            assert_eq!(fixture.finish_gui(&mut rig, CONTESTED), 1);
+            let entries = list();
+            let id = entries[0]["id"].as_str().unwrap();
+            assert_eq!(
+                fixture.call(&["history", "show", id], 0)["data"]["text"],
+                CONTESTED
+            );
+            assert_eq!(
+                fixture.call(&["history", "clear", "--confirm"], 1)["error"]["code"],
+                "storage_error"
+            );
+            assert_eq!(fs::read(&history_file).unwrap(), before);
+            drop(lock);
+            assert_eq!(fixture.finish_gui(&mut rig, RESUMED), 1);
+            let lock = fs::File::open(root).unwrap();
+            lock.try_lock().unwrap();
+            let before_quit = fs::read_to_string(&history_file).unwrap();
+            assert!(before_quit.contains(CONTESTED) && before_quit.contains(RESUMED));
+            assert_eq!(fixture.finish_gui(&mut rig, QUITTING), 1);
+            assert_eq!(fs::read_to_string(&history_file).unwrap(), before_quit);
+            held_lock = Some(lock);
+        }
+        "lock-readback" => {
+            let entries = list();
+            assert_eq!(entries.as_array().unwrap().len(), 4);
+            for (entry, text) in entries
+                .as_array()
+                .unwrap()
+                .iter()
+                .zip([QUITTING, RESUMED, CONTESTED, POST_CLEAR])
+            {
+                let id = entry["id"].as_str().unwrap();
+                assert_eq!(
+                    fixture.call(&["history", "show", id], 0)["data"]["text"],
+                    text
+                );
+            }
+        }
+        "queue-merge" => {
+            for queued_time in [PEER_TIME_MS - 1, PEER_TIME_MS] {
+                fixture.call(&["history", "clear", "--confirm"], 0);
+                let lock = fs::File::open(root).unwrap();
+                lock.try_lock().unwrap();
+                with_rig(&fixture, &mut rig, |rig| {
+                    rig.set_completion_time(Duration::from_millis(queued_time))
+                });
+                assert_eq!(
+                    fixture.finish_gui(&mut rig, "Older synthetic queued result"),
+                    1
+                );
+                let queued = list();
+                assert_eq!(queued[0]["createdAtUnixMs"], queued_time);
+                let id = queued[0]["id"].as_str().unwrap();
+                assert_eq!(
+                    fixture.call(&["history", "show", id], 0)["data"]["text"],
+                    "Older synthetic queued result"
+                );
+                assert_empty_snapshot(&history_file);
+                drop(lock);
+                run_phase(cli, root, "peer-newer");
+                let peer_bytes = fs::read(&history_file).unwrap();
+                let peer: Value = serde_json::from_slice(&peer_bytes).unwrap();
+                let rows = peer["entries"].as_array().unwrap();
+                assert_eq!(rows.len(), 5);
+                for (i, row) in rows.iter().rev().enumerate() {
+                    assert_eq!(row["metadata"]["createdAtUnixMs"], PEER_TIME_MS);
+                    assert_eq!(row["text"], format!("Newer independent result {i}"));
+                }
+                with_rig(&fixture, &mut rig, |rig| rig.poll());
+                assert_eq!(fs::read(&history_file).unwrap(), peer_bytes);
+            }
+        }
+        "peer-newer" => {
+            with_rig(&fixture, &mut rig, |rig| {
+                rig.set_completion_time(Duration::from_millis(PEER_TIME_MS))
+            });
+            for i in 0..5 {
+                assert_eq!(
+                    fixture.finish_gui(&mut rig, &format!("Newer independent result {i}")),
+                    1
+                );
+            }
+        }
+        "queue-readback" => {
+            let entries = list();
+            let entries = entries.as_array().unwrap();
+            assert_eq!(entries.len(), 5);
+            for (i, entry) in entries.iter().rev().enumerate() {
+                let id = entry["id"].as_str().unwrap();
+                assert_eq!(
+                    fixture.call(&["history", "show", id], 0)["data"]["text"],
+                    format!("Newer independent result {i}")
+                );
+            }
+        }
+        "first-profile-lock" => {
+            assert!(!history_file.exists());
+            let lock = fs::File::open(root).unwrap();
+            lock.try_lock().unwrap();
+            let (generation, target) = with_rig(&fixture, &mut rig, |rig| {
+                rig.begin_in_application(BUNDLE, true)
+            });
+            assert_empty_snapshot(&history_file);
+            assert_eq!(list(), json!([]));
+            drop(lock);
+            with_rig(&fixture, &mut rig, |rig| {
+                rig.finish(generation, FIRST_UNDER_LOCK)
+            });
+            assert_eq!(target.borrow().writes, 1);
+            let entries = list();
+            let id = entries[0]["id"].as_str().unwrap();
+            assert_eq!(
+                fixture.call(&["history", "show", id], 0)["data"]["text"],
+                FIRST_UNDER_LOCK
+            );
+            assert_eq!(fixture.finish_gui(&mut rig, RESUMED), 1);
+        }
+        "first-profile-readback" => {
+            let entries = list();
+            let entries = entries.as_array().unwrap();
+            assert_eq!(entries.len(), 2);
+            for (entry, text) in entries.iter().zip([RESUMED, FIRST_UNDER_LOCK]) {
+                let id = entry["id"].as_str().unwrap();
+                assert_eq!(
+                    fixture.call(&["history", "show", id], 0)["data"]["text"],
+                    text
+                );
+            }
+        }
+        _ => panic!("unknown history restart phase"),
+    }
+    assert_eq!(fixture.call(&["app", "quit"], 0)["data"]["quitting"], true);
+    if let Some(lock) = held_lock {
+        assert_eq!(
+            fixture
+                .owner
+                .should_terminate(sel!(applicationShouldTerminate:), &app),
+            NSApplicationTerminateReply::TerminateLater
+        );
+        drop(lock);
+    }
+    assert_eq!(
+        fixture
+            .owner
+            .should_terminate(sel!(applicationShouldTerminate:), &app),
+        NSApplicationTerminateReply::TerminateNow
+    );
+    assert!(!fixture.socket.exists());
+    println!(
+        "PASS history restart phase {phase} (pid {})",
+        std::process::id()
+    );
+}
+
+fn verify_history_during_audio_fault(
+    fixture: &Fixture<'_>,
+    rig: &mut SyntheticDictations,
+    root: &Path,
+    entries: &Value,
+) {
+    let backend = Backend::new(Storage::at(root.join("capture")));
+    with_rig(fixture, rig, |rig| {
+        rig.install_audio_input(backend.clone());
+        rig.controller.catalog = Catalog {
+            entries: vec![Entry {
+                id: CHATGPT.into(),
+                title: "Synthetic source".into(),
+                detail: String::new(),
+                source: Ok(SessionSource::ChatGpt),
+            }],
+        };
+    });
+    let status = || fixture.call(&["status"], 0)["data"].clone();
+    let repaste = status()["input"]["repaste"].clone();
+    assert_eq!(repaste["delivery"]["state"], "confirmed");
+    let list = || fixture.call(&["history", "list"], 0)["data"]["entries"].clone();
+    let history_file = root.join(HISTORY_FILE);
+    let stored = fs::read(&history_file).unwrap();
+    let resume = backend.block_next_open();
+    let operation = audio_start::cli_start(fixture);
+    let poll_until = |matches: &dyn Fn(&Controller) -> bool| {
+        audio_start::until(|| {
+            let mut done = false;
+            fixture.owner.with_controller(|c| {
+                c.poll_with_start_gate(|_| true);
+                done = matches(c);
+            });
+            done
+        });
+    };
+    poll_until(&|_| backend.counts().0 == 1);
+    let opening = status();
+    assert_eq!(opening["state"], "permissions");
+    assert_eq!(opening["audio_capture"]["stage"], "input_node");
+    assert_eq!(opening["input"]["repaste"], repaste);
+    assert_eq!(&list(), entries);
+
+    poll_until(&|c| c.state.phase == Phase::Failed);
+    let failed = status();
+    let capture = &failed["audio_capture"];
+    assert_eq!(failed["busy"], false);
+    assert_eq!(failed["audio_input_busy"], true);
+    assert_eq!(failed["input"]["repaste"], repaste);
+    assert_eq!(capture["attempt"], opening["audio_capture"]["attempt"]);
+    assert_eq!(capture["fault"]["stage"], "input_node");
+    assert_eq!(capture["fault"]["outcome"], "timeout");
+    assert_eq!(capture["lane_held"], true);
+    let path = journal_path(&fixture.socket);
+    assert_eq!(failed["audio_capture_log"].as_str(), path.to_str());
+    let result = fixture.call(&["dictation", "result", &operation], 1);
+    assert_eq!(result["data"]["capture_failure"]["fault"], capture["fault"]);
+    assert_eq!(&list(), entries);
+    assert_eq!(fs::read(&history_file).unwrap(), stored);
+
+    resume.send(true).unwrap();
+    audio_start::until(|| audio_start::journal(&fixture.socket).len() == 2);
+    let released = status();
+    assert_eq!(released["audio_input_busy"], false);
+    assert_eq!(released["audio_capture"]["stage"], "released");
+    assert_eq!(released["audio_capture"]["attempt"], capture["attempt"]);
+    assert_eq!(released["audio_capture"]["fault"], capture["fault"]);
+    let records = audio_start::journal(&fixture.socket);
+    assert_eq!(records[0]["attempt"], capture["attempt"]);
+    assert_eq!(records[1]["attempt"], capture["attempt"]);
+    assert_eq!(records[0]["event"], "failure");
+    assert_eq!(records[1]["event"], "released");
+    assert_eq!(backend.counts(), (1, 0, 0, 0));
+    println!("PASS restored profile: status, repaste receipt, history and audio failure coexist");
+}
+
+fn assert_empty_snapshot(path: &Path) {
+    let bytes = fs::read(path).unwrap();
+    let snapshot: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(snapshot["entries"], json!([]));
+    assert!(uuid::Uuid::parse_str(snapshot["clearId"].as_str().unwrap()).is_ok());
+    assert_eq!(fs::metadata(path).unwrap().mode() & 0o777, 0o600);
+}
+
+fn with_rig<R>(
+    fixture: &Fixture<'_>,
+    rig: &mut SyntheticDictations,
+    run: impl FnOnce(&mut SyntheticDictations) -> R,
+) -> R {
+    let mut slot = fixture.owner.ivars().controller.borrow_mut();
+    let c = slot.as_mut().unwrap();
+    std::mem::swap(c, &mut rig.controller);
+    let result = run(rig);
+    std::mem::swap(c, &mut rig.controller);
+    result
+}

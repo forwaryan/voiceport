@@ -326,7 +326,7 @@ pub(in crate::app::quick_panel) fn run(
     );
 
     let (in_flight, _) = source.begin(true, false);
-    assert_eq!(source.controller.clear_recent_dictations(), 4);
+    assert_eq!(source.controller.clear_recent_dictations().unwrap(), 4);
     source.finish(in_flight, "清空前开始");
     assert!(source.controller.list_recent_dictations(5).is_empty());
     refresh(panel, d, &source.controller);
@@ -338,7 +338,7 @@ pub(in crate::app::quick_panel) fn run(
     let current_row = history.rows.borrow()[0].button.clone();
     history.select(d, &current_row, &source.controller);
     let current_copy = history.detail.borrow().as_ref().unwrap().copy.clone();
-    source.controller.clear_recent_dictations();
+    source.controller.clear_recent_dictations().unwrap();
     assert!(
         history
             .claim_copy(&current_copy, &source.controller)
@@ -360,7 +360,7 @@ pub(in crate::app::quick_panel) fn run(
     assert_eq!(reply, NSApplicationTerminateReply::TerminateNow);
     let slot = d.ivars().controller.borrow();
     let stopped = slot.as_ref().unwrap();
-    assert!(stopped.list_recent_dictations(5).is_empty());
+    assert_eq!(stopped.list_recent_dictations(5).len(), 1);
     refresh(panel, d, stopped);
     assert!(history.view.isHidden());
     assert!(history.claim_copy(&current_copy, stopped).is_none());

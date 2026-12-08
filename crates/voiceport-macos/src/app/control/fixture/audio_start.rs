@@ -21,7 +21,7 @@ pub(super) fn pump() {
     NSRunLoop::currentRunLoop().runUntilDate(&end);
 }
 
-fn until(mut predicate: impl FnMut() -> bool) {
+pub(super) fn until(mut predicate: impl FnMut() -> bool) {
     let deadline = Instant::now() + LIMIT;
     while !predicate() {
         assert!(Instant::now() < deadline, "audio fixture deadline elapsed");
@@ -59,7 +59,7 @@ fn sampled(fixture: &Fixture<'_>) {
     });
 }
 
-fn cli_start(fixture: &Fixture<'_>) -> String {
+pub(super) fn cli_start(fixture: &Fixture<'_>) -> String {
     let reply = fixture.call(&["dictation", "start", "--source", CHATGPT], 0);
     assert_eq!(reply["data"]["state"], "permissions");
     assert_eq!(reply["data"]["delivery"], "none");
@@ -250,7 +250,7 @@ fn baseline_comparison(fixture: &Fixture<'_>, backend: &Backend) {
     fixture.call(&["status"], 0);
 }
 
-fn journal(socket: &Path) -> Vec<Value> {
+pub(super) fn journal(socket: &Path) -> Vec<Value> {
     let path = journal_path(socket);
     let metadata = std::fs::symlink_metadata(&path).unwrap();
     assert!(metadata.is_file());
@@ -1754,6 +1754,86 @@ pub fn isolated_audio_start_regression(
         "audio-start blocked first write: controller timed out, late return did not publish first PCM or submit ASR"
     );
 
+    prepare();
+    let first = backend.counts();
+    let (finish_write, writing) = backend.block_first_frame_write();
+    let operation = cli_start(&fixture);
+    until(|| writing.try_recv().is_ok());
+    backend.notify_engine_configuration();
+    finish_write.send(()).unwrap();
+    // Take no Stop action. Recovery must settle instead of opening a new
+    // tap on a recording whose first write could not be committed.
+    phase(&fixture, Phase::Failed);
+    released(&fixture);
+    assert_eq!(
+        backend.counts(),
+        (first.0 + 1, first.1 + 1, first.2 + 1, first.3 + 1)
+    );
+    let result = fixture.call(&["dictation", "result", &operation], 1);
+    assert_eq!(
+        result["data"]["capture_failure"]["fault"]["stage"],
+        "recovering"
+    );
+    assert_eq!(
+        result["data"]["capture_failure"]["fault"]["outcome"],
+        "failed"
+    );
+    assert_eq!(result["data"]["fragment_available"], false);
+    assert_eq!(result["data"]["retry_available"], false);
+    assert_eq!(cache_count(), 1);
+    asr.assert_no_job();
+    println!(
+        "audio-start first-write reconfiguration: failed before opening a replacement, without Stop or ASR"
+    );
+
+    use objc2_core_audio::kAudioHardwareIllegalOperationError as REJECTED;
+    for revoke_permission in [true, false] {
+        prepare();
+        let operation = cli_start(&fixture);
+        phase(&fixture, Phase::Recording);
+        sampled(&fixture);
+        let before = backend.counts();
+        backend.reject_next_binding(REJECTED);
+        let (resume, entered) = backend.block_final_recovery_check();
+        backend.set_default(2);
+        backend.disconnect(1);
+        until(|| entered.try_recv().is_ok());
+        assert_eq!(backend.counts().0, before.0 + 1);
+        if revoke_permission {
+            backend.set_authorized(false);
+        }
+        resume.send(()).unwrap();
+        phase(&fixture, Phase::Failed);
+        released(&fixture);
+        assert_eq!(backend.counts().2, before.2);
+        let status = fixture.call(&["status"], 0);
+        let capture = &status["data"]["audio_capture"];
+        assert_eq!(capture["fault"]["stage"], "recovering");
+        assert_eq!(capture["fault"]["outcome"], "failed");
+        let result = fixture.call(&["dictation", "result", &operation], 1);
+        assert_eq!(result["data"]["capture_failure"]["fault"], capture["fault"]);
+        assert_eq!(result["data"]["fragment_available"], false);
+        let record = journal(&fixture.socket)
+            .into_iter()
+            .find(|row| row["attempt"] == capture["attempt"] && row["event"] == "failure")
+            .unwrap();
+        if revoke_permission {
+            owner.with_controller(|c| assert!(c.message.contains("麦克风权限"), "{}", c.message));
+            assert!(capture["fault"].get("system_error").is_none());
+            assert!(record.get("system_error").is_none());
+        } else {
+            let system_error = json!({"domain": "NSOSStatusErrorDomain", "code": REJECTED});
+            assert_eq!(capture["fault"]["system_error"], system_error);
+            assert_eq!(record["system_error"], system_error);
+        }
+        assert_eq!(cache_count(), 1);
+        asr.assert_no_job();
+    }
+    println!(
+        "audio-start recovery verification: final permission failure had no native code, final binding rejection retained it"
+    );
+
+    prepare();
     ready_cue::exercise(&fixture, &backend, &asr, alert_probe, alert_count);
 
     prepare();

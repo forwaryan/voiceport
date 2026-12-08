@@ -21,7 +21,8 @@ mod control;
 #[cfg(debug_assertions)]
 pub use control::{
     isolated_audio_start_regression, isolated_control_regression,
-    isolated_dictionary_exchange_regression, isolated_performance_baseline,
+    isolated_dictionary_exchange_regression, isolated_history_restart_regression,
+    isolated_performance_baseline,
 };
 mod control_probes;
 mod dictation_page;
@@ -354,10 +355,12 @@ define_class!(
                 if let Some(c) = slot.as_mut() {
                     c.file_jobs.cancel_for_shutdown();
                     if !self.ivars().shutdown_started.replace(true) {
-                        c.clear_recent_dictations();
+                        c.discard_recent_dictation_candidate();
                         c.cancel();
                     }
-                    if c.busy() { return NSApplicationTerminateReply::TerminateLater; }
+                    if c.busy() || !c.finish_recent_dictation_saves() {
+                        return NSApplicationTerminateReply::TerminateLater;
+                    }
                 }
                 if self.settings_locked() { return NSApplicationTerminateReply::TerminateLater; }
                 self.ivars().control.borrow_mut().server.take();
@@ -632,7 +635,7 @@ define_class!(
             if opening_at_entry { self.poll_toggle_shortcut(); }
             self.with_controller(|c| {
                 if self.ivars().quitting.get() && !self.ivars().shutdown_started.get() {
-                    c.clear_recent_dictations();
+                    c.discard_recent_dictation_candidate();
                     c.file_jobs.cancel_for_shutdown();
                     c.cancel(); self.ivars().shutdown_started.set(true);
                 }
@@ -691,8 +694,11 @@ impl Delegate {
             && self
                 .ivars()
                 .controller
-                .try_borrow()
-                .is_ok_and(|slot| slot.as_ref().is_none_or(|c| !c.busy()));
+                .try_borrow_mut()
+                .is_ok_and(|mut slot| {
+                    slot.as_mut()
+                        .is_none_or(|c| !c.busy() && c.finish_recent_dictation_saves())
+                });
         if stopped && !self.settings_locked() && self.ivars().cli_quit_at.get().is_none() {
             self.ivars().control.borrow_mut().server.take();
             NSApplication::sharedApplication(self.mtm()).replyToApplicationShouldTerminate(true);
@@ -937,6 +943,9 @@ impl Delegate {
         let mut controller = Self::load_controller_preferences(&defaults);
         if let Ok(path) = Self::control_path() {
             controller.set_audio_capture_socket(&path);
+        }
+        if crate::acceptance::current().is_none() {
+            controller.load_recent_dictations();
         }
         controller.catalog = crate::local_models::Catalog::pending(&controller.source_id);
         controller.refresh_catalog();

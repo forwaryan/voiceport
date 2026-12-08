@@ -13,8 +13,7 @@ use std::time::{Duration, Instant};
 use tempfile::{Builder, TempDir};
 use voiceport_control::{Action, transport};
 
-mod acl;
-pub(crate) use acl::has_no_extended_acl;
+use crate::file_acl as acl;
 
 const APP: &str = "VoicePort.app";
 const ID: &str = "io.github.forwaryan.voiceport";

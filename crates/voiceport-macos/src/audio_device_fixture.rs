@@ -48,6 +48,7 @@ struct State {
     sample_gate: QueryGate,
     first_write_gate: QueryGate,
     rejected_binding_gate: QueryGate,
+    final_recovery_check_gate: QueryGate,
     tap_clock_ms: AtomicU32,
     valid_host_time: AtomicBool,
     default_admission: Mutex<Weak<DefaultAdmission>>,
@@ -100,6 +101,7 @@ impl Backend {
             sample_gate: Mutex::default(),
             first_write_gate: Mutex::default(),
             rejected_binding_gate: Mutex::default(),
+            final_recovery_check_gate: Mutex::default(),
             tap_clock_ms: AtomicU32::new(0),
             valid_host_time: AtomicBool::new(true),
             default_admission: Mutex::default(),
@@ -185,6 +187,14 @@ impl Backend {
 
     pub(crate) fn block_rejected_binding(&self) -> (mpsc::SyncSender<()>, mpsc::Receiver<()>) {
         block_query(&self.0.rejected_binding_gate)
+    }
+
+    pub(crate) fn block_final_recovery_check(&self) -> (mpsc::SyncSender<()>, mpsc::Receiver<()>) {
+        block_query(&self.0.final_recovery_check_gate)
+    }
+
+    pub(in crate::audio) fn before_final_recovery_check(&self) {
+        pause_query(&self.0.final_recovery_check_gate);
     }
 
     pub(crate) fn block_next_default_query(&self) -> (mpsc::SyncSender<()>, mpsc::Receiver<()>) {

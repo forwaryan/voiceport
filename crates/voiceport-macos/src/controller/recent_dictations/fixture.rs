@@ -81,6 +81,10 @@ impl SyntheticDictations {
         }
     }
 
+    pub(crate) fn install_audio_input(&mut self, backend: crate::audio::devices::fixture::Backend) {
+        self.controller.audio_lane.fixture = Some(backend);
+    }
+
     pub(crate) fn reject_missing_scene_model(c: &mut Controller, missing_scene: bool) {
         c.workflows = Workflows::load(Some(
             r#"{"presets":[{"name":"写作","source_id":"orca:paraformer-bilingual-zh-en","language":"zh","dictionary_enabled":false}],"app_rules":{"enabled":true,"bindings":{"com.example.A":"写作","com.example.Editor":"写作"},"local_sources":["com.example.Editor"]}}"#,
@@ -109,6 +113,10 @@ impl SyntheticDictations {
             "synthetic interruption".into(),
             Some(Arc::new(storage.create_recording().unwrap())),
         );
+    }
+
+    pub(crate) fn set_completion_time(&mut self, elapsed: std::time::Duration) {
+        self.controller.recent_dictations.fixture_completion_time = Some(elapsed);
     }
 
     pub(crate) fn set_focus_safe(&mut self, safe: bool) {
@@ -285,7 +293,7 @@ impl SyntheticDictations {
             .entries
             .front_mut()
             .unwrap();
-        assert_eq!(entry.generation, generation);
+        assert_eq!(entry.generation, Some(generation));
         entry.metadata.created_at_unix_ms = timestamp_ms;
     }
 

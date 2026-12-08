@@ -37,9 +37,13 @@ pub(super) fn dispatch(c: &mut Controller, request: HistoryRequest) -> Response 
                 missing()
             }
         }
-        HistoryRequest::Clear { confirm: true } => {
-            Response::ok(json!({"enabled":true,"removed":c.clear_recent_dictations()}))
-        }
+        HistoryRequest::Clear { confirm: true } => match c.clear_recent_dictations() {
+            Ok(removed) => Response::ok(json!({"enabled":true,"removed":removed})),
+            Err(_) => err(
+                "storage_error",
+                "Could not clear recent dictations from local storage.",
+            ),
+        },
         HistoryRequest::Clear { confirm: false } => err(
             "confirmation_required",
             "Confirm clearing recent dictations with --confirm.",
