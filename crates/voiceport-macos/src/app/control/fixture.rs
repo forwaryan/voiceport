@@ -294,17 +294,6 @@ pub fn isolated_control_regression(mtm: MainThreadMarker, cli: &Path) {
     let folder = folder.path().canonicalize().unwrap();
     let socket = folder.join("ipc/control.sock");
     let owner = Delegate::new(mtm);
-    let defaults = Defaults::new();
-    assert!(!super::super::recent_dictations::preference(
-        &defaults.store
-    ));
-    assert!(
-        owner
-            .ivars()
-            .recent_dictations_fixture_defaults
-            .set(defaults.store.clone())
-            .is_ok()
-    );
     let mut rig = SyntheticDictations::new();
     owner
         .ivars()
@@ -315,15 +304,11 @@ pub fn isolated_control_regression(mtm: MainThreadMarker, cli: &Path) {
     let call = |words: &[&str], exit| fixture.call(words, exit);
     assert_eq!(
         call(&["history", "list"], 0)["data"],
-        json!({"enabled":false,"entries":[]})
+        json!({"enabled":true,"entries":[]})
     );
     latest_output::verify(&fixture, &mut rig);
     assert_eq!(call(&["history", "list"], 0)["data"]["entries"], json!([]));
-    assert_eq!(
-        call(&["history", "settings", "on"], 0)["data"]["enabled"],
-        true
-    );
-    assert!(super::super::recent_dictations::preference(&defaults.store));
+    assert_eq!(call(&["history", "settings"], 0)["data"]["enabled"], true);
     let pressed = crate::delivery::model::ApplicationTarget {
         pid: 42,
         bundle: "com.example.A".into(),
@@ -447,10 +432,24 @@ pub fn isolated_control_regression(mtm: MainThreadMarker, cli: &Path) {
         call(&["history", "clear"], 5)["error"]["code"],
         "confirmation_required"
     );
+    for words in [
+        &["history", "settings", "off"][..],
+        &["history", "settings", "off", "--confirm"][..],
+    ] {
+        let rejected = call(words, 2);
+        assert_eq!(rejected["error"]["code"], "invalid_request");
+        assert!(
+            rejected["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("history clear --confirm")
+        );
+    }
     assert_eq!(
-        call(&["history", "settings", "off"], 5)["error"]["code"],
-        "confirmation_required"
+        call(&["history", "settings", "on"], 0)["data"],
+        json!({"enabled":true})
     );
+    assert_eq!(call(&["history", "list"], 0), history);
 
     let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let endpoint = format!(
@@ -621,16 +620,6 @@ pub fn isolated_control_regression(mtm: MainThreadMarker, cli: &Path) {
         call(&["history", "show", id], 6)["error"]["code"],
         "not_found"
     );
-    fixture.finish_gui(&mut rig, "disable erases");
-    assert_eq!(
-        call(&["history", "settings", "off", "--confirm"], 0)["data"]["enabled"],
-        false
-    );
-    assert!(!super::super::recent_dictations::preference(
-        &defaults.store
-    ));
-    assert_eq!(call(&["history", "list"], 0)["data"]["entries"], json!([]));
-    call(&["history", "settings", "on"], 0);
     fixture.finish_gui(&mut rig, "shutdown erases");
     assert_eq!(call(&["app", "quit"], 0)["data"]["quitting"], true);
     assert_eq!(
@@ -645,12 +634,10 @@ pub fn isolated_control_regression(mtm: MainThreadMarker, cli: &Path) {
         NSApplicationTerminateReply::TerminateNow
     );
     fixture.owner.with_controller(|c| {
-        assert!(!c.recent_dictations_enabled());
         assert!(c.list_recent_dictations(5).is_empty());
     });
-    assert!(super::super::recent_dictations::preference(&defaults.store));
     assert!(!fixture.socket.exists());
     println!(
-        "PASS real CLI -> same-UID socket -> Delegate/Controller: history default/consent/metadata/explicit text/eviction/clear/disable/quit; production loopback WAV/M4A/MP3, source change, pre-consent silence, lost start reply, export no-clobber, cancel release, GUI/history/input unchanged"
+        "PASS real CLI -> same-UID socket -> Delegate/Controller: history always-on/legacy settings/metadata/explicit text/eviction/clear/quit; production loopback WAV/M4A/MP3, source change, pre-consent silence, lost start reply, export no-clobber, cancel release, GUI/history/input unchanged"
     );
 }

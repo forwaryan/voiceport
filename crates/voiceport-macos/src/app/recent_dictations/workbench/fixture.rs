@@ -1,7 +1,9 @@
 //! Exercises the workbench's native history controls in an unshown AppKit window.
 use super::*;
+use crate::app::{quick_panel::fixture::capture_view, workbench::Page};
 use crate::controller::recent_dictations::{MAX_ENTRY_BYTES, fixture::SyntheticDictations};
 use objc2::AnyThread;
+use std::path::Path;
 
 fn with_controller<R>(
     owner: &Delegate,
@@ -28,24 +30,55 @@ fn apply_filter(control: &NSControl) {
     assert!(unsafe { control.sendAction_to(control.action(), control.target().as_deref()) });
 }
 
-fn check_quick_panel_hide(mtm: MainThreadMarker) {
+fn contains_control(view: &NSView, id: &NSString) -> bool {
+    NSAccessibility::accessibilityIdentifier(view).as_deref() == Some(id)
+        || view
+            .subviews()
+            .iter()
+            .any(|child| contains_control(&child, id))
+}
+
+fn check_upgraded_workbench(mtm: MainThreadMarker, defaults: &NSUserDefaults, output: &Path) {
     let owner = Delegate::new(mtm);
-    let mut source = SyntheticDictations::new();
-    source.controller.set_recent_dictations_enabled(true);
+    let mut source =
+        SyntheticDictations::with_controller(Delegate::load_controller_preferences(defaults));
+    assert_eq!(source.controller.language, "en");
+    assert!(
+        source
+            .controller
+            .list_recent_dictations(MAX_ENTRIES)
+            .is_empty()
+    );
     let (generation, _) = source.begin(true, false);
     let body = "快捷面板隐藏前展开的合成听写🙂";
     source.finish(generation, body);
     let id = source.controller.list_recent_dictations(1).remove(0).id;
     *owner.ivars().controller.borrow_mut() = Some(source.controller);
 
-    let window = owner.prepare_workbench(Some(crate::app::workbench::Page::History));
+    owner.show_workbench_page(Page::Settings);
+    let window: &NSWindow = owner.ivars().window.get().unwrap();
+    let content = window.contentView().unwrap();
+    assert!(contains_control(
+        &content,
+        ns_string!("voiceport.settings.recording-ready-cue")
+    ));
+    assert!(!contains_control(
+        &content,
+        ns_string!("voiceport.settings.recent-dictations")
+    ));
+    owner.show_workbench_page(Page::History);
     let page = owner.ivars().history_page.get().unwrap();
     let controls = page.controls();
     page.refresh_from_owner();
     assert!(!controls.rows[0].isHidden());
+    assert!(!contains_control(
+        &page,
+        ns_string!("voiceport.workbench.history.keep")
+    ));
     click(&controls.rows[0]);
     let storage = unsafe { controls.text.textStorage() }.unwrap();
     assert_eq!(storage.string().to_string(), body);
+    capture_view(window, &content, &output.join("workbench-history.png"));
     assert_eq!(
         page.ivars().selection.borrow().as_deref(),
         Some(id.as_str())
@@ -73,7 +106,7 @@ fn check_quick_panel_hide(mtm: MainThreadMarker) {
     );
 }
 
-pub(in crate::app) fn run(mtm: MainThreadMarker) {
+pub(in crate::app) fn run(mtm: MainThreadMarker, output: &Path) {
     let owner = Delegate::new(mtm);
     let domain = NSString::from_str(&format!(
         "voiceport.history.fixture.{}",
@@ -88,10 +121,10 @@ pub(in crate::app) fn run(mtm: MainThreadMarker) {
         }
     }
     let _remove_defaults = RemoveDefaults(&defaults, &domain);
-    let _ = owner
-        .ivars()
-        .recent_dictations_fixture_defaults
-        .set(defaults.clone());
+    let legacy_key = ns_string!("keepRecentDictations");
+    assert!(defaults.objectForKey(legacy_key).is_none());
+    let mut source =
+        SyntheticDictations::with_controller(Delegate::load_controller_preferences(&defaults));
     *owner.ivars().controller.borrow_mut() = Some(Controller::new());
     let frame = rect(0., 0., 516., 408.);
     let page = HistoryPage::build(&owner, frame);
@@ -114,24 +147,12 @@ pub(in crate::app) fn run(mtm: MainThreadMarker) {
     }
     window.setInitialFirstResponder(Some(keys[0]));
     assert!(!window.isVisible() && !window.isKeyWindow());
-    assert_eq!(controls.keep.state(), NSControlStateValueOff);
-    assert!(!preference(&defaults));
-    assert_eq!(controls.empty.stringValue().to_string(), "最近听写已关闭");
-    assert!(!controls.clear.isEnabled());
-    assert!(controls.rows.iter().all(|row| row.isHidden()));
-
-    let mut source = SyntheticDictations::new();
-    let (started_off, _) = source.begin(true, false);
-    with_controller(&owner, &mut source, || click(&controls.keep));
-    assert!(source.controller.recent_dictations_enabled() && preference(&defaults));
-    source.finish(started_off, "开启前开始");
-    page.refresh(&source.controller);
     assert_eq!(
         controls.empty.stringValue().to_string(),
         "本次运行暂无听写记录"
     );
-    assert!(!controls.empty.isHidden() && !controls.clear.isEnabled());
-    assert!(page.ivars().entries.borrow().is_empty());
+    assert!(!controls.clear.isEnabled());
+    assert!(controls.rows.iter().all(|row| row.isHidden()));
 
     source.set_focus_safe(false);
     let (unsafe_focus, _) = source.begin(true, false);
@@ -150,8 +171,8 @@ pub(in crate::app) fn run(mtm: MainThreadMarker) {
     );
     assert!(window.makeFirstResponder(Some(&controls.clear)));
     with_controller(&owner, &mut source, || click(&controls.clear));
-    assert!(page.has_focus(&controls.keep));
-    assert!(!controls.clear.isEnabled() && preference(&defaults));
+    assert!(!page.has_focus(&controls.clear));
+    assert!(!controls.clear.isEnabled());
     source.finish(pending, "首轮清空后完成");
     page.refresh(&source.controller);
     assert_eq!(target.borrow().snapshot.text, "A首轮清空后完成B");
@@ -303,7 +324,7 @@ pub(in crate::app) fn run(mtm: MainThreadMarker) {
             .is_none()
     );
     assert!(controls.detail.isHidden() && controls.text.string().is_empty());
-    assert!(page.has_focus(&controls.keep));
+    assert!(page.has_focus(&controls.search) || controls.search.currentEditor().is_some());
     with_controller(&owner, &mut source, || click(&controls.rows[0]));
     assert!(controls.text.string().to_string().contains("超过保留上限"));
     assert!(controls.copy.isHidden());
@@ -331,7 +352,7 @@ pub(in crate::app) fn run(mtm: MainThreadMarker) {
         apply_filter(&controls.delivery);
         click(&controls.clear);
     });
-    assert!(page.has_focus(&controls.keep));
+    assert!(!page.has_focus(&controls.clear));
     assert!(
         !controls.clear.isEnabled()
             && !controls.search.isEnabled()
@@ -476,36 +497,13 @@ pub(in crate::app) fn run(mtm: MainThreadMarker) {
         }
     });
 
+    with_controller(&owner, &mut source, || click(&controls.clear));
     let (generation, _) = source.begin(true, false);
-    source.finish(generation, "关闭前完成");
-    page.refresh(&source.controller);
-    with_controller(&owner, &mut source, || {
-        controls.delivery.selectItemAtIndex(4);
-        apply_filter(&controls.delivery);
-        click(&controls.rows[0]);
-        assert_eq!(controls.text.string().to_string(), "关闭前完成");
-        click(&controls.keep);
-    });
-    assert!(!source.controller.recent_dictations_enabled() && !preference(&defaults));
-    assert!(controls.text.string().is_empty() && controls.detail.isHidden());
-    assert_eq!(controls.empty.stringValue().to_string(), "最近听写已关闭");
-    with_controller(&owner, &mut source, || click(&controls.keep));
-    assert!(
-        source
-            .controller
-            .list_recent_dictations(MAX_ENTRIES)
-            .is_empty()
-    );
-    assert_eq!(
-        controls.empty.stringValue().to_string(),
-        "本次运行暂无听写记录"
-    );
-
-    let (generation, _) = source.begin(true, false);
-    source.finish(generation, "退出前完成");
+    source.finish(generation, "清空后新收录的听写");
     page.refresh(&source.controller);
     with_controller(&owner, &mut source, || {
         click(&controls.rows[0]);
+        assert_eq!(controls.text.string().to_string(), "清空后新收录的听写");
         let app = NSApplication::sharedApplication(mtm);
         let reply: NSApplicationTerminateReply =
             unsafe { msg_send![&*owner, applicationShouldTerminate: &*app] };
@@ -522,8 +520,23 @@ pub(in crate::app) fn run(mtm: MainThreadMarker) {
     assert!(controls.rows.iter().all(|row| row.isHidden()));
     assert!(!window.isVisible() && !window.isKeyWindow());
     window.close();
-    check_quick_panel_hide(mtm);
+    assert!(defaults.objectForKey(legacy_key).is_none());
+    defaults.setBool_forKey(false, legacy_key);
+    unsafe { defaults.setObject_forKey(Some(ns_string!("en")), ns_string!("language")) };
+    let saved_preferences = defaults.persistentDomainForName(&domain).unwrap();
+    check_upgraded_workbench(mtm, &defaults, output);
+    assert_eq!(
+        defaults.persistentDomainForName(&domain).as_deref(),
+        Some(&*saved_preferences)
+    );
+    assert!(defaults.objectForKey(legacy_key).is_some() && !defaults.boolForKey(legacy_key));
+    assert_eq!(
+        defaults.stringForKey(ns_string!("language")).as_deref(),
+        Some(ns_string!("en"))
+    );
+    defaults.removePersistentDomainForName(&domain);
+    assert!(defaults.persistentDomainForName(&domain).is_none());
     println!(
-        "workbench recent dictations: opt-in, empty state, five rows, receipt update, in-memory copy, clear, disable, quit and local keyboard focus"
+        "workbench recent dictations: fresh and legacy false preferences, five rows, receipt update, clear then recollect, empty on controller restart, local keyboard focus, isolated defaults removed"
     );
 }

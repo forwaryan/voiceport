@@ -556,7 +556,8 @@ fn settings_values(
     let original_device = panel.device.stringValue().to_string();
     let original_language = std::mem::replace(&mut c.language, "id".into());
     let normal_size = panel.document.frame().size;
-    assert_eq!(normal_size, NSSize::new(320., 245.));
+    let history_height = panel.history.view.frame().size.height;
+    assert_eq!(normal_size, NSSize::new(320., 245. + history_height));
     assert!(window.makeFirstResponder(Some(&panel.manage)));
     panel.set_device(DEVICE);
     render(c);

@@ -22,7 +22,6 @@ mod fixture;
 pub(in crate::app) use fixture::run as run_fixture;
 
 struct Controls {
-    keep: Retained<NSButton>,
     clear: Retained<NSButton>,
     search: Retained<NSSearchField>,
     delivery: Retained<NSPopUpButton>,
@@ -63,15 +62,6 @@ define_class!(
         fn view_did_unhide(&self) {
             let _: () = unsafe { msg_send![super(self), viewDidUnhide] };
             if self.ivars().controls.get().is_some() {
-                self.refresh_from_owner();
-            }
-        }
-
-        #[unsafe(method(keepWorkbenchDictations:))]
-        fn keep(&self, sender: &NSButton) {
-            let Some(owner) = self.action_owner() else { return; };
-            if std::ptr::eq(&*self.controls().keep, sender) && sender.isEnabled() {
-                owner.set_recent_dictations_enabled(sender.state() == NSControlStateValueOn);
                 self.refresh_from_owner();
             }
         }
@@ -156,32 +146,20 @@ impl HistoryPage {
             .caption(
                 &page,
                 "本次运行最多在内存保留五条听写，退出时清空。",
-                rect(16., height - 58., width - 32., 18.),
+                rect(16., height - 58., width - 124., 18.),
             )
             .setAutoresizingMask(top | wide);
-        let keep = unsafe {
-            NSButton::checkboxWithTitle_target_action(
-                ns_string!("保留最近听写"),
-                Some(&*page),
-                Some(sel!(keepWorkbenchDictations:)),
-                mtm,
-            )
-        };
-        keep.setFrame(rect(16., height - 91., 152., 24.));
-        keep.setAutoresizingMask(top);
-        keep.setAccessibilityIdentifier(Some(ns_string!("voiceport.workbench.history.keep")));
-        page.addSubview(&keep);
         let clear = page.button(
             "清空",
             sel!(clearWorkbenchDictations:),
             "clear",
-            rect(width - 100., height - 93., 84., 28.),
+            rect(width - 100., height - 62., 84., 28.),
         );
         clear.setAutoresizingMask(top | NSAutoresizingMaskOptions::ViewMinXMargin);
         clear.setAccessibilityLabel(Some(ns_string!("清空最近听写")));
         let search = NSSearchField::initWithFrame(
             NSSearchField::alloc(mtm),
-            rect(16., height - 123., width - 398., 26.),
+            rect(16., height - 91., width - 398., 26.),
         );
         search.setAutoresizingMask(top | wide);
         search.setPlaceholderString(Some(ns_string!("搜索听写正文")));
@@ -191,7 +169,7 @@ impl HistoryPage {
         search.setSendsSearchStringImmediately(true);
         let delivery = NSPopUpButton::initWithFrame_pullsDown(
             NSPopUpButton::alloc(mtm),
-            rect(width - 194., height - 124., 178., 28.),
+            rect(width - 194., height - 92., 178., 28.),
             false,
         );
         delivery.setAutoresizingMask(top | NSAutoresizingMaskOptions::ViewMinXMargin);
@@ -203,7 +181,7 @@ impl HistoryPage {
         }
         let application = NSPopUpButton::initWithFrame_pullsDown(
             NSPopUpButton::alloc(mtm),
-            rect(width - 374., height - 124., 172., 28.),
+            rect(width - 374., height - 92., 172., 28.),
             false,
         );
         application.setAutoresizingMask(top | NSAutoresizingMaskOptions::ViewMinXMargin);
@@ -223,7 +201,7 @@ impl HistoryPage {
         page.addSubview(&search);
         page.addSubview(&application);
         page.addSubview(&delivery);
-        let empty = owner.label(&page, "", rect(16., height - 162., width - 32., 24.), 13.);
+        let empty = owner.label(&page, "", rect(16., height - 130., width - 32., 24.), 13.);
         empty.setTextColor(Some(&NSColor::secondaryLabelColor()));
         empty.setAutoresizingMask(top | wide);
         let rows = std::array::from_fn(|index| {
@@ -231,7 +209,7 @@ impl HistoryPage {
                 "",
                 sel!(selectWorkbenchDictation:),
                 &format!("row-{index}"),
-                rect(16., height - 162. - 29. * index as f64, width - 32., 28.),
+                rect(16., height - 130. - 29. * index as f64, width - 32., 28.),
             );
             row.setAutoresizingMask(top | wide);
             row.setButtonType(NSButtonType::PushOnPushOff);
@@ -240,10 +218,10 @@ impl HistoryPage {
             row.setHidden(true);
             row
         });
-        let context = owner.caption(&page, "", rect(16., height - 316., width - 32., 34.));
+        let context = owner.caption(&page, "", rect(16., height - 284., width - 32., 34.));
         context.setAutoresizingMask(top | wide);
         context.setHidden(true);
-        let detail_height = height - 366.;
+        let detail_height = height - 334.;
         let detail = NSScrollView::initWithFrame(
             NSScrollView::alloc(mtm),
             rect(16., 48., width - 32., detail_height),
@@ -282,7 +260,6 @@ impl HistoryPage {
         let feedback = owner.caption(&page, "", rect(112., 17., width - 128., 18.));
         feedback.setAutoresizingMask(wide);
         let _ = page.ivars().controls.set(Controls {
-            keep,
             clear,
             search,
             delivery,
@@ -302,7 +279,6 @@ impl HistoryPage {
     pub(in crate::app) fn key_views(&self) -> Vec<&NSView> {
         let controls = self.controls();
         let mut views: Vec<&NSView> = vec![
-            &controls.keep,
             &controls.clear,
             &controls.search,
             &controls.application,
@@ -364,30 +340,23 @@ impl HistoryPage {
             return;
         }
         let controls = self.controls();
-        let enabled = c.recent_dictations_enabled();
         let quitting = self
             .ivars()
             .owner
             .load()
             .is_none_or(|owner| owner.ivars().quitting.get());
-        controls.keep.setEnabled(!quitting);
-        controls.keep.setState(if enabled && !quitting {
-            NSControlStateValueOn
-        } else {
-            NSControlStateValueOff
-        });
         if quitting {
             self.clear_display();
             return;
         }
         let has_history = c.has_recent_dictations();
+        controls.search.setEnabled(has_history);
         if !has_history {
             self.reset_filters();
             if self.has_focus(&controls.application) || self.has_focus(&controls.delivery) {
-                self.focus(&controls.keep);
+                self.focus_search_or_window();
             }
         }
-        controls.search.setEnabled(has_history);
         controls.delivery.setEnabled(has_history);
         let query = controls.search.stringValue().to_string();
         let delivery = DELIVERY_FILTERS
@@ -434,26 +403,24 @@ impl HistoryPage {
                 row.setHidden(summary.is_none());
             }
             if let Some(id) = focused_id {
-                let next = summaries
-                    .iter()
-                    .position(|summary| &summary.id == id)
-                    .map_or(&controls.keep, |index| &controls.rows[index]);
-                self.focus(next);
+                if let Some(index) = summaries.iter().position(|summary| &summary.id == id) {
+                    self.focus(&controls.rows[index]);
+                } else {
+                    self.focus_search_or_window();
+                }
             }
             *entries = summaries;
         }
         let can_clear = c.can_clear_recent_dictations();
         if !can_clear && self.has_focus(&controls.clear) {
-            self.focus(&controls.keep);
+            self.focus_search_or_window();
         }
         controls.clear.setEnabled(can_clear);
         controls.empty.setHidden(!entries.is_empty());
         let empty_text = if has_history {
             ns_string!("没有符合筛选条件的听写")
-        } else if enabled {
-            ns_string!("本次运行暂无听写记录")
         } else {
-            ns_string!("最近听写已关闭")
+            ns_string!("本次运行暂无听写记录")
         };
         if *controls.empty.stringValue() != *empty_text {
             controls.empty.setStringValue(empty_text);
@@ -483,7 +450,7 @@ impl HistoryPage {
         }
         let Some(index) = index else {
             if self.has_focus(&controls.text) || self.has_focus(&controls.copy) {
-                self.focus(&controls.keep);
+                self.focus_search_or_window();
             }
             selection.take();
             self.hide_detail();
@@ -551,7 +518,9 @@ impl HistoryPage {
         let controls = self.controls();
         if controls.search.currentEditor().is_some() {
             controls.search.abortEditing();
-            self.focus(&controls.keep);
+            if let Some(window) = self.window() {
+                window.makeFirstResponder(None);
+            }
         }
         if !controls.search.stringValue().is_empty() {
             controls.search.setStringValue(ns_string!(""));
@@ -646,6 +615,13 @@ impl HistoryPage {
             .and_then(|window| window.firstResponder())
             .as_deref()
             == Some(&**view)
+    }
+
+    fn focus_search_or_window(&self) {
+        if let Some(window) = self.window() {
+            let search = &self.controls().search;
+            window.makeFirstResponder(search.isEnabled().then_some(&***search));
+        }
     }
 
     fn focus(&self, view: &NSView) {

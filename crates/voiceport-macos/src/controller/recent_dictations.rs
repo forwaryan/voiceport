@@ -1,4 +1,4 @@
-//! Process-local, opt-in history of final GUI dictations.
+//! Process-local history of eligible final GUI dictations.
 
 use super::{BlockReason, Controller, TranscriptionState, VisibleTranscript};
 use objc2_foundation::{NSString, NSStringCompareOptions};
@@ -77,7 +77,6 @@ struct Candidate {
 
 #[derive(Default)]
 pub(super) struct RecentDictations {
-    enabled: bool,
     candidate: Option<Candidate>,
     latest_candidate: Option<u64>,
     latest_visible: Option<u64>,
@@ -150,17 +149,6 @@ impl RecentDictations {
 }
 
 impl Controller {
-    pub(crate) fn recent_dictations_enabled(&self) -> bool {
-        self.recent_dictations.enabled
-    }
-
-    pub(crate) fn set_recent_dictations_enabled(&mut self, enabled: bool) {
-        if !enabled {
-            self.clear_recent_dictations();
-        }
-        self.recent_dictations.enabled = enabled;
-    }
-
     pub(crate) fn list_recent_dictations(&self, limit: usize) -> Vec<RecentDictationMetadata> {
         self.search_recent_dictations(limit, "", None)
     }
@@ -255,10 +243,13 @@ impl Controller {
     ) {
         let history = &mut self.recent_dictations;
         history.latest_candidate = focus.as_ref().map(|_| generation);
-        history.candidate = focus.filter(|_| history.enabled).map(|focus| Candidate {
-            generation,
-            application_bundle_id: focus.bundle_id(),
-        });
+        // The dedicated acceptance mode only exposes its current result.
+        history.candidate = focus
+            .filter(|_| self.acceptance.is_none())
+            .map(|focus| Candidate {
+                generation,
+                application_bundle_id: focus.bundle_id(),
+            });
     }
 
     pub(super) fn retry_recent_dictation(&mut self, previous: u64, generation: u64) {

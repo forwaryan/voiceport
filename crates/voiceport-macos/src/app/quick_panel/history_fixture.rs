@@ -14,9 +14,6 @@ pub(in crate::app::quick_panel) fn run(
 
     let mut source = SyntheticDictations::new();
     let history = &panel.history;
-    let (disabled, _) = source.begin(true, false);
-    source.controller.set_recent_dictations_enabled(true);
-    source.finish(disabled, "开始时未启用");
     assert!(source.controller.list_recent_dictations(5).is_empty());
 
     let (first, first_target) = source.begin(true, true);
@@ -336,27 +333,25 @@ pub(in crate::app::quick_panel) fn run(
     assert!(!history.empty.isHidden() && !history.clear.isEnabled());
     assert_eq!(oversized_body.string().to_string(), "");
     let (generation, _) = source.begin(true, false);
-    source.finish(generation, "关闭前一条");
+    source.finish(generation, "清空前一条");
     refresh(panel, d, &source.controller);
     let current_row = history.rows.borrow()[0].button.clone();
     history.select(d, &current_row, &source.controller);
     let current_copy = history.detail.borrow().as_ref().unwrap().copy.clone();
-    source.controller.set_recent_dictations_enabled(false);
+    source.controller.clear_recent_dictations();
     assert!(
         history
             .claim_copy(&current_copy, &source.controller)
             .is_none()
     );
     refresh(panel, d, &source.controller);
-    assert!(history.view.isHidden());
-    source.controller.set_recent_dictations_enabled(true);
+    assert!(!history.view.isHidden());
     assert!(source.controller.list_recent_dictations(5).is_empty());
     refresh(panel, d, &source.controller);
-    assert!(!history.view.isHidden() && !history.expanded.get());
-    let (after_opt_in, _) = source.begin(true, false);
-    source.finish(after_opt_in, "重新开启的有效结果");
+    let (after_clear, _) = source.begin(true, false);
+    source.finish(after_clear, "清空后新收录的听写");
+    assert_eq!(source.controller.list_recent_dictations(5).len(), 1);
     let fresh_instance = Controller::new();
-    assert!(!fresh_instance.recent_dictations_enabled());
     assert!(fresh_instance.list_recent_dictations(5).is_empty());
     *d.ivars().controller.borrow_mut() = Some(source.controller);
     let app = NSApplication::sharedApplication(d.mtm());
@@ -365,7 +360,6 @@ pub(in crate::app::quick_panel) fn run(
     assert_eq!(reply, NSApplicationTerminateReply::TerminateNow);
     let slot = d.ivars().controller.borrow();
     let stopped = slot.as_ref().unwrap();
-    assert!(!stopped.recent_dictations_enabled());
     assert!(stopped.list_recent_dictations(5).is_empty());
     refresh(panel, d, stopped);
     assert!(history.view.isHidden());
@@ -374,6 +368,6 @@ pub(in crate::app::quick_panel) fn run(
     d.ivars().controller.borrow_mut().take();
     d.ivars().quitting.set(false);
     println!(
-        "recent-history: count 5, 16 KiB entry and 48 KiB text budget, whole or unavailable, stale control rejection, in-flight clear, opt-out and fresh instance"
+        "recent-history: count 5, 16 KiB entry and 48 KiB text budget, whole or unavailable, stale control rejection, in-flight clear, continued retention and fresh instance"
     );
 }

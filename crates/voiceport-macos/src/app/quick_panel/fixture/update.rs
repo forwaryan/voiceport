@@ -46,6 +46,7 @@ pub(super) fn run(panel: &QuickPanel, d: &Delegate, window: &NSWindow, output: &
 
     panel.set_device("系统默认");
     let height = panel.document.frame().size.height;
+    let history_height = panel.history.view.frame().size.height;
     let check_badge = |title: &str| {
         assert!(!panel.update.isHidden());
         assert!(panel.update.isEnabled());
@@ -145,7 +146,7 @@ pub(super) fn run(panel: &QuickPanel, d: &Delegate, window: &NSWindow, output: &
     let dark = NSAppearance::appearanceNamed(unsafe { NSAppearanceNameDarkAqua }).unwrap();
     window.setAppearance(Some(&dark));
     panel.screen_height.set(200.);
-    panel.position(panel.layout_for(0, 0., 0.));
+    panel.position(panel.layout_for(0, history_height, 0.));
     assert_eq!(panel.scroll.bounds().size.height, 176.);
     panel.scroll_to_top();
     let (done, progress) = d.begin_fixture_download();
@@ -269,7 +270,7 @@ pub(super) fn run(panel: &QuickPanel, d: &Delegate, window: &NSWindow, output: &
     window.setAppearance(light.as_deref());
     panel.set_device("");
     panel.screen_height.set(f64::INFINITY);
-    panel.position(panel.layout_for(0, 0., 0.));
+    panel.position(panel.layout_for(0, history_height, 0.));
     assert!(window.makeFirstResponder(Some(window)));
     workbench.close();
     println!(
