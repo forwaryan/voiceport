@@ -33,6 +33,8 @@ pub(super) struct UpdateUi {
     page_was_visible: bool,
     #[cfg(debug_assertions)]
     fixture: Option<CheckFixture>,
+    #[cfg(debug_assertions)]
+    workbench_fixture: Option<fixture::WorkbenchActions>,
 }
 
 impl UpdateUi {
@@ -458,8 +460,18 @@ impl Delegate {
     fn refresh_update_views(&self) {
         self.update_menu();
         let update = self.ivars().update.borrow();
-        if let Some(page) = update.page.as_ref().filter(|page| page.is_visible()) {
-            page.render(&update.view_snapshot(self.ivars().quitting.get(), Instant::now()));
+        if let Some(page) = &update.page {
+            let visible = page.is_visible();
+            // The fixture keeps its own window unshown and exercises synchronous action repaint.
+            #[cfg(debug_assertions)]
+            let visible = visible
+                || (update.workbench_fixture.is_some()
+                    && self.ivars().workbench.get().is_some_and(|shell| {
+                        shell.selected_page() == Some(workbench::Page::Updates)
+                    }));
+            if visible {
+                page.render(&update.view_snapshot(self.ivars().quitting.get(), Instant::now()));
+            }
         }
     }
 
@@ -708,6 +720,26 @@ impl Delegate {
     }
 
     fn download_update(&self) {
+        #[cfg(debug_assertions)]
+        {
+            let fixture = self
+                .ivars()
+                .update
+                .borrow()
+                .workbench_fixture
+                .as_ref()
+                .map(|fixture| fixture.downloads.clone());
+            if let Some(requests) = fixture {
+                self.begin_update_download(move |_, _| {
+                    let (done, finish) = mpsc::channel();
+                    requests.send(done).map_err(|_| "合成下载已经关闭。")?;
+                    finish
+                        .recv_timeout(Duration::from_secs(8))
+                        .map_err(|_| "合成下载未完成。")?
+                });
+                return;
+            }
+        }
         let (installed, home) = location();
         self.begin_update_download(move |candidate, progress| {
             app_update::stage(&home, &installed, candidate, progress)
@@ -920,6 +952,14 @@ impl Delegate {
     }
 
     fn install_staged_update(&self, automatic: bool) {
+        #[cfg(debug_assertions)]
+        if !automatic && let Some(fixture) = &self.ivars().update.borrow().workbench_fixture {
+            // The regression records the actual action without opening the modal or installing.
+            fixture
+                .manual_installs
+                .set(fixture.manual_installs.get() + 1);
+            return;
+        }
         if automatic && let Err(reason) = self.automatic_install_allowed() {
             let mut update = self.ivars().update.borrow_mut();
             if let State::Ready(prepared) = &mut update.state
