@@ -416,6 +416,11 @@ impl Workbench {
         );
     }
 
+    #[cfg(debug_assertions)]
+    pub(super) fn selected_page(&self) -> Option<Page> {
+        self.ivars().selected.get()
+    }
+
     /// Select a mounted page without ordering the window or activating the app.
     pub(super) fn select(&self, page: Page) {
         if !self.ivars().pages.borrow().contains_key(&page) {

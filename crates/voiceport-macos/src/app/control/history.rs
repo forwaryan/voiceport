@@ -1,4 +1,5 @@
 use super::{Controller, Response, err, missing};
+use crate::controller::recent_dictations::ApplicationFilter;
 use serde_json::json;
 use voiceport_control::HistoryRequest;
 
@@ -8,10 +9,18 @@ pub(super) fn dispatch(c: &mut Controller, request: HistoryRequest) -> Response 
             limit,
             query,
             delivery,
-        } if (1..=100).contains(&limit) => Response::ok(json!({
-            "enabled":true,
-            "entries":c.search_recent_dictations(usize::from(limit), query.as_deref().unwrap_or(""), delivery),
-        })),
+            application,
+        } if (1..=100).contains(&limit) => {
+            let entries = c.search_recent_dictations(
+                usize::from(limit),
+                query.as_deref().unwrap_or(""),
+                delivery,
+                application
+                    .as_deref()
+                    .map_or(ApplicationFilter::Any, ApplicationFilter::Bundle),
+            );
+            Response::ok(json!({"enabled":true,"entries":entries}))
+        }
         HistoryRequest::List { .. } => err(
             "invalid_request",
             "History limit must be between 1 and 100.",
