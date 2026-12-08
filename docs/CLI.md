@@ -80,9 +80,13 @@ voiceport --json sources probe-cancel OPERATION
 
 ## GUI 听写失败或没有文字
 
-排查录音故障时，先看 `data.audio_capture.fault`、`data.audio_capture.lane_held` 和 `data.audio_input_busy`。`data.audio_capture_log` 提供退出后仍可读取的文件路径。详见[本机录音诊断](MICROPHONE.md#录音故障与本机诊断)。
+排查录音故障时，先看 `data.audio_capture.fault`、`data.audio_capture.lane_held` 和 `data.audio_input_busy`。`data.audio_capture.attempt` 可用于查询同一轮录音证据。详见[本机录音诊断](MICROPHONE.md#录音故障与本机诊断)。
 
 使用同一个 `--socket` 执行 `voiceport --json status`，将 `data.input.gui_diagnostics` 的 `session`、`generation` 与 `data.input.gui_receipt` 及正在排查的 GUI 尝试对齐。`capture.signal` 可用于区分未采到帧、静音、低电平以及已采到信号。需要打开下一步页面时，使用 `app open microphone` 查看输入设备和测试控件，或用 `app open settings` 查看来源与识别语言。页面内的操作仍由使用者触发。[信号档位和结果页规则](INPUT_DELIVERY.md#听写结果的投递详情)
+
+## 听写 Trace ID
+
+在工作台展开「投递详情」，或从 `status.data.input.trace.trace_id` 取得最近一次 GUI Trace ID。执行 `voiceport --json --socket ABSOLUTE_SOCKET dictation trace TRACE_ID` 导出本机保留的结构化事件，App 可以处于退出状态。`not_found` 表示这个实例的留存范围内无匹配记录。`dictation result` 仍用于显式取回 CLI 听写正文。[留存、阶段解释和复现流程](OPERATION_TRACE.md)
 
 ## 已识别但未输入
 

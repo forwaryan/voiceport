@@ -1,0 +1,183 @@
+//! Bind each trace to the generation which owns the evidence. GUI results and
+//! workers keep their identity when a new attempt starts.
+use std::collections::VecDeque;
+use voiceport_control::trace::{DeliveryObservation, Event, Journal, Origin, Trace};
+
+const RECENT_ATTEMPTS: usize = 256;
+
+#[derive(Default)]
+pub(super) struct GuiTraces {
+    journal: Option<Journal>,
+    attempts: VecDeque<Attempt>,
+}
+
+struct Attempt {
+    trace: Trace,
+    delivery: Option<(DeliveryObservation, bool)>,
+}
+
+impl GuiTraces {
+    pub(super) fn bind(&mut self, journal: Journal) {
+        self.journal = Some(journal);
+    }
+
+    pub(super) fn journal(&self) -> Option<Journal> {
+        self.journal.clone()
+    }
+
+    pub(super) fn begin(&mut self, generation: u64, origin: Origin, automatic: bool) {
+        let trace = Trace::new(generation, self.journal());
+        trace.trigger(origin, automatic);
+        self.add(trace);
+    }
+
+    pub(super) fn continue_from(&mut self, previous: u64, generation: u64) {
+        if let Some(trace) = self.get(previous) {
+            self.add(trace.continuing(generation));
+        }
+    }
+
+    fn add(&mut self, trace: Trace) {
+        if self.attempts.len() == RECENT_ATTEMPTS {
+            self.attempts.pop_front();
+        }
+        self.attempts.push_back(Attempt {
+            trace,
+            delivery: None,
+        });
+    }
+
+    pub(super) fn get(&self, generation: u64) -> Option<&Trace> {
+        self.attempts.iter().rev().find_map(|attempt| {
+            (attempt.trace.generation() == generation).then_some(&attempt.trace)
+        })
+    }
+
+    pub(super) fn record(&self, generation: u64, event: Event) {
+        if let Some(trace) = self.get(generation) {
+            trace.record(event);
+        }
+    }
+
+    pub(super) fn observe_delivery(
+        &mut self,
+        generation: u64,
+        observation: DeliveryObservation,
+        settled: bool,
+        duration_ms: Option<u64>,
+    ) {
+        let Some(attempt) = self
+            .attempts
+            .back_mut()
+            .filter(|attempt| attempt.trace.generation() == generation)
+        else {
+            return;
+        };
+        let receipt = observation.receipt;
+        let significant = if let Some((previous, was_settled)) = attempt.delivery {
+            (settled && (!was_settled || observation != previous))
+                || observation.guard != previous.guard
+                || observation.check != previous.check
+                || (receipt.stopped && !previous.receipt.stopped)
+                || (receipt.submitted_operations > 0 && previous.receipt.submitted_operations == 0)
+                || (receipt.confirmed_operations > 0 && previous.receipt.confirmed_operations == 0)
+        } else {
+            settled
+                || observation.guard.is_some()
+                || receipt.stopped
+                || receipt.submitted_operations > 0
+        };
+        // Long finals can contain hundreds of segments. Persist first
+        // submission, first confirmation, changes of guard, and settlement.
+        if significant {
+            attempt.trace.record(Event::Delivery {
+                observation,
+                settled,
+                duration_ms,
+            });
+            attempt.delivery = Some((observation, settled));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn delivery_milestones_follow_the_live_generation_and_copy_follows_the_result() {
+        use super::*;
+        use std::os::unix::fs::PermissionsExt;
+        use voiceport_control::{
+            DeliveryReceipt, DeliveryState,
+            trace::{CopyKind, DeliveryCheck, DeliveryGuard, DeliveryMethod, Evidence, Outcome},
+        };
+
+        let scope = tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir_in("/private/tmp")
+            .unwrap();
+        let mut traces = GuiTraces::default();
+        traces.bind(Journal::for_socket(&scope.path().join("control.sock")));
+        let journal = traces.journal().unwrap();
+        traces.begin(11, Origin::Shortcut, true);
+        let id = traces.get(11).unwrap().id();
+        let mut observation = DeliveryObservation {
+            receipt: DeliveryReceipt::default(),
+            method: Some(DeliveryMethod::KeyboardFinal),
+            guard: None,
+            check: None,
+        };
+        traces.observe_delivery(11, observation, false, None);
+        observation.receipt.submitted(true);
+        traces.observe_delivery(11, observation, false, None);
+        traces.observe_delivery(11, observation, false, None);
+        observation.receipt.confirmed();
+        traces.observe_delivery(11, observation, false, None);
+        observation.receipt.submitted(true);
+        observation.receipt.stop();
+        observation.guard = Some(DeliveryGuard::FocusElementChanged);
+        observation.check = Some(DeliveryCheck::Readback);
+        traces.observe_delivery(11, observation, true, Some(51));
+        traces.observe_delivery(11, observation, true, Some(53));
+
+        traces.continue_from(11, 12);
+        assert_eq!(traces.get(12).unwrap().id(), id);
+        traces.record(12, Event::TranscriptionStarted);
+        traces.begin(13, Origin::Menu, true);
+        let adjacent = traces.get(13).unwrap().id();
+        assert_ne!(adjacent, id);
+        traces.observe_delivery(11, observation, true, Some(54));
+        traces.record(
+            11,
+            Event::Copied {
+                kind: CopyKind::Final,
+                outcome: Outcome::Completed,
+            },
+        );
+
+        let report = journal.query(id).unwrap();
+        assert_eq!(
+            report
+                .events
+                .iter()
+                .map(|row| row.generation)
+                .collect::<Vec<_>>(),
+            [11, 11, 11, 11, 12, 11]
+        );
+        let final_receipt = DeliveryReceipt {
+            submitted_operations: 2,
+            confirmed_operations: 1,
+            stopped: true,
+            state: DeliveryState::Uncertain,
+        };
+        assert_eq!(observation.receipt, final_receipt);
+        assert_eq!(
+            report.events[3].evidence,
+            Evidence::Operation(Event::Delivery {
+                observation,
+                settled: true,
+                duration_ms: Some(51),
+            })
+        );
+        assert_eq!(journal.query(adjacent).unwrap().events.len(), 1);
+    }
+}

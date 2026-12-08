@@ -98,7 +98,7 @@ impl SyntheticDictations {
             bundle: "com.example.Editor".into(),
         };
         assert!(
-            c.prepare_start_with(StartProfile::Gui(Some(&target)), true, |_| {
+            c.prepare_start_with(StartProfile::gui(Some(&target)), true, |_| {
                 panic!("invalid model reached input capture")
             })
             .is_none()

@@ -483,6 +483,11 @@ impl Delegate {
                         "start": self.ivars().last_start_trace.borrow().as_ref(),
                         "gui_receipt": c.gui_dictation_receipt(),
                         "gui_diagnostics": c.gui_dictation_diagnostics(),
+                        "trace": c.current_gui_trace().map(|trace| json!({
+                            "trace_id": trace.id(),
+                            "generation": trace.generation(),
+                            "write_failed": trace.write_failed(),
+                        })),
                         "repaste": c.repaste_receipt(),
                     },
                     "operation": control.operation.as_ref().filter(|o| o.result.is_none()).map(|o| &o.id),

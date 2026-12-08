@@ -1385,59 +1385,66 @@ impl Delegate {
                     None => format!("{state} · {rule}"),
                 }
             });
-            page.refresh(dictation_page::Snapshot {
-                attempt: receipt
-                    .as_ref()
-                    .map(|receipt| dictation_page::ResultDetails {
-                        receipt,
-                        diagnostics: diagnostics.as_ref(),
-                        source: context.source.as_deref(),
-                        target: context.target.as_deref(),
-                    }),
-                retained: c
-                    .retained_gui_result()
-                    .map(|result| dictation_page::ResultDetails {
-                        receipt: &result.receipt,
-                        diagnostics: Some(&result.diagnostics),
-                        source: result.context.source.as_deref(),
-                        target: result.context.target.as_deref(),
-                    }),
-                active_generation: c.state.generation(),
-                origin,
-                original: &c.transcript,
-                raw_available: c.raw_transcript.is_some(),
-                can_open_raw: idle,
-                shortcut: &format!(
-                    "{shortcut}  {}",
-                    if hotkey_failed {
-                        "快捷键未注册"
-                    } else {
-                        shortcut_instruction
-                    }
-                ),
-                activity: dictation_page::Activity {
-                    title: rule_title.as_deref().or(activity_title),
-                    source_issue: c.app_source_issue().or_else(|| {
-                        c.audio_capture_fault()
-                            .map(|fault| (fault.stage.failure_title(), fault.message))
-                    }),
-                    recording,
-                    can_toggle: !preparing_permissions
-                        && !returning_to_input
-                        && !self.settings_locked()
-                        && (recording || (!c.busy() && release_notice.is_none())),
-                    can_cancel: (c.busy() && !c.file_jobs.busy())
-                        || returning_to_input
-                        || (!self.settings_locked() && c.gui_fragment_retained()),
-                    can_transcribe_fragment: !self.settings_locked()
-                        && interrupted_dictation::FragmentPlan::read_gui(c).is_some(),
-                    can_retry: !self.settings_locked()
-                        && c.can_retry_recording()
-                        && receipt
-                            .as_ref()
-                            .is_some_and(|r| r.generation == c.state.generation()),
+            page.refresh_with_traces(
+                dictation_page::Snapshot {
+                    attempt: receipt
+                        .as_ref()
+                        .map(|receipt| dictation_page::ResultDetails {
+                            receipt,
+                            diagnostics: diagnostics.as_ref(),
+                            source: context.source.as_deref(),
+                            target: context.target.as_deref(),
+                        }),
+                    retained: c
+                        .retained_gui_result()
+                        .map(|result| dictation_page::ResultDetails {
+                            receipt: &result.receipt,
+                            diagnostics: Some(&result.diagnostics),
+                            source: result.context.source.as_deref(),
+                            target: result.context.target.as_deref(),
+                        }),
+                    active_generation: c.state.generation(),
+                    origin,
+                    original: &c.transcript,
+                    raw_available: c.raw_transcript.is_some(),
+                    can_open_raw: idle,
+                    shortcut: &format!(
+                        "{shortcut}  {}",
+                        if hotkey_failed {
+                            "快捷键未注册"
+                        } else {
+                            shortcut_instruction
+                        }
+                    ),
+                    activity: dictation_page::Activity {
+                        title: rule_title.as_deref().or(activity_title),
+                        source_issue: c.app_source_issue().or_else(|| {
+                            c.audio_capture_fault().map(|fault| {
+                                (
+                                    crate::audio::capture_trace::failure_title(fault.stage),
+                                    fault.message,
+                                )
+                            })
+                        }),
+                        recording,
+                        can_toggle: !preparing_permissions
+                            && !returning_to_input
+                            && !self.settings_locked()
+                            && (recording || (!c.busy() && release_notice.is_none())),
+                        can_cancel: (c.busy() && !c.file_jobs.busy())
+                            || returning_to_input
+                            || (!self.settings_locked() && c.gui_fragment_retained()),
+                        can_transcribe_fragment: !self.settings_locked()
+                            && interrupted_dictation::FragmentPlan::read_gui(c).is_some(),
+                        can_retry: !self.settings_locked()
+                            && c.can_retry_recording()
+                            && receipt
+                                .as_ref()
+                                .is_some_and(|r| r.generation == c.state.generation()),
+                    },
                 },
-            });
+                |generation| c.trace_id(generation),
+            );
         }
         if let Some(control) = self.ivars().automatic.get() {
             let state = if c.automatic {

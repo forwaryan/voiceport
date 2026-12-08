@@ -25,7 +25,7 @@
 
 用 `voiceport --json status` 查看 `data.hotkey.registration` 和 `data.permissions.microphone`。已接受的听写在 `data.audio_capture` 中有随机 `attempt`、`generation`、触发入口、当前 `stage`、`lane_held` 和固定提示 `fault`。`data.audio_input_busy` 表示录音、电平测试或设备查询任一操作占用共享槽。故障后可观察同一 `attempt` 的 `lane_held` 变为 `false`，`stage` 变为 `released`。`fault` 保留当时的阶段。CLI 听写的 `dictation result OPERATION` 包含同一次故障的固定提示和 `data.capture_failure`，保留原错误码，实时占用仍以 `status` 为准。隔离实例使用其独立 `--socket`，先核对 `bundle_path` 与 PID。
 
-`voiceport --json status` 的 `data.audio_capture_log` 给出本机诊断文件路径。文件在第一次写入故障时创建，位于该实例的私有控制目录，路径为 `<socket>.audio-capture.jsonl`，权限为 `0600`。可以用文本编辑器直接打开，VoicePort 退出后仍可读取。使用同一 socket 路径重新打开 VoicePort 会沿用该文件。macOS 可能清理临时目录。文件最多保存 64 KiB，临近上限时从下一次故障开始保留新一批记录。
+`voiceport --json status` 的 `data.audio_capture_log` 指向该实例的私有日志 `<socket>.audio-capture.jsonl`。普通 GUI 听写开始时写入 Trace 起点，并用同一 `attempt` 记录录音故障和随后观察到的释放。CLI 发起的录音仍可用 `data.audio_capture.attempt` 查询故障。用同一 socket 执行 `voiceport --json dictation trace TRACE_ID` 读回留存事件，App 退出后仍可查询。日志保留当前和上一批，每批最多 64 KiB。macOS 可能清理临时目录。[听写 Trace ID](OPERATION_TRACE.md)
 
 按随机 `attempt` 匹配同一轮的 `failure` 和随后观察到的 `released`。退出前未看到释放时，只留下故障记录。同一实例顺序写入故障和释放，不等待其他进程释放文件锁；文件被外部锁定或无法写入时，仍可从状态查询读取本轮故障。`input_node` 超时表示系统尚未返回输入节点，原因仍未知。记录只含版本、事件、尝试标识、轮次、触发入口、阶段、单调耗时、占用与结果。最终错误确为原生调用返回的 `NSOSStatusErrorDomain` 时才附数字码。重试前的权限或设备验证失败不会附带前一次拒绝的代码。原生错误自由文本、设备名称与标识、音频、转写、凭据及输入框内容均不写入。诊断文件留在本机。
 

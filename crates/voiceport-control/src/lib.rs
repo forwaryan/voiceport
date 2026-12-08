@@ -16,6 +16,7 @@ pub use product::{
     OutputRule, Page, PreferencesRequest, RecordingMode, ScenesRequest,
 };
 pub mod readiness;
+pub mod trace;
 
 pub const VERSION: u32 = 1;
 pub const MAX_FRAME: usize = 262_144;

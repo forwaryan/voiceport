@@ -2,7 +2,10 @@
 use super::{Controller, Delivery, VisibleTranscript};
 use crate::delivery::model::{ApplicationTarget, DeliveryReceipt, DeliveryState, Failure};
 use serde_json::{Value, json};
-use voiceport_control::Response;
+use voiceport_control::{
+    Response,
+    trace::{CopyKind, Event, Outcome},
+};
 
 const COPY_MANUALLY: &str = "可复制最近听写，确认位置后手动粘贴。";
 const DUPLICATE: &str = "之前的投递可能已写入，重贴可能重复。请先检查输入框，再按需手动复制粘贴。";
@@ -90,7 +93,18 @@ impl Controller {
     pub(crate) fn record_final_copy(&mut self, generation: u64, copied: &str) {
         if self.is_current_final_text(generation, copied) {
             self.copied_final_generation = Some(generation);
+            let kind = if self.incomplete_result() == Some(generation) {
+                CopyKind::Incomplete
+            } else {
+                CopyKind::Final
+            };
+            self.trace_copy(generation, kind, Outcome::Completed);
         }
+    }
+
+    fn trace_copy(&self, generation: u64, kind: CopyKind, outcome: Outcome) {
+        self.gui_traces
+            .record(generation, Event::Copied { kind, outcome });
     }
 
     fn is_current_final_text(&self, generation: u64, text: &str) -> bool {
@@ -111,12 +125,14 @@ impl Controller {
             && self.raw_transcript.as_deref() == Some(copied)
         {
             self.copied_raw_generation = Some(generation);
+            self.trace_copy(generation, CopyKind::Raw, Outcome::Completed);
         }
     }
 
     pub(crate) fn copy_latest_with(&mut self, copy: impl FnOnce(&str) -> bool) -> Response {
         if let Some(generation) = self.incomplete_result() {
             if !copy(&self.transcript) {
+                self.trace_copy(generation, CopyKind::Incomplete, Outcome::Failed);
                 self.latest_feedback("复制失败", "复制失败，请在结果区手动复制文字。");
                 return Response::error(
                     "clipboard_error",
@@ -124,6 +140,7 @@ impl Controller {
                 );
             }
             self.copied_final_generation = Some(generation);
+            self.trace_copy(generation, CopyKind::Incomplete, Outcome::Completed);
             let delivery = self
                 .retained_gui_result()
                 .map(|result| result.receipt.delivery)
@@ -147,11 +164,17 @@ impl Controller {
         let possible_duplicate = result.possible_duplicate;
         let current = generation.is_some_and(|g| self.is_current_final_text(g, result.text));
         if !copy(result.text) {
+            if let Some(generation) = generation {
+                self.trace_copy(generation, CopyKind::Final, Outcome::Failed);
+            }
             self.latest_feedback("复制失败", "复制失败，请在结果区手动复制文字。");
             return Response::error("clipboard_error", "Could not copy the latest dictation.");
         }
         if current {
             self.copied_final_generation = generation;
+        }
+        if let Some(generation) = generation {
+            self.trace_copy(generation, CopyKind::Final, Outcome::Completed);
         }
         if possible_duplicate {
             self.latest_feedback("已复制 · 粘贴可能重复", format!("文字已复制。{DUPLICATE}"));

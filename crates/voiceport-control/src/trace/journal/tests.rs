@@ -1,0 +1,189 @@
+use super::*;
+use crate::trace::{CaptureEvent, CaptureFailure, CaptureStage, Origin};
+use std::os::unix::fs::{PermissionsExt, symlink};
+
+fn scope() -> (tempfile::TempDir, PathBuf) {
+    let base = if cfg!(target_os = "macos") {
+        "/private/tmp"
+    } else {
+        "/tmp"
+    };
+    let dir = tempfile::Builder::new()
+        .prefix("vp-trace-")
+        .tempdir_in(base)
+        .unwrap();
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let socket = dir.path().join("control.sock");
+    (dir, socket)
+}
+
+fn trigger(trace: &Trace) {
+    trace.trigger(Origin::Shortcut, true);
+}
+
+#[test]
+fn persisted_capture_and_operation_records_keep_their_original_generation() {
+    let (_dir, socket) = scope();
+    let journal = Journal::for_socket(&socket);
+    let first = Trace::new(1, Some(journal.clone()));
+    trigger(&first);
+    assert!(first.capture(
+        first.elapsed_ms(),
+        CaptureRecord {
+            event: CaptureEvent::Failure,
+            origin: Origin::Shortcut,
+            stage: CaptureStage::FirstFrame,
+            lane_held: true,
+            outcome: CaptureFailure::Timeout,
+            system_error: None,
+        }
+    ));
+    let second = Trace::new(2, Some(journal));
+    trigger(&second);
+    let release = first.clone();
+    std::thread::spawn(move || {
+        assert!(release.capture(
+            release.elapsed_ms(),
+            CaptureRecord {
+                event: CaptureEvent::Released,
+                origin: Origin::Shortcut,
+                stage: CaptureStage::Released,
+                lane_held: false,
+                outcome: CaptureFailure::Timeout,
+                system_error: None,
+            }
+        ));
+    })
+    .join()
+    .unwrap();
+    first.continuing(3).record(Event::CancelRequested);
+    let (first, second) = (first.id(), second.id());
+
+    let reopened = Journal::for_socket(&socket);
+    let report = reopened.query(first).unwrap();
+    assert!(report.trigger_retained);
+    assert_eq!(
+        report
+            .events
+            .iter()
+            .map(|row| row.generation)
+            .collect::<Vec<_>>(),
+        [1, 1, 1, 3]
+    );
+    assert!(
+        report
+            .events
+            .windows(2)
+            .all(|pair| pair[0].elapsed_ms <= pair[1].elapsed_ms)
+    );
+    assert!(matches!(
+        report.events[2].evidence,
+        Evidence::Capture(CaptureRecord {
+            event: CaptureEvent::Released,
+            ..
+        })
+    ));
+    assert_eq!(reopened.query(second).unwrap().events.len(), 1);
+    assert_eq!(
+        Journal::for_socket(&socket.with_file_name("other.sock"))
+            .query(first)
+            .unwrap_err()
+            .exit_code(),
+        6
+    );
+    assert_eq!(
+        fs::metadata(reopened.current_path()).unwrap().mode() & 0o777,
+        0o600
+    );
+}
+
+#[test]
+fn rotates_with_a_fixed_byte_bound_and_preserves_the_previous_batch() {
+    let (_dir, socket) = scope();
+    let journal = Journal::for_socket(&socket);
+    let first = Trace::new(1, Some(journal.clone()));
+    trigger(&first);
+    let traffic = Trace::new(2, Some(journal.clone()));
+    while !journal.previous.exists() {
+        traffic.record(Event::StopRequested);
+        assert!(!traffic.write_failed());
+    }
+    assert!(journal.query(first.id()).unwrap().trigger_retained);
+    for _ in 0..1000 {
+        traffic.record(Event::StopRequested);
+    }
+    assert!(fs::metadata(journal.current_path()).unwrap().len() <= BATCH_LIMIT);
+    assert!(fs::metadata(&journal.previous).unwrap().len() <= BATCH_LIMIT);
+    assert_eq!(journal.query(first.id()).unwrap_err().exit_code(), 6);
+    assert!(!journal.query(traffic.id()).unwrap().trigger_retained);
+}
+
+#[test]
+fn lock_contention_and_unsafe_files_fail_without_destroying_evidence() {
+    let (dir, socket) = scope();
+    let journal = Journal::for_socket(&socket);
+    let first = Trace::new(1, Some(journal.clone()));
+    trigger(&first);
+    let lock = open_private(&journal.lock, true).unwrap();
+    lock.try_lock().unwrap();
+    let other = first.clone();
+    std::thread::spawn(move || other.record(Event::StopRequested))
+        .join()
+        .unwrap();
+    assert!(first.write_failed());
+    assert_eq!(journal.query(first.id()).unwrap_err().exit_code(), 4);
+    drop(lock);
+    assert_eq!(journal.query(first.id()).unwrap().events.len(), 1);
+
+    let outside = dir.path().join("unrelated");
+    fs::write(&outside, "keep").unwrap();
+    fs::set_permissions(&outside, fs::Permissions::from_mode(0o600)).unwrap();
+    let socket = dir.path().join("symlink.sock");
+    let journal = Journal::for_socket(&socket);
+    symlink(&outside, journal.current_path()).unwrap();
+    let trace = Trace::new(1, Some(journal.clone()));
+    trigger(&trace);
+    assert!(trace.write_failed());
+    assert_eq!(
+        journal.query(trace.id()).unwrap_err().error.unwrap().code,
+        "trace_unavailable"
+    );
+    let hard_link = Journal::for_socket(&dir.path().join("linked.sock"));
+    fs::hard_link(&outside, hard_link.current_path()).unwrap();
+    let trace = Trace::new(2, Some(hard_link));
+    trigger(&trace);
+    assert!(trace.write_failed());
+    assert_eq!(fs::read_to_string(outside).unwrap(), "keep");
+
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(
+        journal.query(trace.id()).unwrap_err().error.unwrap().code,
+        "trace_unavailable"
+    );
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+#[test]
+fn sanitizes_legacy_rows_and_recovers_after_a_torn_append() {
+    let (_dir, socket) = scope();
+    let journal = Journal::for_socket(&socket);
+    let trace = Trace::new(1, Some(journal.clone()));
+    let row = serde_json::json!({
+        "schema": 1, "event": "failure", "attempt": trace.id(), "generation": 1,
+        "origin": "shortcut", "stage": "first_frame", "elapsed_ms": 100,
+        "lane_held": true, "outcome": "timeout", "text": "SYNTHETIC_PRIVATE_VALUE"
+    });
+    let mut file = open_private(journal.current_path(), true).unwrap();
+    writeln!(file, "{row}").unwrap();
+    file.write_all(b"{\"torn\":").unwrap();
+    drop(file);
+    assert_eq!(journal.query(trace.id()).unwrap().events.len(), 1);
+    trace.record(Event::CancelRequested);
+    let report = journal.query(trace.id()).unwrap();
+    assert_eq!(report.events.len(), 2);
+    assert!(
+        !serde_json::to_string(&report)
+            .unwrap()
+            .contains("SYNTHETIC_PRIVATE_VALUE")
+    );
+}

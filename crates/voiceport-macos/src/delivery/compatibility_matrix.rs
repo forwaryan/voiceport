@@ -27,6 +27,7 @@ const SURFACES: [Surface; 5] = [
 pub(crate) struct Field {
     pub(crate) snapshot: Snapshot,
     focused: bool,
+    pub(crate) readback_failure: Option<Failure>,
     ambiguous: bool,
     pub(crate) clipboard: Option<String>,
     pub(crate) writes: Vec<String>,
@@ -96,6 +97,9 @@ impl Target for Receiver {
     }
 
     fn confirm(&mut self, expected: &Snapshot) -> Result<bool, Failure> {
+        if let Some(failure) = self.0.borrow().readback_failure {
+            return Err(failure);
+        }
         if self.0.borrow().ambiguous {
             return Err(Failure::ReadbackTimeout);
         }
@@ -160,6 +164,7 @@ impl Surface {
                 },
             },
             focused: true,
+            readback_failure: None,
             ambiguous: false,
             clipboard: None,
             writes: Vec::new(),
@@ -189,6 +194,63 @@ impl Surface {
             Self::ClipboardFallback => native::Captured::ClipboardPaste(Box::new(receiver)),
         };
         (capture, field)
+    }
+}
+
+#[test]
+fn trace_distinguishes_keyboard_readback_stops_with_the_same_counts() {
+    use voiceport_control::trace::{DeliveryGuard, DeliveryMethod};
+    for (failure, guard) in [
+        (
+            Some(Failure::FocusElementChanged),
+            Some(DeliveryGuard::FocusElementChanged),
+        ),
+        (
+            Some(Failure::FocusRead(-25204)),
+            Some(DeliveryGuard::FocusReadCannotComplete),
+        ),
+        (Some(Failure::Focus), Some(DeliveryGuard::FocusUnknown)),
+        (
+            Some(Failure::ReadbackTimeout),
+            Some(DeliveryGuard::Readback),
+        ),
+        (None, None),
+    ] {
+        let (mut delivery, field) = Surface::OrcaComposer.start();
+        delivery.deliver_inner("中🙂文", true);
+        delivery.poll_captured();
+        assert_eq!(delivery.receipt().submitted_operations, 2);
+        assert_eq!(delivery.receipt().confirmed_operations, 1);
+        field.borrow_mut().readback_failure = failure;
+        settle(&mut delivery);
+
+        let observed = delivery.trace_observation();
+        assert_eq!(observed.method, Some(DeliveryMethod::KeyboardFinal));
+        assert_eq!(observed.guard, guard);
+        assert_eq!(observed.check, guard.map(|_| DeliveryCheck::Readback));
+        assert_eq!(observed.receipt.stopped, failure.is_some());
+        assert_eq!(
+            observed.receipt.state,
+            if failure.is_some() {
+                DeliveryState::Uncertain
+            } else {
+                DeliveryState::Confirmed
+            }
+        );
+        assert_eq!(
+            observed.receipt.submitted_operations,
+            if failure.is_some() { 2 } else { 3 }
+        );
+        assert_eq!(
+            observed.receipt.confirmed_operations,
+            if failure.is_some() { 1 } else { 3 }
+        );
+        assert_eq!(delivery.failure_stage(), failure.map(Failure::stage));
+        field.borrow_mut().readback_failure = None;
+        let before = field.borrow().writes.clone();
+        send_duplicates(&mut delivery);
+        assert_eq!(field.borrow().writes, before);
+        assert_eq!(delivery.trace_observation(), observed);
     }
 }
 

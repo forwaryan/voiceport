@@ -10,7 +10,7 @@ use objc2_foundation::{MainThreadMarker, NSObjectProtocol, NSPoint, NSRect, NSSi
 use std::cell::{Cell, RefCell};
 use voiceport_control::{
     CaptureSignal, DeliveryState, DictationBlockReason as Reason, GuiDictationDiagnostics,
-    GuiDictationReceipt, TranscriptionState,
+    GuiDictationReceipt, TranscriptionState, trace::TraceId,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -261,7 +261,11 @@ fn append_reason(text: &mut String, receipt: &GuiDictationReceipt, recovery: Opt
     }
 }
 
-fn details(shown: ResultDetails<'_>, recovery: Option<Recovery>) -> String {
+fn details(
+    shown: ResultDetails<'_>,
+    recovery: Option<Recovery>,
+    trace_id: Option<TraceId>,
+) -> String {
     let r = shown.receipt;
     let automatic = if r.automatic { "是" } else { "否" };
     let stopped = if r.delivery.stopped { "是" } else { "否" };
@@ -298,6 +302,9 @@ fn details(shown: ResultDetails<'_>, recovery: Option<Recovery>) -> String {
     );
     if has_original_delivery {
         text.push_str("\n上方写入与读回记录属于原尝试。");
+    }
+    if let Some(id) = trace_id {
+        text.push_str(&format!("\nTrace ID  {id}"));
     }
     append_reason(&mut text, r, recovery);
     if let Some(d) = shown.matching_diagnostics() {
@@ -768,7 +775,16 @@ impl Page {
         }
     }
 
+    #[cfg(any(test, debug_assertions))]
     pub(super) fn refresh(&self, s: Snapshot<'_>) {
+        self.refresh_with_traces(s, |_| None);
+    }
+
+    pub(super) fn refresh_with_traces(
+        &self,
+        s: Snapshot<'_>,
+        trace_id: impl Fn(u64) -> Option<TraceId>,
+    ) {
         let attempt = s.attempt.map(|details| details.receipt);
         let text_details = s.text_details();
         let text_receipt = text_details.map(|details| details.receipt);
@@ -920,6 +936,9 @@ impl Page {
                 self.toggle_details();
                 return;
             }
+            let details = |shown: ResultDetails<'_>, recovery| {
+                details(shown, recovery, trace_id(shown.receipt.generation))
+            };
             let detail = if let (Some(previous), Some(latest)) = (previous, s.attempt) {
                 format!(
                     "上一轮正文的投递详情\n{}\n\n最近一次尝试 · {}\n{}",

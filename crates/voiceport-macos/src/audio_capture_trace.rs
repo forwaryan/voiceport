@@ -2,56 +2,20 @@
 use serde::Serialize;
 use std::{
     cell::RefCell,
-    fs::{self, OpenOptions},
     io::{self, Write},
-    os::unix::fs::{MetadataExt, OpenOptionsExt},
-    path::{Path, PathBuf},
+    path::Path,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
-    time::Instant,
 };
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum Stage {
-    Permission,
-    Opening,
-    InputNode,
-    Starting,
-    FirstFrame,
-    Recording,
-    CheckingInput,
-    Recovering,
-    Stopping,
-    Releasing,
-    Released,
-}
-
-#[derive(Clone, Copy, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum Origin {
-    Shortcut,
-    Menu,
-    Window,
-    Pinned,
-    Other,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum Outcome {
-    Timeout,
-    Failed,
-    Denied,
-}
-
-#[derive(Clone, Copy, Serialize)]
-struct SystemError {
-    domain: &'static str,
-    code: isize,
-}
+use voiceport_control::trace::{
+    CaptureEvent, CaptureRecord, Journal as TraceJournal, SystemError, SystemErrorDomain,
+    Trace as OperationTrace, TraceId,
+};
+pub(crate) use voiceport_control::trace::{
+    CaptureFailure as Outcome, CaptureStage as Stage, Origin,
+};
 
 #[derive(Clone, Copy, Serialize)]
 pub(crate) struct Fault {
@@ -63,38 +27,36 @@ pub(crate) struct Fault {
     system_error: Option<SystemError>,
 }
 
-impl Stage {
-    pub(crate) fn failure_title(self) -> &'static str {
-        match self {
-            Self::Permission => "麦克风权限未获允许",
-            Self::Opening | Self::InputNode => "打开麦克风失败",
-            Self::Starting => "启动录音失败",
-            Self::FirstFrame => "未收到首个音频帧",
-            Self::Recording => "录音采集失败",
-            Self::CheckingInput => "检查录音输入失败",
-            Self::Recovering => "恢复麦克风失败",
-            Self::Stopping => "停止录音失败",
-            Self::Releasing => "释放麦克风失败",
-            Self::Released => "录音失败",
-        }
+pub(crate) fn failure_title(stage: Stage) -> &'static str {
+    match stage {
+        Stage::Permission => "麦克风权限未获允许",
+        Stage::Opening | Stage::InputNode => "打开麦克风失败",
+        Stage::Starting => "启动录音失败",
+        Stage::FirstFrame => "未收到首个音频帧",
+        Stage::Recording => "录音采集失败",
+        Stage::CheckingInput => "检查录音输入失败",
+        Stage::Recovering => "恢复麦克风失败",
+        Stage::Stopping => "停止录音失败",
+        Stage::Releasing => "释放麦克风失败",
+        Stage::Released => "录音失败",
     }
+}
 
-    fn message(self, outcome: Outcome) -> &'static str {
-        match (self, outcome) {
-            (Self::Permission, _) => "请在系统设置中允许 VoicePort 使用麦克风。",
-            (Self::Opening, Outcome::Timeout) => "打开麦克风超时，本轮未开始录音。",
-            (Self::InputNode, Outcome::Timeout) => {
-                "打开麦克风超时：系统尚未返回输入节点，本轮未开始录音。"
-            }
-            (Self::Starting, Outcome::Timeout) => "启动录音超时，本轮未开始录音。",
-            (Self::FirstFrame, _) => "未收到首个有效音频帧，本轮音频未提交转写。",
-            (Self::CheckingInput, Outcome::Timeout) => "检查录音输入超时，本轮音频未提交转写。",
-            (Self::Recovering, Outcome::Timeout) => "等待麦克风恢复超时，本轮音频未提交转写。",
-            (Self::Stopping, Outcome::Timeout) => "等待麦克风停止超时，本轮音频未提交转写。",
-            (Self::Releasing, Outcome::Timeout) => "等待麦克风释放超时，本轮音频未提交转写。",
-            (_, Outcome::Timeout) => "等待录音超时，本轮音频未提交转写。",
-            (stage, _) => stage.failure_title(),
+fn message(stage: Stage, outcome: Outcome) -> &'static str {
+    match (stage, outcome) {
+        (Stage::Permission, _) => "请在系统设置中允许 VoicePort 使用麦克风。",
+        (Stage::Opening, Outcome::Timeout) => "打开麦克风超时，本轮未开始录音。",
+        (Stage::InputNode, Outcome::Timeout) => {
+            "打开麦克风超时：系统尚未返回输入节点，本轮未开始录音。"
         }
+        (Stage::Starting, Outcome::Timeout) => "启动录音超时，本轮未开始录音。",
+        (Stage::FirstFrame, _) => "未收到首个有效音频帧，本轮音频未提交转写。",
+        (Stage::CheckingInput, Outcome::Timeout) => "检查录音输入超时，本轮音频未提交转写。",
+        (Stage::Recovering, Outcome::Timeout) => "等待麦克风恢复超时，本轮音频未提交转写。",
+        (Stage::Stopping, Outcome::Timeout) => "等待麦克风停止超时，本轮音频未提交转写。",
+        (Stage::Releasing, Outcome::Timeout) => "等待麦克风释放超时，本轮音频未提交转写。",
+        (_, Outcome::Timeout) => "等待录音超时，本轮音频未提交转写。",
+        (stage, _) => failure_title(stage),
     }
 }
 
@@ -108,11 +70,9 @@ struct Progress {
 }
 
 struct Attempt {
-    id: String,
-    generation: u64,
+    operation: OperationTrace,
     origin: Origin,
     journal: Option<Arc<Journal>>,
-    started: Instant,
     progress: Mutex<Progress>,
 }
 
@@ -120,8 +80,8 @@ struct Attempt {
 pub(crate) struct Trace(Arc<Attempt>);
 
 #[derive(Serialize)]
-pub(crate) struct Snapshot<'a> {
-    pub attempt: &'a str,
+pub(crate) struct Snapshot {
+    pub attempt: TraceId,
     generation: u64,
     origin: Origin,
     pub stage: Stage,
@@ -130,80 +90,28 @@ pub(crate) struct Snapshot<'a> {
     pub fault: Option<Fault>,
 }
 
-#[derive(Serialize)]
-struct LogEvent<'a> {
-    schema: u8,
-    event: &'static str,
-    attempt: &'a str,
-    generation: u64,
-    origin: Origin,
-    stage: Stage,
-    elapsed_ms: u64,
-    lane_held: bool,
-    outcome: Outcome,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    system_error: Option<SystemError>,
-}
-
-const JOURNAL_LIMIT: u64 = 64 * 1024;
-const RECORD_LIMIT: u64 = 512;
-
-/// Use the already-bound private socket's namespace, including custom and test sockets.
-pub(crate) fn journal_path(socket: &Path) -> PathBuf {
-    let mut path = socket.as_os_str().to_owned();
-    path.push(".audio-capture.jsonl");
-    path.into()
-}
-
 pub(crate) struct Journal {
-    path: PathBuf,
-    // Different attempts share this lock. The external file lock stays
-    // nonblocking; only these bounded in-process writes serialize here.
+    file: TraceJournal,
+    // Publish release and its evidence before another capture's failure.
+    // Never hold the progress lock across filesystem calls.
     order: Mutex<()>,
 }
 
 impl Journal {
     pub(crate) fn for_socket(socket: &Path) -> Arc<Self> {
         Arc::new(Self {
-            path: journal_path(socket),
+            file: TraceJournal::for_socket(socket),
             order: Mutex::new(()),
         })
     }
 
     pub(crate) fn path(&self) -> &Path {
-        &self.path
+        self.file.current_path()
     }
-}
 
-fn append_log(path: &Path, line: &str, failure: bool) -> io::Result<()> {
-    let parent = fs::symlink_metadata(path.parent().expect("socket sidecar has a parent"))?;
-    let uid = unsafe { libc::geteuid() };
-    if !parent.is_dir() || parent.uid() != uid || parent.mode() & 0o777 != 0o700 {
-        return Err(io::ErrorKind::PermissionDenied.into());
+    pub(crate) fn file(&self) -> TraceJournal {
+        self.file.clone()
     }
-    let mut file = OpenOptions::new()
-        .append(true)
-        .create(true)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)?;
-    let meta = file.metadata()?;
-    if !meta.is_file() || meta.uid() != uid || meta.mode() & 0o777 != 0o600 || meta.nlink() != 1 {
-        return Err(io::ErrorKind::PermissionDenied.into());
-    }
-    file.try_lock()?;
-    let length = file.metadata()?.len();
-    let record = format!("{line}\n");
-    if record.len() as u64 > RECORD_LIMIT {
-        return Err(io::ErrorKind::InvalidData.into());
-    }
-    if failure && length > JOURNAL_LIMIT - 2 * RECORD_LIMIT {
-        // Start a fresh batch before a failure, leaving room for its release.
-        file.set_len(0)?;
-    } else if length + record.len() as u64 > JOURNAL_LIMIT {
-        return Err(io::ErrorKind::StorageFull.into());
-    }
-    file.write_all(record.as_bytes())
 }
 
 thread_local! {
@@ -252,7 +160,7 @@ pub(super) fn native_failed(os_status: Option<isize>) {
             p.returned = Some((
                 p.stage,
                 os_status.map(|code| SystemError {
-                    domain: "NSOSStatusErrorDomain",
+                    domain: SystemErrorDomain::OsStatus,
                     code,
                 }),
             ));
@@ -262,12 +170,20 @@ pub(super) fn native_failed(os_status: Option<isize>) {
 
 impl Trace {
     pub(crate) fn new(generation: u64, origin: Origin, journal: Option<Arc<Journal>>) -> Self {
+        let operation =
+            OperationTrace::new(generation, journal.as_ref().map(|journal| journal.file()));
+        Self::for_operation(operation, origin, journal)
+    }
+
+    pub(crate) fn for_operation(
+        operation: OperationTrace,
+        origin: Origin,
+        journal: Option<Arc<Journal>>,
+    ) -> Self {
         Self(Arc::new(Attempt {
-            id: uuid::Uuid::new_v4().to_string(),
-            generation,
+            operation,
             origin,
             journal,
-            started: Instant::now(),
             progress: Mutex::new(Progress {
                 stage: Stage::Permission,
                 held: false,
@@ -280,11 +196,11 @@ impl Trace {
     }
 
     pub(crate) fn generation(&self) -> u64 {
-        self.0.generation
+        self.0.operation.generation()
     }
 
     fn elapsed_ms(&self) -> u64 {
-        self.0.started.elapsed().as_millis() as u64
+        self.0.operation.elapsed_ms()
     }
 
     pub(crate) fn set_stage(&self, stage: Stage) {
@@ -320,7 +236,7 @@ impl Trace {
         };
         published();
         if let Some(snapshot) = snapshot {
-            self.log("released", snapshot);
+            self.log(CaptureEvent::Released, snapshot);
         }
     }
 
@@ -351,7 +267,7 @@ impl Trace {
                 stage,
                 outcome,
                 elapsed_ms: self.elapsed_ms(),
-                message: stage.message(outcome),
+                message: message(stage, outcome),
                 system_error: returned
                     .filter(|(at, _)| *at == stage)
                     .and_then(|(_, error)| error),
@@ -359,20 +275,20 @@ impl Trace {
             self.snapshot_at(&p, Some(stage))
         };
         let fault = snapshot.fault.unwrap();
-        if self.log("failure", snapshot) {
+        if self.log(CaptureEvent::Failure, snapshot) {
             self.0.progress.lock().unwrap().fault_logged = true;
         }
         fault
     }
 
-    pub(crate) fn snapshot(&self) -> Snapshot<'_> {
+    pub(crate) fn snapshot(&self) -> Snapshot {
         self.snapshot_at(&self.0.progress.lock().unwrap(), None)
     }
 
-    fn snapshot_at(&self, p: &Progress, stage: Option<Stage>) -> Snapshot<'_> {
+    fn snapshot_at(&self, p: &Progress, stage: Option<Stage>) -> Snapshot {
         Snapshot {
-            attempt: &self.0.id,
-            generation: self.0.generation,
+            attempt: self.0.operation.id(),
+            generation: self.0.operation.generation(),
             origin: self.0.origin,
             stage: stage.unwrap_or(if !p.held && p.stage != Stage::Permission {
                 Stage::Released
@@ -385,82 +301,50 @@ impl Trace {
         }
     }
 
-    fn log(&self, event: &'static str, capture: Snapshot<'_>) -> bool {
-        let Some(journal) = &self.0.journal else {
+    fn log(&self, event: CaptureEvent, capture: Snapshot) -> bool {
+        if self.0.journal.is_none() {
             return false;
-        };
+        }
         let fault = capture
             .fault
             .expect("only faults and their releases are logged");
-        let payload = serde_json::to_string(&LogEvent {
-            schema: 1,
-            event,
-            attempt: capture.attempt,
-            generation: capture.generation,
-            origin: capture.origin,
-            stage: capture.stage,
-            elapsed_ms: if event == "failure" {
-                fault.elapsed_ms
-            } else {
-                capture.elapsed_ms
+        let failure = event == CaptureEvent::Failure;
+        let elapsed_ms = if failure {
+            fault.elapsed_ms
+        } else {
+            capture.elapsed_ms
+        };
+        let written = self.0.operation.capture(
+            elapsed_ms,
+            CaptureRecord {
+                event,
+                origin: capture.origin,
+                stage: capture.stage,
+                lane_held: capture.lane_held,
+                outcome: fault.outcome,
+                system_error: if failure { fault.system_error } else { None },
             },
-            lane_held: capture.lane_held,
-            outcome: fault.outcome,
-            system_error: (event == "failure").then_some(fault.system_error).flatten(),
-        })
-        .expect("fixed audio diagnostic fields");
-        match append_log(journal.path(), &payload, event == "failure") {
-            Ok(()) => true,
-            Err(_) => {
-                let _ = writeln!(
-                    io::stderr(),
-                    "VoicePort: cannot write the local audio diagnostic journal."
-                );
-                false
-            }
+        );
+        if !written {
+            let _ = writeln!(
+                io::stderr(),
+                "VoicePort: cannot write the local audio diagnostic journal."
+            );
         }
+        written
     }
 }
 
 #[cfg(test)]
 mod tests {
     #[test]
-    fn journal_caps_batches_and_leaves_room_for_release() {
-        use super::*;
-        use std::os::unix::fs::PermissionsExt;
-
-        let folder = tempfile::Builder::new()
-            .permissions(fs::Permissions::from_mode(0o700))
-            .tempdir()
-            .unwrap();
-        let path = journal_path(&folder.path().join("control.sock"));
-        let record = "a".repeat((RECORD_LIMIT - 1) as usize);
-        for _ in 0..JOURNAL_LIMIT / RECORD_LIMIT {
-            append_log(&path, &record, false).unwrap();
-        }
-        assert_eq!(fs::metadata(&path).unwrap().len(), JOURNAL_LIMIT);
-        assert_eq!(
-            append_log(&path, "full", false).unwrap_err().kind(),
-            io::ErrorKind::StorageFull
-        );
-        assert!(append_log(&path, &"b".repeat(RECORD_LIMIT as usize), true).is_err());
-        append_log(&path, "new failure", true).unwrap();
-        append_log(&path, "new release", false).unwrap();
-        assert_eq!(
-            fs::read_to_string(&path).unwrap(),
-            "new failure\nnew release\n"
-        );
-        assert_eq!(fs::metadata(&path).unwrap().mode() & 0o777, 0o600);
-    }
-
-    #[test]
     fn journal_orders_late_release_before_next_attempt_failure() {
         use super::*;
-        use std::{os::unix::fs::PermissionsExt, sync::mpsc, time::Duration};
+        use std::{fs, os::unix::fs::PermissionsExt, sync::mpsc, time::Duration};
 
         let dir = tempfile::Builder::new()
             .permissions(fs::Permissions::from_mode(0o700))
-            .tempdir()
+            .tempdir_in("/private/tmp")
             .unwrap();
         let journal = Journal::for_socket(&dir.path().join("control.sock"));
         let old = Trace::new(1, Origin::Shortcut, Some(journal.clone()));
@@ -504,38 +388,8 @@ mod tests {
             (&rows[2], "failure", &next, false),
         ] {
             assert_eq!(row["event"], event);
-            assert_eq!(row["attempt"], trace.snapshot().attempt);
+            assert_eq!(row["attempt"], trace.snapshot().attempt.to_string());
             assert_eq!(row["lane_held"], held);
         }
-    }
-
-    #[test]
-    fn journal_rejects_unsafe_paths_and_does_not_wait_for_lock() {
-        use super::*;
-        use std::os::unix::fs::{PermissionsExt, symlink};
-
-        let folder = tempfile::Builder::new()
-            .permissions(fs::Permissions::from_mode(0o700))
-            .tempdir()
-            .unwrap();
-        let target = folder.path().join("target");
-        append_log(&target, "original", true).unwrap();
-        let path = journal_path(&folder.path().join("control.sock"));
-        symlink(&target, &path).unwrap();
-        assert!(append_log(&path, "replace", true).is_err());
-        fs::remove_file(&path).unwrap();
-        fs::hard_link(&target, &path).unwrap();
-        assert!(append_log(&path, "replace", true).is_err());
-        fs::remove_file(&path).unwrap();
-        fs::set_permissions(&target, fs::Permissions::from_mode(0o644)).unwrap();
-        assert!(append_log(&target, "replace", true).is_err());
-        fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).unwrap();
-        fs::set_permissions(folder.path(), fs::Permissions::from_mode(0o755)).unwrap();
-        assert!(append_log(&target, "replace", true).is_err());
-        fs::set_permissions(folder.path(), fs::Permissions::from_mode(0o700)).unwrap();
-        let locked = OpenOptions::new().append(true).open(&target).unwrap();
-        locked.try_lock().unwrap();
-        assert!(append_log(&target, "contended", true).is_err());
-        assert_eq!(fs::read_to_string(target).unwrap(), "original\n");
     }
 }

@@ -15,6 +15,7 @@ fn main() {
     use voiceport_control::{
         CaptureSignal, CaptureSummary, DeliveryReceipt, DeliveryState, DictationBlockReason,
         DictationTimings, GuiDictationDiagnostics, GuiDictationReceipt, TranscriptionState,
+        trace::TraceId,
     };
 
     let mtm = MainThreadMarker::new().expect("fixture must run on the OS main thread");
@@ -115,22 +116,32 @@ fn main() {
             source: Some("合成来源 · 简体中文 · 在本机处理"),
             target: Some("原目标夹具"),
         };
+        let result_id = TraceId::new_v4();
+        let rejected_id = TraceId::new_v4();
+        let trace_id = |generation| match generation {
+            18 | 20 => Some(result_id),
+            19 => Some(rejected_id),
+            _ => None,
+        };
         let refresh = |generation, final_text| {
-            page.refresh(Snapshot {
-                attempt: Some(attempt),
-                retained: None,
-                active_generation: 18,
-                origin: Some(TranscriptOrigin {
-                    generation,
-                    final_text,
-                    incomplete: false,
-                }),
-                original: &original,
-                raw_available: true,
-                can_open_raw: true,
-                shortcut: "Fixture shortcut · 按住说话，松开转写",
-                activity,
-            })
+            page.refresh_with_traces(
+                Snapshot {
+                    attempt: Some(attempt),
+                    retained: None,
+                    active_generation: 18,
+                    origin: Some(TranscriptOrigin {
+                        generation,
+                        final_text,
+                        incomplete: false,
+                    }),
+                    original: &original,
+                    raw_available: true,
+                    can_open_raw: true,
+                    shortcut: "Fixture shortcut · 按住说话，松开转写",
+                    activity,
+                },
+                trace_id,
+            )
         };
         refresh(18, true);
         assert_eq!(page.result.string().to_string(), original);
@@ -183,6 +194,23 @@ fn main() {
         assert!(detail.contains("原目标应用：原目标夹具"));
         assert!(detail.contains("来源设置：合成来源 · 简体中文 · 在本机处理"));
         assert!(detail.contains("采集尝试 17") && detail.contains("转写：50 ms"));
+        let id = result_id.to_string();
+        let offset = detail.find(&id).unwrap();
+        assert!(page.diagnostic.isSelectable());
+        let id_range = NSRange::new(detail[..offset].encode_utf16().count(), id.len());
+        page.diagnostic.setSelectedRange(id_range);
+        refresh(18, true);
+        assert_eq!(
+            NSTextInputClient::selectedRange(&*page.diagnostic),
+            id_range
+        );
+        assert_eq!(
+            page.diagnostic
+                .string()
+                .substringWithRange(id_range)
+                .to_string(),
+            id
+        );
         page.toggle_edit();
         refresh(18, true);
         assert!(page.result.isEditable());
@@ -246,21 +274,24 @@ fn main() {
                     retained: Option<ResultDetails<'_>>,
                     generation: Option<u64>,
                     text: &str| {
-            page.refresh(Snapshot {
-                attempt,
-                retained,
-                active_generation: attempt.map_or(0, |result| result.receipt.generation),
-                origin: generation.map(|generation| TranscriptOrigin {
-                    generation,
-                    final_text: true,
-                    incomplete: false,
-                }),
-                original: text,
-                raw_available: false,
-                can_open_raw: false,
-                shortcut: "",
-                activity,
-            });
+            page.refresh_with_traces(
+                Snapshot {
+                    attempt,
+                    retained,
+                    active_generation: attempt.map_or(0, |result| result.receipt.generation),
+                    origin: generation.map(|generation| TranscriptOrigin {
+                        generation,
+                        final_text: true,
+                        incomplete: false,
+                    }),
+                    original: text,
+                    raw_available: false,
+                    can_open_raw: false,
+                    shortcut: "",
+                    activity,
+                },
+                trace_id,
+            );
         };
         show(Some(attempt), None, Some(18_u64), &original);
         page.toggle_details();
@@ -344,6 +375,10 @@ fn main() {
         assert!(latest.contains("原目标应用：切换后的应用夹具"));
         assert!(latest.contains("来源设置：新来源夹具"));
         assert!(!latest.contains("原目标夹具") && !latest.contains("来源设置：合成来源"));
+        assert!(previous.contains(&result_id.to_string()));
+        assert!(!previous.contains(&rejected_id.to_string()));
+        assert!(latest.contains(&rejected_id.to_string()));
+        assert!(!latest.contains(&result_id.to_string()));
         page.copy(|copied| {
             assert_eq!(copied, original);
             true

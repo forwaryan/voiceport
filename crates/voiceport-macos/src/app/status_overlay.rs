@@ -433,7 +433,10 @@ impl Panel {
                 ),
                 Stage::Transcribing => ("正在转写", "waveform"),
                 Stage::Delivering => ("正在输入文字", "text.cursor"),
-                Stage::CaptureFailed(stage) => (stage.failure_title(), "exclamationmark.triangle"),
+                Stage::CaptureFailed(stage) => (
+                    crate::audio::capture_trace::failure_title(stage),
+                    "exclamationmark.triangle",
+                ),
             };
             let text = NSString::from_str(text);
             self.label.setStringValue(&text);

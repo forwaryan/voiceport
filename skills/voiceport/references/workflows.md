@@ -220,6 +220,8 @@ Verify `bundle_path` and PID and keep that socket fixed. If you know the intende
 
 CLI dictation intentionally has `delivery:"none"`. For GUI dictation, troubleshoot QQ or WeChat target input separately from the source providing recognition. Use the bundled [Delivery status](cli.md#delivery-status) reference (`voiceport skills get cli`) to interpret the fields. `qq doctor` checks installation only. Report the settings and any observed delivery stage. If you cannot tell which dictation produced the delivery fields, say so. Do not automatically reprobe, reupload, retry transcription or record again to diagnose delivery.
 
+For newer macOS Apps, use the specific Trace ID from workbench delivery details or `status.data.input.trace.trace_id`. Run `voiceport --json --socket /private/tmp/vp-example/control.sock dictation trace TRACE_ID` and save the JSON locally if needed. Inspect the first failed stage, then the same-generation delivery and copy events. A completed transcription can coexist with uncertain delivery. If reproduction is authorized, collect a successful and a failing trace from the same GUI entry and synthetic input. Compare those stage timings, guard observations and counts with the same checks after the fix. [Trace details and interpretation](../../../docs/OPERATION_TRACE.md)
+
 ## Transcribe a selected file
 
 On the verified socket, list the sources available for your explicit language choice. Set `AUDIO` to the selected file's absolute path and `SOURCE` to the chosen source ID. `vp app open files` opens the same native Files workbench for choosing or dropping audio, reviewing its destination, and reading or exporting its result. The steps below use a CLI-owned job.

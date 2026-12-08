@@ -1,6 +1,7 @@
 //! Pure delivery policy. Boundaries in tests never inspect or modify real applications.
 use std::ops::Range;
 use unicode_segmentation::UnicodeSegmentation;
+use voiceport_control::trace::DeliveryCheck;
 pub use voiceport_control::{DeliveryReceipt, DeliveryState};
 
 pub const MAX_TEXT: usize = 100_000;
@@ -603,6 +604,7 @@ pub struct ChunkedInput<T: Target> {
     submitted: bool,
     ended: bool,
     failure: Option<Failure>,
+    last_check: DeliveryCheck,
     receipt: DeliveryReceipt,
     pacing: KeyboardPacing,
 }
@@ -626,9 +628,14 @@ impl<T: Target> ChunkedInput<T> {
             submitted: false,
             ended: false,
             failure: None,
+            last_check: DeliveryCheck::Unknown,
             receipt: DeliveryReceipt::default(),
             pacing,
         })
+    }
+
+    pub(super) fn last_check(&self) -> DeliveryCheck {
+        self.last_check
     }
 
     fn check(&mut self) -> Result<(), Failure> {
@@ -638,6 +645,7 @@ impl<T: Target> ChunkedInput<T> {
         if self.ended {
             return Err(Failure::Ended);
         }
+        self.last_check = DeliveryCheck::PreWrite;
         if self.target.read()? != self.expected {
             return Err(Failure::Ownership);
         }
@@ -664,11 +672,13 @@ impl<T: Target> ChunkedInput<T> {
         if self.submitted || self.ended {
             return Err(self.failure.unwrap_or(Failure::Ended));
         }
+        self.last_check = DeliveryCheck::Unknown;
         let result = (|| {
             if raw.encode_utf16().count() > MAX_TEXT {
                 return Err(Failure::Content);
             }
             self.verify()?;
+            self.last_check = DeliveryCheck::Unknown;
             let text = automatic(raw);
             let total = self
                 .expected
@@ -710,6 +720,7 @@ impl<T: Target> ChunkedInput<T> {
             return Ok(false);
         }
         if let Some(next) = &self.pending {
+            self.last_check = DeliveryCheck::Readback;
             if !self.target.confirm(next)? {
                 return Ok(false);
             }
@@ -724,6 +735,7 @@ impl<T: Target> ChunkedInput<T> {
         // Preserve the exact next chunk while a native precondition settles.
         // Check ownership on every waiting turn, including after partial input.
         self.check()?;
+        self.last_check = DeliveryCheck::Readiness;
         if !self.target.ready()? {
             self.receipt.waiting();
             return Ok(false);
@@ -737,6 +749,7 @@ impl<T: Target> ChunkedInput<T> {
             location: selection.location + chunk.encode_utf16().count(),
             length: 0,
         };
+        self.last_check = DeliveryCheck::Submission;
         submit_replacement(
             &mut self.receipt,
             &mut self.target,

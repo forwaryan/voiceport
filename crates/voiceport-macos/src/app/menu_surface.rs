@@ -117,7 +117,10 @@ impl Snapshot {
         } else if c.state.phase == Phase::Failed
             && let Some(fault) = c.audio_capture_fault()
         {
-            (Attention, fault.stage.failure_title())
+            (
+                Attention,
+                crate::audio::capture_trace::failure_title(fault.stage),
+            )
         } else if let Some(stage) = capture_stage {
             let appearance = if recording { Recording } else { Working };
             (appearance, stage.title())
