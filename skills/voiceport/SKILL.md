@@ -23,7 +23,7 @@ Choose the command for the question:
 | Configure or preview dictation output | `dictionary show/set/preview`, `dictionary output show/set/preview`, `scenes list/add/remove/apply` | Local settings and panel-only sample preview. Applying a scene requires native confirmation |
 | Configure or check application output rules | `app-rules list/enable/set/remove/match` | Saved Bundle ID bindings and matching; enabling verifies opted-in local sources |
 | Copy or repaste an existing GUI result | `dictation copy-last`, `dictation paste-last --target-pid PID --target-bundle ID` | Explicit clipboard or focused-field action with content-free receipts |
-| Examine recent GUI dictation | `history list`, `history show ID`, `app open history` | Process-local metadata with source and optional Bundle ID. Filter by application, query or delivery. Read the selected text only on request. |
+| Examine recent GUI dictation | `history list`, `history show ID`, `app open history` | Locally retained metadata with source and optional Bundle ID. Filter by application, query or delivery. Read the selected text only on request. |
 | Read the current GUI dictation after a specific attempt | `dictation gui-result GENERATION [--original]` | Explicit text read tied to the generation in `status`, including its delivery receipt |
 | Transcribe a file locally without the App | `transcribe-local AUDIO --model ID` | Final text from one explicitly chosen installed model; no socket, network, or download |
 | Transcribe and export a chosen audio file using the App | `app open files`, `file sources/plan/start/status/result/export` | Reviewable source/destination, operation ID, explicit text and new export file |

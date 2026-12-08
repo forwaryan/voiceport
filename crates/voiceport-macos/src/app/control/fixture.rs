@@ -1,10 +1,12 @@
 //! Real CLI and production socket/Delegate routing in a fixture-owned AppKit process.
 mod audio_start;
 mod dictionary;
+mod history_restart;
 mod latest_output;
 mod update;
 pub use audio_start::{isolated_audio_start_regression, isolated_performance_baseline};
 pub use dictionary::isolated_dictionary_exchange_regression;
+pub use history_restart::isolated_history_restart_regression;
 
 use super::*;
 use crate::{
@@ -696,7 +698,7 @@ pub fn isolated_control_regression(mtm: MainThreadMarker, cli: &Path) {
         call(&["history", "show", id], 6)["error"]["code"],
         "not_found"
     );
-    fixture.finish_gui(&mut rig, "shutdown erases");
+    fixture.finish_gui(&mut rig, "retained through shutdown");
     assert_eq!(call(&["app", "quit"], 0)["data"]["quitting"], true);
     assert_eq!(
         call(&["app", "update", "check"], 4)["data"]["state"],
@@ -710,7 +712,7 @@ pub fn isolated_control_regression(mtm: MainThreadMarker, cli: &Path) {
         NSApplicationTerminateReply::TerminateNow
     );
     fixture.owner.with_controller(|c| {
-        assert!(c.list_recent_dictations(5).is_empty());
+        assert_eq!(c.list_recent_dictations(5).len(), 1);
     });
     assert!(!fixture.socket.exists());
     println!(

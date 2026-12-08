@@ -30,6 +30,10 @@ mod dictation_output;
 #[path = "../src/dictation_workflows.rs"]
 mod dictation_workflows;
 #[cfg(target_os = "macos")]
+#[allow(dead_code)]
+#[path = "../src/file_acl.rs"]
+mod file_acl;
+#[cfg(target_os = "macos")]
 #[allow(dead_code, unused_imports)] // Its libtest-only imports are inert in this harness.
 #[path = "../src/file_transcript.rs"]
 mod file_transcript;

@@ -1,4 +1,4 @@
-//! Native workbench page for the controller's process-local recent dictations.
+//! Native workbench page for recent dictations.
 use super::*;
 use crate::controller::recent_dictations::{ApplicationFilter, MAX_ENTRIES};
 use objc2::{Message, rc::Weak};
@@ -19,7 +19,7 @@ const DELIVERY_FILTERS: [(Option<HistoryDelivery>, &str); 6] = [
 #[cfg(debug_assertions)]
 mod fixture;
 #[cfg(debug_assertions)]
-pub(in crate::app) use fixture::run as run_fixture;
+pub(in crate::app) use fixture::{run as run_fixture, verify_restored_history};
 
 struct Controls {
     clear: Retained<NSButton>,
@@ -70,7 +70,10 @@ define_class!(
         fn clear(&self, sender: &NSButton) {
             let Some(owner) = self.action_owner() else { return; };
             if std::ptr::eq(&*self.controls().clear, sender) && sender.isEnabled() {
-                owner.with_controller(|c| { c.clear_recent_dictations(); });
+                owner.with_controller(|c| {
+                    let cleared = c.clear_recent_dictations().is_ok();
+                    sender.setTitle(if cleared { ns_string!("清空") } else { ns_string!("清空失败") });
+                });
                 self.refresh_from_owner();
             }
         }
@@ -105,7 +108,7 @@ define_class!(
         fn copy(&self, sender: &NSButton) {
             let Some(owner) = self.action_owner() else { return; };
             owner.with_controller(|c| {
-                if let Some((generation, text)) = self.copy_with(c, sender, |text| {
+                if let Some((Some(generation), text)) = self.copy_with(c, sender, |text| {
                     !Delivery::secure_input() && owner.copy_dictation_text(text)
                 }) {
                     c.record_final_copy(generation, &text);
@@ -145,7 +148,7 @@ impl HistoryPage {
         owner
             .caption(
                 &page,
-                "本次运行最多在内存保留五条听写，退出时清空。",
+                "在本机保留最近五条符合条件的听写。",
                 rect(16., height - 58., width - 124., 18.),
             )
             .setAutoresizingMask(top | wide);
@@ -417,7 +420,7 @@ impl HistoryPage {
         let empty_text = if has_history {
             ns_string!("没有符合筛选条件的听写")
         } else {
-            ns_string!("本次运行暂无听写记录")
+            ns_string!("暂无听写记录")
         };
         if *controls.empty.stringValue() != *empty_text {
             controls.empty.setStringValue(empty_text);
@@ -580,7 +583,7 @@ impl HistoryPage {
         c: &Controller,
         sender: &NSButton,
         copy: impl FnOnce(&str) -> bool,
-    ) -> Option<(u64, String)> {
+    ) -> Option<(Option<u64>, String)> {
         let controls = self.controls();
         if c.busy()
             || !std::ptr::eq(&*controls.copy, sender)

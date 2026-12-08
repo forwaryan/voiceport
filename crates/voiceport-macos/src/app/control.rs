@@ -25,7 +25,8 @@ pub(super) use fixture::Defaults as FixtureDefaults;
 #[cfg(debug_assertions)]
 pub use fixture::{
     isolated_audio_start_regression, isolated_control_regression,
-    isolated_dictionary_exchange_regression, isolated_performance_baseline,
+    isolated_dictionary_exchange_regression, isolated_history_restart_regression,
+    isolated_performance_baseline,
 };
 mod history;
 mod models;
