@@ -111,7 +111,7 @@ class PreviewTests(unittest.TestCase):
 
             data = zip_bytes()
             (directory / archive).write_bytes(data)
-            preview.make_attachments(directory, archive, '1.2.3')
+            preview.make_attachments(directory, archive, preview.artifacts.sha256(data), '1.2.3')
             subprocess.run(['/usr/bin/shasum', '-a', '256', '-c', preview.SUMS],
                            cwd=directory, check=True, capture_output=True)
             preview.scan_attachments(directory, data, [directory])
