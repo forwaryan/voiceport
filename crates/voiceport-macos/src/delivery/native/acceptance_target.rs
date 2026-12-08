@@ -89,7 +89,7 @@ pub(super) fn capture(
     let launch = launch_time(pid)?;
     let window = application_window(pid)?;
     let element = application_element(pid, "AXFocusedUIElement")?;
-    let monitor = UserMonitor::start(stop_shortcut)?;
+    let monitor = UserMonitor::start(stop_shortcut, None)?;
     let inner = NativeTarget {
         pid,
         bundle: ORCA.into(),

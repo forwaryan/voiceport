@@ -4,9 +4,11 @@ use objc2::{Message, rc::Weak};
 use objc2_foundation::NSRectEdge;
 use std::time::{Duration, Instant};
 
+mod devices;
 #[cfg(debug_assertions)]
 pub(super) mod fixture;
 mod history;
+mod menu_recording;
 mod readiness;
 mod recovery;
 mod recovery_model;
@@ -83,6 +85,7 @@ define_class!(
             if let Some(owner) = self.ivars().load()
                 && let Some(panel) = owner.ivars().quick_panel.get()
             {
+                panel.dictation.closed();
                 panel.clear_recovery();
                 panel.history.reset();
             }
@@ -96,8 +99,22 @@ define_class!(
                 && panel.is_shown()
             {
                 owner.activate_quick_primary(panel, sender, |c, snapshot| {
-                    Readiness::read(c, snapshot).action
+                    panel.dictation.readiness(c, snapshot).action
                 });
+            }
+        }
+
+        #[unsafe(method(showQuickMicrophones:))]
+        fn show_microphones(&self, sender: &NSButton) {
+            if let Some(owner) = self.ivars().load() {
+                owner.show_quick_microphones(sender);
+            }
+        }
+
+        #[unsafe(method(chooseQuickMicrophone:))]
+        fn choose_microphone(&self, sender: &NSMenuItem) {
+            if let Some(owner) = self.ivars().load() {
+                owner.choose_quick_microphone(sender);
             }
         }
 
@@ -186,6 +203,7 @@ fn language_name(language: &str) -> &str {
 
 pub(super) struct QuickPanel {
     popover: Retained<NSPopover>,
+    dictation: menu_recording::Dictation,
     scroll: Retained<NSScrollView>,
     document: Retained<NSView>,
     layout: RefCell<Option<PanelLayout>>,
@@ -200,7 +218,8 @@ pub(super) struct QuickPanel {
     reason: Retained<NSTextField>,
     shortcut_caption: Retained<NSTextField>,
     shortcut: Retained<NSTextField>,
-    device_caption: Retained<NSTextField>,
+    device_caption: Retained<NSButton>,
+    device_menu: RefCell<Option<Retained<NSMenu>>>,
     device: Retained<NSTextField>,
     update: Retained<NSButton>,
     next_update_refresh: Cell<Option<Instant>>,
@@ -233,8 +252,9 @@ struct SourceRow {
 }
 
 impl QuickPanel {
-    fn set_primary(&self, d: &Delegate, action: Option<Action>) -> bool {
-        if self.primary.borrow().as_ref().map(|(action, _)| *action) == action {
+    fn set_primary(&self, d: &Delegate, action: Option<Action>, settings_changed: bool) -> bool {
+        if !settings_changed && self.primary.borrow().as_ref().map(|(action, _)| *action) == action
+        {
             return false;
         }
         // AppKit can track a press while the refresh timer changes readiness.
@@ -249,8 +269,10 @@ impl QuickPanel {
             );
             unsafe { button.setTarget(Some(&*self.actions)) };
             button.setControlSize(NSControlSize::Regular);
-            button.setFont(Some(&NSFont::boldSystemFontOfSize(13.)));
-            button.setBezelColor(Some(&NSColor::controlAccentColor()));
+            if matches!(action, Action::Start | Action::Stop) {
+                button.setFont(Some(&NSFont::boldSystemFontOfSize(13.)));
+                button.setBezelColor(Some(&NSColor::controlAccentColor()));
+            }
             button.setAccessibilityElement(true);
             button.setAccessibilityRole(Some(unsafe { NSAccessibilityButtonRole }));
             button.setAccessibilityLabel(Some(&button.title()));
@@ -270,6 +292,7 @@ impl QuickPanel {
             return;
         }
         self.device_caption.setHidden(value.is_empty());
+        self.relink_key_views();
         single_line(&self.device);
         let cell = self.device.cell().expect("native device text cell");
         let size = self.device.frame().size;
@@ -307,7 +330,13 @@ impl QuickPanel {
         }
     }
 
-    fn set_readiness(&self, d: &Delegate, readiness: &Readiness<'_>, can_cancel: bool) -> bool {
+    fn set_readiness(
+        &self,
+        d: &Delegate,
+        readiness: &Readiness<'_>,
+        can_cancel: bool,
+        settings_changed: bool,
+    ) -> bool {
         if set_label_text(&self.status, readiness.state) {
             self.status
                 .setAccessibilityLabel(Some(&self.status.stringValue()));
@@ -331,7 +360,7 @@ impl QuickPanel {
         let show_reason = readiness.reason.is_some();
         self.reason.setHidden(!show_reason);
         self.reason.setAccessibilityElement(show_reason);
-        let changed = self.set_primary(d, readiness.action);
+        let changed = self.set_primary(d, readiness.action, settings_changed);
         let cancel_changed = self.cancel.isHidden() == can_cancel;
         if cancel_changed {
             self.move_focus(&self.cancel, &self.open);
@@ -402,6 +431,9 @@ impl QuickPanel {
             controls.push(self.update.clone().into_super().into_super());
         }
         controls.push(self.open.clone().into_super().into_super());
+        if !self.device_caption.isHidden() {
+            controls.push(self.device_caption.clone().into_super().into_super());
+        }
         self.append_recovery_key_views(&mut controls);
         self.history.append_key_views(&mut controls);
         for button in [&self.files, &self.manage, &self.disclosure] {
@@ -546,7 +578,7 @@ impl Delegate {
         {
             self.close_quick_panel();
         } else {
-            self.show_quick_panel();
+            self.present_quick_panel(true);
         }
     }
     pub(super) fn hide_workbench_for_quick_panel(&self) {
@@ -557,6 +589,10 @@ impl Delegate {
         }
     }
     pub(super) fn show_quick_panel(&self) {
+        self.present_quick_panel(false);
+    }
+
+    fn present_quick_panel(&self, status_click: bool) {
         if self.ivars().quitting.get() {
             return;
         }
@@ -567,6 +603,12 @@ impl Delegate {
             .ivars()
             .quick_panel
             .get_or_init(|| self.build_quick_panel());
+        if !panel.popover.isShown() {
+            let controller = self.ivars().controller.try_borrow().ok();
+            panel
+                .dictation
+                .opened(status_click, controller.as_deref().and_then(Option::as_ref));
+        }
         // Activating an accessory app can bring its existing windows forward.
         // The status icon presents only the quick panel, even after a full-window visit.
         self.hide_workbench_for_quick_panel();
@@ -588,8 +630,8 @@ impl Delegate {
             if let Some(controller) = panel.popover.contentViewController()
                 && let Some(window) = controller.view().window()
             {
+                panel.dictation.panel_window(window.windowNumber());
                 window.makeKeyAndOrderFront(None);
-                // The foreground application may have changed during presentation.
                 if let Some(c) = self.ivars().controller.borrow().as_ref() {
                     self.refresh_quick_panel(c, true);
                 }
@@ -671,9 +713,19 @@ impl Delegate {
             return;
         }
         match action {
-            Action::Start | Action::Stop => unsafe { msg_send![self, toggle: sender] },
+            Action::Start | Action::Stop => {
+                panel.dictation.act(self, action);
+                self.refresh();
+            }
             Action::Add => unsafe { msg_send![self, quickManageSources: sender] },
             Action::Refresh => unsafe { msg_send![self, refreshModels: sender] },
+            Action::Source if !panel.disclosure.isHidden() && panel.is_shown() => {
+                panel.expanded.set(true);
+                self.refresh();
+                if let Some(window) = panel.disclosure.window() {
+                    window.makeFirstResponder(Some(&panel.disclosure));
+                }
+            }
             Action::Source => self.open_quick_setting(&self.ivars().source),
             Action::Language => self.open_quick_setting(&self.ivars().language),
             Action::AppRule => self.show_app_rules(),
@@ -696,6 +748,10 @@ impl Delegate {
             && !self.settings_locked()
             && iv.permission_rx.borrow().is_none()
             && iv.pending_hotkey.borrow().is_none()
+            && !iv
+                .quick_panel
+                .get()
+                .is_some_and(QuickPanel::dictation_handoff_pending)
     }
     fn build_quick_panel(&self) -> QuickPanel {
         let mtm = self.mtm();
@@ -842,8 +898,27 @@ impl Delegate {
             (caption, value)
         };
         let (shortcut_caption, shortcut) = setting_row("快捷键", 24.);
-        let (device_caption, device) = setting_row("麦克风", 4.);
+        let device_caption = panel_button(
+            self,
+            &header,
+            "麦克风",
+            sel!(showQuickMicrophones:),
+            rect(15., 3., 48., 20.),
+        );
+        device_caption.setBezelStyle(NSBezelStyle::AccessoryBarAction);
+        device_caption.setFont(Some(&NSFont::systemFontOfSize(11.)));
+        device_caption.setAccessibilityLabel(Some(ns_string!("切换麦克风")));
+        device_caption
+            .setAccessibilityIdentifier(Some(ns_string!("voiceport.quick.choose-microphone")));
         device_caption.setHidden(true);
+        unsafe { device_caption.setTarget(Some(&*actions)) };
+        let device = self.label(
+            &header,
+            "",
+            rect(64., 4., WIDTH - SETTINGS_INSET - 64., SETTING_HEIGHT),
+            11.,
+        );
+        device.setAlignment(NSTextAlignment::Right);
         for (label, id) in [
             (&current, ns_string!("voiceport.quick.current")),
             (&language, ns_string!("voiceport.quick.language")),
@@ -899,6 +974,7 @@ impl Delegate {
         popover.setContentSize(NSSize::new(WIDTH, height));
         QuickPanel {
             popover,
+            dictation: menu_recording::Dictation::default(),
             scroll,
             document,
             layout: RefCell::new(None),
@@ -914,6 +990,7 @@ impl Delegate {
             shortcut_caption,
             shortcut,
             device_caption,
+            device_menu: RefCell::default(),
             device,
             update,
             next_update_refresh: Cell::new(None),
@@ -952,12 +1029,31 @@ impl Delegate {
             let device = iv.menu_device.borrow().label(c.microphone_uid.as_deref());
             panel.set_device(&device);
             panel.refresh_update(self, opening, Instant::now());
-            panel.refresh_contents(self, c, snapshot, &Readiness::read(c, snapshot));
+            panel.refresh_contents(self, c, snapshot, &panel.dictation.readiness(c, snapshot));
         }
     }
 }
 
+impl Delegate {
+    pub(super) fn poll_quick_dictation(&self) {
+        if let Some(panel) = self.ivars().quick_panel.get() {
+            panel.dictation.poll(self);
+        }
+    }
+
+    pub(super) fn cancel_quick_handoff(&self) -> bool {
+        self.ivars()
+            .quick_panel
+            .get()
+            .is_some_and(|panel| panel.dictation.cancel())
+    }
+}
+
 impl QuickPanel {
+    pub(super) fn dictation_handoff_pending(&self) -> bool {
+        self.dictation.pending()
+    }
+
     pub(super) fn is_shown(&self) -> bool {
         self.popover.isShown()
     }
@@ -1006,7 +1102,15 @@ impl QuickPanel {
         if !self.is_shown() {
             performance::count_hidden_refresh();
         }
-        let controls_changed = self.set_readiness(d, readiness, snapshot.can_cancel);
+        let start_settings_changed = self.dictation.rendered(c, readiness);
+        let controls_changed =
+            self.set_readiness(d, readiness, snapshot.can_cancel, start_settings_changed);
+        let device_enabled =
+            snapshot.idle && !c.audio_input_busy() && microphone::selection_allowed(d);
+        if !device_enabled && self.device_caption.isEnabled() {
+            self.move_focus(&self.device_caption, &self.open);
+        }
+        set_button_enabled(&self.device_caption, device_enabled);
         let recovery_height = self.update_recovery(d, c, snapshot.idle);
         let (history_height, history_changed) = self.history.update(d, c, snapshot.idle);
         let (caption, title, language) = if let Some((title, language)) = c.active_app_source() {

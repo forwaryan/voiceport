@@ -288,9 +288,15 @@ impl InterruptedRecording {
     }
 }
 
+#[derive(Clone, Copy)]
 enum GuiStartOrigin<'a> {
     Frontmost,
     Shortcut(Option<&'a ApplicationTarget>),
+    Menu {
+        target: Option<&'a ApplicationTarget>,
+        focus: Option<&'a crate::delivery::MenuFocus>,
+        controls: &'a crate::delivery::MenuInput,
+    },
 }
 
 enum StartProfile<'a> {
@@ -322,6 +328,7 @@ pub struct Controller {
     copied_raw_generation: Option<u64>,
     pub(crate) workflows: Workflows,
     recorded_output: OutputPipeline,
+    recorded_menu: Option<crate::delivery::MenuInput>,
     pub message: String,
     pub preview_status: String,
     pub delivery_status: String,
@@ -491,6 +498,7 @@ impl Controller {
             copied_raw_generation: None,
             workflows: Workflows::default(),
             recorded_output: OutputPipeline::default(),
+            recorded_menu: None,
             message: "聚焦输入框，按快捷键开始听写。".into(),
             preview_status: "本机预览尚未启动".into(),
             delivery_status: String::new(),
@@ -1009,8 +1017,31 @@ impl Controller {
     pub(crate) fn start_from_shortcut(&mut self, target: Option<&ApplicationTarget>) {
         self.start_gui(GuiStartOrigin::Shortcut(target));
     }
+    pub(crate) fn start_from_menu(
+        &mut self,
+        target: Option<&ApplicationTarget>,
+        focus: Option<&crate::delivery::MenuFocus>,
+        controls: &crate::delivery::MenuInput,
+    ) {
+        if self.capture_permission_status().0 != "authorized" {
+            self.reject_start("麦克风权限需要检查。未开始录音。");
+            return;
+        }
+        self.start_gui(GuiStartOrigin::Menu {
+            target,
+            focus,
+            controls,
+        });
+    }
+
     fn start_gui(&mut self, start: GuiStartOrigin<'_>) {
         let acceptance = self.acceptance;
+        let menu = match start {
+            GuiStartOrigin::Menu {
+                focus, controls, ..
+            } => Some((focus, controls.clone())),
+            _ => None,
+        };
         self.start_gui_with(
             start,
             |c| {
@@ -1019,8 +1050,13 @@ impl Controller {
                     c.accessibility_trusted(),
                 )
             },
-            |delivery, expected, original| {
-                delivery.begin_in_application_reporting(expected, Some(original), acceptance)
+            |delivery, expected, original| match menu {
+                Some((focus, controls)) => {
+                    delivery.begin_from_menu(expected, original, focus, controls)
+                }
+                None => {
+                    delivery.begin_in_application_reporting(expected, Some(original), acceptance)
+                }
             },
             Recorder::request_permissions_for_source,
         );
@@ -1076,9 +1112,12 @@ impl Controller {
         } else {
             objc2_app_kit::NSWorkspace::sharedWorkspace().frontmostApplication()
         };
-        let origin = shortcut_target
-            .map(|target| target.pid)
-            .or_else(|| frontmost.as_ref().map(|app| app.processIdentifier()));
+        let origin = match start {
+            GuiStartOrigin::Menu { target, .. } => target.map(|target| target.pid),
+            _ => shortcut_target
+                .map(|target| target.pid)
+                .or_else(|| frontmost.as_ref().map(|app| app.processIdentifier())),
+        };
         let panel_target =
             if self.workflows.app_rules.enabled && matches!(start, GuiStartOrigin::Frontmost) {
                 frontmost
@@ -1087,7 +1126,7 @@ impl Controller {
             } else {
                 None
             };
-        let start =
+        let prepared =
             self.prepare_gui_start(start, panel_target.as_ref(), capture_target, |target| {
                 if fixture {
                     None
@@ -1095,7 +1134,11 @@ impl Controller {
                     Delivery::history_focus(target)
                 }
             });
-        if let Some((generation, use_speech)) = start {
+        if let Some((generation, use_speech)) = prepared {
+            self.recorded_menu = match start {
+                GuiStartOrigin::Menu { controls, .. } => Some(controls.clone()),
+                _ => None,
+            };
             self.overlay_origin_pid = origin;
             if acceptance.is_some() {
                 self.enqueue_permissions(generation, existing_grants(self) == (true, true), false);
@@ -1367,7 +1410,9 @@ impl Controller {
         panel_focus: impl FnOnce(Option<&ApplicationTarget>) -> Option<crate::delivery::HistoryFocus>,
     ) -> Option<(u64, bool)> {
         let (rule_target, expected) = match start {
-            GuiStartOrigin::Shortcut(target) => (target, target),
+            GuiStartOrigin::Shortcut(target) | GuiStartOrigin::Menu { target, .. } => {
+                (target, target)
+            }
             GuiStartOrigin::Frontmost => {
                 let matched = matches!(
                     self.app_rule_for_target(frontmost),
@@ -1386,7 +1431,7 @@ impl Controller {
         }
         let (generation, _) = prepared?;
         let focus = match start {
-            GuiStartOrigin::Shortcut(None) => None,
+            GuiStartOrigin::Shortcut(None) | GuiStartOrigin::Menu { target: None, .. } => None,
             _ if self.automatic => original.history_focus,
             _ => panel_focus(rule_target),
         };
@@ -1464,6 +1509,7 @@ impl Controller {
             }
         }
         self.discard_recent_dictation_candidate();
+        self.recorded_menu = None;
         self.recorded_output = if let Some((context, output)) = gui_settings {
             self.gui_result_context = context;
             output
@@ -1536,6 +1582,22 @@ impl Controller {
         self.submit();
         Some(generation)
     }
+    pub(crate) fn stop_from_menu(&mut self, target_restored: bool) {
+        if let Some(controls) = &self.recorded_menu {
+            controls.restoring_for_stop.set(false);
+        }
+        if !target_restored
+            && self.gui_owns_delivery
+            && matches!(self.state.phase, Phase::Recording | Phase::Transcribing)
+        {
+            self.delivery.mark_menu_focus_lost();
+            self.gui_diagnostics.abandon_stages();
+        }
+        if self.state.phase == Phase::Recording {
+            self.stop();
+        }
+    }
+
     pub fn stop(&mut self) {
         if self.opening_microphone() {
             self.cancel();
@@ -1565,7 +1627,7 @@ impl Controller {
     fn finish_capture(&mut self, recording: Result<Arc<Recording>, String>) {
         match recording {
             Ok(recording) => {
-                if self.recorded_output.is_identity() {
+                if self.recorded_menu.is_none() && self.recorded_output.is_identity() {
                     self.delivery_status = self.delivery.finish_preview();
                 } else if self.allow_delivery && self.delivery.failure_stage().is_none() {
                     self.delivery_status = "文字处理完成后，再输入最终文字。".into();
@@ -2091,8 +2153,10 @@ impl Controller {
         }
         self.transcript = text;
         self.visible_transcript = Some(VisibleTranscript::Preview(generation));
-        // An append-only target cannot undo raw partial text after correction.
-        if self.recorded_output.is_identity() {
+        // Menu recording can temporarily give the popover focus during Stop.
+        // Its final result uses the ordinary delivery guard after that handoff.
+        // An append-only target also cannot undo raw partial text after correction.
+        if self.recorded_menu.is_none() && self.recorded_output.is_identity() {
             self.delivery_status = self.delivery.preview(&self.transcript);
         }
     }
@@ -2532,7 +2596,14 @@ impl Controller {
         if self.state.phase == Phase::Recording && self.seconds() >= 180 {
             self.stop();
         }
-        let completion = if self.capture_stop.is_some() {
+        // A limit or shortcut can stop capture before the menu restores focus.
+        // Keep the result queued until that generation's Stop handoff settles.
+        let menu_stop_pending = matches!(self.state.phase, Phase::Recording | Phase::Transcribing)
+            && self
+                .recorded_menu
+                .as_ref()
+                .is_some_and(|controls| controls.restoring_for_stop.get());
+        let completion = if self.capture_stop.is_some() || menu_stop_pending {
             None
         } else if self.deferred_completion.is_some() {
             self.deferred_completion.take()
@@ -3403,6 +3474,22 @@ pub(crate) mod stop_failure_regression {
                 "A用户B",
                 0,
             ),
+            (
+                "menu-final",
+                "测试",
+                DeliveryState::Confirmed,
+                None,
+                "A测试B",
+                1,
+            ),
+            (
+                "menu-target-lost",
+                "测试",
+                DeliveryState::NotSent,
+                Some("focus"),
+                "A|B",
+                0,
+            ),
             ("empty", "", DeliveryState::NotSent, None, "A|B", 0),
             ("whitespace", " \n", DeliveryState::NotSent, None, "A|B", 0),
             (
@@ -3434,7 +3521,14 @@ pub(crate) mod stop_failure_regression {
             assert!(c.transcript.is_empty());
             assert_eq!(receiver.borrow().writes, 0);
 
+            if matches!(case, "menu-final" | "menu-target-lost") {
+                c.recorded_menu = Some(Default::default());
+                c.update_dictation_partial(generation, "菜单预览".into());
+                assert_eq!(c.transcript, "菜单预览");
+                assert_eq!(receiver.borrow().writes, 0);
+            }
             match case {
+                "menu-target-lost" => c.delivery.mark_menu_focus_lost(),
                 "focus-change" => receiver.borrow_mut().focused = false,
                 "user-edit" => receiver.borrow_mut().snapshot.text = "A用户B".into(),
                 "unknown-write" => receiver.borrow_mut().write_error = true,
@@ -4070,6 +4164,187 @@ pub(crate) mod stop_failure_regression {
         }
     }
 
+    fn menu_terminal_stop() {
+        use crate::delivery::{
+            MenuControls, MenuInput,
+            model::{Failure, TerminalTarget},
+        };
+        use std::{cell::RefCell, rc::Rc};
+
+        #[derive(Default)]
+        struct Focus {
+            original: bool,
+            own_frontmost: bool,
+            key_window: Option<isize>,
+            external_input: bool,
+            writes: Vec<String>,
+        }
+        struct Receiver(MenuInput, Rc<RefCell<Focus>>);
+        impl TerminalTarget for Receiver {
+            fn current(&mut self) -> Result<(), Failure> {
+                let focus = self.1.borrow();
+                if focus.external_input {
+                    Err(Failure::UserInput)
+                } else if focus.original {
+                    Ok(())
+                } else {
+                    Err(Failure::FocusApplicationChanged)
+                }
+            }
+            fn idle(&mut self) -> Result<(), Failure> {
+                let focus = self.1.borrow();
+                if self
+                    .0
+                    .holds_idle_focus(focus.own_frontmost, focus.key_window)
+                {
+                    return if focus.external_input {
+                        Err(Failure::UserInput)
+                    } else {
+                        Ok(())
+                    };
+                }
+                drop(focus);
+                self.current()
+            }
+            fn post(&mut self, text: &str) -> Result<(), Failure> {
+                self.current()?;
+                self.1.borrow_mut().writes.push(text.into());
+                Ok(())
+            }
+            fn end(&mut self) {}
+        }
+
+        for (case, failure) in [
+            ("popover-and-handoff", None),
+            ("other-application", Some("focus")),
+            ("other-voiceport-window", Some("focus")),
+            ("other-voiceport-window-during-handoff", Some("focus")),
+            ("external-input", Some("userInput")),
+            ("restore-failed", Some("focus")),
+            ("limit-expired", Some("focus")),
+            ("toggle-expired", Some("focus")),
+            ("toggle-restored", None),
+        ] {
+            let controls = Rc::new(MenuControls::default());
+            let focus = Rc::new(RefCell::new(Focus {
+                original: true,
+                ..Focus::default()
+            }));
+            let mut fixture = Fixture::with_start(Input::Valid, |c| {
+                let (generation, _) = c
+                    .prepare_start_with(StartProfile::Gui(None), true, |delivery| {
+                        delivery.begin_fixture_terminal(Box::new(Receiver(
+                            controls.clone(),
+                            focus.clone(),
+                        )))
+                    })
+                    .unwrap();
+                c.recorded_menu = Some(controls.clone());
+                generation
+            });
+            let c = &mut fixture.controller;
+            let worker = controlled_worker(c, 1);
+            controls.panel_window.set(10);
+            {
+                let mut focus = focus.borrow_mut();
+                focus.original = false;
+                focus.own_frontmost = case != "other-application";
+                focus.key_window = Some(if case == "other-voiceport-window" {
+                    11
+                } else {
+                    10
+                });
+                focus.external_input = case == "external-input";
+            }
+            c.poll();
+            assert!(focus.borrow().writes.is_empty(), "{case}");
+            let competing_stop =
+                matches!(case, "limit-expired" | "toggle-expired" | "toggle-restored");
+            if competing_stop
+                || matches!(
+                    case,
+                    "popover-and-handoff" | "other-voiceport-window-during-handoff"
+                )
+            {
+                controls.restoring_for_stop.set(true);
+                controls.panel_window.set(0);
+                focus.borrow_mut().key_window =
+                    (case == "other-voiceport-window-during-handoff").then_some(11);
+                c.poll();
+                assert_eq!(
+                    c.delivery.failure_stage(),
+                    focus.borrow().key_window.map(|_| "focus")
+                );
+            }
+            let generation = c.state.generation();
+            let publish_result = || {
+                assert_eq!(
+                    worker.started.recv_timeout(Duration::from_secs(5)).unwrap(),
+                    generation
+                );
+                worker.reply.send(Ok("终端结果".into())).unwrap();
+                worker
+                    .published
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap();
+            };
+            if competing_stop {
+                if case == "limit-expired" {
+                    c.events_tx
+                        .send((generation, AudioEvent::LimitReached))
+                        .unwrap();
+                    c.poll();
+                } else {
+                    c.stop();
+                }
+                assert_eq!(c.state.phase, Phase::Transcribing);
+                assert!(controls.restoring_for_stop.get());
+            }
+            let early_completion = case == "toggle-restored";
+            if early_completion {
+                focus.borrow_mut().original = true;
+                publish_result();
+                c.poll();
+                assert_eq!(c.state.phase, Phase::Transcribing);
+                assert!(focus.borrow().writes.is_empty());
+            }
+            controls.panel_window.set(0);
+            let restored = !matches!(case, "restore-failed" | "limit-expired" | "toggle-expired");
+            c.stop_from_menu(restored);
+            assert!(!controls.restoring_for_stop.get());
+            focus.borrow_mut().original = true;
+            if !early_completion {
+                publish_result();
+            }
+            c.poll();
+            c.poll();
+            let receipt = c.gui_dictation_receipt().unwrap();
+            assert_eq!(receipt.method.as_deref(), Some("terminal"));
+            assert_eq!(receipt.failure_stage.as_deref(), failure, "{case}");
+            assert_eq!(
+                receipt.delivery.submitted_operations,
+                usize::from(failure.is_none()),
+                "{case}"
+            );
+            assert_eq!(receipt.delivery.confirmed_operations, 0, "{case}");
+            assert_eq!(c.transcript, "终端结果");
+            let writes = &focus.borrow().writes;
+            assert_eq!(
+                writes.concat(),
+                if failure.is_none() {
+                    "终端结果"
+                } else {
+                    ""
+                }
+            );
+            println!(
+                "gui-delivery: menu-terminal {case} writes={} failure={failure:?}",
+                writes.len()
+            );
+            worker.thread.join().unwrap();
+        }
+    }
+
     pub(crate) fn run(case: &str, main_thread: MainThreadMarker) {
         assert!(MainThreadMarker::new().is_some());
         match case {
@@ -4099,6 +4374,7 @@ pub(crate) mod stop_failure_regression {
             }
             "gui-delivery" => {
                 gui_delivery_without_devices();
+                menu_terminal_stop();
                 #[cfg(debug_assertions)]
                 super::dictation_workflow_tests::verify_manual_scene_history_and_repaste(true);
                 #[cfg(all(debug_assertions, target_arch = "aarch64"))]

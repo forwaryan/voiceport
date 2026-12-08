@@ -930,6 +930,10 @@ impl<T: PasteTarget> MenuPaste<T> {
 pub trait TerminalTarget {
     /// Includes exact app/element, permissions, monitor and user input checks.
     fn current(&mut self) -> Result<(), Failure>;
+    /// Check an idle recording with no text queued for the terminal.
+    fn idle(&mut self) -> Result<(), Failure> {
+        self.current()
+    }
     /// Revalidates for each Unicode event chunk. No Delete or Return events.
     fn post(&mut self, text: &str) -> Result<(), Failure>;
     fn end(&mut self);
@@ -938,6 +942,9 @@ pub trait TerminalTarget {
 impl<T: TerminalTarget + ?Sized> TerminalTarget for Box<T> {
     fn current(&mut self) -> Result<(), Failure> {
         (**self).current()
+    }
+    fn idle(&mut self) -> Result<(), Failure> {
+        (**self).idle()
     }
     fn post(&mut self, text: &str) -> Result<(), Failure> {
         (**self).post(text)
@@ -1067,6 +1074,10 @@ impl<T: TerminalTarget> Terminal<T> {
             return Ok(true);
         }
         let result = (|| {
+            if !self.finalizing && self.pending.is_empty() {
+                self.target.idle()?;
+                return Ok(false);
+            }
             self.check()?;
             if let Some(chunk) = self.pending.pop_front() {
                 self.receipt.attempting();

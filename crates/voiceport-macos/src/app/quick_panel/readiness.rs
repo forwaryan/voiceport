@@ -40,6 +40,7 @@ pub(super) struct Readiness<'a> {
 }
 
 impl<'a> Readiness<'a> {
+    #[cfg(debug_assertions)]
     pub(super) fn read(c: &'a Controller, snapshot: &menu_surface::Snapshot) -> Self {
         Self::project(
             c,
@@ -96,9 +97,8 @@ impl<'a> Readiness<'a> {
         } else {
             (false, None)
         };
-        // Match exactly the frontmost route used by the menu's Controller start.
-        // The catalog is the read-only snapshot. Startup still pins the source,
-        // validates local files and acquires the current input target.
+        // Preview the rules for the application's bound start target. The
+        // Controller still validates the source and input position on Start.
         match c.app_rule_for_target(target.as_ref()) {
             AppRuleSelection::Application {
                 preset,

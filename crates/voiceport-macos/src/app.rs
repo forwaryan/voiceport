@@ -426,7 +426,9 @@ define_class!(
         }
         #[unsafe(method(cancel:))]
         fn cancel_action(&self, _sender: Option<&AnyObject>) {
-            if !self.cancel_shortcut_session() { self.with_controller(|c| c.cancel()); }
+            if !self.cancel_quick_handoff() && !self.cancel_shortcut_session() {
+                self.with_controller(|c| c.cancel());
+            }
             self.refresh();
         }
         #[unsafe(method(retry:))]
@@ -617,6 +619,7 @@ define_class!(
                 return;
             }
             self.poll_shortcut();
+            self.poll_quick_dictation();
             let permission_reply = self.ivars().permission_rx.borrow().as_ref().and_then(|rx| rx.try_recv().ok());
             if let Some((_, crate::audio::AudioEvent::Permissions { .. })) = permission_reply {
                 self.ivars().permission_rx.borrow_mut().take();

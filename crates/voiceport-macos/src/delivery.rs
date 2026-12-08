@@ -13,7 +13,30 @@ pub(crate) use native::acceptance_fixture::{
 #[doc(hidden)]
 pub mod model;
 mod native;
-pub(crate) use native::overlay_focus::OverlayFocus;
+pub(crate) use native::overlay_focus::{MenuFocus, OverlayFocus};
+
+/// The controls for one menu recording, shared with the input monitor.
+pub(crate) type MenuInput = std::rc::Rc<MenuControls>;
+
+#[derive(Default)]
+pub(crate) struct MenuControls {
+    pub status_window: isize,
+    pub panel_window: std::cell::Cell<isize>,
+    pub restoring_for_stop: std::cell::Cell<bool>,
+}
+
+impl MenuControls {
+    pub(crate) fn holds_idle_focus(
+        &self,
+        own_app_frontmost: bool,
+        key_window: Option<isize>,
+    ) -> bool {
+        let panel = self.panel_window.get();
+        own_app_frontmost
+            && ((panel > 0 && key_window == Some(panel))
+                || (self.restoring_for_stop.get() && key_window.is_none()))
+    }
+}
 
 use model::{
     ChunkedInput, Failure, MenuPaste, OwnedSpan, PasteTarget, Target, Terminal, TerminalTarget,
@@ -142,7 +165,26 @@ impl Delivery {
     ) -> Result<(), String> {
         let shortcut = self.stop_shortcut;
         self.begin_with_capture(|| {
-            native::capture(target, shortcut, original_application, acceptance)
+            native::capture(target, shortcut, original_application, acceptance, None)
+        })
+    }
+
+    pub(crate) fn begin_from_menu(
+        &mut self,
+        target: Option<&model::ApplicationTarget>,
+        original: &mut OriginalApplication,
+        focus: Option<&MenuFocus>,
+        controls: MenuInput,
+    ) -> Result<(), String> {
+        let shortcut = self.stop_shortcut;
+        self.begin_with_capture(|| {
+            native::capture(
+                target,
+                shortcut,
+                Some(original),
+                None,
+                Some((focus, controls)),
+            )
         })
     }
 
@@ -157,6 +199,14 @@ impl Delivery {
     /// caller supplies the whole target boundary, so native capture is skipped.
     pub(crate) fn begin_fixture(&mut self, target: Box<dyn Target>) -> Result<(), String> {
         self.begin_with_capture(|| Ok(native::Captured::Ordinary(target)))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn begin_fixture_terminal(
+        &mut self,
+        target: Box<dyn TerminalTarget>,
+    ) -> Result<(), String> {
+        self.begin_with_capture(|| Ok(native::Captured::Terminal(target)))
     }
 
     #[cfg(debug_assertions)]
@@ -278,6 +328,10 @@ impl Delivery {
     pub fn failure_stage(&self) -> Option<&'static str> {
         self.failure.map(Failure::stage)
     }
+    pub(crate) fn mark_menu_focus_lost(&mut self) {
+        self.failure.get_or_insert(Failure::FocusApplicationChanged);
+    }
+
     pub(crate) fn original_focus_changed(&self) -> bool {
         matches!(
             self.failure,

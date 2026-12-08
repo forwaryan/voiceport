@@ -148,11 +148,52 @@ pub(super) fn needs_compatibility(element: &OwnedCf) -> Result<bool, Failure> {
     Ok(false)
 }
 
+struct ClipboardFocus {
+    window: OwnedCf,
+    element: Option<OwnedCf>,
+    selection: Option<TextRange>,
+}
+
+impl ClipboardFocus {
+    fn validate(
+        &self,
+        pid: libc::pid_t,
+        bundle: &str,
+        current: impl FnOnce() -> Result<OwnedCf, Failure>,
+    ) -> Result<(), Failure> {
+        let window = application_window(pid)?;
+        if unsafe { CFEqual(window.0, self.window.0) } == 0 {
+            return Err(Failure::FocusElementChanged);
+        }
+        if bundle == WECHAT && self.element.is_none() {
+            wechat::check_window(&window)?;
+        }
+        match (&self.element, current()) {
+            (Some(original), Ok(current)) => {
+                if unsafe { CFEqual(original.0, current.0) } == 0 {
+                    return Err(Failure::FocusElementChanged);
+                }
+                check_element(&current)?;
+                if let Some(original) = self.selection {
+                    let range = attribute(current.0, "AXSelectedTextRange")
+                        .map_err(|_| Failure::Selection)?;
+                    if selection_range(&range)? != original {
+                        return Err(Failure::Selection);
+                    }
+                }
+                Ok(())
+            }
+            (None, Err(failure)) if self.selection.is_none() && missing_focus(failure) => Ok(()),
+            (_, Err(failure)) => Err(failure),
+            (None, Ok(_)) => Err(Failure::FocusElementChanged),
+        }
+    }
+}
+
 pub(super) struct ClipboardTarget {
     pid: libc::pid_t,
     bundle: String,
-    window: OwnedCf,
-    element: Option<OwnedCf>,
+    focus: ClipboardFocus,
     monitor: UserMonitor,
     initial_clipboard: isize,
     owned_clipboard: Option<isize>,
@@ -166,15 +207,23 @@ impl ClipboardTarget {
         bundle: String,
         element: Option<OwnedCf>,
         monitor: UserMonitor,
+        menu_focus: Option<&overlay_focus::MenuFocus>,
     ) -> Result<Self, Failure> {
         if !generic_clipboard_fallback(&bundle) {
             return Err(Failure::Role);
         }
+        let window = application_window(pid)?;
+        let selection = menu_focus
+            .map(|focus| focus.selection_in(&window))
+            .transpose()?;
         let target = Self {
             pid,
             bundle,
-            window: application_window(pid)?,
-            element,
+            focus: ClipboardFocus {
+                window,
+                element,
+                selection,
+            },
             monitor,
             initial_clipboard: NSPasteboard::generalPasteboard().changeCount(),
             owned_clipboard: None,
@@ -200,24 +249,7 @@ impl ClipboardTarget {
         if pid != self.pid || bundle != self.bundle {
             return Err(Failure::FocusApplicationChanged);
         }
-        let window = application_window(pid)?;
-        if unsafe { CFEqual(window.0, self.window.0) } == 0 {
-            return Err(Failure::FocusElementChanged);
-        }
-        if self.bundle == WECHAT && self.element.is_none() {
-            wechat::check_window(&window)?;
-        }
-        match (&self.element, focused(pid)) {
-            (Some(original), Ok(current)) => {
-                if unsafe { CFEqual(original.0, current.0) } == 0 {
-                    return Err(Failure::FocusElementChanged);
-                }
-                check_element(&current)?;
-            }
-            (None, Err(failure)) if missing_focus(failure) => {}
-            (_, Err(failure)) => return Err(failure),
-            (None, Ok(_)) => return Err(Failure::FocusElementChanged),
-        }
+        self.focus.validate(pid, &bundle, || focused(pid))?;
         let expected = self.owned_clipboard.unwrap_or(self.initial_clipboard);
         if expected < 0 || NSPasteboard::generalPasteboard().changeCount() != expected {
             return Err(Failure::ClipboardChanged);
@@ -288,6 +320,74 @@ impl PasteTarget for ClipboardTarget {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn menu_paste_preserves_original_selection_until_post() {
+        struct Paste {
+            focus: ClipboardFocus,
+            pid: libc::pid_t,
+            copies: Rc<Cell<usize>>,
+            posts: Rc<Cell<usize>>,
+        }
+        impl PasteTarget for Paste {
+            fn check(&mut self) -> Result<(), Failure> {
+                self.focus.validate(self.pid, "com.example.Editor", || {
+                    application_element(self.pid, "AXFocusedUIElement")
+                })
+            }
+            fn prepare(&mut self, _: &str) -> Result<(), Failure> {
+                self.copies.set(self.copies.get() + 1);
+                Ok(())
+            }
+            fn ready(&mut self) -> Result<bool, Failure> {
+                Ok(true)
+            }
+            fn paste(&mut self) -> Result<(), Failure> {
+                self.posts.set(self.posts.get() + 1);
+                Ok(())
+            }
+            fn abandon(&mut self) {}
+        }
+
+        for change in [None, Some("before-copy"), Some("before-post")] {
+            let prefs = Box::leak(Box::new(crate::acceptance::tests::preferences()));
+            let _fixture = acceptance_fixture::Fixture::new(prefs);
+            let pid = prefs.orca_pid;
+            let element = application_element(pid, "AXFocusedUIElement").unwrap();
+            let selection =
+                selection_range(&attribute(element.0, "AXSelectedTextRange").unwrap()).unwrap();
+            let copies = Rc::new(Cell::new(0));
+            let posts = Rc::new(Cell::new(0));
+            let mut paste = model::MenuPaste::capture(Paste {
+                focus: ClipboardFocus {
+                    window: application_window(pid).unwrap(),
+                    element: Some(element),
+                    selection: Some(selection),
+                },
+                pid,
+                copies: copies.clone(),
+                posts: posts.clone(),
+            })
+            .unwrap();
+            if change == Some("before-copy") {
+                acceptance_fixture::Fixture::select_first_character();
+                assert_eq!(paste.submit("合成结果"), Err(Failure::Selection));
+                assert_eq!(copies.get(), 0);
+            } else {
+                paste.submit("合成结果").unwrap();
+                assert_eq!(copies.get(), 1);
+                if change == Some("before-post") {
+                    acceptance_fixture::Fixture::select_first_character();
+                    assert_eq!(paste.poll(), Err(Failure::Selection));
+                } else {
+                    assert_eq!(paste.poll(), Ok(true));
+                }
+            }
+            assert_eq!(posts.get(), usize::from(change.is_none()), "{change:?}");
+            assert_eq!(paste.receipt().submitted_operations, posts.get());
+            assert!(!paste.has_pending());
+        }
+    }
 
     #[test]
     fn paste_waits_for_each_conflicting_modifier_and_resumes_after_release() {

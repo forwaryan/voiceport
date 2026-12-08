@@ -92,7 +92,11 @@ impl Snapshot {
     pub(super) fn read(d: &Delegate, c: &Controller, trusted: bool) -> Self {
         let iv = d.ivars();
         let preparing = iv.permission_rx.borrow().is_some();
-        let returning = iv.pending_hotkey.borrow().is_some();
+        let returning = iv.pending_hotkey.borrow().is_some()
+            || iv
+                .quick_panel
+                .get()
+                .is_some_and(quick_panel::QuickPanel::dictation_handoff_pending);
         let locked = d.settings_locked() || iv.quitting.get();
         let hotkey_failed = iv.hotkey_error.borrow().is_some();
         let opening = c.opening_microphone();
@@ -336,10 +340,11 @@ impl Delegate {
         }
         let slot = iv.controller.borrow();
         if let Some(c) = slot.as_ref() {
-            let visible = iv
-                .quick_panel
-                .get()
-                .is_some_and(quick_panel::QuickPanel::is_shown);
+            let visible = !c.audio_input_busy()
+                && iv
+                    .quick_panel
+                    .get()
+                    .is_some_and(quick_panel::QuickPanel::is_shown);
             iv.menu_device.borrow_mut().poll(
                 c.microphone_uid.as_deref(),
                 visible,
@@ -602,7 +607,12 @@ fn set_menu_enabled(item: &NSMenuItem, enabled: bool) {
 }
 
 const DEVICE_REFRESH_INTERVAL: Duration = Duration::from_secs(5);
-pub(super) type DeviceResult = Result<Option<String>, String>;
+use crate::audio::devices::Device;
+
+pub(super) struct DeviceResult {
+    pub(super) label: Result<Option<String>, String>,
+    pub(super) inputs: Result<Vec<Device>, String>,
+}
 
 #[derive(Default)]
 pub(super) struct DeviceRefresh {
@@ -630,7 +640,7 @@ impl DeviceRefresh {
         if let Some((generation, receiver)) = &self.in_flight {
             let reply = match receiver.try_recv() {
                 Ok(result) => Some(result),
-                Err(TryRecvError::Disconnected) => Some(Err("读取中断".into())),
+                Err(TryRecvError::Disconnected) => Some(DeviceResult::failed("读取中断")),
                 Err(TryRecvError::Empty) => None,
             };
             if let Some(reply) = reply {
@@ -645,11 +655,16 @@ impl DeviceRefresh {
             match launch(self.preferred.clone()) {
                 Ok(receiver) => self.in_flight = Some((self.generation, receiver)),
                 Err(_) => {
-                    self.cached = Some(Err("无法启动设备读取".into()));
+                    self.cached = Some(DeviceResult::failed("无法启动设备读取"));
                     self.next = Some(now + DEVICE_REFRESH_INTERVAL);
                 }
             }
         }
+    }
+
+    pub(super) fn choices(&self, now: Instant) -> Option<&[Device]> {
+        self.next.filter(|deadline| now < *deadline)?;
+        self.cached.as_ref()?.inputs.as_deref().ok()
     }
 
     pub(super) fn label(&self, preferred: Option<&str>) -> String {
@@ -662,11 +677,21 @@ impl DeviceRefresh {
             .cached
             .as_ref()
             .filter(|_| self.preferred.as_deref() == preferred)
+            .map(|result| &result.label)
         {
             Some(Ok(Some(name))) => format!("{choice} · {name}"),
             Some(Ok(None)) if preferred.is_some() => "指定输入暂不可用 · 保留设置".into(),
             Some(Ok(None) | Err(_)) => format!("{choice} · 设备待确认"),
             None => choice.into(),
+        }
+    }
+}
+
+impl DeviceResult {
+    fn failed(message: &str) -> Self {
+        Self {
+            label: Err(message.into()),
+            inputs: Err(message.into()),
         }
     }
 }
@@ -677,7 +702,19 @@ fn query_device(preferred: Option<String>) -> std::io::Result<Receiver<DeviceRes
         .name("voiceport-menu-device".into())
         .spawn(move || {
             let result = objc2::rc::autoreleasepool(|_| {
-                crate::audio::devices::menu_input_name(preferred.as_deref())
+                use crate::audio::devices;
+                let inputs = devices::inputs();
+                let label = if let Some(uid) = preferred.as_deref() {
+                    inputs.as_ref().map_err(String::clone).map(|items| {
+                        items
+                            .iter()
+                            .find(|device| device.uid == uid)
+                            .map(Device::label)
+                    })
+                } else {
+                    devices::menu_input_name(None)
+                };
+                DeviceResult { label, inputs }
             });
             let _ = reply.send(result);
         })?;
