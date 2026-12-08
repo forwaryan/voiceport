@@ -258,16 +258,16 @@
   "lock_only_policy": "Not in this native target metadata graph; not labelled shipped or linked. Cargo.lock records public source/checksum. These excluded-platform packages are not included as runtime license material.",
   "build_inputs": {
     "Cargo.toml": "861ef94b960a0b79b4e50ce33cf5daf5c7afcc2c02b00d3b7f4abed8b3cba9ea",
-    "Cargo.lock": "b244e3fc67d10569ff8272bb68ba83693a8e50621aff2ec1c4ddf5bc623ff3f6",
+    "Cargo.lock": "55b8464b9a9c6f13056f75c034f37a3befc11a867ea0dd63d6df5c73d90b3666",
     "crates/voiceport-cli/Cargo.toml": "633e4b2c7675f36cbecc1b8cee832b397e8b3187b7e316a8948c6a7034ea82df",
-    "crates/voiceport-control/Cargo.toml": "a00a503f6d28be7bd668815b0633777e368bfe273a8b88d0545f6fbf12069942",
+    "crates/voiceport-control/Cargo.toml": "9a5c936d881673e69a8fa603231a51a52139a17482092a5593bc208bb627b50c",
     "crates/voiceport-core/Cargo.toml": "1c57e8973ff392e21970f70fcc63cd100132f16e4f4aa428c6102ffba15e9eaf",
     "crates/voiceport-macos/Cargo.toml": "90eecba18c5d36b16882e0f248f2dee7288bcfb8dd8b68a3e6364607e76ece6a",
     "crates/voiceport-windows/Cargo.toml": "65492ef3b0a058b1091695626dd63ebe82167fb48bb2dddd66f0ca007a52d50d"
   },
   "schema": 1,
   "target": "aarch64-apple-darwin",
-  "cargo_lock_sha256": "b244e3fc67d10569ff8272bb68ba83693a8e50621aff2ec1c4ddf5bc623ff3f6",
+  "cargo_lock_sha256": "55b8464b9a9c6f13056f75c034f37a3befc11a867ea0dd63d6df5c73d90b3666",
   "policy": "Overinclusive source materials. runtime means reachable normal target dependency, NOT proof every object is linked; build includes proc macros/build tools; dev and other-platform/lock-only are separately labelled. Complete notice-bearing source files are supplementary attribution material, not build inputs.",
   "packages": [
     {
@@ -9940,6 +9940,7 @@
       "enabled_features": [
         "default",
         "rng",
+        "serde",
         "std",
         "v4"
       ],
