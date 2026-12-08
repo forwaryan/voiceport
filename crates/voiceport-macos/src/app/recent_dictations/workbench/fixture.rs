@@ -72,7 +72,7 @@ fn check_upgraded_workbench(mtm: MainThreadMarker, defaults: &NSUserDefaults, ou
     page.refresh_from_owner();
     assert!(!controls.rows[0].isHidden());
     assert!(!contains_control(
-        &page,
+        page,
         ns_string!("voiceport.workbench.history.keep")
     ));
     click(&controls.rows[0]);
