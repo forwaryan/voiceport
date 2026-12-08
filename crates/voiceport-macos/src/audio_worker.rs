@@ -1,6 +1,10 @@
 //! One native audio operation at a time. AppKit owns only commands and plain
 //! replies. A blocked framework call keeps the slot until native teardown ends.
-use super::{CaptureMeter, EventSender, Recorder, Recovery, devices};
+use super::{
+    CaptureMeter, EventSender, Recorder, Recovery,
+    capture_trace::{self, Stage, Trace},
+    devices,
+};
 use crate::{local_audio, storage::Recording};
 use std::{
     sync::{
@@ -27,10 +31,14 @@ pub(crate) struct Lane {
     pub(crate) fixture: Option<devices::fixture::Backend>,
 }
 
-struct Reservation(Arc<AtomicBool>);
+struct Reservation(Arc<AtomicBool>, Option<Trace>);
 impl Drop for Reservation {
     fn drop(&mut self) {
-        self.0.store(false, Ordering::Release);
+        if let Some(trace) = &self.1 {
+            trace.release(&self.0);
+        } else {
+            self.0.store(false, Ordering::Release);
+        }
     }
 }
 
@@ -48,19 +56,38 @@ impl Lane {
     }
 
     pub(super) fn spawn(&self, run: impl FnOnce() + Send + 'static) -> Result<(), String> {
+        self.spawn_inner(None, run)
+    }
+
+    fn spawn_inner(
+        &self,
+        trace: Option<Trace>,
+        run: impl FnOnce() + Send + 'static,
+    ) -> Result<(), String> {
         if self.reserved.swap(true, Ordering::AcqRel) {
             return Err(AUDIO_BUSY.into());
         }
-        let reservation = Reservation(self.reserved.clone());
+        if let Some(trace) = &trace {
+            trace.reserve();
+        }
+        let reservation = Reservation(self.reserved.clone(), trace);
         #[cfg(debug_assertions)]
         let fixture = self.fixture.clone();
         std::thread::Builder::new()
             .name("voiceport-audio".into())
             .spawn(move || {
-                let _reservation = reservation;
                 #[cfg(debug_assertions)]
                 devices::fixture::set_current(fixture);
-                objc2::rc::autoreleasepool(|_| run());
+                if let Some(trace) = &reservation.1 {
+                    trace.set_current();
+                }
+                objc2::rc::autoreleasepool(|_| {
+                    run();
+                    if let Some(trace) = &reservation.1 {
+                        trace.set_stage(Stage::Releasing);
+                    }
+                });
+                drop(reservation);
             })
             .map(|_| ()) // Dropping the handle never joins the native thread.
             .map_err(|_| "无法启动音频线程，请重试。".into())
@@ -196,6 +223,7 @@ pub(crate) struct Capture {
     pub deadline: Instant,
     pub replies: Receiver<Reply>,
     pub initial_frames: Option<super::InitialFrames>,
+    pub first_frame_deadline: Option<Instant>,
     pub meter: Option<CaptureMeter>,
     commands: SyncSender<Command>,
     activity: Activity,
@@ -206,7 +234,8 @@ pub(crate) struct Capture {
 }
 
 impl Capture {
-    pub fn begin(lane: &Lane, start: Start) -> Result<Self, String> {
+    pub fn begin(lane: &Lane, trace: Trace, start: Start) -> Result<Self, String> {
+        trace.set_stage(Stage::Opening);
         let (commands, command_rx) = mpsc::sync_channel(1);
         let (reply_tx, replies) = mpsc::channel();
         let activity = Activity::default();
@@ -223,11 +252,11 @@ impl Capture {
             input_lost: input_lost.clone(),
         };
         let worker_recording = pending_recording.clone();
-        lane.spawn(move || {
-            let result = worker.run(start, deadline, &worker_recording);
-            if let Err(error) = result
+        lane.spawn_inner(Some(trace.clone()), move || {
+            if let Err(error) = worker.run(start, deadline, &worker_recording, &trace)
                 && !worker.activity.cancelled()
             {
+                trace.worker_failed();
                 let _ = worker.replies.send(Reply::Failed(error));
             }
         })?;
@@ -236,6 +265,7 @@ impl Capture {
             deadline,
             replies,
             initial_frames: None,
+            first_frame_deadline: None,
             meter: None,
             commands,
             activity,
@@ -284,6 +314,36 @@ impl Capture {
     pub fn checking(&self) -> Option<u64> {
         let check = self.checking.load(Ordering::Acquire);
         (check % 2 == 1).then_some(check)
+    }
+
+    pub fn waiting_for_first_frame(&self) -> bool {
+        self.initial_frames
+            .as_ref()
+            .is_some_and(|frames| !frames.received())
+    }
+
+    pub fn expire_first_frame(&mut self, now: Instant) -> bool {
+        if self
+            .first_frame_deadline
+            .is_none_or(|deadline| now < deadline)
+        {
+            return false;
+        }
+        self.first_frame_deadline = None;
+        if self
+            .initial_frames
+            .as_ref()
+            .is_some_and(|frames| frames.expire())
+        {
+            // Revoke the session before reporting. Do not let a worker try to
+            // recover a tap that the Controller just expired.
+            self.activity
+                .0
+                .store(Activity::CANCELLED, Ordering::Release);
+            true
+        } else {
+            false
+        }
     }
 
     pub fn take_first_frame(&self) -> bool {
@@ -367,6 +427,7 @@ impl Worker {
         start: Start,
         deadline: Instant,
         pending_recording: &Mutex<Option<Arc<Recording>>>,
+        trace: &Trace,
     ) -> Result<(), String> {
         let push = |reply| self.replies.send(reply).map_err(|_| CANCELLED.to_owned());
         let check = || self.check(deadline);
@@ -375,6 +436,8 @@ impl Worker {
         let input = objc2::rc::autoreleasepool(|_| {
             Recorder::prepare_input(start.preferred_uid.as_deref(), &check)
         })?;
+        capture_trace::clear_system_error();
+        trace.set_stage(Stage::Starting);
         let commit = || {
             push(Reply::Prepared)?;
             match self
@@ -410,6 +473,8 @@ impl Worker {
                 },
             )
         })?;
+        capture_trace::clear_system_error();
+        trace.set_stage(Stage::FirstFrame);
         push(Reply::Started {
             preview,
             lease: recorder.lease().expect("started recorder owns its lease"),
@@ -420,6 +485,8 @@ impl Worker {
         loop {
             match self.commands.recv_timeout(AUDIO_POLL) {
                 Ok(Command::Stop) if !self.activity.cancelled() => {
+                    capture_trace::clear_system_error();
+                    trace.set_stage(Stage::Stopping);
                     let deadline = Instant::now() + WAIT;
                     let loss = objc2::rc::autoreleasepool(|_| recorder.interrupted_at_stop());
                     if loss.is_some() {
@@ -456,6 +523,7 @@ impl Worker {
             if self.activity.stopping() {
                 continue;
             }
+            trace.set_stage(Stage::CheckingInput);
             self.checking.fetch_add(1, Ordering::Release);
             let deadline = Instant::now() + WAIT;
             let recover = || {
@@ -472,6 +540,7 @@ impl Worker {
                     preferred_uid.as_deref(),
                     &recover,
                     || {
+                        trace.set_stage(Stage::Recovering);
                         self.input_lost.store(true, Ordering::Release);
                         push(Reply::Recovering)
                     },
@@ -494,6 +563,15 @@ impl Worker {
                     return self.finish_interruption(recorder, reason, deadline);
                 }
             }
+            capture_trace::clear_system_error();
+            let awaiting_frame = recorder
+                .initial_frames()
+                .is_some_and(|frames| !frames.received());
+            trace.set_stage(if awaiting_frame {
+                Stage::FirstFrame
+            } else {
+                Stage::Recording
+            });
             self.checking.fetch_add(1, Ordering::Release);
         }
     }
@@ -515,6 +593,7 @@ mod tests {
         };
         let mut capture = Capture::begin(
             &lane,
+            Trace::new(1, capture_trace::Origin::Other, None),
             Start {
                 generation: 1,
                 events: mpsc::channel().0,
@@ -599,6 +678,7 @@ mod tests {
             };
             let mut capture = Capture::begin(
                 &lane,
+                Trace::new(1, capture_trace::Origin::Other, None),
                 Start {
                     generation: 1,
                     events: mpsc::channel().0,

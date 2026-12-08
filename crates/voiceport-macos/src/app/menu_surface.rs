@@ -106,7 +106,18 @@ impl Snapshot {
         let capture_stage = c.capture_stage();
         use StatusAppearance::{Attention, Ready, Recording, Working};
         let (appearance, state) = if let Some(notice) = release_notice {
-            (Working, notice)
+            (
+                if c.audio_capture_fault().is_some() {
+                    Attention
+                } else {
+                    Working
+                },
+                notice,
+            )
+        } else if c.state.phase == Phase::Failed
+            && let Some(fault) = c.audio_capture_fault()
+        {
+            (Attention, fault.stage.failure_title())
         } else if let Some(stage) = capture_stage {
             let appearance = if recording { Recording } else { Working };
             (appearance, stage.title())

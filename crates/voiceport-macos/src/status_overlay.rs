@@ -1,5 +1,8 @@
 //! Content-free projection of the current GUI dictation attempt.
-use crate::lifecycle::{Lifecycle, Phase};
+use crate::{
+    audio::capture_trace,
+    lifecycle::{Lifecycle, Phase},
+};
 use voiceport_control::TranscriptionState;
 
 pub(crate) const WAITING_FOR_AUDIO_RELEASE: &str = "正在等待音频设备释放";
@@ -8,6 +11,8 @@ pub(crate) const WAITING_FOR_AUDIO_RELEASE: &str = "正在等待音频设备释�
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum CaptureStage {
     Opening,
+    Starting,
+    FirstFrame,
     Recording,
     Recovering,
     Resumed,
@@ -19,6 +24,8 @@ impl CaptureStage {
     pub(crate) fn title(self) -> &'static str {
         match self {
             Self::Opening => "正在打开麦克风",
+            Self::Starting => "正在启动录音",
+            Self::FirstFrame => "正在等待首个音频帧",
             Self::Recording | Self::Resumed => "正在录音",
             Self::Recovering => "正在恢复麦克风",
             Self::Disconnected => "麦克风已断开",
@@ -33,6 +40,7 @@ pub(crate) enum Stage {
     Capture(CaptureStage),
     Transcribing,
     Delivering,
+    CaptureFailed(capture_trace::Stage),
 }
 
 impl Stage {

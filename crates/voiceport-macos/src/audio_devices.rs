@@ -1,5 +1,6 @@
 //! CoreAudio input inventory and verified, per-engine input routing. Never sets
 //! the Mac's default device. HAL object IDs are transient; only UIDs are saved.
+use super::capture_trace::{self, Stage};
 use core_foundation::{
     base::TCFType,
     string::{CFString, CFStringRef},
@@ -491,6 +492,7 @@ pub(super) fn system_input_preview() -> Result<Device, String> {
 
 fn binding_status(code: i32) -> Result<(), OpenError> {
     status(code).map_err(|message| {
+        capture_trace::native_failed(Some(code as isize));
         if code == kAudioHardwareIllegalOperationError {
             OpenError::BindingRejected(message)
         } else {
@@ -500,15 +502,15 @@ fn binding_status(code: i32) -> Result<(), OpenError> {
 }
 
 fn engine_start_error(error: Retained<NSError>) -> OpenError {
-    if error.code() == kAudioHardwareIllegalOperationError as isize
-        && &*error.domain() == unsafe { NSOSStatusErrorDomain }
-    {
+    let os_status = (&*error.domain() == unsafe { NSOSStatusErrorDomain }).then(|| error.code());
+    capture_trace::native_failed(os_status);
+    if os_status == Some(kAudioHardwareIllegalOperationError as isize) {
         OpenError::EngineStartRejected(format!(
             "启动麦克风时系统音频拒绝操作（CoreAudio {}）。",
             error.code()
         ))
     } else {
-        OpenError::Unavailable(super::native_error(error))
+        OpenError::Unavailable("系统未能启动麦克风。".into())
     }
 }
 
@@ -564,6 +566,19 @@ impl TapGate {
             self.state_at(tap_now),
             Self::STARTING | Self::VERIFIED | Self::ADMITTING | Self::STREAMING
         )
+    }
+
+    /// A reconfigured tap keeps its own verified-frame deadline. Only expire a
+    /// never-reconfigured tap, atomically against a notification or first PCM.
+    pub(super) fn expire_unstarted(&self) -> bool {
+        self.state
+            .compare_exchange(
+                Self::STARTING,
+                Self::CLOSED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
     }
 
     fn awaiting_first_frame(state: u8) -> bool {
@@ -1077,6 +1092,8 @@ impl OpenInput {
             }
             Ok(())
         };
+        capture_trace::clear_system_error();
+        let _opening = capture_trace::enter(Stage::Opening);
         check_admission()?;
         if crate::acceptance::current().is_some() {
             let pinned = verify_acceptance_input(device);
@@ -1101,7 +1118,10 @@ impl OpenInput {
         check()?;
         let engine = unsafe { AVAudioEngine::new() };
         check()?;
-        let node = unsafe { engine.inputNode() };
+        let node = {
+            let _input_node = capture_trace::enter(Stage::InputNode);
+            unsafe { engine.inputNode() }
+        };
         check()?;
         let unit = unsafe { node.audioUnit() };
         if unit.is_null() {
@@ -1183,9 +1203,12 @@ impl OpenInput {
             InputEngine::Synthetic(_) => unreachable!(),
         };
         check()?;
-        unsafe { native.engine.prepare() };
-        check()?;
-        let started = unsafe { native.engine.startAndReturnError() }.map_err(engine_start_error);
+        let started = {
+            let _starting = capture_trace::enter(Stage::Starting);
+            unsafe { native.engine.prepare() };
+            check()?;
+            unsafe { native.engine.startAndReturnError() }.map_err(engine_start_error)
+        };
         input.verify_opened(device, check, started)?;
         Ok((input, prepared))
     }
@@ -1402,6 +1425,7 @@ impl OpenInput {
 
 impl Drop for OpenInput {
     fn drop(&mut self) {
+        let _release = capture_trace::enter(Stage::Releasing);
         self.gate.close();
         match &self.native {
             InputEngine::Native(input) => unsafe {

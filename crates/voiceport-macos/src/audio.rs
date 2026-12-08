@@ -23,11 +23,13 @@ use std::marker::PhantomData;
 use std::path::Path;
 use std::ptr::NonNull;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Instant;
 
+#[path = "audio_capture_trace.rs"]
+pub(crate) mod capture_trace;
 #[path = "audio_diagnostics.rs"]
 pub(crate) mod diagnostics;
 use diagnostics::{
@@ -382,7 +384,10 @@ impl Recorder {
         let confirmed_loss = input.revoke_and_confirm_loss(route);
         self.fragment_ownership_verified &= confirmed_loss;
         self.route = None;
-        self.input.take(); // Drain and revoke old tap access before opening another one.
+        {
+            let _release = capture_trace::enter(capture_trace::Stage::Releasing);
+            self.input.take(); // Drain and revoke old tap access before opening another one.
+        }
         check()?;
         let stop_during_loss = || {
             let reason = "麦克风在结束录音前已断开。";
@@ -580,7 +585,10 @@ impl Recorder {
         if let Some(events) = self.events.take() {
             events.active.store(false, Ordering::Release);
         }
-        self.input.take();
+        {
+            let _release = capture_trace::enter(capture_trace::Stage::Releasing);
+            self.input.take();
+        }
         self.published_level = None;
         if let Some(sink) = self.sink.take() {
             let (result, diagnostics) = sink.finish();
@@ -803,16 +811,39 @@ fn resolve_locale(language: &str, supported: &[String], preferred: &[String]) ->
     candidates.into_iter().next()
 }
 
-/// A one-shot signal from the sink, valid only while its original tap is live.
+/// One accepted frame is reported independently of whether the ready cue played.
+/// Expiry competes with the sink's first accepted frame, not with cue consumption.
 pub(crate) struct InitialFrames {
-    first_frame: Arc<AtomicBool>,
+    first_frame: Arc<AtomicU8>,
     tap: Weak<devices::TapGate>,
 }
 
 impl InitialFrames {
+    const WAITING: u8 = 0;
+    const RECEIVED: u8 = 1;
+    const CUE_CONSUMED: u8 = 2;
+
     fn take(&self) -> bool {
-        self.first_frame.swap(false, Ordering::AcqRel)
+        self.first_frame
+            .compare_exchange(
+                Self::RECEIVED,
+                Self::CUE_CONSUMED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
             && self.tap.upgrade().is_some_and(|tap| tap.is_valid())
+    }
+
+    fn received(&self) -> bool {
+        matches!(
+            self.first_frame.load(Ordering::Acquire),
+            Self::RECEIVED | Self::CUE_CONSUMED
+        )
+    }
+
+    fn expire(&self) -> bool {
+        self.tap.upgrade().is_some_and(|tap| tap.expire_unstarted())
     }
 }
 
@@ -830,7 +861,7 @@ impl CaptureMeter {
 }
 
 struct Sink {
-    first_frame: Arc<AtomicBool>,
+    first_frame: Arc<AtomicU8>,
     state: Mutex<SinkState>,
     events: Arc<Events>,
     speech_active: Arc<AtomicBool>,
@@ -953,7 +984,12 @@ impl Sink {
                             && state.frames > 0
                             && state.local_error.is_none() =>
                     {
-                        self.first_frame.store(true, Ordering::Release);
+                        let _ = self.first_frame.compare_exchange(
+                            InitialFrames::WAITING,
+                            InitialFrames::RECEIVED,
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                        );
                         None
                     }
                     Ok(true) => Some(AudioEvent::LimitReached),
@@ -968,7 +1004,12 @@ impl Sink {
                     }
                 };
             if event.is_some() {
-                self.first_frame.store(false, Ordering::Release);
+                let _ = self.first_frame.compare_exchange(
+                    InitialFrames::RECEIVED,
+                    InitialFrames::CUE_CONSUMED,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                );
                 state.diagnostics.clear_live_level();
             }
             let accepted = event.is_none() && state.frames > previous_frames;
@@ -1954,7 +1995,7 @@ mod tests {
             let (result, diagnostics) = sink.finish();
             let frames_observed = frames.unwrap_or(0);
             assert_eq!(
-                sink.first_frame.load(Ordering::Acquire),
+                sink.first_frame.load(Ordering::Acquire) == InitialFrames::RECEIVED,
                 frames_observed > 0,
                 "{case}"
             );
