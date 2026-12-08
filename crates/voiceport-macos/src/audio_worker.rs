@@ -223,7 +223,6 @@ pub(crate) struct Capture {
     pub deadline: Instant,
     pub replies: Receiver<Reply>,
     pub initial_frames: Option<super::InitialFrames>,
-    pub first_frame_deadline: Option<Instant>,
     pub meter: Option<CaptureMeter>,
     commands: SyncSender<Command>,
     activity: Activity,
@@ -265,7 +264,6 @@ impl Capture {
             deadline,
             replies,
             initial_frames: None,
-            first_frame_deadline: None,
             meter: None,
             commands,
             activity,
@@ -322,18 +320,11 @@ impl Capture {
             .is_some_and(|frames| !frames.received())
     }
 
-    pub fn expire_first_frame(&mut self, now: Instant) -> bool {
-        if self
-            .first_frame_deadline
-            .is_none_or(|deadline| now < deadline)
-        {
-            return false;
-        }
-        self.first_frame_deadline = None;
+    pub fn expire_first_frame(&self, now: Instant) -> bool {
         if self
             .initial_frames
             .as_ref()
-            .is_some_and(|frames| frames.expire())
+            .is_some_and(|frames| frames.expire(now))
         {
             // Revoke the session before reporting. Do not let a worker try to
             // recover a tap that the Controller just expired.

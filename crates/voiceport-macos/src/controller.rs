@@ -36,7 +36,7 @@ use latest_output::LatestOutput;
 
 use std::sync::Mutex;
 use std::{
-    path::{Path, PathBuf},
+    path::Path,
     sync::{
         Arc,
         mpsc::{self, Receiver, Sender, SyncSender, TryRecvError, TrySendError},
@@ -352,7 +352,7 @@ pub struct Controller {
     audio_lane: audio::Lane,
     capture: Option<Capture>,
     capture_trace: Option<AudioTrace>,
-    audio_capture_log: Option<PathBuf>,
+    audio_capture_log: Option<Arc<capture_trace::Journal>>,
     capture_failure_until: Option<Instant>,
     capture_incoming: Option<Incoming>,
     capture_route: Option<String>,
@@ -936,11 +936,13 @@ impl Controller {
     }
 
     pub(crate) fn set_audio_capture_socket(&mut self, path: &Path) {
-        self.audio_capture_log = Some(capture_trace::journal_path(path));
+        self.audio_capture_log = Some(capture_trace::Journal::for_socket(path));
     }
 
     pub(crate) fn audio_capture_log(&self) -> Option<&Path> {
-        self.audio_capture_log.as_deref()
+        self.audio_capture_log
+            .as_deref()
+            .map(capture_trace::Journal::path)
     }
 
     fn current_capture_trace(&self) -> Option<&AudioTrace> {
@@ -2400,6 +2402,14 @@ impl Controller {
             return;
         }
         let now = Instant::now();
+        if self.state.phase == Phase::Recording
+            && !capture.input_lost()
+            && capture.expire_first_frame(now)
+        {
+            let fault = self.note_audio_fault(Some(AudioStage::FirstFrame), AudioOutcome::Timeout);
+            self.fail_capture(fault.expect("native capture has a trace").message.into());
+            return;
+        }
         if opening {
             if !start_allowed(generation) {
                 self.cancel_released_shortcut();
@@ -2446,14 +2456,6 @@ impl Controller {
         } else {
             self.input_check = None;
         }
-        if self.state.phase == Phase::Recording
-            && !capture.input_lost()
-            && capture.expire_first_frame(now)
-        {
-            let fault = self.note_audio_fault(Some(AudioStage::FirstFrame), AudioOutcome::Timeout);
-            self.fail_capture(fault.expect("native capture has a trace").message.into());
-            return;
-        }
         let reply = match capture.replies.try_recv() {
             Ok(reply) => reply,
             Err(TryRecvError::Empty) => return,
@@ -2475,7 +2477,6 @@ impl Controller {
                 initial_frames,
                 meter,
             } if opening => {
-                capture.first_frame_deadline = initial_frames.as_ref().map(|_| now + audio::WAIT);
                 capture.initial_frames = initial_frames;
                 capture.meter = meter;
                 self.capture_route = Some(route);

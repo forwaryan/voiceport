@@ -46,6 +46,8 @@ struct State {
     explicit_attach_gate: QueryGate,
     matches_gate: QueryGate,
     sample_gate: QueryGate,
+    first_write_gate: QueryGate,
+    rejected_binding_gate: QueryGate,
     tap_clock_ms: AtomicU32,
     valid_host_time: AtomicBool,
     default_admission: Mutex<Weak<DefaultAdmission>>,
@@ -96,6 +98,8 @@ impl Backend {
             explicit_attach_gate: Mutex::default(),
             matches_gate: Mutex::default(),
             sample_gate: Mutex::default(),
+            first_write_gate: Mutex::default(),
+            rejected_binding_gate: Mutex::default(),
             tap_clock_ms: AtomicU32::new(0),
             valid_host_time: AtomicBool::new(true),
             default_admission: Mutex::default(),
@@ -169,6 +173,18 @@ impl Backend {
 
     pub(crate) fn block_next_samples(&self) -> (mpsc::SyncSender<()>, mpsc::Receiver<()>) {
         block_query(&self.0.sample_gate)
+    }
+
+    pub(crate) fn block_first_frame_write(&self) -> (mpsc::SyncSender<()>, mpsc::Receiver<()>) {
+        block_query(&self.0.first_write_gate)
+    }
+
+    pub(in crate::audio) fn after_first_frame_write(&self) {
+        pause_query(&self.0.first_write_gate);
+    }
+
+    pub(crate) fn block_rejected_binding(&self) -> (mpsc::SyncSender<()>, mpsc::Receiver<()>) {
+        block_query(&self.0.rejected_binding_gate)
     }
 
     pub(crate) fn block_next_default_query(&self) -> (mpsc::SyncSender<()>, mpsc::Receiver<()>) {
@@ -319,8 +335,13 @@ impl Backend {
             }
         }
         check()?;
-        if let Some(code) = self.0.next_binding_status.lock().unwrap().pop_front() {
-            binding_status(code)?;
+        let binding = self.0.next_binding_status.lock().unwrap().pop_front();
+        if let Some(code) = binding {
+            let result = binding_status(code);
+            if result.is_err() {
+                pause_query(&self.0.rejected_binding_gate);
+            }
+            result?;
         }
         let sample_rate = if device.id == 1 {
             self.0.first_input_rate.load(Ordering::Acquire) as f64

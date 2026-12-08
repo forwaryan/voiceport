@@ -37,7 +37,7 @@ use diagnostics::{
 };
 #[path = "audio_devices.rs"]
 pub(crate) mod devices;
-use devices::{InitialInput, OpenError, OpenInput, Route};
+use devices::{FirstFrameStep, InitialInput, OpenError, OpenInput, PublishFirstFrame, Route};
 #[path = "audio_level.rs"]
 pub(crate) mod level;
 #[path = "audio_recovery_pcm.rs"]
@@ -332,7 +332,14 @@ impl Recorder {
                 verify()?;
                 let bridge = recovery_pcm::FormatBridge::new(&input.format, &format)?;
                 let activity = activity.clone();
-                sink.attach(route, input, &verify, move || activity.accepting(), bridge)
+                sink.attach(
+                    route,
+                    input,
+                    &verify,
+                    move || activity.accepting(),
+                    bridge,
+                    true,
+                )
             })?;
             self.input = Some(input);
             self.route = Some(route);
@@ -467,6 +474,7 @@ impl Recorder {
                     &verify_recovery,
                     move || activity.accepting(),
                     bridge,
+                    false,
                 )
             },
         );
@@ -842,8 +850,10 @@ impl InitialFrames {
         )
     }
 
-    fn expire(&self) -> bool {
-        self.tap.upgrade().is_some_and(|tap| tap.expire_unstarted())
+    fn expire(&self, now: Instant) -> bool {
+        self.tap
+            .upgrade()
+            .is_some_and(|tap| tap.expire_initial_at(now))
     }
 }
 
@@ -892,16 +902,23 @@ impl Sink {
         check: &impl Fn() -> Result<(), String>,
         accepting: impl Fn() -> bool + Send + Sync + 'static,
         bridge: Option<recovery_pcm::FormatBridge>,
+        initial_recording: bool,
     ) -> Result<(), OpenError> {
         let sink = self.clone();
-        if let Some(bridge) = bridge {
-            let bridge = Mutex::new(bridge);
-            input.attach(route, check, accepting, move |buffer| {
-                sink.consume_replacement(&bridge, buffer);
-            })
-        } else {
-            input.attach(route, check, accepting, move |buffer| sink.consume(buffer))
-        }
+        let bridge = bridge.map(Mutex::new);
+        input.attach_consumer(
+            route,
+            check,
+            accepting,
+            initial_recording,
+            move |buffer, publish| {
+                if let Some(bridge) = &bridge {
+                    sink.consume_replacement(bridge, buffer, publish);
+                } else {
+                    sink.consume_pcm(buffer, true, publish);
+                }
+            },
+        )
     }
 
     fn fail_route_conversion(&self, error: String) {
@@ -921,6 +938,7 @@ impl Sink {
         &self,
         bridge: &Mutex<recovery_pcm::FormatBridge>,
         buffer: &AVAudioPCMBuffer,
+        publish: PublishFirstFrame<'_>,
     ) {
         let level = {
             let Ok(mut state) = self.state.lock() else {
@@ -946,7 +964,7 @@ impl Sink {
             .map_err(|_| "备用麦克风转换锁失效。".to_owned())
             .and_then(|mut bridge| {
                 bridge.convert(buffer, |output| {
-                    let written = self.consume_pcm(output, false);
+                    let written = self.consume_pcm(output, false, publish);
                     accepted = Some(accepted.unwrap_or(true) && written);
                 })
             });
@@ -960,10 +978,16 @@ impl Sink {
             state.diagnostics.publish_live_level(level);
         }
     }
+    #[cfg(test)]
     fn consume(&self, buffer: &AVAudioPCMBuffer) {
-        self.consume_pcm(buffer, true);
+        self.consume_pcm(buffer, true, None);
     }
-    fn consume_pcm(&self, buffer: &AVAudioPCMBuffer, observe: bool) -> bool {
+    fn consume_pcm(
+        &self,
+        buffer: &AVAudioPCMBuffer,
+        observe: bool,
+        publish: PublishFirstFrame<'_>,
+    ) -> bool {
         let (event, accepted) = {
             let Ok(mut state) = self.state.lock() else {
                 self.events
@@ -977,32 +1001,34 @@ impl Sink {
                 state.diagnostics.callback();
             }
             let previous_frames = state.frames;
-            let event =
-                match state.consume(buffer, self.speech_active.load(Ordering::Acquire), observe) {
-                    Ok(false)
-                        if previous_frames == 0
-                            && state.frames > 0
-                            && state.local_error.is_none() =>
-                    {
-                        let _ = self.first_frame.compare_exchange(
-                            InitialFrames::WAITING,
-                            InitialFrames::RECEIVED,
-                            Ordering::AcqRel,
-                            Ordering::Acquire,
-                        );
-                        None
-                    }
-                    Ok(true) => Some(AudioEvent::LimitReached),
-                    Ok(false) => state.local_error.take().map(AudioEvent::Failed),
-                    Err(error) => {
-                        state.valid = false;
-                        state.accepting = false;
-                        state.diagnostics.unavailable();
-                        Some(AudioEvent::Failed(format!(
-                            "录音写入失败，请重新录音：{error}"
-                        )))
-                    }
-                };
+            let event = match state.consume(
+                buffer,
+                self.speech_active.load(Ordering::Acquire),
+                observe,
+                publish,
+            ) {
+                Ok(false)
+                    if previous_frames == 0 && state.frames > 0 && state.local_error.is_none() =>
+                {
+                    let _ = self.first_frame.compare_exchange(
+                        InitialFrames::WAITING,
+                        InitialFrames::RECEIVED,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    );
+                    None
+                }
+                Ok(true) => Some(AudioEvent::LimitReached),
+                Ok(false) => state.local_error.take().map(AudioEvent::Failed),
+                Err(error) => {
+                    state.valid = false;
+                    state.accepting = false;
+                    state.diagnostics.unavailable();
+                    Some(AudioEvent::Failed(format!(
+                        "录音写入失败，请重新录音：{error}"
+                    )))
+                }
+            };
             if event.is_some() {
                 let _ = self.first_frame.compare_exchange(
                     InitialFrames::RECEIVED,
@@ -1073,6 +1099,7 @@ impl SinkState {
         buffer: &AVAudioPCMBuffer,
         speech_active: bool,
         observe: bool,
+        publish: PublishFirstFrame<'_>,
     ) -> Result<bool, String> {
         unsafe {
             if buffer.format() != self.format
@@ -1101,10 +1128,24 @@ impl SinkState {
                 buffer
             };
             let packet = self.local.as_ref().map(|_| copy_pcm(input)).transpose()?;
+            if publish.is_some_and(|admit| !admit(FirstFrameStep::Check)) {
+                return Ok(false);
+            }
             self.writer
                 .as_mut()
                 .ok_or("录音写入器已关闭。")?
                 .write(input)?;
+            #[cfg(debug_assertions)]
+            if publish.is_some()
+                && self.frames == 0
+                && let Some(backend) = devices::fixture::current()
+            {
+                backend.after_first_frame_write();
+            }
+            if publish.is_some_and(|admit| !admit(FirstFrameStep::Check)) {
+                self.valid = false;
+                return Ok(false);
+            }
             if let (Some(local), Some(packet)) = (&self.local, packet)
                 && let Err(error) = local.send(packet)
             {
@@ -1117,6 +1158,10 @@ impl SinkState {
             }
             if let Some(request) = &self.request {
                 request.appendAudioPCMBuffer(input);
+            }
+            if publish.is_some_and(|admit| !admit(FirstFrameStep::Publish)) {
+                self.valid = false;
+                return Ok(false);
             }
             self.frames += count;
             if self.frames == self.maximum_frames {
@@ -2239,7 +2284,7 @@ mod tests {
                     .unwrap()
                     .admit(&check, |route, input| {
                         let bridge = recovery_pcm::FormatBridge::new(&input.format, &target)?;
-                        sink.attach(route, input, &check, || true, bridge)
+                        sink.attach(route, input, &check, || true, bridge, false)
                     })
                     .unwrap();
                 assert_eq!(level.read(Instant::now), None);
@@ -2289,7 +2334,7 @@ mod tests {
         let bridge = recovery_pcm::FormatBridge::new(&replacement, &original)
             .unwrap()
             .unwrap();
-        sink.consume_replacement(&Mutex::new(bridge), &incoming);
+        sink.consume_replacement(&Mutex::new(bridge), &incoming, None);
         let (result, diagnostics) = sink.finish();
         result.unwrap();
         assert_eq!(diagnostics.signal, InputSignal::Signal);

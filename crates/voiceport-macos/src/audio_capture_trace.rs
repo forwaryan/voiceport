@@ -111,7 +111,7 @@ struct Attempt {
     id: String,
     generation: u64,
     origin: Origin,
-    journal: Option<PathBuf>,
+    journal: Option<Arc<Journal>>,
     started: Instant,
     progress: Mutex<Progress>,
 }
@@ -153,6 +153,26 @@ pub(crate) fn journal_path(socket: &Path) -> PathBuf {
     let mut path = socket.as_os_str().to_owned();
     path.push(".audio-capture.jsonl");
     path.into()
+}
+
+pub(crate) struct Journal {
+    path: PathBuf,
+    // Different attempts share this lock. The external file lock stays
+    // nonblocking; only these bounded in-process writes serialize here.
+    order: Mutex<()>,
+}
+
+impl Journal {
+    pub(crate) fn for_socket(socket: &Path) -> Arc<Self> {
+        Arc::new(Self {
+            path: journal_path(socket),
+            order: Mutex::new(()),
+        })
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
 }
 
 fn append_log(path: &Path, line: &str, failure: bool) -> io::Result<()> {
@@ -241,7 +261,7 @@ pub(super) fn native_failed(os_status: Option<isize>) {
 }
 
 impl Trace {
-    pub(crate) fn new(generation: u64, origin: Origin, journal: Option<PathBuf>) -> Self {
+    pub(crate) fn new(generation: u64, origin: Origin, journal: Option<Arc<Journal>>) -> Self {
         Self(Arc::new(Attempt {
             id: uuid::Uuid::new_v4().to_string(),
             generation,
@@ -280,6 +300,17 @@ impl Trace {
     }
 
     pub(super) fn release(&self, occupied: &AtomicBool) {
+        self.release_with(occupied, || {});
+    }
+
+    fn release_with(&self, occupied: &AtomicBool, published: impl FnOnce()) {
+        // Acquire the write order before making the lane available to another
+        // attempt. Never keep the observation lock across filesystem calls.
+        let _order = self
+            .0
+            .journal
+            .as_ref()
+            .map(|journal| journal.order.lock().unwrap());
         let snapshot = {
             let mut p = self.0.progress.lock().unwrap();
             p.held = false;
@@ -287,6 +318,7 @@ impl Trace {
             p.fault_logged
                 .then(|| self.snapshot_at(&p, Some(Stage::Released)))
         };
+        published();
         if let Some(snapshot) = snapshot {
             self.log("released", snapshot);
         }
@@ -298,6 +330,11 @@ impl Trace {
     }
 
     pub(crate) fn failure(&self, stage: Option<Stage>, outcome: Outcome) -> Fault {
+        let _order = self
+            .0
+            .journal
+            .as_ref()
+            .map(|journal| journal.order.lock().unwrap());
         let snapshot = {
             let mut p = self.0.progress.lock().unwrap();
             if let Some(fault) = p.fault {
@@ -322,17 +359,8 @@ impl Trace {
             self.snapshot_at(&p, Some(stage))
         };
         let fault = snapshot.fault.unwrap();
-        let held_at_failure = snapshot.lane_held;
         if self.log("failure", snapshot) {
-            let released_while_logging = {
-                let mut p = self.0.progress.lock().unwrap();
-                p.fault_logged = true;
-                // If release raced the write, log it here so it follows the failure.
-                (held_at_failure && !p.held).then(|| self.snapshot_at(&p, Some(Stage::Released)))
-            };
-            if let Some(snapshot) = released_while_logging {
-                self.log("released", snapshot);
-            }
+            self.0.progress.lock().unwrap().fault_logged = true;
         }
         fault
     }
@@ -358,7 +386,7 @@ impl Trace {
     }
 
     fn log(&self, event: &'static str, capture: Snapshot<'_>) -> bool {
-        let Some(path) = &self.0.journal else {
+        let Some(journal) = &self.0.journal else {
             return false;
         };
         let fault = capture
@@ -381,7 +409,7 @@ impl Trace {
             system_error: (event == "failure").then_some(fault.system_error).flatten(),
         })
         .expect("fixed audio diagnostic fields");
-        match append_log(path, &payload, event == "failure") {
+        match append_log(journal.path(), &payload, event == "failure") {
             Ok(()) => true,
             Err(_) => {
                 let _ = writeln!(
@@ -423,6 +451,62 @@ mod tests {
             "new failure\nnew release\n"
         );
         assert_eq!(fs::metadata(&path).unwrap().mode() & 0o777, 0o600);
+    }
+
+    #[test]
+    fn journal_orders_late_release_before_next_attempt_failure() {
+        use super::*;
+        use std::{os::unix::fs::PermissionsExt, sync::mpsc, time::Duration};
+
+        let dir = tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap();
+        let journal = Journal::for_socket(&dir.path().join("control.sock"));
+        let old = Trace::new(1, Origin::Shortcut, Some(journal.clone()));
+        let next = Trace::new(2, Origin::Shortcut, Some(journal.clone()));
+        let occupied = AtomicBool::new(true);
+        old.reserve();
+        old.failure(Some(Stage::InputNode), Outcome::Timeout);
+        std::thread::scope(|scope| {
+            let (published, await_release) = mpsc::channel();
+            let (finish, await_finish) = mpsc::channel();
+            let (starting, await_next) = mpsc::channel();
+            let old = &old;
+            let occupied = &occupied;
+            scope.spawn(move || {
+                old.release_with(occupied, || {
+                    published.send(()).unwrap();
+                    await_finish.recv_timeout(Duration::from_secs(2)).unwrap();
+                })
+            });
+            await_release.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert!(!occupied.load(Ordering::Acquire));
+            assert!(!old.snapshot().lane_held);
+            assert!(journal.order.try_lock().is_err());
+            let next = &next;
+            scope.spawn(move || {
+                starting.send(()).unwrap();
+                next.failure(Some(Stage::Permission), Outcome::Denied);
+            });
+            await_next.recv_timeout(Duration::from_secs(2)).unwrap();
+            finish.send(()).unwrap();
+        });
+        let rows: Vec<serde_json::Value> = fs::read_to_string(journal.path())
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(rows.len(), 3);
+        for (row, event, trace, held) in [
+            (&rows[0], "failure", &old, true),
+            (&rows[1], "released", &old, false),
+            (&rows[2], "failure", &next, false),
+        ] {
+            assert_eq!(row["event"], event);
+            assert_eq!(row["attempt"], trace.snapshot().attempt);
+            assert_eq!(row["lane_held"], held);
+        }
     }
 
     #[test]

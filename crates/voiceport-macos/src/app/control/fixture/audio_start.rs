@@ -90,10 +90,53 @@ fn binding_retry(
             .unwrap();
     };
     owner.with_controller(|c| c.microphone_uid = None);
+    for revoke_permission in [true, false] {
+        let before = backend.counts();
+        backend.reject_next_binding(REJECTED);
+        let (resume, rejected) = backend.block_rejected_binding();
+        let operation = cli_start(fixture);
+        until(|| rejected.try_recv().is_ok());
+        if revoke_permission {
+            backend.set_authorized(false);
+        } else {
+            backend.set_default(2);
+        }
+        resume.send(()).unwrap();
+        phase(fixture, Phase::Failed);
+        released(fixture);
+        assert_eq!(
+            backend.counts(),
+            (before.0 + 1, before.1, before.2, before.3)
+        );
+        let status = fixture.call(&["status"], 0);
+        let capture = &status["data"]["audio_capture"];
+        let result = fixture.call(&["dictation", "result", &operation], 1);
+        assert_eq!(result["data"]["capture_failure"]["fault"], capture["fault"]);
+        assert!(capture["fault"].get("system_error").is_none());
+        let row = journal(&fixture.socket)
+            .into_iter()
+            .find(|row| row["attempt"] == capture["attempt"] && row["event"] == "failure")
+            .unwrap();
+        assert!(row.get("system_error").is_none());
+        owner.with_controller(|c| {
+            assert!(c.message.contains(if revoke_permission {
+                "麦克风权限"
+            } else {
+                "麦克风已变化"
+            }));
+        });
+        backend.set_authorized(true);
+        backend.set_default(1);
+        asr.assert_no_job();
+    }
+    println!(
+        "audio-start binding retry: permission and identity verification omit the earlier native error"
+    );
     backend.reject_next_binding(REJECTED);
     backend.reject_next_binding(REJECTED);
     let before = backend.counts();
     press();
+    until(|| backend.counts().0 == before.0 + 2);
     phase(fixture, Phase::Failed);
     released(fixture);
     let status = fixture.call(&["status"], 0);
@@ -1673,8 +1716,43 @@ pub fn isolated_audio_start_regression(
     assert_eq!(result["data"]["fragment_available"], false);
     assert_eq!(cache_count(), 1);
     asr.assert_no_job();
-    backend.set_samples(1024, 0.125);
+    assert_eq!(
+        result["data"]["capture_failure"]["fault"]["outcome"],
+        "failed"
+    );
     println!("audio-start immediate stop: admitted input with zero frames did not submit ASR");
+
+    prepare();
+    backend.set_samples(1024, 0.125);
+    let (finish_write, writing) = backend.block_first_frame_write();
+    let operation = cli_start(&fixture);
+    until(|| writing.try_recv().is_ok());
+    let started = Instant::now();
+    let status = fixture.call(&["status"], 0);
+    assert!(started.elapsed() < Duration::from_secs(2));
+    assert_eq!(status["data"]["audio_capture"]["stage"], "checking_input");
+    phase(&fixture, Phase::Failed);
+    let result = fixture.call(&["dictation", "result", &operation], 1);
+    assert_eq!(
+        result["data"]["capture_failure"]["fault"]["stage"],
+        "first_frame"
+    );
+    assert_eq!(
+        result["data"]["capture_failure"]["fault"]["outcome"],
+        "timeout"
+    );
+    assert_eq!(
+        fixture.call(&["status"], 0)["data"]["audio_capture"]["lane_held"],
+        true
+    );
+    assert_eq!(cache_count(), 1);
+    finish_write.send(()).unwrap();
+    released(&fixture);
+    assert_eq!(cache_count(), 1);
+    asr.assert_no_job();
+    println!(
+        "audio-start blocked first write: controller timed out, late return did not publish first PCM or submit ASR"
+    );
 
     ready_cue::exercise(&fixture, &backend, &asr, alert_probe, alert_count);
 
