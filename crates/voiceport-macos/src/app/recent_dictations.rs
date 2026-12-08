@@ -1,4 +1,4 @@
-//! Native views and row formatting for process-local dictation history.
+//! Native views and row formatting for recent dictations.
 use super::*;
 use crate::controller::recent_dictations::RecentDictationMetadata;
 use objc2_foundation::{NSDate, NSDateFormatter, NSDateFormatterStyle};

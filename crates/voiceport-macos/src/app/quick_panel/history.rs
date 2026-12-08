@@ -1,4 +1,4 @@
-//! A collapsed-by-default view of the controller's process-local history.
+//! A collapsed-by-default view of recent dictations.
 use super::*;
 use crate::controller::recent_dictations::{MAX_ENTRIES, RecentDictationMetadata};
 #[cfg(debug_assertions)]
@@ -58,8 +58,14 @@ define_class!(
             let Some(owner) = self.ivars().load() else { return; };
             let Some(history) = owner.active_quick_history() else { return; };
             if history.expanded.get() && sender.isEnabled() && std::ptr::eq(&*history.clear, sender) {
-                owner.with_controller(|c| { c.clear_recent_dictations(); });
-                focus_if_current(sender, &history.disclosure);
+                owner.with_controller(|c| {
+                    if c.clear_recent_dictations().is_ok() {
+                        sender.setTitle(ns_string!("清空"));
+                        focus_if_current(sender, &history.disclosure);
+                    } else {
+                        sender.setTitle(ns_string!("清空失败"));
+                    }
+                });
                 owner.refresh();
             }
         }
@@ -80,7 +86,7 @@ define_class!(
                 if let Some((generation, text)) = history.claim_copy(sender, c) {
                     let text = text.to_owned();
                     let copied = !Delivery::secure_input() && owner.copy_dictation_text(&text);
-                    if copied {
+                    if copied && let Some(generation) = generation {
                         c.record_final_copy(generation, &text);
                     }
                     history.show_copy_feedback(sender, copied);
@@ -122,11 +128,7 @@ impl History {
             rect(WIDTH - 88., 5., 72., 28.),
         );
         clear.setAccessibilityLabel(Some(ns_string!("清空最近听写")));
-        let empty = d.caption(
-            &view,
-            "本次运行暂无听写记录",
-            rect(23., 6., WIDTH - 46., 19.),
-        );
+        let empty = d.caption(&view, "暂无听写记录", rect(23., 6., WIDTH - 46., 19.));
         view.setHidden(true);
         Self {
             view,
@@ -245,7 +247,8 @@ impl History {
         }
         self.empty.setHidden(!expanded || !rows.is_empty());
         self.clear.setHidden(!expanded);
-        self.clear.setEnabled(unlocked && !rows.is_empty());
+        self.clear
+            .setEnabled(unlocked && c.can_clear_recent_dictations());
         self.clear.setFrameOrigin(NSPoint::new(WIDTH - 88., y + 4.));
         self.disclosure.setEnabled(unlocked);
         self.disclosure.setFrameOrigin(NSPoint::new(16., y + 4.));
@@ -310,7 +313,11 @@ impl History {
         }
     }
 
-    fn claim_copy<'a>(&self, sender: &NSButton, c: &'a Controller) -> Option<(u64, &'a str)> {
+    fn claim_copy<'a>(
+        &self,
+        sender: &NSButton,
+        c: &'a Controller,
+    ) -> Option<(Option<u64>, &'a str)> {
         let detail = self.detail.borrow();
         let detail = detail.as_ref()?;
         if !self.expanded.get()

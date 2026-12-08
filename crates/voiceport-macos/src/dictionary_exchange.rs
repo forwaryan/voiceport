@@ -1,7 +1,7 @@
 //! Local exchange for the post-transcription dictionary.
 use crate::{
-    app_update::has_no_extended_acl,
     dictation_dictionary::{Dictionary, RULE_LIMIT, Rule, canonical, format_rules, parse_rules},
+    file_acl::has_no_extended_acl,
 };
 use std::{
     collections::HashSet,

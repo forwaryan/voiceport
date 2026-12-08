@@ -285,7 +285,7 @@ impl SyntheticDictations {
             .entries
             .front_mut()
             .unwrap();
-        assert_eq!(entry.generation, generation);
+        assert_eq!(entry.generation, Some(generation));
         entry.metadata.created_at_unix_ms = timestamp_ms;
     }
 

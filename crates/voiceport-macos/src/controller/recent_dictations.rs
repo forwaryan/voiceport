@@ -1,10 +1,17 @@
-//! Process-local history of eligible final GUI dictations.
+//! History of eligible final GUI dictations.
 
 use super::{BlockReason, Controller, TranscriptionState, VisibleTranscript};
 use objc2_foundation::{NSString, NSStringCompareOptions};
-use serde::Serialize;
-use std::{collections::VecDeque, time::SystemTime};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::{HashSet, VecDeque},
+    time::SystemTime,
+};
 use voiceport_control::{DeliveryReceipt, DeliveryState, HistoryDelivery};
+
+#[path = "recent_dictations/store.rs"]
+mod store;
+use store::Store;
 
 #[cfg(debug_assertions)]
 #[path = "recent_dictations/fixture.rs"]
@@ -14,7 +21,7 @@ pub(crate) const MAX_ENTRIES: usize = 5;
 pub(crate) const MAX_ENTRY_BYTES: usize = 16 * 1024;
 const MAX_TOTAL_BYTES: usize = 48 * 1024;
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct RecentDictationMetadata {
     pub id: String,
@@ -62,8 +69,13 @@ impl RecentDictationMetadata {
     }
 }
 
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
 struct Entry {
-    generation: u64,
+    #[serde(skip)]
+    generation: Option<u64>,
+    #[serde(skip)]
+    awaiting_delivery: bool,
     metadata: RecentDictationMetadata,
     text: Option<String>,
     possible_duplicate: bool,
@@ -82,16 +94,63 @@ pub(super) struct RecentDictations {
     latest_visible: Option<u64>,
     repasted_visible: Option<u64>,
     entries: VecDeque<Entry>,
+    store: Option<Store>,
+    load_failed: bool,
     #[cfg(any(test, debug_assertions))]
     fixture_focus_safe: Option<bool>,
 }
 
 impl RecentDictations {
-    fn clear(&mut self) -> usize {
+    fn open(store: Store) -> Self {
+        let mut history = Self::default();
+        match store.load() {
+            Ok(mut entries) => {
+                let mut ids = HashSet::new();
+                entries.retain_mut(|entry| {
+                    if sensitive(entry.metadata.failure_stage.as_deref())
+                        || uuid::Uuid::parse_str(&entry.metadata.id).is_err()
+                        || !ids.insert(entry.metadata.id.clone())
+                    {
+                        return false;
+                    }
+                    entry.text = entry
+                        .text
+                        .take()
+                        .filter(|text| !text.trim().is_empty() && text.len() <= MAX_ENTRY_BYTES);
+                    entry.metadata.text_available = entry.text.is_some();
+                    true
+                });
+                history.entries = entries;
+                history.enforce_limits();
+            }
+            Err(_) => {
+                eprintln!("VoicePort could not load recent dictations.");
+                history.load_failed = true;
+            }
+        }
+        history.store = Some(store);
+        history
+    }
+
+    fn save(&mut self) {
+        if let Some(store) = &self.store {
+            if store.save(&self.entries).is_ok() {
+                self.load_failed = false;
+            } else {
+                eprintln!("VoicePort could not save recent dictations.");
+            }
+        }
+    }
+
+    fn clear(&mut self) -> std::io::Result<usize> {
+        if let Some(store) = &self.store {
+            store.clear()?;
+        }
         self.candidate = None;
+        self.load_failed = false;
         let removed = self.entries.len();
         self.entries.clear();
-        removed
+        Ok(removed)
     }
 
     fn record(
@@ -100,6 +159,7 @@ impl RecentDictations {
         text: &str,
         receipt: &super::GuiDictationReceipt,
         possible_duplicate: bool,
+        awaiting_delivery: bool,
         source: Option<&str>,
     ) {
         let Some(candidate) = self
@@ -119,7 +179,8 @@ impl RecentDictations {
             .and_then(|elapsed| elapsed.as_millis().try_into().ok())
             .unwrap_or_default();
         self.entries.push_front(Entry {
-            generation,
+            generation: Some(generation),
+            awaiting_delivery,
             metadata: RecentDictationMetadata {
                 id: uuid::Uuid::new_v4().to_string(),
                 created_at_unix_ms,
@@ -134,6 +195,11 @@ impl RecentDictations {
             possible_duplicate,
             repasted: false,
         });
+        self.enforce_limits();
+        self.save();
+    }
+
+    fn enforce_limits(&mut self) {
         let mut bytes = 0;
         let keep = self
             .entries
@@ -155,6 +221,17 @@ pub(crate) enum ApplicationFilter<'a> {
 }
 
 impl Controller {
+    pub(crate) fn load_recent_dictations(&mut self) {
+        if let Some(store) = crate::plugins::default_path()
+            .ok()
+            .and_then(|path| Store::for_sources(&path).ok())
+        {
+            self.recent_dictations = RecentDictations::open(store);
+        } else {
+            eprintln!("VoicePort could not locate the recent dictation store.");
+        }
+    }
+
     pub(crate) fn list_recent_dictations(&self, limit: usize) -> Vec<RecentDictationMetadata> {
         self.search_recent_dictations(limit, "", None, ApplicationFilter::Any)
     }
@@ -208,12 +285,12 @@ impl Controller {
         self.recent_dictation_entry(id).map(|entry| &entry.metadata)
     }
 
-    /// Explicit lookup in this process. A missing, cleared, evicted, or oversized entry has no text.
+    /// A missing, cleared, evicted, or oversized entry has no text.
     pub(crate) fn read_recent_dictation(&self, id: &str) -> Option<&str> {
         self.recent_dictation_entry(id)?.text.as_deref()
     }
 
-    pub(crate) fn recent_dictation_for_copy(&self, id: &str) -> Option<(u64, &str)> {
+    pub(crate) fn recent_dictation_for_copy(&self, id: &str) -> Option<(Option<u64>, &str)> {
         let entry = self.recent_dictation_entry(id)?;
         Some((entry.generation, entry.text.as_deref()?))
     }
@@ -227,10 +304,10 @@ impl Controller {
 
     pub(crate) fn can_clear_recent_dictations(&self) -> bool {
         let history = &self.recent_dictations;
-        history.candidate.is_some() || !history.entries.is_empty()
+        history.candidate.is_some() || history.load_failed || !history.entries.is_empty()
     }
 
-    pub(crate) fn clear_recent_dictations(&mut self) -> usize {
+    pub(crate) fn clear_recent_dictations(&mut self) -> std::io::Result<usize> {
         self.recent_dictations.clear()
     }
 
@@ -282,7 +359,7 @@ impl Controller {
         }
     }
 
-    pub(super) fn discard_recent_dictation_candidate(&mut self) {
+    pub(crate) fn discard_recent_dictation_candidate(&mut self) {
         self.recent_dictations.candidate = None;
         self.recent_dictations.latest_candidate = None;
     }
@@ -302,7 +379,7 @@ impl Controller {
             .recent_dictations
             .entries
             .iter()
-            .position(|entry| entry.generation == generation);
+            .position(|entry| entry.generation == Some(generation));
         if !candidate && existing.is_none() {
             return;
         }
@@ -312,17 +389,18 @@ impl Controller {
         else {
             return;
         };
-        if matches!(
-            receipt.failure_stage.as_deref(),
-            Some("secureInput" | "sensitive")
-        ) {
+        if sensitive(receipt.failure_stage.as_deref()) {
             self.discard_recent_dictation_candidate();
             if let Some(index) = existing {
                 self.recent_dictations.entries.remove(index);
+                self.recent_dictations.save();
             }
             return;
         }
         let possible_duplicate = original_may_be_partial(&receipt);
+        // A late delivery check can still reject a sensitive target. Keep tentative
+        // entries in memory until the original delivery settles.
+        let awaiting_delivery = self.delivery.has_pending();
         if receipt.block_reason == Some(BlockReason::RetryPanelOnly) {
             // The recovery card carries the original attempt's delivery evidence.
             // History associates the receipt with the generation that produced its text.
@@ -332,11 +410,20 @@ impl Controller {
         }
         if let Some(index) = existing {
             let entry = &mut self.recent_dictations.entries[index];
-            entry.possible_duplicate = possible_duplicate;
             let metadata = &mut entry.metadata;
+            let changed = entry.awaiting_delivery != awaiting_delivery
+                || entry.possible_duplicate != possible_duplicate
+                || metadata.delivery != receipt.delivery
+                || metadata.method != receipt.method
+                || metadata.failure_stage != receipt.failure_stage;
+            entry.awaiting_delivery = awaiting_delivery;
+            entry.possible_duplicate = possible_duplicate;
             metadata.delivery = receipt.delivery;
             metadata.method = receipt.method;
             metadata.failure_stage = receipt.failure_stage;
+            if changed && !awaiting_delivery {
+                self.recent_dictations.save();
+            }
             return;
         }
         if !matches!(self.visible_transcript, Some(VisibleTranscript::Final(g)) if g == generation)
@@ -354,6 +441,7 @@ impl Controller {
                 &self.transcript,
                 &receipt,
                 possible_duplicate,
+                awaiting_delivery,
                 self.gui_result_context.source.as_deref(),
             );
         } else {
@@ -364,9 +452,14 @@ impl Controller {
 
 /// Metadata paired with a borrowed, already retained result.
 pub(super) struct LatestResult<'a> {
-    pub generation: u64,
+    pub generation: Option<u64>,
+    pub history_id: Option<&'a str>,
     pub text: &'a str,
     pub possible_duplicate: bool,
+}
+
+fn sensitive(failure_stage: Option<&str>) -> bool {
+    matches!(failure_stage, Some("secureInput" | "sensitive"))
 }
 
 fn original_may_be_partial(gui: &super::GuiDictationReceipt) -> bool {
@@ -405,13 +498,11 @@ impl Controller {
                     self.retained_gui_result()
                         .map(|result| result.receipt.clone())
                 })
-            && !matches!(
-                receipt.failure_stage.as_deref(),
-                Some("secureInput" | "sensitive")
-            )
+            && !sensitive(receipt.failure_stage.as_deref())
         {
             return Some(LatestResult {
-                generation,
+                generation: Some(generation),
+                history_id: None,
                 text: &self.transcript,
                 possible_duplicate: history.repasted_visible == Some(generation)
                     || original_may_be_partial(&receipt),
@@ -420,23 +511,28 @@ impl Controller {
         history.entries.iter().find_map(|entry| {
             Some(LatestResult {
                 generation: entry.generation,
+                history_id: entry
+                    .generation
+                    .is_none()
+                    .then_some(entry.metadata.id.as_str()),
                 text: entry.text.as_deref()?,
                 possible_duplicate: entry.possible_duplicate || entry.repasted,
             })
         })
     }
 
-    pub(super) fn mark_repasted(&mut self, generation: u64) {
+    pub(super) fn mark_repasted(&mut self, generation: Option<u64>, history_id: Option<&str>) {
         let history = &mut self.recent_dictations;
-        if history.latest_visible == Some(generation) {
-            history.repasted_visible = Some(generation);
+        if generation.is_some() && history.latest_visible == generation {
+            history.repasted_visible = generation;
         }
-        if let Some(entry) = history
-            .entries
-            .iter_mut()
-            .find(|entry| entry.generation == generation)
-        {
+        if let Some(entry) = history.entries.iter_mut().find(|entry| {
+            !entry.repasted
+                && (generation.is_some() && entry.generation == generation
+                    || history_id == Some(entry.metadata.id.as_str()))
+        }) {
             entry.repasted = true;
+            history.save();
         }
     }
 }

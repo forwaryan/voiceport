@@ -11,6 +11,7 @@ const DUPLICATE: &str = "之前的投递可能已写入，重贴可能重复。�
 pub(super) struct LatestOutput {
     delivery: Delivery,
     generation: Option<u64>,
+    history_id: Option<String>,
     notice: Option<&'static str>,
 }
 
@@ -58,9 +59,8 @@ impl Controller {
     }
 
     pub(crate) fn repaste_receipt(&self) -> Option<Value> {
-        self.latest_output
-            .generation
-            .map(|_| self.latest_output.receipt())
+        let output = &self.latest_output;
+        (output.generation.is_some() || output.history_id.is_some()).then(|| output.receipt())
     }
 
     fn latest_feedback(&mut self, notice: &'static str, message: impl Into<String>) {
@@ -144,13 +144,13 @@ impl Controller {
         };
         let generation = result.generation;
         let possible_duplicate = result.possible_duplicate;
-        let current = self.is_current_final_text(generation, result.text);
+        let current = generation.is_some_and(|g| self.is_current_final_text(g, result.text));
         if !copy(result.text) {
             self.latest_feedback("复制失败", "复制失败，请在结果区手动复制文字。");
             return Response::error("clipboard_error", "Could not copy the latest dictation.");
         }
         if current {
-            self.copied_final_generation = Some(generation);
+            self.copied_final_generation = generation;
         }
         if possible_duplicate {
             self.latest_feedback("已复制 · 粘贴可能重复", format!("文字已复制。{DUPLICATE}"));
@@ -197,7 +197,8 @@ impl Controller {
             return response;
         }
         let text = result.text.to_owned();
-        self.latest_output.generation = Some(generation);
+        self.latest_output.history_id = result.history_id.map(str::to_owned);
+        self.latest_output.generation = generation;
         let delivery = &mut self.latest_output.delivery;
         let message = match capture(delivery) {
             Ok(()) => delivery.deliver(&text, true),
@@ -215,7 +216,7 @@ impl Controller {
 
     fn repaste_feedback(&mut self, message: String) -> Response {
         let output = &self.latest_output;
-        let generation = output.generation.expect("active or settled explicit paste");
+        let generation = output.generation;
         let receipt = output.delivery.receipt();
         let data = output.receipt();
         let pending = output.has_pending();
@@ -223,7 +224,8 @@ impl Controller {
             || (!pending && receipt.state != DeliveryState::Confirmed);
         let writes = may_have_written(receipt);
         if writes {
-            self.mark_repasted(generation);
+            let history_id = output.history_id.clone();
+            self.mark_repasted(generation, history_id.as_deref());
         }
         if pending {
             self.latest_feedback("正在确认重贴", message);

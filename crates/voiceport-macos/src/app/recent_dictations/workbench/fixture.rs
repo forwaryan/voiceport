@@ -106,6 +106,28 @@ fn check_upgraded_workbench(mtm: MainThreadMarker, defaults: &NSUserDefaults, ou
     );
 }
 
+pub(in crate::app) fn verify_restored_history(
+    owner: &Delegate,
+    cli_entries: &serde_json::Value,
+    body: &str,
+) {
+    let window = owner.ivars().window.get().unwrap();
+    let page = owner.ivars().history_page.get().unwrap();
+    page.refresh_from_owner();
+    assert_eq!(
+        serde_json::to_value(&*page.ivars().entries.borrow()).unwrap(),
+        *cli_entries
+    );
+    let controls = page.controls();
+    assert!(controls.rows.iter().all(|row| !row.isHidden()));
+    click(&controls.rows[0]);
+    assert_eq!(controls.text.string().to_string(), body);
+    let slot = owner.ivars().controller.borrow();
+    let copied = page.copy_with(slot.as_ref().unwrap(), &controls.copy, |text| text == body);
+    assert_eq!(copied, Some((None, body.to_owned())));
+    assert!(!window.isVisible() && !window.isKeyWindow());
+}
+
 pub(in crate::app) fn run(mtm: MainThreadMarker, output: &Path) {
     let owner = Delegate::new(mtm);
     let domain = NSString::from_str(&format!(
@@ -147,10 +169,7 @@ pub(in crate::app) fn run(mtm: MainThreadMarker, output: &Path) {
     }
     window.setInitialFirstResponder(Some(keys[0]));
     assert!(!window.isVisible() && !window.isKeyWindow());
-    assert_eq!(
-        controls.empty.stringValue().to_string(),
-        "本次运行暂无听写记录"
-    );
+    assert_eq!(controls.empty.stringValue().to_string(), "暂无听写记录");
     assert!(!controls.clear.isEnabled());
     assert!(controls.rows.iter().all(|row| row.isHidden()));
 
@@ -360,10 +379,7 @@ pub(in crate::app) fn run(mtm: MainThreadMarker, output: &Path) {
     );
     assert!(controls.search.stringValue().is_empty());
     assert_eq!(controls.delivery.indexOfSelectedItem(), 0);
-    assert_eq!(
-        controls.empty.stringValue().to_string(),
-        "本次运行暂无听写记录"
-    );
+    assert_eq!(controls.empty.stringValue().to_string(), "暂无听写记录");
     source.finish(in_flight, "清空前开始");
     assert!(
         source

@@ -93,6 +93,33 @@ impl Target for Receiver {
     }
 }
 
+pub(super) fn verify_restored_repaste(c: &mut Controller, text: &str) {
+    let editor = Rc::new(RefCell::new(Editor {
+        mode: Mode::Ready,
+        reads: 0,
+        writes: 0,
+        snapshot: Snapshot {
+            text: "A|B".into(),
+            selection: TextRange {
+                location: 1,
+                length: 1,
+            },
+        },
+    }));
+    let pasted = c.repaste_latest_with(|d| d.begin_fixture(Box::new(Receiver(editor.clone()))));
+    assert_eq!(pasted.data["delivery"]["state"], "confirmed");
+    assert!(c.repaste_receipt().unwrap()["generation"].is_null());
+    assert_eq!(editor.borrow().snapshot.text, format!("A{text}B"));
+    assert_eq!(editor.borrow().writes, 1);
+
+    let mut fresh = Controller::new();
+    fresh.load_recent_dictations();
+    let copy = fresh.copy_latest_with(|value| value == text);
+    assert_eq!(copy.data["possible_duplicate"], true);
+    let duplicate = fresh.repaste_latest_with(|_| panic!("restored duplicate reached input"));
+    assert_eq!(duplicate.error.unwrap().code, "possible_duplicate");
+}
+
 pub(super) fn verify(fixture: &Fixture<'_>, rig: &mut SyntheticDictations) {
     let clipboard = Rc::new(RefCell::new(String::new()));
     let initial = Snapshot {

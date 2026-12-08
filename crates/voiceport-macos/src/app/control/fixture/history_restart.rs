@@ -1,0 +1,284 @@
+//! Independent offscreen AppKit processes sharing only a private history profile.
+use super::*;
+use crate::app::recent_dictations::workbench::verify_restored_history;
+use crate::controller::recent_dictations::MAX_ENTRY_BYTES;
+use crate::delivery::model::Failure;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+const BUNDLE: &str = "com.example.VoicePortFixture";
+const CONFIRMED: &str = "Restart fixture confirmed 聽寫 🙂";
+const OVERSIZE: &str = "Restart fixture oversized body";
+const HISTORY_FILE: &str = "recent-dictations-v1.json";
+
+pub fn isolated_history_restart_regression(mtm: MainThreadMarker, cli: &Path, phase: Option<&str>) {
+    const PHASES: [&str; 4] = ["write", "restore-and-clear", "empty", "fault"];
+    let Some(phase) = phase else {
+        let profile = tempfile::Builder::new()
+            .prefix("vp-history-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let root = profile.path().canonicalize().unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        for phase in PHASES {
+            let status = Command::new(std::env::current_exe().unwrap())
+                .arg(cli)
+                .args(["--history-restart", phase])
+                .env_clear()
+                .env("PATH", "/usr/bin:/bin")
+                .env("VOICEPORT_SOURCES_PATH", root.join("fixture-sources.json"))
+                .status()
+                .unwrap();
+            assert!(status.success(), "history restart phase {phase}: {status}");
+        }
+        return;
+    };
+    assert!(PHASES.contains(&phase));
+    let sources = crate::plugins::default_path().unwrap();
+    let root = sources.parent().unwrap();
+    let metadata = fs::symlink_metadata(root).unwrap();
+    assert_eq!(root.parent(), Some(Path::new("/private/tmp")));
+    assert!(
+        root.file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with("vp-history-")
+    );
+    assert_eq!(sources, root.join("fixture-sources.json"));
+    assert!(metadata.is_dir() && metadata.uid() == unsafe { libc::geteuid() });
+    assert_eq!(metadata.mode() & 0o777, 0o700);
+    let app = NSApplication::sharedApplication(mtm);
+    app.setActivationPolicy(NSApplicationActivationPolicy::Prohibited);
+    assert_eq!(
+        app.activationPolicy(),
+        NSApplicationActivationPolicy::Prohibited
+    );
+    let socket = root.join(format!("{phase}/control.sock"));
+    let owner = Delegate::new(mtm);
+    let defaults = Defaults::new();
+    defaults
+        .store
+        .setBool_forKey(false, ns_string!("keepRecentDictations"));
+    let history_file = root.join(HISTORY_FILE);
+    if phase == "fault" {
+        fs::write(&history_file, b"{bad synthetic JSON").unwrap();
+        fs::set_permissions(&history_file, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let mut controller = Delegate::load_controller_preferences(&defaults.store);
+    controller.load_recent_dictations();
+    let mut rig = SyntheticDictations::with_controller(controller);
+    owner
+        .ivars()
+        .controller
+        .replace(Some(std::mem::take(&mut rig.controller)));
+    owner.ivars().control.borrow_mut().server = Some(Server::bind(&socket).unwrap());
+    let fixture = Fixture { cli, socket, owner };
+    let snapshot = root.join("expected.json");
+    let list = || fixture.call(&["history", "list"], 0)["data"]["entries"].clone();
+    match phase {
+        "write" => {
+            assert!(!history_file.exists());
+            assert_eq!(list(), json!([]));
+            let n = |i| format!("Restart fixture {i}");
+            for i in 0..5 {
+                fixture.finish_gui(&mut rig, &n(i));
+            }
+            fixture.finish_gui(
+                &mut rig,
+                &OVERSIZE.repeat(MAX_ENTRY_BYTES / OVERSIZE.len() + 1),
+            );
+            with_rig(&fixture, &mut rig, |rig| {
+                rig.set_focus_safe(false);
+                let (unsafe_focus, _) = rig.begin(true, false);
+                rig.finish(unsafe_focus, "excluded secure focus");
+                rig.set_focus_safe(true);
+                let (cli_session, _) = rig.begin(false, false);
+                rig.finish(cli_session, "excluded CLI result");
+                let (blank, _) = rig.begin(true, false);
+                rig.finish(blank, " \n");
+                let (cancelled, _) = rig.begin(true, false);
+                rig.controller.cancel();
+                rig.finish(cancelled, "excluded cancelled result");
+                let (sensitive, target) = rig.begin_in_application(BUNDLE, true);
+                target.borrow_mut().confirm = false;
+                rig.finish(sensitive, "excluded late sensitivity");
+                assert!(
+                    !fs::read_to_string(&history_file)
+                        .unwrap()
+                        .contains("excluded")
+                );
+                {
+                    let mut target = target.borrow_mut();
+                    target.confirm = true;
+                    target.failure = Some(Failure::Sensitive);
+                }
+                rig.poll();
+                assert!(
+                    rig.controller
+                        .search_recent_dictations(
+                            5,
+                            "excluded",
+                            None,
+                            crate::controller::recent_dictations::ApplicationFilter::Any,
+                        )
+                        .is_empty()
+                );
+                let (confirmed, target) = rig.begin_in_application(BUNDLE, true);
+                target.borrow_mut().confirm = false;
+                rig.finish(confirmed, CONFIRMED);
+                assert!(
+                    !fs::read_to_string(&history_file)
+                        .unwrap()
+                        .contains(CONFIRMED)
+                );
+                target.borrow_mut().confirm = true;
+                rig.poll();
+            });
+            let entries = list();
+            let entries = entries.as_array().unwrap();
+            assert_eq!(entries.len(), 5);
+            assert_eq!(entries[0]["delivery"]["state"], "confirmed");
+            assert_eq!(entries[0]["applicationBundleId"], BUNDLE);
+            assert!(entries[0]["source"].as_str().is_some());
+            assert_eq!(entries[1]["textAvailable"], false);
+            assert_eq!(
+                fs::metadata(&history_file).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+            let bytes = fs::read_to_string(&history_file).unwrap();
+            assert!(bytes.contains(CONFIRMED));
+            for marker in ["excluded", OVERSIZE, "Restart fixture 1", "generation"] {
+                assert!(!bytes.contains(marker));
+            }
+            fs::write(snapshot, serde_json::to_vec(entries).unwrap()).unwrap();
+        }
+        "restore-and-clear" => {
+            let entries = list();
+            assert_eq!(
+                entries,
+                serde_json::from_slice::<Value>(&fs::read(snapshot).unwrap()).unwrap()
+            );
+            let id = entries[0]["id"].as_str().unwrap();
+            let shown = fixture.call(&["history", "show", id], 0);
+            assert_eq!(shown["data"]["text"], CONFIRMED);
+            assert_eq!(
+                fixture.call(
+                    &[
+                        "history",
+                        "list",
+                        "--query",
+                        "CONFIRMED",
+                        "--delivery",
+                        "confirmed",
+                        "--application",
+                        BUNDLE
+                    ],
+                    0
+                )["data"]["entries"],
+                json!([entries[0]])
+            );
+            fixture.call(&["app", "open", "history"], 0);
+            verify_restored_history(&fixture.owner, &entries, CONFIRMED);
+            with_rig(&fixture, &mut rig, |rig| {
+                assert_eq!(
+                    rig.controller.recent_dictation_for_copy(id),
+                    Some((None, CONFIRMED))
+                );
+                let copied = rig.controller.copy_latest_with(|text| text == CONFIRMED);
+                assert_eq!(
+                    copied.data,
+                    json!({"generation":null,"copied":true,"possible_duplicate":false})
+                );
+                latest_output::verify_restored_repaste(&mut rig.controller, CONFIRMED);
+            });
+            let (generation, target) = with_rig(&fixture, &mut rig, |rig| {
+                let (generation, target) = rig.begin_in_application(BUNDLE, true);
+                target.borrow_mut().confirm = false;
+                rig.finish(generation, "clear before late delivery receipt");
+                (generation, target)
+            });
+            let pending = list();
+            assert_eq!(pending[0]["delivery"]["state"], "awaitingConfirmation");
+            assert!(
+                entries
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .all(|old| old["id"] != pending[0]["id"])
+            );
+            assert_eq!(pending[1]["id"], id);
+            let cleared = fixture.call(&["history", "clear", "--confirm"], 0);
+            assert_eq!(cleared["data"]["removed"], 5);
+            assert!(!history_file.exists());
+            target.borrow_mut().confirm = true;
+            with_rig(&fixture, &mut rig, |rig| {
+                rig.poll();
+                assert!(
+                    rig.controller
+                        .gui_dictation_receipt()
+                        .is_some_and(|r| r.generation == generation)
+                );
+            });
+            assert_eq!(list(), json!([]));
+            assert!(!history_file.exists());
+        }
+        "empty" => {
+            assert_eq!(list(), json!([]));
+            assert!(!history_file.exists());
+        }
+        "fault" => {
+            assert_eq!(list(), json!([]));
+            assert_eq!(fs::read(&history_file).unwrap(), b"{bad synthetic JSON");
+            assert_eq!(
+                fixture.finish_gui(&mut rig, "rewrote malformed synthetic history"),
+                1
+            );
+            let durable = root.join("displaced-snapshot.json");
+            fs::rename(&history_file, &durable).unwrap();
+            fs::create_dir(&history_file).unwrap();
+            assert_eq!(
+                fixture.finish_gui(&mut rig, "synthetic write failure stays usable"),
+                1
+            );
+            let entries = list();
+            assert_eq!(entries.as_array().unwrap().len(), 2);
+            assert_eq!(
+                fixture.call(&["history", "clear", "--confirm"], 1)["error"]["code"],
+                "storage_error"
+            );
+            assert_eq!(list(), entries);
+            fs::remove_dir(&history_file).unwrap();
+            fs::rename(durable, &history_file).unwrap();
+            assert_eq!(
+                fixture.call(&["history", "clear", "--confirm"], 0)["data"]["removed"],
+                2
+            );
+            assert!(!history_file.exists());
+        }
+        _ => panic!("unknown history restart phase"),
+    }
+    assert_eq!(fixture.call(&["app", "quit"], 0)["data"]["quitting"], true);
+    assert_eq!(
+        fixture
+            .owner
+            .should_terminate(sel!(applicationShouldTerminate:), &app),
+        NSApplicationTerminateReply::TerminateNow
+    );
+    assert!(!fixture.socket.exists());
+    println!(
+        "PASS history restart phase {phase} (pid {})",
+        std::process::id()
+    );
+}
+
+fn with_rig<R>(
+    fixture: &Fixture<'_>,
+    rig: &mut SyntheticDictations,
+    run: impl FnOnce(&mut SyntheticDictations) -> R,
+) -> R {
+    let mut slot = fixture.owner.ivars().controller.borrow_mut();
+    let c = slot.as_mut().unwrap();
+    std::mem::swap(c, &mut rig.controller);
+    let result = run(rig);
+    std::mem::swap(c, &mut rig.controller);
+    result
+}
