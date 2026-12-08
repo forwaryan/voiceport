@@ -1,6 +1,9 @@
 use super::*;
 use serde_json::json;
 
+mod workbench_actions;
+pub(super) use workbench_actions::WorkbenchActions;
+
 pub(in crate::app) fn release(version: &str, with_asset: bool) -> Vec<u8> {
     let assets = if with_asset {
         json!([{
@@ -37,20 +40,20 @@ fn verify_workbench_actions(window: &NSWindow, page: &page::Page, idle: &UpdateV
     };
     let sidebar = window.initialFirstResponder().unwrap();
     let sidebar: &NSResponder = &sidebar;
-    let primary_origin = page.check.frame().origin;
+    let action_frames = page.actions().map(|button| button.frame());
     let cases: [(UpdateViewPhase, bool, &[&NSButton]); 9] = [
         (Idle, false, &[&page.check]),
         (Checking, false, &[]),
-        (Available, false, &[&page.download, &page.check]),
+        (Available, false, &[&page.check, &page.download]),
         (Downloading, true, &[&page.cancel]),
         (Downloading, false, &[]),
-        (Ready, true, &[&page.cancel, &page.check]),
-        (Ready, false, &[&page.install, &page.check]),
+        (Ready, true, &[&page.check, &page.cancel]),
+        (Ready, false, &[&page.check, &page.install]),
         (CheckFailed, false, &[&page.check, &page.release]),
         (
             DownloadFailed,
             false,
-            &[&page.download, &page.check, &page.release],
+            &[&page.check, &page.download, &page.release],
         ),
     ];
     for size in [default_size, window.contentMinSize()] {
@@ -72,9 +75,7 @@ fn verify_workbench_actions(window: &NSWindow, page: &page::Page, idle: &UpdateV
                     })
                     .collect::<Vec<_>>();
                 assert_eq!(visible, expected, "wrong AppKit actions for {phase:?}");
-                if let Some(first) = visible.first() {
-                    assert_eq!(first.frame().origin, primary_origin);
-                }
+                assert_eq!(page.actions().map(|button| button.frame()), action_frames);
                 for pair in visible.windows(2) {
                     let (left, right) = (pair[0].frame(), pair[1].frame());
                     assert!(left.origin.x + left.size.width < right.origin.x);
@@ -110,14 +111,14 @@ fn verify_workbench_actions(window: &NSWindow, page: &page::Page, idle: &UpdateV
             }
             if NSApplication::sharedApplication(window.mtm()).isFullKeyboardAccessEnabled() {
                 window.makeFirstResponder(Some(sidebar));
-                for button in [&page.download, &page.check, &page.release] {
+                for button in [&page.check, &page.download, &page.release] {
                     window.selectNextKeyView(None);
                     let responder: &NSResponder = button;
                     assert_eq!(window.firstResponder().as_deref(), Some(responder));
                 }
                 window.selectPreviousKeyView(None);
-                let check: &NSResponder = &page.check;
-                assert_eq!(window.firstResponder().as_deref(), Some(check));
+                let download: &NSResponder = &page.download;
+                assert_eq!(window.firstResponder().as_deref(), Some(download));
             }
         }
     }
@@ -130,8 +131,7 @@ fn verify_workbench_actions(window: &NSWindow, page: &page::Page, idle: &UpdateV
     let cancel: &NSResponder = &page.cancel;
     assert!(window.makeFirstResponder(Some(cancel)));
     page.render(&snapshot(Ready, false));
-    let install: &NSResponder = &page.install;
-    assert_eq!(window.firstResponder().as_deref(), Some(install));
+    assert_eq!(window.firstResponder().as_deref(), Some(sidebar));
     window.makeFirstResponder(Some(sidebar));
     window.setContentSize(default_size);
     window.setAppearance(original_appearance.as_deref());
@@ -160,6 +160,9 @@ impl Delegate {
             assert!(page.check.isEnabled());
             page.check.clone()
         };
+        if snapshot.phase == UpdateViewPhase::Idle {
+            workbench_actions::verify(self.mtm());
+        }
         unsafe { check.performClick(None) };
     }
 
@@ -228,10 +231,10 @@ impl Delegate {
                     .contains("自动安装并重启")
             );
             let expected: [&NSView; 5] = [
+                &page.check,
                 &page.download,
                 &page.install,
                 &page.cancel,
-                &page.check,
                 &page.release,
             ];
             assert!(

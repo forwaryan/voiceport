@@ -2,8 +2,8 @@ use super::*;
 use objc2::rc::Weak;
 
 const ACTION_LEFT: f64 = 16.;
-const ACTION_WIDTH: f64 = 108.;
-const ACTION_GAP: f64 = 6.;
+const ACTION_WIDTH: f64 = 100.;
+const ACTION_GAP: f64 = 8.;
 
 pub(super) struct Page {
     root: Retained<NSView>,
@@ -110,7 +110,7 @@ impl Page {
         root.addSubview(&progress);
         let detail = label("voiceport.update.detail", 308., 92., 13.);
         detail.setTextColor(Some(&NSColor::secondaryLabelColor()));
-        let button = |id: &str, title: &str, action| {
+        let button = |id: &str, title: &str, action, slot: u32| {
             let button = unsafe {
                 NSButton::buttonWithTitle_target_action(
                     &NSString::from_str(title),
@@ -119,30 +119,34 @@ impl Page {
                     mtm,
                 )
             };
-            button.setFrame(rect(ACTION_LEFT, top - 158., ACTION_WIDTH, 32.));
+            // Leave a hidden action's space empty so another action cannot receive a repeated press.
+            let x = ACTION_LEFT + f64::from(slot) * (ACTION_WIDTH + ACTION_GAP);
+            button.setFrame(rect(x, top - 158., ACTION_WIDTH, 32.));
             button.setAutoresizingMask(anchor);
             button.setAccessibilityIdentifier(Some(&NSString::from_str(id)));
             button
         };
-        let check = button("voiceport.update.check", "检查更新", sel!(check:));
-        let download = button("voiceport.update.download", "下载并重启", sel!(download:));
-        let install = button("voiceport.update.install", "安装并重启", sel!(install:));
+        let check = button("voiceport.update.check", "检查更新", sel!(check:), 0);
+        let download = button(
+            "voiceport.update.download",
+            "下载并重启",
+            sel!(download:),
+            1,
+        );
+        let install = button("voiceport.update.install", "安装并重启", sel!(install:), 2);
         let cancel = button(
             "voiceport.update.cancel-auto-install",
             "取消自动安装",
             sel!(cancelAutoInstall:),
+            3,
         );
         let release = button(
             "voiceport.update.release",
             "查看发布页",
             sel!(openReleasePage:),
+            4,
         );
-        // Install and download are mutually exclusive. Cancel precedes recheck while
-        // an automatic restart is pending. The key loop follows this same order.
-        for action in [&download, &install, &cancel, &check, &release] {
-            root.addSubview(action);
-        }
-        Self {
+        let page = Self {
             root,
             versions,
             status,
@@ -156,15 +160,19 @@ impl Page {
             release,
             _actions: actions,
             rendered: RefCell::new(None),
+        };
+        for action in page.actions() {
+            page.root.addSubview(action);
         }
+        page
     }
 
     pub(super) fn actions(&self) -> [&Retained<NSButton>; 5] {
         [
+            &self.check,
             &self.download,
             &self.install,
             &self.cancel,
-            &self.check,
             &self.release,
         ]
     }
@@ -173,10 +181,10 @@ impl Page {
         let phase = snapshot.phase;
         let actions = self.actions();
         let available = [
+            phase.can_check(),
             phase.can_download(),
             phase.can_install() && !snapshot.auto_install,
             snapshot.auto_install,
-            phase.can_check(),
             phase.can_view_release(),
         ];
         let focused = self.root.window().and_then(|window| {
@@ -190,30 +198,16 @@ impl Page {
                 })
                 .then_some(window)
         });
-        let mut x = ACTION_LEFT;
         for (button, available) in actions.into_iter().zip(available) {
-            if available {
-                let mut frame = button.frame();
-                if frame.origin.x != x {
-                    frame.origin.x = x;
-                    button.setFrame(frame);
-                }
-                x += ACTION_WIDTH + ACTION_GAP;
-            }
             if button.isEnabled() != available {
                 button.setEnabled(available);
                 button.setHidden(!available);
             }
         }
         if let Some(window) = focused {
-            let next = actions
-                .into_iter()
-                .find(|button| button.isEnabled())
-                .map(|button| -> &NSResponder { button });
-            if next.is_none() || !window.makeFirstResponder(next) {
-                let sidebar = window.initialFirstResponder();
-                window.makeFirstResponder(sidebar.as_deref().map(|view| -> &NSResponder { view }));
-            }
+            // A key repeat must not activate a different update action.
+            let sidebar = window.initialFirstResponder();
+            window.makeFirstResponder(sidebar.as_deref().map(|view| -> &NSResponder { view }));
         }
     }
 
