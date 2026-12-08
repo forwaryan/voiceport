@@ -408,6 +408,10 @@ impl Delegate {
                 // and bundle on another tick; never activate it a second time.
                 *self.ivars().pending_hotkey.borrow_mut() = Some(event);
             }
+            StartRoute::ApplicationChanged => self.reject_hotkey(
+                "focus_changed_after_keypress",
+                "按键后的前台应用已改变或无法确认，已停止本次启动。",
+            ),
             StartRoute::Reject(code) => self.reject_hotkey(
                 code,
                 match code {

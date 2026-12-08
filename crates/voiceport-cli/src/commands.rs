@@ -26,6 +26,10 @@ const GUIDES: &[(&str, &str)] = &[
         include_str!("../../../skills/voiceport/references/workflows.md"),
     ),
     (
+        "trace",
+        include_str!("../../../skills/voiceport/references/operation-trace.md"),
+    ),
+    (
         "plugins",
         include_str!("../../../skills/voiceport-plugins/SKILL.md"),
     ),

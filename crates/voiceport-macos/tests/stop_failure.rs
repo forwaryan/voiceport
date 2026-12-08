@@ -42,6 +42,10 @@ mod file_transcript;
 #[path = "../src/hotkey.rs"]
 mod hotkey;
 #[cfg(target_os = "macos")]
+#[allow(dead_code, unused_imports)]
+#[path = "../src/input_target.rs"]
+mod input_target;
+#[cfg(target_os = "macos")]
 #[path = "../src/keyboard_delivery_timer.rs"]
 mod keyboard_delivery_timer;
 #[cfg(target_os = "macos")]

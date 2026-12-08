@@ -32,6 +32,7 @@ fn guard(failure: Failure) -> DeliveryGuard {
         Failure::FocusRead(-25204) => DeliveryGuard::FocusReadCannotComplete,
         Failure::FocusRead(_) => DeliveryGuard::FocusRead,
         Failure::FocusApplicationChanged => DeliveryGuard::FocusApplicationChanged,
+        Failure::MenuRestoreExpired => DeliveryGuard::MenuRestoreExpired,
         Failure::FocusElementChanged => DeliveryGuard::FocusElementChanged,
         Failure::AcceptanceTarget => DeliveryGuard::AcceptanceTarget,
         Failure::AcceptanceEmpty => DeliveryGuard::AcceptanceEmpty,

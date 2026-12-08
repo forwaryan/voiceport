@@ -6,7 +6,7 @@ macOS 的普通听写在 Controller 接受快捷键、快捷面板或工作台�
 
 在工作台的「听写结果」展开「投递详情」，选中 `Trace ID` 后按 `⌘C`。若新一轮失败而界面仍显示上一轮正文，查看与要排查的那一轮对应的详情。这里还显示已有的原位确认、失败阶段和操作提示。
 
-也可以从 `voiceport --json status` 的 `data.input.trace.trace_id` 读取最近一次 GUI 尝试的 ID。`generation` 对应 `data.input.gui_receipt.generation`。若 该 Trace 有过事件写入失败或未绑定到日志，`write_failed` 为 `true`。
+也可以从 `voiceport --json status` 的 `data.input.trace.trace_id` 读取最近一次 GUI 尝试的 ID。`generation` 对应 `data.input.gui_receipt.generation`。该 Trace 有过事件写入失败或未绑定到日志时，`write_failed` 为 `true`。安装版可用 `voiceport skills get trace` 离线查阅字段含义和定向复验命令。[随包排查指南](../skills/voiceport/references/operation-trace.md)
 
 ```bash
 voiceport --json dictation trace TRACE_ID
@@ -20,9 +20,9 @@ App 退出后可以继续查询。`not_found`（退出 6）表示这个实例的
 ## 用证据定位
 
 1. 保存这次 Trace ID 和选择的实例，用同一 ID 读回事件。按 `generation` 看各次尝试，优先找第一条带失败/超时观测的阶段。保留后续事件。采集失败可能先报告超时，随后才观察到同一轮录音槽释放。
-2. `failure`、`released` 是录音诊断的原有观测。`opening`、`input_node`、`starting` 和 `first_frame` 区分打开、准备及首帧问题。采集已封存时，`capture_sealed` 有实际取得的回调/帧数及信号档。声音检查仍按麦克风页的现有指引操作。[录音诊断](MICROPHONE.md)
-3. `transcription` 的 `completed` 与 `result_ready` 分别表示转写已产出最终文字和结果已在面板可用。转写 `failed` 或 `empty` 时，先核对同一代次的采集与既有来源/语言设置。`recovery_available` 记录保留录音或片段的事实，随后显式重试的 `retry_requested` 使用新代次。`cancel_requested` 记录请求，取消完成和资源释放由之后的阶段各自确认。
-4. 最后一条结算的 `delivery` 显示提交、确认、停写标志与观察到的守卫。`confirmed` 表示全部提交操作都已读回。`submitted` 只确认请求已提交。`partiallySent` 与 `uncertain` 需要在目标位置检查。若 `keyboard_final` 显示 2 次提交、1 次确认且 `check=readback`，说明第二次写入提交后未成功确认。`focus_element_changed` 表示守卫观察到元素已变，`focus_read_cannot_complete` 表示焦点查询返回 AX 无法完成，`focus_unknown` 表示现有守卫无法细分。守卫观测无法确认由谁或什么引发变化。已有写入不明时请先检查原输入框；主动复制产生的 `copied` 可按同一个 ID 和代次读回。[投递回执与恢复](INPUT_DELIVERY.md)
+2. `failure`、`released` 是录音故障诊断的原有观测。`opening`、`input_node`、`starting` 和 `first_frame` 区分打开、准备及首帧问题。`capture_sealed` 记录结束结果以及当时实际取得的摘要。普通取消可以只有 `outcome=cancelled`、`summary.signal=unknown`、回调/帧数与 `first_frame_ms` 为 `null`，即使实时电平已经出现。声音检查仍按麦克风页的指引操作。[录音诊断](MICROPHONE.md)
+3. `transcription` 的 `completed` 与 `result_ready` 分别表示转写已产出最终文字和结果已在面板可用。转写 `failed` 或 `empty` 时，先核对同一代次的采集与既有来源/语言设置。`recovery_available` 记录保留录音或片段的事实，随后显式重试的 `retry_requested` 使用新代次。`cancel_requested` 记录请求，`transcription.state=cancelled` 表示转写已经取消。普通取消可能没有 `released`。在新操作开始前读取同一 socket 和 PID 的 `status`，用 ID、代次对齐取消，检查 `data.state=idle`、`data.pending=false` 和 `data.audio_input_busy=false`，确认当前录音槽已经空闲。App 退出后的导出仍可证明记录到的取消阶段，普通取消的资源释放需要上述实时证据。
+4. 最后一条结算的 `delivery` 显示提交、确认、停写标志与观察到的守卫。`confirmed` 表示全部提交操作都已读回。`submitted` 只确认请求已提交。`partiallySent` 与 `uncertain` 需要在目标位置检查。若 `keyboard_final` 显示 2 次提交、1 次确认且 `check=readback`，说明第二次写入提交后未成功确认。`check=menu_focus_restore` 标明停在菜单回到原输入位置的检查，`menu_restore_expired` 表示回切超过时限。`focus_application_changed` 和 `focus_element_changed` 分别表示观测到了不同的应用或元素，`focus_read_cannot_complete` 表示焦点查询返回 AX 无法完成，`focus_unknown` 表示现有证据无法细分。守卫只说明实际观测，发起原因仍需独立证据。已有写入不明时请先检查原输入框；主动复制产生的 `copied` 可按同一个 ID 和代次读回。[投递回执与恢复](INPUT_DELIVERY.md)
 5. 经授权后，用合成短句在隔离目标里走原快捷键或快捷面板流程。保留稳定对照与失败复现的两个 ID。修复后用同样的入口、条件和合成句再取新的 ID，比较首次异常阶段、边界、先后时序、提交/确认计数以及手动复制。需要验证用户原输入框接收时，由操作者查看目标。查询 Trace 本身无需读取目标、正文或剪贴板。
 
 ## 留存和接入

@@ -17,6 +17,7 @@ pub enum Failure {
     Focus,
     FocusRead(i32),
     FocusApplicationChanged,
+    MenuRestoreExpired,
     FocusElementChanged,
     AcceptanceTarget,
     AcceptanceEmpty,
@@ -51,6 +52,7 @@ impl Failure {
             Self::Focus
             | Self::FocusRead(_)
             | Self::FocusApplicationChanged
+            | Self::MenuRestoreExpired
             | Self::FocusElementChanged => "focus",
             Self::AcceptanceTarget => "acceptanceTarget",
             Self::AcceptanceEmpty => "acceptanceEmpty",
@@ -103,6 +105,9 @@ impl Failure {
             Self::Focus => "无法确认原应用的输入焦点；结果保留在面板。",
             Self::FocusApplicationChanged => {
                 "前台应用已改变，已停止自动输入；请回到目标输入框后重新开始。"
+            }
+            Self::MenuRestoreExpired => {
+                "菜单返回原输入位置已超时，已停止自动输入；结果保留在面板。"
             }
             Self::FocusElementChanged => "焦点输入框已改变，已停止自动输入；请重新开始听写。",
             Self::AcceptanceTarget => "无法验证专用验收窗口和输入框的 AX 实例标识。",

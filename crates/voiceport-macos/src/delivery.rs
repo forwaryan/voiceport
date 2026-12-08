@@ -336,15 +336,19 @@ impl Delivery {
     pub fn failure_stage(&self) -> Option<&'static str> {
         self.failure.map(Failure::stage)
     }
-    pub(crate) fn mark_menu_focus_lost(&mut self) {
-        self.failure.get_or_insert(Failure::FocusApplicationChanged);
+    pub(crate) fn block_menu_delivery(&mut self, failure: Failure) {
+        if self.failure.is_none() {
+            self.failure = Some(failure);
+            self.failure_check = Some(DeliveryCheck::MenuFocusRestore);
+        }
     }
 
-    pub(crate) fn original_focus_changed(&self) -> bool {
-        matches!(
-            self.failure,
-            Some(Failure::FocusApplicationChanged | Failure::FocusElementChanged)
-        )
+    pub(crate) fn original_focus_unavailable(&self) -> bool {
+        self.failure_check == Some(DeliveryCheck::MenuFocusRestore)
+            || matches!(
+                self.failure,
+                Some(Failure::FocusApplicationChanged | Failure::FocusElementChanged)
+            )
     }
 
     /// Content-free evidence retained after completion or failure. Submitted

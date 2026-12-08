@@ -327,6 +327,29 @@ class RealBundleTests(unittest.TestCase):
         self.assertIn('preferences set recording-ready-cue on|off',
                       subprocess.check_output([cli, 'preferences', '--help'], text=True, timeout=15))
 
+    def test_installed_trace_guide_resolves_with_only_the_skill_directory(self):
+        cli = self.app / 'Contents/MacOS/voiceport'
+        packaged = self.app / 'Contents/Resources/skills/voiceport'
+        with tempfile.TemporaryDirectory() as temp:
+            skill = pathlib.Path(temp) / 'voiceport'
+            shutil.copytree(packaged, skill)
+            trace = skill / 'references/operation-trace.md'
+            for name, relative, link in [
+                ('core', 'SKILL.md', 'references/operation-trace.md'),
+                ('cli', 'references/cli.md', 'operation-trace.md'),
+                ('workflows', 'references/workflows.md', 'operation-trace.md'),
+            ]:
+                with self.subTest(guide=name):
+                    source = skill / relative
+                    guide = json.loads(subprocess.check_output(
+                        [cli, '--json', 'skills', 'get', name], cwd=temp, timeout=15))
+                    self.assertEqual(guide['data']['text'].encode(), source.read_bytes())
+                    self.assertIn(f']({link})', guide['data']['text'])
+                    self.assertEqual((source.parent / link).resolve(strict=True), trace.resolve(strict=True))
+            guide = json.loads(subprocess.check_output(
+                [cli, '--json', 'skills', 'get', 'trace'], cwd=temp, timeout=15))
+            self.assertEqual(guide['data']['text'].encode(), trace.read_bytes())
+
     def test_cli_and_skill_are_bound_to_current_source_and_build(self):
         result = validate(self.app, self.native)
         self.assertTrue(result['cli_signed_copy_matches'])

@@ -83,7 +83,7 @@ Use `dictation copy-last` only when the user requests a clipboard write. For dir
 
 ## Step 6: Diagnose GUI dictation and delivery
 
-Start with the Trace ID the user copied from the workbench delivery details, or take `data.input.trace.trace_id` from `status` for the latest GUI attempt. Run `voiceport --json [--socket ABSOLUTE_PATH] dictation trace TRACE_ID` against that instance. Compare capture, transcription, result and delivery as separate stages. Use generation, check, guard and submitted/confirmed counts before attributing any cause. [Trace fields and reproduction workflow](../../docs/OPERATION_TRACE.md)
+Start with the Trace ID the user copied from the workbench delivery details, or take `data.input.trace.trace_id` from `status` for the latest GUI attempt. Run `voiceport --json [--socket ABSOLUTE_PATH] dictation trace TRACE_ID` against that instance. Compare capture, transcription, result and delivery as separate stages. Use generation, check, guard and submitted/confirmed counts before attributing any cause. Run `voiceport skills get trace` for the offline contract and fixture commands. [Trace fields and reproduction workflow](references/operation-trace.md)
 
 For failed or empty GUI dictation, read `input.gui_diagnostics` alongside the matching `input.gui_receipt` in `status`. In the result page, an observed lack of frames, silence or weak signal points to the microphone test controls (`app open microphone`). When transcription ran with signal, check the source and recognition language (`app open settings`). Open those pages only when requested, and let the user start any test or make changes. [Signal and attempt fields](references/cli.md#delivery-status)
 

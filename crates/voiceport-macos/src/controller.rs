@@ -751,7 +751,7 @@ impl Controller {
         let attempt = self
             .gui_receipt
             .as_ref()
-            .filter(|_| !self.gui_owns_delivery || !self.delivery.original_focus_changed());
+            .filter(|_| !self.gui_owns_delivery || !self.delivery.original_focus_unavailable());
         let mut snapshot = crate::status_overlay::Snapshot::project(
             &self.state,
             attempt.map(|receipt| (receipt.generation, receipt.transcription)),
@@ -1824,15 +1824,15 @@ impl Controller {
         self.submit();
         Some(generation)
     }
-    pub(crate) fn stop_from_menu(&mut self, target_restored: bool) {
+    pub(crate) fn stop_from_menu(&mut self, blocked: Option<crate::delivery::model::Failure>) {
         if let Some(controls) = &self.recorded_menu {
             controls.restoring_for_stop.set(false);
         }
-        if !target_restored
+        if let Some(failure) = blocked
             && self.gui_owns_delivery
             && matches!(self.state.phase, Phase::Recording | Phase::Transcribing)
         {
-            self.delivery.mark_menu_focus_lost();
+            self.delivery.block_menu_delivery(failure);
             self.gui_diagnostics.abandon_stages();
         }
         if self.state.phase == Phase::Recording {
@@ -3927,7 +3927,9 @@ pub(crate) mod stop_failure_regression {
                 assert_eq!(receiver.borrow().writes, 0);
             }
             match case {
-                "menu-target-lost" => c.delivery.mark_menu_focus_lost(),
+                "menu-target-lost" => c
+                    .delivery
+                    .block_menu_delivery(crate::delivery::model::Failure::FocusApplicationChanged),
                 "focus-change" => receiver.borrow_mut().focused = false,
                 "user-edit" => receiver.borrow_mut().snapshot.text = "A用户B".into(),
                 "unknown-write" => receiver.borrow_mut().write_error = true,
@@ -4564,11 +4566,15 @@ pub(crate) mod stop_failure_regression {
     }
 
     fn menu_terminal_stop() {
-        use crate::delivery::{
-            MenuControls, MenuInput,
-            model::{Failure, TerminalTarget},
+        use crate::{
+            delivery::{
+                MenuControls, MenuInput,
+                model::{Failure, TerminalTarget},
+            },
+            input_target::{self, ApplicationTarget},
         };
         use std::{cell::RefCell, rc::Rc};
+        use voiceport_control::trace::{DeliveryCheck, DeliveryGuard};
 
         #[derive(Default)]
         struct Focus {
@@ -4620,6 +4626,8 @@ pub(crate) mod stop_failure_regression {
             ("other-voiceport-window-during-handoff", Some("focus")),
             ("external-input", Some("userInput")),
             ("restore-failed", Some("focus")),
+            ("application-changed-at-stop", Some("focus")),
+            ("missing-application-at-stop", Some("focus")),
             ("limit-expired", Some("focus")),
             ("toggle-expired", Some("focus")),
             ("toggle-restored", None),
@@ -4708,8 +4716,32 @@ pub(crate) mod stop_failure_regression {
                 assert!(focus.borrow().writes.is_empty());
             }
             controls.panel_window.set(0);
-            let restored = !matches!(case, "restore-failed" | "limit-expired" | "toggle-expired");
-            c.stop_from_menu(restored);
+            let original = ApplicationTarget {
+                pid: 12,
+                bundle: "fixture.original".into(),
+            };
+            let different = ApplicationTarget {
+                pid: 24,
+                bundle: "fixture.different".into(),
+            };
+            let (current, elapsed, expected_guard) = match case {
+                "restore-failed" | "limit-expired" | "toggle-expired" => (
+                    Some(&original),
+                    input_target::START_DEADLINE,
+                    Some(DeliveryGuard::MenuRestoreExpired),
+                ),
+                "application-changed-at-stop" => (
+                    Some(&different),
+                    Duration::ZERO,
+                    Some(DeliveryGuard::FocusApplicationChanged),
+                ),
+                "missing-application-at-stop" => {
+                    (None, Duration::ZERO, Some(DeliveryGuard::FocusUnknown))
+                }
+                _ => (Some(&original), Duration::ZERO, None),
+            };
+            let route = input_target::route(1, Some(&original), current, elapsed);
+            c.stop_from_menu(route.menu_stop_failure());
             assert!(!controls.restoring_for_stop.get());
             focus.borrow_mut().original = true;
             if !early_completion {
@@ -4720,6 +4752,12 @@ pub(crate) mod stop_failure_regression {
             let receipt = c.gui_dictation_receipt().unwrap();
             assert_eq!(receipt.method.as_deref(), Some("terminal"));
             assert_eq!(receipt.failure_stage.as_deref(), failure, "{case}");
+            if let Some(guard) = expected_guard {
+                let observation = c.delivery.trace_observation();
+                assert_eq!(observation.guard, Some(guard), "{case}");
+                assert_eq!(observation.check, Some(DeliveryCheck::MenuFocusRestore));
+                assert!(receipt.delivery.stopped, "{case}");
+            }
             assert_eq!(
                 receipt.delivery.submitted_operations,
                 usize::from(failure.is_none()),

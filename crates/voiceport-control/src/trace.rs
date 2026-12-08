@@ -123,6 +123,7 @@ pub enum DeliveryGuard {
     FocusRead,
     FocusReadCannotComplete,
     FocusApplicationChanged,
+    MenuRestoreExpired,
     FocusElementChanged,
     AcceptanceTarget,
     AcceptanceEmpty,
@@ -152,6 +153,7 @@ pub enum DeliveryGuard {
 #[serde(rename_all = "snake_case")]
 pub enum DeliveryCheck {
     TargetCapture,
+    MenuFocusRestore,
     PreWrite,
     Readiness,
     Submission,

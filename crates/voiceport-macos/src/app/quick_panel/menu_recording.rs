@@ -209,7 +209,7 @@ impl Dictation {
             settings,
         };
         let Some(origin) = wait.origin.as_ref() else {
-            self.complete(d, wait, false);
+            self.complete(d, wait, StartRoute::Reject("missing_keypress_target"));
             return;
         };
         let route = origin.route(wait.since);
@@ -241,8 +241,7 @@ impl Dictation {
             {
                 self.waiting.replace(Some(wait));
             }
-            StartRoute::Direct => self.complete(d, wait, true),
-            _ => self.complete(d, wait, false),
+            _ => self.complete(d, wait, route),
         }
     }
 
@@ -263,17 +262,22 @@ impl Dictation {
         let Some(wait) = self.waiting.take() else {
             return;
         };
-        let route = wait.origin.as_ref().map(|origin| origin.route(wait.since));
-        if route == Some(StartRoute::RestoreCapturedApplication)
+        let route = wait
+            .origin
+            .as_ref()
+            .map_or(StartRoute::Reject("missing_keypress_target"), |origin| {
+                origin.route(wait.since)
+            });
+        if route == StartRoute::RestoreCapturedApplication
             && (wait.action != Action::Stop || self.stop_focus_allowed(d, wait.generation))
         {
             self.waiting.replace(Some(wait));
         } else {
-            self.complete(d, wait, route == Some(StartRoute::Direct));
+            self.complete(d, wait, route);
         }
     }
 
-    fn complete(&self, d: &Delegate, wait: Handoff, restored: bool) {
+    fn complete(&self, d: &Delegate, wait: Handoff, route: StartRoute) {
         let Handoff {
             action,
             generation,
@@ -294,7 +298,7 @@ impl Dictation {
                     recording.controls.panel_window.set(0);
                     recording.controls.restoring_for_stop.set(false);
                 }
-                c.stop_from_menu(restored || origin.is_none());
+                c.stop_from_menu(origin.as_ref().and_then(|_| route.menu_stop_failure()));
                 return;
             }
             let snapshot = menu_surface::Snapshot::read(d, c, c.accessibility_trusted());
@@ -310,7 +314,7 @@ impl Dictation {
                 status_window: status,
                 ..MenuControls::default()
             });
-            let focus = origin.as_ref().filter(|_| restored).and_then(|origin| origin.focus.as_ref());
+            let focus = origin.as_ref().filter(|_| route == StartRoute::Direct).and_then(|origin| origin.focus.as_ref());
             let target = origin.as_ref().map(|origin| &origin.target);
             *d.ivars().last_start_trace.borrow_mut() = Some(serde_json::json!({
                 "trigger": "menu", "outcome": if focus.is_some() { "checking_original_input" } else { "panel_result" }

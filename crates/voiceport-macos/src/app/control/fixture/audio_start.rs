@@ -320,6 +320,53 @@ fn operation_trace_failures(
         transcription["events"].as_array().unwrap()
     );
 
+    press(405);
+    phase(fixture, Phase::Recording);
+    sampled(fixture);
+    let active = status();
+    let cancelled_id = active["input"]["trace"]["trace_id"].as_str().unwrap();
+    assert_ne!(cancelled_id, id);
+    assert_eq!(active["audio_input_busy"], true);
+    owner.cancel_action(objc2::sel!(cancel:), None);
+    phase(fixture, Phase::Idle);
+    released(fixture);
+    let cancelled = status();
+    assert_eq!(cancelled["pid"], active["pid"]);
+    assert_eq!(cancelled["audio_input_busy"], false);
+    assert_eq!(cancelled["input"]["trace"]["trace_id"], cancelled_id);
+    assert_eq!(
+        cancelled["input"]["gui_receipt"]["transcription"],
+        "cancelled"
+    );
+    let cancelled = export(cancelled_id);
+    let cancelled_rows = cancelled["events"].as_array().unwrap();
+    let event = |name| {
+        cancelled_rows
+            .iter()
+            .find(|row| row["event"] == name)
+            .unwrap()
+    };
+    assert_eq!(event("transcription")["state"], "cancelled");
+    let sealed = event("capture_sealed");
+    assert_eq!(sealed["outcome"], "cancelled");
+    assert_eq!(sealed["summary"]["signal"], "unknown");
+    assert_eq!(sealed["summary"]["callbacks"], serde_json::Value::Null);
+    assert_eq!(
+        sealed["summary"]["observed_frames"],
+        serde_json::Value::Null
+    );
+    assert_eq!(sealed["first_frame_ms"], serde_json::Value::Null);
+    assert_eq!(
+        event("cancel_requested")["generation"],
+        sealed["generation"]
+    );
+    assert!(cancelled_rows.iter().all(|row| !matches!(
+        row["event"].as_str(),
+        Some("released" | "transcription_started" | "result_ready" | "delivery_started" | "copied")
+    )));
+    assert_eq!(export(id), retried);
+    asr.assert_no_job();
+
     let journal_lock = fixture
         .socket
         .with_file_name("control.sock.audio-capture.lock");
@@ -354,7 +401,7 @@ fn operation_trace_failures(
         "not_found"
     );
     println!(
-        "operation trace: first-frame fault, ASR failure and same-ID retry, and locked journal degradation passed"
+        "operation trace: first-frame fault, ASR failure and same-ID retry, cancellation and prior trace, and locked journal degradation passed"
     );
 }
 

@@ -9,7 +9,20 @@ pub(crate) const START_DEADLINE: Duration = Duration::from_millis(750);
 pub(crate) enum StartRoute {
     Direct,
     RestoreCapturedApplication,
+    ApplicationChanged,
     Reject(&'static str),
+}
+
+impl StartRoute {
+    pub(crate) fn menu_stop_failure(&self) -> Option<crate::delivery::model::Failure> {
+        use crate::delivery::model::Failure;
+        match self {
+            Self::Direct => None,
+            Self::ApplicationChanged => Some(Failure::FocusApplicationChanged),
+            Self::Reject("expired_keypress") => Some(Failure::MenuRestoreExpired),
+            _ => Some(Failure::Focus),
+        }
+    }
 }
 
 pub(crate) fn route(
@@ -30,6 +43,9 @@ pub(crate) fn route(
     match current {
         Some(current) if current == target => StartRoute::Direct,
         Some(current) if current.pid == own_pid => StartRoute::RestoreCapturedApplication,
+        Some(current) if current.pid > 0 && !current.bundle.is_empty() => {
+            StartRoute::ApplicationChanged
+        }
         _ => StartRoute::Reject("focus_changed_after_keypress"),
     }
 }
@@ -63,7 +79,7 @@ mod tests {
                 Some(&app(24, "test.other")),
                 Duration::ZERO
             ),
-            StartRoute::Reject("focus_changed_after_keypress")
+            StartRoute::ApplicationChanged
         );
     }
 
@@ -103,11 +119,15 @@ mod tests {
                 Some(&app(12, "test.reused")),
                 Duration::ZERO
             ),
-            StartRoute::Reject("focus_changed_after_keypress")
+            StartRoute::ApplicationChanged
         );
-        assert_eq!(
-            route(1, Some(&target), None, Duration::ZERO),
-            StartRoute::Reject("focus_changed_after_keypress")
-        );
+        for current in [None, Some(app(-1, "test.other")), Some(app(24, ""))] {
+            let route = route(1, Some(&target), current.as_ref(), Duration::ZERO);
+            assert_eq!(route, StartRoute::Reject("focus_changed_after_keypress"));
+            assert_eq!(
+                route.menu_stop_failure(),
+                Some(crate::delivery::model::Failure::Focus)
+            );
+        }
     }
 }
