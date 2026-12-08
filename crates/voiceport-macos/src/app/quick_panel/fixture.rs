@@ -107,6 +107,38 @@ pub(in crate::app) fn run(
         rendered_at.duration_since(first_frame).as_micros()
     );
     println!("light: short name, persistent status and shortcut, add and full window");
+    let dark = NSAppearance::appearanceNamed(unsafe { NSAppearanceNameDarkAqua }).unwrap();
+    c.catalog.entries[0].title = "ChatGPT".into();
+    for (id, title) in [
+        ("fixture-paraformer", "Paraformer"),
+        ("fixture-whisper", "Whisper Tiny"),
+    ] {
+        let mut entry = template.clone();
+        entry.id = id.into();
+        entry.title = title.into();
+        if id == "fixture-whisper" {
+            entry.source = Err("找不到合成目录中的模型文件".into());
+        }
+        c.catalog.entries.push(entry);
+    }
+    panel.set_device("系统默认 · 合成麦克风");
+    panel.expanded.set(true);
+    render(&panel, &d, &c);
+    for (appearance, file) in [
+        (&light, "light-source-picker.png"),
+        (&dark, "dark-source-picker.png"),
+    ] {
+        window.setAppearance(Some(appearance));
+        panel.scroll_to_top();
+        check_viewport(&panel, &panel.disclosure);
+        check_viewport(&panel, &panel.rows.borrow()[0].button);
+        capture(&panel, &window, output, file);
+    }
+    panel.expanded.set(false);
+    panel.set_device("");
+    c.catalog.entries = vec![template.clone()];
+    window.setAppearance(Some(&light));
+    render(&panel, &d, &c);
     update::run(&panel, &d, &window, output);
 
     let long = "长标题 · A very long synthetic source with a distinct destination · ".repeat(4);
@@ -124,34 +156,36 @@ pub(in crate::app) fn run(
         }
         c.catalog.entries.push(entry);
     }
-    let dark = NSAppearance::appearanceNamed(unsafe { NSAppearanceNameDarkAqua }).unwrap();
     window.setAppearance(Some(&dark));
     assert_eq!(panel.header.effectiveAppearance().name(), dark.name());
     let busy_update = Instant::now();
     c.state.phase = Phase::Transcribing;
     render(&panel, &d, &c);
     assert!(
-        panel
-            .current
-            .accessibilityLabel()
+        NSAccessibility::accessibilityLabel(&*panel.disclosure)
             .unwrap()
             .to_string()
             .contains(&long)
     );
+    assert!(panel.current.isHidden() && !panel.current.isAccessibilityElement());
     assert_eq!(
-        panel.current.lineBreakMode(),
+        panel.disclosure.lineBreakMode(),
         NSLineBreakMode::ByTruncatingTail
     );
+    check_viewport(&panel, &panel.disclosure);
     assert_ne!(panel.status.stringValue(), panel.shortcut.stringValue());
     assert!(!panel.manage.isEnabled());
     assert!(panel.manage.accessibilityHelp().is_some());
     assert!(panel.sources.isHidden());
-    assert_eq!(panel.disclosure.title().to_string(), "更多来源（40）");
+    assert_eq!(
+        panel.disclosure.title().to_string(),
+        format!("当前来源：{long}")
+    );
+    assert_eq!(panel.disclosure.action(), Some(sel!(toggleQuickSources:)));
     let mut right = 0.;
     for (button, action) in [
         (&panel.files, sel!(showFileTranscription:)),
         (&panel.manage, sel!(quickManageSources:)),
-        (&panel.disclosure, sel!(toggleQuickSources:)),
     ] {
         let frame = button.frame();
         assert!(!button.isHidden() && button.action() == Some(action));
@@ -216,13 +250,19 @@ pub(in crate::app) fn run(
             Some(&***rows[0].button)
         );
         let (_, start) = primary(&panel);
+        let mut history_keys = Vec::new();
+        panel.history.append_key_views(&mut history_keys);
         assert_eq!(
             unsafe { rows[39].button.nextKeyView() }.as_deref(),
-            Some(&***start)
+            history_keys.first().map(|view| &**view)
         );
         assert_eq!(
             unsafe { start.nextKeyView() }.as_deref(),
             Some(&***panel.open)
+        );
+        assert_eq!(
+            unsafe { panel.open.nextKeyView() }.as_deref(),
+            Some(&***panel.disclosure)
         );
         assert!(panel.update.isHidden());
         assert!(

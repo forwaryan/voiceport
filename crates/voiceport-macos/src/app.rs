@@ -260,6 +260,8 @@ struct Ivars {
     hold_session: Cell<Option<hotkey_start::HoldSession>>,
     #[cfg(debug_assertions)]
     audio_fixture_stroke: Cell<Option<Option<crate::hotkey::Stroke>>>,
+    #[cfg(debug_assertions)]
+    source_defaults_fixture: OnceCell<Retained<NSUserDefaults>>,
     shortcut_mode: Cell<crate::shortcut::ShortcutMode>,
     last_start_trace: RefCell<Option<serde_json::Value>>,
     permission_rx: RefCell<Option<std::sync::mpsc::Receiver<(u64, crate::audio::AudioEvent)>>>,

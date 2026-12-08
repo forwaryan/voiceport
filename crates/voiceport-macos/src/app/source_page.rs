@@ -29,10 +29,7 @@ impl Choice {
     }
 
     fn supports(&self, language: &str) -> bool {
-        match &self.source {
-            SessionSource::Local(model) => model.kind.supports_language(language),
-            SessionSource::ChatGpt | SessionSource::Plugin(_) => true,
-        }
+        supports_language(&self.source, language)
     }
 
     fn matches(&self, controller: &Controller) -> bool {
@@ -65,6 +62,13 @@ impl Choice {
         }
         persist(controller, self.id);
         Ok(())
+    }
+}
+
+pub(super) fn supports_language(source: &SessionSource, language: &str) -> bool {
+    match source {
+        SessionSource::Local(model) => model.kind.supports_language(language),
+        SessionSource::ChatGpt | SessionSource::Plugin(_) => true,
     }
 }
 

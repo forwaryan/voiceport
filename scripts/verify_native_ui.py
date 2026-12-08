@@ -40,6 +40,11 @@ SCENES.update({
 })
 PREVIOUS_EXTENDED_SCENES.append(tuple(SCENES))
 SCENES["workbench-history"] = "升级后在工作台查看最近听写和选中正文"
+PREVIOUS_EXTENDED_SCENES.append(tuple(SCENES))
+SCENES.update({
+    'light-source-picker': '浅色快捷面板显示当前来源与展开的可用和停用选项',
+    'dark-source-picker': '深色快捷面板显示同一来源选择场景',
+})
 MARKERS = (
     'stable IDs, disabled reason, key-view links and scroll-to-last focus',
     'waiting recovery and once-per-generation copy verified',

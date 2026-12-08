@@ -12,11 +12,17 @@ use std::{
 const SLOW: Duration = Duration::from_secs(2);
 const DEADLINE: Duration = Duration::from_secs(7);
 
-fn cli_call(d: &Delegate, cli: &Path, socket: &Path, verb: &str, exit: i32) -> serde_json::Value {
+fn cli_call(
+    d: &Delegate,
+    cli: &Path,
+    socket: &Path,
+    args: &[&str],
+    exit: i32,
+) -> serde_json::Value {
     let mut child = Command::new(cli)
         .args(["--json", "--socket"])
         .arg(socket)
-        .args(["app", "update", verb])
+        .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -28,7 +34,7 @@ fn cli_call(d: &Delegate, cli: &Path, socket: &Path, verb: &str, exit: i32) -> s
         if Instant::now() >= until {
             let _ = child.kill();
             let _ = child.wait();
-            panic!("private CLI {verb} timed out");
+            panic!("private CLI {args:?} timed out");
         }
         thread::sleep(Duration::from_millis(2));
     }
@@ -74,7 +80,7 @@ pub(super) fn run(mtm: MainThreadMarker, cli: &Path) {
     assert!(panel.update.isHidden());
     assert!(!panel.is_shown());
 
-    let started = cli_call(&d, cli, &socket, "check", 0);
+    let started = cli_call(&d, cli, &socket, &["app", "update", "check"], 0);
     assert_eq!(started["data"]["state"], "checking");
     let release = update_requests.recv_timeout(DEADLINE).unwrap();
     let update = thread::spawn(move || {
@@ -129,7 +135,7 @@ pub(super) fn run(mtm: MainThreadMarker, cli: &Path) {
     for _ in 0..16 {
         let start = Instant::now();
         assert_eq!(
-            cli_call(&d, cli, &socket, "status", 0)["data"]["state"],
+            cli_call(&d, cli, &socket, &["app", "update", "status"], 0)["data"]["state"],
             "checking"
         );
         queries.push(start.elapsed());
@@ -141,7 +147,7 @@ pub(super) fn run(mtm: MainThreadMarker, cli: &Path) {
         "private status p95 {query:?}"
     );
     assert_eq!(
-        cli_call(&d, cli, &socket, "check", 4)["error"]["code"],
+        cli_call(&d, cli, &socket, &["app", "update", "check"], 4)["error"]["code"],
         "busy"
     );
     assert!(update_requests.try_recv().is_err());
@@ -219,9 +225,132 @@ pub(super) fn run(mtm: MainThreadMarker, cli: &Path) {
     assert_eq!(toggle.title().to_string(), "停止并转写");
     d.prepare_context_menu();
     assert_eq!(toggle.title().to_string(), "开始听写");
+    #[cfg(target_arch = "aarch64")]
+    source_switch(&d, panel, &_asr, dir.path(), cli, &socket);
     d.ivars().control.borrow_mut().server.take();
     assert!(!socket.exists());
     println!(
         "silent refresh: 24 offscreen opens p95={p95:?}, private CLI status={query:?}; 2 s independent device/update reads, stale device rejected, visible menu item updated, hidden panel unchanged"
+    );
+}
+
+#[cfg(target_arch = "aarch64")]
+fn source_switch(
+    d: &Delegate,
+    panel: &QuickPanel,
+    asr: &crate::controller::AudioFixtureAsr,
+    root: &Path,
+    cli: &Path,
+    socket: &Path,
+) {
+    use crate::local_models::{CHATGPT, PARAFORMER, title};
+
+    let defaults = control::FixtureDefaults::new();
+    assert!(
+        d.ivars()
+            .source_defaults_fixture
+            .set(defaults.store.clone())
+            .is_ok()
+    );
+    let (catalog, _) = crate::local_runtime::fixture_catalog(root);
+    d.with_controller(|c| {
+        c.catalog = catalog;
+        c.language = "zh".into();
+        c.microphone_uid = None;
+    });
+    d.prepare_quick_panel(panel);
+    assert_eq!(panel.disclosure.title().to_string(), "当前来源：ChatGPT");
+    let render_open = || d.with_controller(|c| d.refresh_quick_panel(c, true));
+    panel.expanded.set(true);
+    render_open();
+    let model = panel.rows.borrow()[0].button.clone();
+    assert_eq!(panel.source_for_sender(&model).as_deref(), Some(PARAFORMER));
+
+    // A press dispatched before the next paint must recheck catalog availability.
+    let mut saved = None;
+    d.with_controller(|c| {
+        saved = Some(std::mem::replace(
+            &mut c.catalog.entries[1].source,
+            Err("模型已失效".into()),
+        ));
+    });
+    d.choose_quick_source(panel, &model);
+    assert_eq!(
+        Delegate::load_controller_preferences(&defaults.store).source_id,
+        CHATGPT
+    );
+    render_open();
+    assert!(!model.isEnabled());
+    d.with_controller(|c| c.catalog.entries[1].source = saved.take().unwrap());
+    render_open();
+    d.choose_quick_source(panel, &model);
+    assert!(!panel.expanded.get());
+    render_open();
+    assert_eq!(
+        panel.disclosure.title().to_string(),
+        format!("当前来源：{}", title(PARAFORMER))
+    );
+    d.prepare_quick_panel(panel);
+    assert_eq!(
+        Delegate::load_controller_preferences(&defaults.store).source_id,
+        PARAFORMER
+    );
+    let settings = source_page::Page::build(d, rect(0., 0., 572., 408.));
+    let picker = settings.key_views()[0]
+        .retain()
+        .downcast::<NSPopUpButton>()
+        .unwrap();
+    assert_eq!(picker::selected_id(&picker).as_deref(), Some(PARAFORMER));
+    assert_eq!(
+        cli_call(d, cli, socket, &["status"], 0)["data"]["source"],
+        PARAFORMER
+    );
+
+    let wait = |condition: &dyn Fn(&Controller) -> bool| {
+        let until = Instant::now() + DEADLINE;
+        loop {
+            let mut done = false;
+            d.with_controller(|c| {
+                c.poll_with_start_gate(|_| true);
+                done = condition(c);
+            });
+            if done {
+                break;
+            }
+            assert!(Instant::now() < until, "synthetic dictation timed out");
+            thread::sleep(Duration::from_millis(2));
+        }
+    };
+    d.activate_quick_primary(panel, &primary(panel).1, |c, snapshot| {
+        panel.dictation.readiness(c, snapshot).action
+    });
+    wait(&|c| c.state.phase == Phase::Recording && c.capture_level().is_some());
+    panel.expanded.set(true);
+    render_open();
+    assert!(panel.rows.borrow().iter().all(|r| !r.button.isEnabled()));
+    let mut generation = 0;
+    d.with_controller(|c| {
+        generation = c.state.generation();
+        c.stop();
+    });
+    wait(&|c| c.state.phase == Phase::Transcribing && !c.finalizing_capture());
+    // Paraformer is the sole local fixture model. The ASR probe checks local routing,
+    // matching language, synthetic PCM and finalized capture.
+    asr.take_local_with_retry(generation, true, true);
+    asr.send_result(generation, Ok("合成模型切换结果"));
+    wait(&|c| c.state.phase == Phase::Ready && c.transcript == "合成模型切换结果");
+
+    assert_eq!(
+        cli_call(d, cli, socket, &["sources", "select", CHATGPT], 0)["data"]["source"],
+        CHATGPT
+    );
+    assert_eq!(
+        Delegate::load_controller_preferences(&defaults.store).source_id,
+        CHATGPT
+    );
+    d.prepare_quick_panel(panel);
+    assert_eq!(panel.disclosure.title().to_string(), "当前来源：ChatGPT");
+    println!(
+        "source switch: native row, stale selection, isolated preferences, settings picker, CLI parity and next synthetic dictation passed"
     );
 }
