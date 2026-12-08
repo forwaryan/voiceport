@@ -396,11 +396,11 @@ impl Trace {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use std::os::unix::fs::{PermissionsExt, symlink};
-
     #[test]
     fn journal_caps_batches_and_leaves_room_for_release() {
+        use super::*;
+        use std::os::unix::fs::PermissionsExt;
+
         let folder = tempfile::Builder::new()
             .permissions(fs::Permissions::from_mode(0o700))
             .tempdir()
@@ -427,6 +427,9 @@ mod tests {
 
     #[test]
     fn journal_rejects_unsafe_paths_and_does_not_wait_for_lock() {
+        use super::*;
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
         let folder = tempfile::Builder::new()
             .permissions(fs::Permissions::from_mode(0o700))
             .tempdir()
