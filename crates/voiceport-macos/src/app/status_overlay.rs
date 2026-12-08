@@ -422,7 +422,9 @@ impl Panel {
                 Stage::Capture(capture) => (
                     capture.title(),
                     match capture {
-                        CaptureStage::Opening => "mic",
+                        CaptureStage::Opening
+                        | CaptureStage::Starting
+                        | CaptureStage::FirstFrame => "mic",
                         CaptureStage::Recording | CaptureStage::Resumed => "record.circle.fill",
                         CaptureStage::Recovering => "arrow.clockwise",
                         CaptureStage::Disconnected => "mic.slash",
@@ -431,6 +433,7 @@ impl Panel {
                 ),
                 Stage::Transcribing => ("正在转写", "waveform"),
                 Stage::Delivering => ("正在输入文字", "text.cursor"),
+                Stage::CaptureFailed(stage) => (stage.failure_title(), "exclamationmark.triangle"),
             };
             let text = NSString::from_str(text);
             self.label.setStringValue(&text);
@@ -447,7 +450,9 @@ impl Panel {
                 Stage::Capture(
                     CaptureStage::Recording | CaptureStage::Resumed | CaptureStage::Disconnected,
                 ) => NSColor::systemRedColor(),
-                Stage::Capture(CaptureStage::Recovering) => NSColor::systemOrangeColor(),
+                Stage::Capture(CaptureStage::Recovering) | Stage::CaptureFailed(_) => {
+                    NSColor::systemOrangeColor()
+                }
                 _ => NSColor::secondaryLabelColor(),
             };
             self.icon.setContentTintColor(Some(&tint));

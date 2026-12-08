@@ -187,15 +187,29 @@ impl Operation {
                 json!({"operation":self.id,"state":"ready","text":c.transcript,"empty":c.transcript.is_empty(),"incomplete":c.fragment_generation(self.generation),"delivery":"none"}),
             )
         } else {
+            let capture = c
+                .audio_capture_status()
+                .filter(|capture| capture.fault.is_some());
             let mut response = err(
                 if self.plugin {
                     "plugin_error"
                 } else {
                     "transcription_error"
                 },
-                "Operation failed. No service response body or credentials are included.",
+                capture
+                    .as_ref()
+                    .and_then(|capture| capture.fault.map(|fault| fault.message))
+                    .unwrap_or(
+                        "Operation failed. No service response body or credentials are included.",
+                    ),
             );
             response.data = json!({"operation":self.id,"state":"failed","retry_available":self.retry_available(c),"fragment_available":self.fragment_plan(c).is_some(),"incomplete":c.fragment_generation(self.generation),"delivery":"none"});
+            if let Some(capture) = capture {
+                // Only store immutable fault details on the result. Live lane
+                // ownership may change after settlement; consult `status`.
+                response.data["capture_failure"] =
+                    json!({"attempt": capture.attempt, "fault": capture.fault});
+            }
             response
         });
     }
@@ -288,7 +302,7 @@ impl Delegate {
             .is_some_and(Operation::has_retained_text))
     }
 
-    fn control_path() -> Result<std::path::PathBuf, Response> {
+    pub(super) fn control_path() -> Result<std::path::PathBuf, Response> {
         use voiceport_control::transport;
         if crate::acceptance::current().is_some() {
             Ok(transport::acceptance_path())
@@ -445,6 +459,8 @@ impl Delegate {
                     "busy": c.busy() || locked,
                     "pending": c.state.phase == Phase::Stopping,
                     "audio_input_busy": c.audio_input_busy(),
+                    "audio_capture": c.audio_capture_status(),
+                    "audio_capture_log": c.audio_capture_log().and_then(std::path::Path::to_str),
                     "opening_microphone": c.opening_microphone(),
                     "warning": (c.state.phase == Phase::Stopping).then_some("cancellation_pending"),
                     "discovering": c.discovering(),

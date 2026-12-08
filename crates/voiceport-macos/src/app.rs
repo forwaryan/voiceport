@@ -941,6 +941,9 @@ impl Delegate {
     fn initialize(&self) {
         let defaults = NSUserDefaults::standardUserDefaults();
         let mut controller = Self::load_controller_preferences(&defaults);
+        if let Ok(path) = Self::control_path() {
+            controller.set_audio_capture_socket(&path);
+        }
         if crate::acceptance::current().is_none() {
             controller.load_recent_dictations();
         }
@@ -1414,7 +1417,10 @@ impl Delegate {
                 ),
                 activity: dictation_page::Activity {
                     title: rule_title.as_deref().or(activity_title),
-                    source_issue: c.app_source_issue(),
+                    source_issue: c.app_source_issue().or_else(|| {
+                        c.audio_capture_fault()
+                            .map(|fault| (fault.stage.failure_title(), fault.message))
+                    }),
                     recording,
                     can_toggle: !preparing_permissions
                         && !returning_to_input
