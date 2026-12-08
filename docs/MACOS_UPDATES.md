@@ -91,26 +91,15 @@ VoicePort 的推荐流程是：取得可用的 Developer ID Application 身份�
 
 需要 Apple Developer Program 成员资格、Keychain 中包含私钥的 Developer ID Application 证书，以及 Apple 公证凭据。GitHub 仓库、免费构建额度或普通 Apple ID 不会自动提供这些资格。由有权限的团队成员在 [Apple 开发者账户](https://developer.apple.com/account/)中创建或管理证书；不要将私钥、密码、`.p12` 或 `.p8` 发进聊天或提交到 Git。当前脚本不会创建开发者账号、购买资格、导出私钥或修改本机信任。
 
-选择该证书的真实 SHA1，并按上文保存 `signing.json`；Team ID 是该证书所属团队的 10 位标识。正式打包显式核验这两个条件，不能用 Apple Development、自签名或 ad-hoc 替代：
-
-```sh
-export VOICEPORT_TEAM_ID='你的10位TeamID'
-# 已保存指纹时不必再设置 VOICEPORT_CODESIGN_IDENTITY。
-VOICEPORT_APP_DIRECTORY="$PWD/dist/signed/VoicePort.app" \
-  bash scripts/package_app.sh --distribution --skip-build
-```
+选择该证书的真实 SHA1，并按上文保存 `signing.json`。将证书所属团队的 10 位标识设为 `VOICEPORT_TEAM_ID`。发行入口 `prepare` 会调用打包脚本并核验 Developer ID Application 身份。
 
 GUI 与 CLI 均带 hardened runtime 和安全时间戳。主程序带 `audio-input` 与 `disable-library-validation` 两项 entitlement，CLI 只带 `disable-library-validation`。该项允许本地模型后端加载另行安装、签名身份不同的 sherpa/ONNX 动态库；仍复用引擎路径、版本和架构检查。CLI 本地文件转写不用麦克风权限。两者都不启用 JIT、调试或不受限可执行内存。依据：[Apple hardened runtime](https://developer.apple.com/documentation/xcode/configuring-the-hardened-runtime)、[audio-input](https://developer.apple.com/documentation/bundleresources/entitlements/com.apple.security.device.audio-input)、[library validation](https://developer.apple.com/documentation/bundleresources/entitlements/com.apple.security.cs.disable-library-validation)。这些 entitlement 不自动授予 TCC 权限。
 
-完整发行使用以下三个入口；输出目录必须尚不存在：
+从已确认的远端 `main` 提交的干净工作区打包。构建前记录 `git rev-parse HEAD` 并核对实际提交；与预览的 `preview.json` 不同，正式发行的 `release.json` 记录版本、签名和归档摘要，不记录源码提交。使用一个尚不存在的输出目录。首次在本机交互运行 `xcrun notarytool store-credentials voiceport-notary`，按提示输入凭据。后续复用该 Keychain profile。
 
 ```sh
-python3 -I scripts/release_macos.py prepare dist/release-0.3.3 \
-  --team-id "$VOICEPORT_TEAM_ID" --skip-build
-# 在本机交互配置公证凭据；按工具提示在终端输入，不写进命令或源码。
-xcrun notarytool store-credentials voiceport-notary
-python3 -I scripts/release_macos.py submit dist/release-0.3.3 \
-  --notary-profile voiceport-notary
+python3 -I scripts/release_macos.py prepare dist/release-run --team-id "$VOICEPORT_TEAM_ID"
+python3 -I scripts/release_macos.py submit dist/release-run --notary-profile voiceport-notary
 ```
 
 `prepare` 只构建/签名并生成提交候选；代码签名的安全时间戳会访问 Apple，尚不会上传 App 公证。`submit` 将该候选提交 Apple，记录原始回执与 submission UUID，再等待 Accepted，执行 staple、票据校验和 Gatekeeper assessment。全部通过后才生成 `VoicePort-macos-arm64.zip` 与带 SHA256 的 `release.json`，供人工检查及分发。`notarization-upload.zip` 是恢复候选，不能当成已验收发行包。流程不会安装、退出或启动日常 App，也不录音、不上传音频或触发输入。
@@ -118,7 +107,7 @@ python3 -I scripts/release_macos.py submit dist/release-0.3.3 \
 中断后从原目录按已保存 ID 恢复，不重新提交：
 
 ```sh
-python3 -I scripts/release_macos.py resume dist/release-0.3.3 \
+python3 -I scripts/release_macos.py resume dist/release-run \
   --notary-profile voiceport-notary
 ```
 
@@ -126,7 +115,7 @@ python3 -I scripts/release_macos.py resume dist/release-0.3.3 \
 
 ## GitHub 手动发布构建
 
-[Signed macOS package](../.github/workflows/macos-release.yml) 只允许在 `main` 手动触发，使用独立 `macos-release` environment；应在 GitHub 设置中为该 environment 配置 required reviewers 和 main 部署限制。它不在 PR 中读取签名凭据，不自动创建公开 Release。当前工作流文件不代表这些仓库设置或 secrets 已经配置。
+[Signed macOS package](../.github/workflows/macos-release.yml) 只允许在 `main` 手动触发，使用独立 `macos-release` environment；应在 GitHub 设置中为该 environment 配置 required reviewers 和 main 部署限制。用实际运行的 `Check out main` 步骤日志核对检出 SHA，并将该 run 与产物回执关联。工作流不在 PR 中读取签名凭据，不自动创建公开 Release。当前工作流文件不代表这些仓库设置或 secrets 已经配置。
 
 在该 environment 中配置：
 
@@ -139,7 +128,7 @@ python3 -I scripts/release_macos.py resume dist/release-0.3.3 \
 | Secret | `APPSTORE_CONNECT_PRIVATE_KEY` | Apple 公证 API 的 `.p8` 内容 |
 | Secret | `APPSTORE_CONNECT_KEY_ID` / `APPSTORE_CONNECT_ISSUER_ID` | 该 API key 的标识与 issuer |
 
-这些值仅在 GitHub secrets UI/团队已有凭据管理流程中设置，不能写入源码。CI 在导入凭据前构建并验证产品；在临时 Keychain 导入证书、保存公证 profile，随后移除明文临时文件，always 步骤清理 Keychain。签名身份必须匹配预期指纹与 Team ID，缺失不降级。正式产物 artifact 只含已验收 ZIP 和 manifest。
+这些值仅在 GitHub secrets UI/团队已有凭据管理流程中设置，不能写入源码。CI 在导入凭据前构建并验证产品；在临时 Keychain 导入证书、保存公证 profile，随后移除明文临时文件，always 步骤清理 Keychain。签名身份必须匹配预期指纹与 Team ID，缺失不降级。正式产物 artifact 只含已验收 ZIP 和 `release.json`。
 
 失败时另保存公证回执，以及清楚标注不可分发的原始提交候选。不要直接 Re-run jobs：工作流会拒绝同一 run 的重跑，避免对未知提交重复上传。恢复时将原始候选与 receipts 下载到新的独立目录，先以团队预期 Team ID 核验包；用 `ditto -x -k notarization-upload.zip 恢复目录` 还原 `VoicePort.app`、保留原 prepared/journal/receipts，并运行 `resume`。CI 的临时 Keychain 不可恢复，需要在本机配置自己的公证 profile。没有已确认 UUID 时仍按上文核对 Apple 历史，不自动重交。首次运行还需实际验证 GitHub runner 为 arm64、证书链和公证资格；本地模拟测试不能证明真实 Apple/CI 发布成功。
 
