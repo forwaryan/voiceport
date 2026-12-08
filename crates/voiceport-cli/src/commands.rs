@@ -371,6 +371,7 @@ fn option_takes_value(option: &str) -> bool {
             | "--revision"
             | "--query"
             | "--delivery"
+            | "--application"
             | "--output"
             | "--output-dir"
             | "--format"

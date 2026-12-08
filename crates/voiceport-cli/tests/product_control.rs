@@ -137,6 +137,43 @@ fn offline_help_and_invalid_arguments_never_connect() {
     }
 }
 
+#[test]
+fn history_application_missing_before_global_flag_is_rejected_before_ipc() {
+    let temp = tempfile::tempdir().unwrap();
+    let socket = temp
+        .path()
+        .canonicalize()
+        .unwrap()
+        .join("unused/control.sock");
+    for bin in binaries() {
+        let output = Command::new(bin)
+            .args(["--json", "history", "list", "--application", "--socket"])
+            .arg(&socket)
+            .arg("com.example.Editor")
+            .output()
+            .unwrap();
+        let reply: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(output.status.code(), Some(2), "{bin}: {reply}");
+        assert_eq!(reply["error"]["code"], "invalid_arguments");
+
+        let output = Command::new(bin)
+            .args([
+                "history",
+                "list",
+                "--application",
+                "--json",
+                "com.example.Editor",
+                "--socket",
+            ])
+            .arg(&socket)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2), "{bin}: {output:?}");
+        assert!(output.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("invalid_arguments"));
+    }
+}
+
 #[cfg(target_os = "macos")]
 #[test]
 fn real_binaries_and_transport_carry_product_requests_and_mock_receipts() {
