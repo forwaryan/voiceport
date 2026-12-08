@@ -3,7 +3,7 @@ use super::*;
 use crate::delivery::model::{
     ApplicationTarget, Failure, ReplacementFailure, Snapshot, Target, TextRange, byte_range,
 };
-use std::{cell::RefCell, rc::Rc};
+use std::{cell::RefCell, os::unix::fs::PermissionsExt, rc::Rc};
 
 const TEXT: &str = "Synthetic final 聽寫🙂";
 const BUNDLE: &str = "io.github.forwaryan.voiceport.synthetic-editor";
@@ -118,6 +118,158 @@ pub(super) fn verify_restored_repaste(c: &mut Controller, text: &str) {
     assert_eq!(copy.data["possible_duplicate"], true);
     let duplicate = fresh.repaste_latest_with(|_| panic!("restored duplicate reached input"));
     assert_eq!(duplicate.error.unwrap().code, "possible_duplicate");
+}
+
+struct WriteThenLock(Receiver, PathBuf);
+
+impl Target for WriteThenLock {
+    fn read(&mut self) -> Result<Snapshot, Failure> {
+        self.0.read()
+    }
+
+    fn replace(
+        &mut self,
+        range: TextRange,
+        text: &str,
+        expected: &Snapshot,
+    ) -> Result<(), ReplacementFailure> {
+        self.0.replace(range, text, expected)?;
+        fs::set_permissions(&self.1, fs::Permissions::from_mode(0o500)).unwrap();
+        Ok(())
+    }
+
+    fn confirm(&mut self, expected: &Snapshot) -> Result<bool, Failure> {
+        self.0.confirm(expected)
+    }
+}
+
+pub(super) fn verify_persistent_menu(
+    fixture: &Fixture<'_>,
+    profile: &Path,
+    text: &str,
+    phase: &str,
+    run_peer: impl FnOnce(),
+) {
+    let clipboard = Rc::new(RefCell::new(String::new()));
+    let editor = Rc::new(RefCell::new(Editor {
+        mode: Mode::Ready,
+        reads: 0,
+        writes: 0,
+        snapshot: Snapshot {
+            text: "A|B".into(),
+            selection: TextRange {
+                location: 1,
+                length: 1,
+            },
+        },
+    }));
+    let recorder = super::super::super::latest_output::Fixture {
+        copy: Box::new({
+            let clipboard = clipboard.clone();
+            move |text| {
+                clipboard.replace(text.to_owned());
+                true
+            }
+        }),
+        capture: Box::new({
+            let editor = editor.clone();
+            let profile = profile.to_owned();
+            let lock_after_write = phase == "peer-repaste";
+            move |target, delivery| {
+                assert_eq!(target.pid, 202);
+                assert_eq!(target.bundle, BUNDLE);
+                let receiver = Receiver(editor.clone());
+                let receiver: Box<dyn Target> = if lock_after_write {
+                    Box::new(WriteThenLock(receiver, profile.clone()))
+                } else {
+                    Box::new(receiver)
+                };
+                delivery.begin_fixture(receiver)
+            }
+        }),
+    };
+    assert!(
+        fixture
+            .owner
+            .ivars()
+            .latest_output_fixture
+            .set(recorder)
+            .is_ok()
+    );
+    let shortcut = || {
+        fixture
+            .owner
+            .handle_repaste_shortcut(crate::hotkey::KeyPress {
+                stroke: crate::hotkey::Stroke::fixture_stroke(1),
+                at: Instant::now(),
+                application: None,
+                target: Some(ApplicationTarget {
+                    pid: 202,
+                    bundle: BUNDLE.into(),
+                }),
+            })
+    };
+    let copy = |duplicate| {
+        fixture.owner.copy_action(sel!(copyText:), None);
+        assert_eq!(&*clipboard.borrow(), text);
+        let copied = fixture.call(&["dictation", "copy-last"], 0);
+        assert_eq!(
+            copied["data"],
+            json!({"generation":null,"copied":true,"possible_duplicate":duplicate})
+        );
+    };
+    match phase {
+        "repaste-storage-fault" => {
+            copy(false);
+            fs::set_permissions(profile, fs::Permissions::from_mode(0o500)).unwrap();
+            shortcut();
+            let receipt = fixture.call(PASTE, 1);
+            fs::set_permissions(profile, fs::Permissions::from_mode(0o700)).unwrap();
+            assert_eq!(receipt["error"]["code"], "storage_error");
+            assert_eq!(receipt["data"]["delivery"]["state"], "notSent");
+            assert_eq!(editor.borrow().writes, 0);
+            copy(false);
+        }
+        "peer-repaste" => {
+            copy(false);
+            editor.borrow_mut().mode = Mode::MovedCaretAtWrite;
+            let blocked = fixture.call(PASTE, 1);
+            assert_eq!(blocked["error"]["code"], "paste_blocked");
+            assert_eq!(blocked["data"]["delivery"]["state"], "notSent");
+            assert_eq!(editor.borrow().writes, 0);
+            let mut editor_state = editor.borrow_mut();
+            editor_state.mode = Mode::Ready;
+            editor_state.snapshot.selection = TextRange {
+                location: 1,
+                length: 1,
+            };
+            drop(editor_state);
+            shortcut();
+            assert_eq!(
+                fs::metadata(profile).unwrap().permissions().mode() & 0o777,
+                0o500
+            );
+            fs::set_permissions(profile, fs::Permissions::from_mode(0o700)).unwrap();
+            assert_eq!(editor.borrow().writes, 1);
+            assert_eq!(editor.borrow().snapshot.text, format!("A{text}B"));
+            copy(true);
+        }
+        "repaste-concurrent" | "repaste-readback" => {
+            if phase == "repaste-concurrent" {
+                copy(false);
+                run_peer();
+            }
+            shortcut();
+            assert_eq!(
+                fixture.call(PASTE, 1)["error"]["code"],
+                "possible_duplicate"
+            );
+            assert_eq!(editor.borrow().writes, 0);
+            assert_eq!(editor.borrow().snapshot.text, "A|B");
+            copy(true);
+        }
+        _ => unreachable!(),
+    }
 }
 
 pub(super) fn verify(fixture: &Fixture<'_>, rig: &mut SyntheticDictations) {

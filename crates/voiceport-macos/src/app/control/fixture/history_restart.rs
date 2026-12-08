@@ -9,41 +9,61 @@ const BUNDLE: &str = "com.example.VoicePortFixture";
 const CONFIRMED: &str = "Restart fixture confirmed 聽寫 🙂";
 const OVERSIZE: &str = "Restart fixture oversized body";
 const HISTORY_FILE: &str = "recent-dictations-v1.json";
+const POST_CLEAR: &str = "New dictation after independent clear";
+
+fn run_phase(cli: &Path, profile: &Path, phase: &str) {
+    let status = Command::new(std::env::current_exe().unwrap())
+        .arg(cli)
+        .args(["--history-restart", phase])
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env(
+            "VOICEPORT_SOURCES_PATH",
+            profile.join("fixture-sources.json"),
+        )
+        .status()
+        .unwrap();
+    assert!(status.success(), "history restart phase {phase}: {status}");
+}
 
 pub fn isolated_history_restart_regression(mtm: MainThreadMarker, cli: &Path, phase: Option<&str>) {
-    const PHASES: [&str; 4] = ["write", "restore-and-clear", "empty", "fault"];
+    const PHASES: &[&str] = &[
+        "write",
+        "restore-and-clear",
+        "empty",
+        "fault",
+        "concurrent",
+        "repaste-storage-fault",
+        "repaste-concurrent",
+        "repaste-readback",
+    ];
     let Some(phase) = phase else {
-        let profile = tempfile::Builder::new()
+        let suite = tempfile::Builder::new()
             .prefix("vp-history-")
             .tempdir_in("/tmp")
             .unwrap();
-        let root = profile.path().canonicalize().unwrap();
-        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        let profile = suite.path().canonicalize().unwrap().join("profile");
+        fs::create_dir(&profile).unwrap();
+        fs::set_permissions(&profile, fs::Permissions::from_mode(0o700)).unwrap();
         for phase in PHASES {
-            let status = Command::new(std::env::current_exe().unwrap())
-                .arg(cli)
-                .args(["--history-restart", phase])
-                .env_clear()
-                .env("PATH", "/usr/bin:/bin")
-                .env("VOICEPORT_SOURCES_PATH", root.join("fixture-sources.json"))
-                .status()
-                .unwrap();
-            assert!(status.success(), "history restart phase {phase}: {status}");
+            run_phase(cli, &profile, phase);
         }
         return;
     };
-    assert!(PHASES.contains(&phase));
+    assert!(PHASES.contains(&phase) || matches!(phase, "peer-add" | "peer-clear" | "peer-repaste"));
     let sources = crate::plugins::default_path().unwrap();
     let root = sources.parent().unwrap();
-    let metadata = fs::symlink_metadata(root).unwrap();
-    assert_eq!(root.parent(), Some(Path::new("/private/tmp")));
+    let suite = root.parent().unwrap();
+    assert_eq!(suite.parent(), Some(Path::new("/private/tmp")));
     assert!(
-        root.file_name()
+        suite
+            .file_name()
             .unwrap()
             .to_string_lossy()
             .starts_with("vp-history-")
     );
-    assert_eq!(sources, root.join("fixture-sources.json"));
+    assert_eq!(sources, suite.join("profile/fixture-sources.json"));
+    let metadata = fs::symlink_metadata(root).unwrap();
     assert!(metadata.is_dir() && metadata.uid() == unsafe { libc::geteuid() });
     assert_eq!(metadata.mode() & 0o777, 0o700);
     let app = NSApplication::sharedApplication(mtm);
@@ -52,7 +72,7 @@ pub fn isolated_history_restart_regression(mtm: MainThreadMarker, cli: &Path, ph
         app.activationPolicy(),
         NSApplicationActivationPolicy::Prohibited
     );
-    let socket = root.join(format!("{phase}/control.sock"));
+    let socket = suite.join(format!("{phase}/control.sock"));
     let owner = Delegate::new(mtm);
     let defaults = Defaults::new();
     defaults
@@ -208,7 +228,7 @@ pub fn isolated_history_restart_regression(mtm: MainThreadMarker, cli: &Path, ph
             assert_eq!(pending[1]["id"], id);
             let cleared = fixture.call(&["history", "clear", "--confirm"], 0);
             assert_eq!(cleared["data"]["removed"], 5);
-            assert!(!history_file.exists());
+            assert_empty_snapshot(&history_file);
             target.borrow_mut().confirm = true;
             with_rig(&fixture, &mut rig, |rig| {
                 rig.poll();
@@ -219,11 +239,11 @@ pub fn isolated_history_restart_regression(mtm: MainThreadMarker, cli: &Path, ph
                 );
             });
             assert_eq!(list(), json!([]));
-            assert!(!history_file.exists());
+            assert_empty_snapshot(&history_file);
         }
         "empty" => {
             assert_eq!(list(), json!([]));
-            assert!(!history_file.exists());
+            assert_empty_snapshot(&history_file);
         }
         "fault" => {
             assert_eq!(list(), json!([]));
@@ -261,7 +281,71 @@ pub fn isolated_history_restart_regression(mtm: MainThreadMarker, cli: &Path, ph
                 fixture.call(&["history", "clear", "--confirm"], 0)["data"]["removed"],
                 2
             );
-            assert!(!history_file.exists());
+            assert_empty_snapshot(&history_file);
+        }
+        "concurrent" => {
+            assert_eq!(fixture.finish_gui(&mut rig, "Old synthetic dictation"), 1);
+            let before = list();
+            let detached = suite.join("detached-profile");
+            fs::rename(root, &detached).unwrap();
+            assert_eq!(
+                fixture.call(&["history", "clear", "--confirm"], 1)["error"]["code"],
+                "storage_error"
+            );
+            fs::create_dir(root).unwrap();
+            assert_eq!(
+                fixture.call(&["history", "clear", "--confirm"], 1)["error"]["code"],
+                "storage_error"
+            );
+            fs::remove_dir(root).unwrap();
+            fs::rename(detached, root).unwrap();
+            assert_eq!(list(), before);
+            let mut fresh = Controller::new();
+            fresh.load_recent_dictations();
+            assert_eq!(
+                serde_json::to_value(fresh.list_recent_dictations(5)).unwrap(),
+                before
+            );
+
+            run_phase(cli, root, "peer-add");
+            let target = with_rig(&fixture, &mut rig, |rig| {
+                let (generation, target) = rig.begin_in_application(BUNDLE, true);
+                target.borrow_mut().confirm = false;
+                rig.finish(generation, "Old pending dictation");
+                target
+            });
+            run_phase(cli, root, "peer-clear");
+            target.borrow_mut().confirm = true;
+            with_rig(&fixture, &mut rig, |rig| rig.poll());
+            assert_empty_snapshot(&history_file);
+            assert_eq!(fixture.finish_gui(&mut rig, POST_CLEAR), 1);
+            let mut fresh = Controller::new();
+            fresh.load_recent_dictations();
+            let entries = fresh.list_recent_dictations(5);
+            assert_eq!(entries.len(), 1);
+            assert_eq!(
+                fresh.read_recent_dictation(&entries[0].id),
+                Some(POST_CLEAR)
+            );
+        }
+        "peer-add" => {
+            assert_eq!(list().as_array().unwrap().len(), 1);
+            assert_eq!(
+                fixture.finish_gui(&mut rig, "Independent peer dictation"),
+                1
+            );
+        }
+        "peer-clear" => {
+            assert_eq!(
+                fixture.call(&["history", "clear", "--confirm"], 0)["data"]["removed"],
+                2
+            );
+            assert_empty_snapshot(&history_file);
+        }
+        "repaste-storage-fault" | "repaste-concurrent" | "peer-repaste" | "repaste-readback" => {
+            assert_eq!(list().as_array().unwrap().len(), 1);
+            let peer = || run_phase(cli, root, "peer-repaste");
+            latest_output::verify_persistent_menu(&fixture, root, POST_CLEAR, phase, peer);
         }
         _ => panic!("unknown history restart phase"),
     }
@@ -277,6 +361,14 @@ pub fn isolated_history_restart_regression(mtm: MainThreadMarker, cli: &Path, ph
         "PASS history restart phase {phase} (pid {})",
         std::process::id()
     );
+}
+
+fn assert_empty_snapshot(path: &Path) {
+    let bytes = fs::read(path).unwrap();
+    let snapshot: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(snapshot["entries"], json!([]));
+    assert!(uuid::Uuid::parse_str(snapshot["clearId"].as_str().unwrap()).is_ok());
+    assert_eq!(fs::metadata(path).unwrap().mode() & 0o777, 0o600);
 }
 
 fn with_rig<R>(
