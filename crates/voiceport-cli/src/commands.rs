@@ -26,6 +26,10 @@ const GUIDES: &[(&str, &str)] = &[
         include_str!("../../../skills/voiceport/references/workflows.md"),
     ),
     (
+        "trace",
+        include_str!("../../../skills/voiceport/references/operation-trace.md"),
+    ),
+    (
         "plugins",
         include_str!("../../../skills/voiceport-plugins/SKILL.md"),
     ),
@@ -53,6 +57,7 @@ sources probe ID|--all [--language CODE|auto] [--accept-upload]
 sources probe-result/probe-cancel OPERATION
 plugins list/show/import
 dictation start/stop/retry/fragment/transcribe-fragment/cancel/result/gui-result/copy-last/paste-last
+dictation trace TRACE_ID (offline macOS diagnostics)
 preferences get/set
 microphone list/status/select/test-start/test-stop/open
 models recommend [--language CODE|auto] [--preview any|live|after-stop]
@@ -214,6 +219,28 @@ async fn execute(mut args: Vec<String>) -> Result<Response, Response> {
             _ => Err(invalid()),
         };
     }
+    if args[0] == "dictation" && args.get(1).is_some_and(|command| command == "trace") {
+        let [_, _, id] = args.as_slice() else {
+            return Err(invalid());
+        };
+        let id = id
+            .parse::<voiceport_control::trace::TraceId>()
+            .map_err(|_| invalid())?;
+        #[cfg(target_os = "macos")]
+        {
+            let path = control_path(socket)?;
+            let report = voiceport_control::trace::Journal::for_socket(&path).query(id)?;
+            return Ok(Response::ok(json!(report)));
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = id;
+            return Err(Response::error(
+                "unsupported",
+                "Dictation traces are available on macOS.",
+            ));
+        }
+    }
     let expectation = status_expectation(&args)?;
     let action = if expectation.is_some() {
         Action::Status
@@ -223,19 +250,7 @@ async fn execute(mut args: Vec<String>) -> Result<Response, Response> {
     #[cfg(target_os = "macos")]
     {
         use voiceport_control::transport;
-        let path = if voiceport_core::test_build::active() {
-            let test_path = transport::test_path();
-            if socket.is_some_and(|path| path != test_path) {
-                return Err(Response::error(
-                    "invalid_arguments",
-                    "VoicePort Test only connects to its dedicated control socket.",
-                ));
-            }
-            Ok(test_path)
-        } else {
-            socket.map_or_else(transport::path_from_env, Ok)
-        };
-        let response = path.and_then(|path| transport::call(&path, action));
+        let response = control_path(socket).and_then(|path| transport::call(&path, action));
         if let Some((bundle, pid)) = expectation {
             let attach = |mut response: Response| {
                 let readiness = voiceport_control::readiness::assess(&bundle, pid, &response);
@@ -260,6 +275,23 @@ async fn execute(mut args: Vec<String>) -> Result<Response, Response> {
         ))
     }
 }
+#[cfg(target_os = "macos")]
+fn control_path(socket: Option<PathBuf>) -> Result<PathBuf, Response> {
+    use voiceport_control::transport;
+    if voiceport_core::test_build::active() {
+        let test_path = transport::test_path();
+        if socket.is_some_and(|path| path != test_path) {
+            return Err(Response::error(
+                "invalid_arguments",
+                "VoicePort Test only connects to its dedicated control socket.",
+            ));
+        }
+        Ok(test_path)
+    } else {
+        socket.map_or_else(transport::path_from_env, Ok)
+    }
+}
+
 /// The acceptance CLI has one read-only entry and never resolves other paths.
 #[cfg(target_os = "macos")]
 pub fn acceptance_status(run_id: &str, raw: &[OsString]) -> u8 {
@@ -434,6 +466,7 @@ fn contextual_help(args: &[String]) -> Option<String> {
                 "cancel",
                 "result",
                 "gui-result",
+                "trace",
                 "copy-last",
                 "paste-last",
             ],

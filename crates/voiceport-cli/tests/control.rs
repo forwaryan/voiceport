@@ -26,6 +26,7 @@ fn bundled_guides_equal_repository_single_source_offline() {
         ("core", "skills/voiceport/SKILL.md"),
         ("cli", "skills/voiceport/references/cli.md"),
         ("workflows", "skills/voiceport/references/workflows.md"),
+        ("trace", "skills/voiceport/references/operation-trace.md"),
         ("plugins", "skills/voiceport-plugins/SKILL.md"),
         (
             "plugin-examples",

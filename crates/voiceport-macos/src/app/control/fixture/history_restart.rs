@@ -2,7 +2,7 @@
 use super::*;
 use crate::{
     app::recent_dictations::workbench::verify_restored_history,
-    audio::{capture_trace::journal_path, devices::fixture::Backend},
+    audio::devices::fixture::Backend,
     controller::recent_dictations::MAX_ENTRY_BYTES,
     delivery::model::Failure,
     local_models::{CHATGPT, Catalog},
@@ -712,7 +712,8 @@ fn verify_history_during_audio_fault(
     assert_eq!(capture["fault"]["stage"], "input_node");
     assert_eq!(capture["fault"]["outcome"], "timeout");
     assert_eq!(capture["lane_held"], true);
-    let path = journal_path(&fixture.socket);
+    let journal = voiceport_control::trace::Journal::for_socket(&fixture.socket);
+    let path = journal.current_path();
     assert_eq!(failed["audio_capture_log"].as_str(), path.to_str());
     let result = fixture.call(&["dictation", "result", &operation], 1);
     assert_eq!(result["data"]["capture_failure"]["fault"], capture["fault"]);

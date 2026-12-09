@@ -1,6 +1,7 @@
 //! Pure delivery policy. Boundaries in tests never inspect or modify real applications.
 use std::ops::Range;
 use unicode_segmentation::UnicodeSegmentation;
+use voiceport_control::trace::DeliveryCheck;
 pub use voiceport_control::{DeliveryReceipt, DeliveryState};
 
 pub const MAX_TEXT: usize = 100_000;
@@ -16,6 +17,7 @@ pub enum Failure {
     Focus,
     FocusRead(i32),
     FocusApplicationChanged,
+    MenuRestoreExpired,
     FocusElementChanged,
     AcceptanceTarget,
     AcceptanceEmpty,
@@ -50,6 +52,7 @@ impl Failure {
             Self::Focus
             | Self::FocusRead(_)
             | Self::FocusApplicationChanged
+            | Self::MenuRestoreExpired
             | Self::FocusElementChanged => "focus",
             Self::AcceptanceTarget => "acceptanceTarget",
             Self::AcceptanceEmpty => "acceptanceEmpty",
@@ -102,6 +105,9 @@ impl Failure {
             Self::Focus => "无法确认原应用的输入焦点；结果保留在面板。",
             Self::FocusApplicationChanged => {
                 "前台应用已改变，已停止自动输入；请回到目标输入框后重新开始。"
+            }
+            Self::MenuRestoreExpired => {
+                "菜单返回原输入位置已超时，已停止自动输入；结果保留在面板。"
             }
             Self::FocusElementChanged => "焦点输入框已改变，已停止自动输入；请重新开始听写。",
             Self::AcceptanceTarget => "无法验证专用验收窗口和输入框的 AX 实例标识。",
@@ -603,6 +609,7 @@ pub struct ChunkedInput<T: Target> {
     submitted: bool,
     ended: bool,
     failure: Option<Failure>,
+    last_check: DeliveryCheck,
     receipt: DeliveryReceipt,
     pacing: KeyboardPacing,
 }
@@ -626,9 +633,14 @@ impl<T: Target> ChunkedInput<T> {
             submitted: false,
             ended: false,
             failure: None,
+            last_check: DeliveryCheck::Unknown,
             receipt: DeliveryReceipt::default(),
             pacing,
         })
+    }
+
+    pub(super) fn last_check(&self) -> DeliveryCheck {
+        self.last_check
     }
 
     fn check(&mut self) -> Result<(), Failure> {
@@ -638,6 +650,7 @@ impl<T: Target> ChunkedInput<T> {
         if self.ended {
             return Err(Failure::Ended);
         }
+        self.last_check = DeliveryCheck::PreWrite;
         if self.target.read()? != self.expected {
             return Err(Failure::Ownership);
         }
@@ -664,11 +677,13 @@ impl<T: Target> ChunkedInput<T> {
         if self.submitted || self.ended {
             return Err(self.failure.unwrap_or(Failure::Ended));
         }
+        self.last_check = DeliveryCheck::Unknown;
         let result = (|| {
             if raw.encode_utf16().count() > MAX_TEXT {
                 return Err(Failure::Content);
             }
             self.verify()?;
+            self.last_check = DeliveryCheck::Unknown;
             let text = automatic(raw);
             let total = self
                 .expected
@@ -710,6 +725,7 @@ impl<T: Target> ChunkedInput<T> {
             return Ok(false);
         }
         if let Some(next) = &self.pending {
+            self.last_check = DeliveryCheck::Readback;
             if !self.target.confirm(next)? {
                 return Ok(false);
             }
@@ -724,6 +740,7 @@ impl<T: Target> ChunkedInput<T> {
         // Preserve the exact next chunk while a native precondition settles.
         // Check ownership on every waiting turn, including after partial input.
         self.check()?;
+        self.last_check = DeliveryCheck::Readiness;
         if !self.target.ready()? {
             self.receipt.waiting();
             return Ok(false);
@@ -737,6 +754,7 @@ impl<T: Target> ChunkedInput<T> {
             location: selection.location + chunk.encode_utf16().count(),
             length: 0,
         };
+        self.last_check = DeliveryCheck::Submission;
         submit_replacement(
             &mut self.receipt,
             &mut self.target,

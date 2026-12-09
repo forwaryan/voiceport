@@ -33,6 +33,9 @@ mod latest_output;
 #[path = "controller/recent_dictations.rs"]
 pub(crate) mod recent_dictations;
 use latest_output::LatestOutput;
+#[path = "controller/operation_trace.rs"]
+mod operation_trace;
+use operation_trace::GuiTraces;
 
 use std::sync::Mutex;
 use std::{
@@ -47,6 +50,7 @@ type PartialSlot = Arc<Mutex<Option<(u64, String)>>>;
 use voiceport_control::{
     CaptureSignal, CaptureSummary, DictationBlockReason as BlockReason, DictationTimings,
     GuiDictationDiagnostics, GuiDictationReceipt, TranscriptionState,
+    trace::{Event as TraceEvent, Outcome as TraceOutcome, ResultKind, Trace, TraceId},
 };
 use voiceport_core::{CancellationToken, TranscriptionClient};
 
@@ -64,6 +68,14 @@ struct Job {
     partial: PartialSlot,
     custody: Custody,
     incomplete: bool,
+    trace: Option<Trace>,
+}
+impl Job {
+    fn trace_started(&self) {
+        if let Some(trace) = &self.trace {
+            trace.record(TraceEvent::TranscriptionStarted);
+        }
+    }
 }
 struct Completion {
     generation: u64,
@@ -97,6 +109,7 @@ impl Worker {
             .spawn(move || {
                 while let Ok(mut job) = incoming.recv() {
                     let generation = job.generation;
+                    job.trace_started();
                     let started = StageTimer::start(Instant::now);
                     // Unwind on the worker only. Controller already holds custody
                     // and its recording lease before Job can drop or send can fail.
@@ -214,6 +227,10 @@ impl Worker {
     }
 }
 
+fn millis(duration: Option<Duration>) -> Option<u64> {
+    duration.and_then(|duration| u64::try_from(duration.as_millis()).ok())
+}
+
 #[derive(Default)]
 struct GuiDiagnostics {
     capture_pending: Option<u64>,
@@ -225,9 +242,6 @@ struct GuiDiagnostics {
 
 impl GuiDiagnostics {
     fn projection(&self, receipt: &GuiDictationReceipt) -> GuiDictationDiagnostics {
-        fn millis(duration: Option<Duration>) -> Option<u64> {
-            duration.and_then(|duration| u64::try_from(duration.as_millis()).ok())
-        }
         GuiDictationDiagnostics {
             session: receipt.session,
             generation: receipt.generation,
@@ -303,9 +317,32 @@ enum GuiStartOrigin<'a> {
     },
 }
 
+#[derive(Clone, Copy)]
+struct GuiTrigger {
+    origin: Origin,
+    automatic: bool,
+}
+
+impl GuiStartOrigin<'_> {
+    fn trace_origin(self) -> Origin {
+        match self {
+            Self::Shortcut(_) => Origin::Shortcut,
+            Self::Menu { .. } => Origin::Menu,
+            Self::Frontmost => Origin::Window,
+        }
+    }
+}
+
 enum StartProfile<'a> {
-    Gui(Option<&'a ApplicationTarget>),
+    Gui(Option<&'a ApplicationTarget>, Origin),
     Pinned(SessionSource, String),
+}
+
+#[cfg(any(test, debug_assertions))]
+impl<'a> StartProfile<'a> {
+    fn gui(target: Option<&'a ApplicationTarget>) -> Self {
+        Self::Gui(target, Origin::Other)
+    }
 }
 
 struct GuiProfile {
@@ -353,6 +390,7 @@ pub struct Controller {
     capture: Option<Capture>,
     capture_trace: Option<AudioTrace>,
     audio_capture_log: Option<Arc<capture_trace::Journal>>,
+    gui_traces: GuiTraces,
     capture_failure_until: Option<Instant>,
     capture_incoming: Option<Incoming>,
     capture_route: Option<String>,
@@ -423,6 +461,7 @@ impl AudioFixtureAsr {
         retry_recording: bool,
     ) -> (Incoming, CancellationToken) {
         let job = self.jobs.try_recv().unwrap();
+        job.trace_started();
         assert_eq!((job.generation, job.language.as_str()), (generation, "zh"));
         assert!(job.source.is_local() && job.proxy.is_none());
         assert!(!job.sample && !job.incomplete);
@@ -455,6 +494,30 @@ impl AudioFixtureAsr {
     }
 
     pub fn complete_checked(&self, generation: u64, incomplete: bool, language: &str) -> bool {
+        self.complete_result(
+            generation,
+            incomplete,
+            language,
+            Ok("Synthetic capture result"),
+        )
+    }
+
+    pub(crate) fn fail(&self, generation: u64) -> bool {
+        self.complete_result(
+            generation,
+            false,
+            "",
+            Err("Synthetic transcription failure"),
+        )
+    }
+
+    fn complete_result(
+        &self,
+        generation: u64,
+        incomplete: bool,
+        language: &str,
+        result: Result<&str, &str>,
+    ) -> bool {
         let job = match self.jobs.try_recv() {
             Ok(job) => job,
             Err(TryRecvError::Empty) => return false,
@@ -472,7 +535,8 @@ impl AudioFixtureAsr {
             .unwrap()
             .validate_finalized()
             .unwrap();
-        self.send_result(generation, Ok("Synthetic capture result"));
+        job.trace_started();
+        self.send_result(generation, result);
         true
     }
 
@@ -526,6 +590,7 @@ impl Controller {
             capture: None,
             capture_trace: None,
             audio_capture_log: None,
+            gui_traces: GuiTraces::default(),
             capture_failure_until: None,
             capture_incoming: None,
             capture_route: None,
@@ -686,7 +751,7 @@ impl Controller {
         let attempt = self
             .gui_receipt
             .as_ref()
-            .filter(|_| !self.gui_owns_delivery || !self.delivery.original_focus_changed());
+            .filter(|_| !self.gui_owns_delivery || !self.delivery.original_focus_unavailable());
         let mut snapshot = crate::status_overlay::Snapshot::project(
             &self.state,
             attempt.map(|receipt| (receipt.generation, receipt.transcription)),
@@ -856,35 +921,43 @@ impl Controller {
                 == Some(result.receipt.generation)
         })
     }
-    fn seal_gui_capture(&mut self, capture: Option<CaptureDiagnostics>) {
-        if let Some(generation) = self.gui_diagnostics.capture_pending
-            && let Some(capture) = capture
-        {
-            self.gui_diagnostics.capture_pending = None;
-            self.gui_diagnostics.timings.capture_first_frame = capture.timings.capture_first_frame;
-            self.gui_diagnostics.capture = Some(CaptureSummary {
-                generation,
-                signal: match capture.signal {
-                    InputSignal::NoCallbacks => CaptureSignal::NoCallbacks,
-                    InputSignal::NoFrames => CaptureSignal::NoFrames,
-                    InputSignal::DigitalSilence => CaptureSignal::DigitalSilence,
-                    InputSignal::LowEnergy => CaptureSignal::LowEnergy,
-                    InputSignal::Signal => CaptureSignal::Signal,
-                    InputSignal::Unknown => CaptureSignal::Unknown,
-                },
-                callbacks: capture.callbacks,
-                observed_frames: capture.observed_frames,
-            });
-        }
+    fn seal_gui_capture(&mut self, capture: Option<CaptureDiagnostics>, outcome: TraceOutcome) {
+        let Some(generation) = self.gui_diagnostics.capture_pending.take() else {
+            return;
+        };
+        let summary = capture.map(|capture| CaptureSummary {
+            generation,
+            signal: match capture.signal {
+                InputSignal::NoCallbacks => CaptureSignal::NoCallbacks,
+                InputSignal::NoFrames => CaptureSignal::NoFrames,
+                InputSignal::DigitalSilence => CaptureSignal::DigitalSilence,
+                InputSignal::LowEnergy => CaptureSignal::LowEnergy,
+                InputSignal::Signal => CaptureSignal::Signal,
+                InputSignal::Unknown => CaptureSignal::Unknown,
+            },
+            callbacks: capture.callbacks,
+            observed_frames: capture.observed_frames,
+        });
+        self.gui_diagnostics.timings.capture_first_frame =
+            capture.and_then(|capture| capture.timings.capture_first_frame);
+        self.gui_diagnostics.capture = summary;
+        self.gui_traces.record(
+            generation,
+            TraceEvent::CaptureSealed {
+                outcome,
+                summary,
+                first_frame_ms: millis(self.gui_diagnostics.timings.capture_first_frame),
+            },
+        );
     }
     fn discard_recording(&mut self) {
         self.recording = None;
         self.recorded_app_assets = None;
     }
 
-    fn cancel_capture(&mut self) {
+    fn cancel_capture(&mut self, outcome: TraceOutcome) {
         if self.capture.take().is_some() {
-            self.seal_gui_capture(Some(CaptureDiagnostics::default()));
+            self.seal_gui_capture(Some(CaptureDiagnostics::default()), outcome);
         }
         self.capture_incoming = None;
         self.capture_route = None;
@@ -895,13 +968,20 @@ impl Controller {
         #[cfg(test)]
         {
             self.recorder.cancel();
-            self.seal_gui_capture(self.recorder.capture_diagnostics());
+            self.seal_gui_capture(self.recorder.capture_diagnostics(), outcome);
         }
     }
     #[cfg(test)]
     fn stop_fixture_capture(&mut self) -> Result<Arc<Recording>, String> {
         let result = self.recorder.stop();
-        self.seal_gui_capture(self.recorder.capture_diagnostics());
+        self.seal_gui_capture(
+            self.recorder.capture_diagnostics(),
+            if result.is_ok() {
+                TraceOutcome::Completed
+            } else {
+                TraceOutcome::Failed
+            },
+        );
         result
     }
     #[cfg(debug_assertions)]
@@ -936,7 +1016,9 @@ impl Controller {
     }
 
     pub(crate) fn set_audio_capture_socket(&mut self, path: &Path) {
-        self.audio_capture_log = Some(capture_trace::Journal::for_socket(path));
+        let journal = capture_trace::Journal::for_socket(path);
+        self.gui_traces.bind(journal.file());
+        self.audio_capture_log = Some(journal);
     }
 
     pub(crate) fn audio_capture_log(&self) -> Option<&Path> {
@@ -945,13 +1027,22 @@ impl Controller {
             .map(capture_trace::Journal::path)
     }
 
+    pub(crate) fn trace_id(&self, generation: u64) -> Option<TraceId> {
+        Some(self.gui_traces.get(generation)?.id())
+    }
+
+    pub(crate) fn current_gui_trace(&self) -> Option<&Trace> {
+        let receipt = self.gui_receipt.as_ref()?;
+        self.gui_traces.get(receipt.generation)
+    }
+
     fn current_capture_trace(&self) -> Option<&AudioTrace> {
         self.capture_trace
             .as_ref()
             .filter(|trace| self.state.accepts(trace.generation()))
     }
 
-    pub(crate) fn audio_capture_status(&self) -> Option<capture_trace::Snapshot<'_>> {
+    pub(crate) fn audio_capture_status(&self) -> Option<capture_trace::Snapshot> {
         Some(self.current_capture_trace()?.snapshot())
     }
 
@@ -1044,17 +1135,47 @@ impl Controller {
             if reason.is_some() {
                 receipt.block_reason = reason;
             }
+            let generation = receipt.generation;
+            let reason = receipt.block_reason;
+            self.gui_traces.record(
+                generation,
+                TraceEvent::Transcription {
+                    state: transcription,
+                    reason,
+                    duration_ms: millis(self.gui_diagnostics.timings.transcription),
+                },
+            );
+            if transcription == TranscriptionState::Failed
+                && self.state.retry_available
+                && self.recording.is_some()
+            {
+                self.gui_traces.record(
+                    generation,
+                    TraceEvent::RecoveryAvailable {
+                        incomplete: self.fragment_generation(generation),
+                    },
+                );
+            }
         }
     }
     pub(crate) fn reject_start(&mut self, message: &str) {
-        self.reject_gui_start(message, BlockReason::StartRejected, self.automatic);
+        self.reject_gui_start(
+            message,
+            BlockReason::StartRejected,
+            GuiTrigger {
+                origin: Origin::Shortcut,
+                automatic: self.automatic,
+            },
+        );
     }
-    fn reject_gui_start(&mut self, message: &str, reason: BlockReason, automatic: bool) {
+    fn reject_gui_start(&mut self, message: &str, reason: BlockReason, trigger: GuiTrigger) {
         if self.busy() {
             return;
         }
         if let Some(generation) = self.state.begin() {
-            self.begin_gui_receipt(generation, automatic);
+            self.gui_traces
+                .begin(generation, trigger.origin, trigger.automatic);
+            self.begin_gui_receipt(generation, trigger.automatic);
             self.report_gui_transcription(TranscriptionState::NotStarted, Some(reason));
         }
         self.mark_start_rejected(message);
@@ -1063,12 +1184,12 @@ impl Controller {
         &mut self,
         reason: BlockReason,
         error: String,
-        automatic: bool,
+        trigger: GuiTrigger,
         target: Option<&ApplicationTarget>,
         scene: String,
         model: Option<FailedAppModel>,
     ) {
-        self.reject_gui_start(&error, reason, automatic);
+        self.reject_gui_start(&error, reason, trigger);
         self.gui_result_context.app_source_issue = Some(error);
         self.gui_result_context.failed_app_binding = target.map(|t| FailedAppBinding {
             bundle: t.bundle.clone(),
@@ -1110,7 +1231,14 @@ impl Controller {
         controls: &crate::delivery::MenuInput,
     ) {
         if self.capture_permission_status().0 != "authorized" {
-            self.reject_start("麦克风权限需要检查。未开始录音。");
+            self.reject_gui_start(
+                "麦克风权限需要检查。未开始录音。",
+                BlockReason::MicrophoneDenied,
+                GuiTrigger {
+                    origin: Origin::Menu,
+                    automatic: self.automatic,
+                },
+            );
             return;
         }
         self.start_gui(GuiStartOrigin::Menu {
@@ -1166,6 +1294,7 @@ impl Controller {
             self.message = audio::AUDIO_BUSY.into();
             return;
         }
+        let trace_origin = start.trace_origin();
         let shortcut_target = match start {
             GuiStartOrigin::Shortcut(target) if self.automatic => target,
             _ => None,
@@ -1176,7 +1305,10 @@ impl Controller {
                 self.reject_gui_start(
                     "Acceptance requires the designated Orca composer.",
                     BlockReason::StartRejected,
-                    true,
+                    GuiTrigger {
+                        origin: trace_origin,
+                        automatic: true,
+                    },
                 );
                 return;
             }
@@ -1184,7 +1316,10 @@ impl Controller {
                 self.reject_gui_start(
                     "Acceptance requires existing microphone and Accessibility grants.",
                     BlockReason::StartRejected,
-                    true,
+                    GuiTrigger {
+                        origin: trace_origin,
+                        automatic: true,
+                    },
                 );
                 return;
             }
@@ -1221,15 +1356,13 @@ impl Controller {
                 }
             });
         if let Some((generation, use_speech)) = prepared {
-            self.capture_trace = Some(AudioTrace::new(
-                generation,
-                match start {
-                    GuiStartOrigin::Shortcut(_) => Origin::Shortcut,
-                    GuiStartOrigin::Menu { .. } => Origin::Menu,
-                    GuiStartOrigin::Frontmost => Origin::Window,
-                },
-                self.audio_capture_log.clone(),
-            ));
+            if let Some(trace) = self.gui_traces.get(generation).cloned() {
+                self.capture_trace = Some(AudioTrace::for_operation(
+                    trace,
+                    trace_origin,
+                    self.audio_capture_log.clone(),
+                ));
+            }
             self.capture_failure_until = None;
             self.recorded_menu = match start {
                 GuiStartOrigin::Menu { controls, .. } => Some(controls.clone()),
@@ -1387,7 +1520,7 @@ impl Controller {
     fn gui_profile(
         &mut self,
         target: Option<&ApplicationTarget>,
-        automatic: bool,
+        trigger: GuiTrigger,
     ) -> Option<GuiProfile> {
         let (dictionary, output) = (
             self.workflows.dictionary_enabled,
@@ -1401,7 +1534,7 @@ impl Controller {
             self.reject_gui_start(
                 "Acceptance requires the verified local Whisper source.",
                 BlockReason::SourceUnavailable,
-                automatic,
+                trigger,
             );
             return None;
         }
@@ -1433,7 +1566,7 @@ impl Controller {
                 self.reject_app_local_start(
                     BlockReason::SourceUnavailable,
                     error,
-                    automatic,
+                    trigger,
                     target,
                     name.to_owned(),
                     None,
@@ -1463,7 +1596,7 @@ impl Controller {
                     self.reject_app_local_start(
                         reason,
                         error,
-                        automatic,
+                        trigger,
                         target,
                         preset.name.clone(),
                         Some(failed),
@@ -1479,7 +1612,7 @@ impl Controller {
             {
                 Ok(source) => (source, &self.source_id, &self.language, None),
                 Err(error) => {
-                    self.reject_gui_start(&error, BlockReason::SourceUnavailable, automatic);
+                    self.reject_gui_start(&error, BlockReason::SourceUnavailable, trigger);
                     return None;
                 }
             }
@@ -1524,10 +1657,11 @@ impl Controller {
             }
         };
         let mut original = crate::delivery::OriginalApplication::default();
-        let prepared =
-            self.prepare_start_with(StartProfile::Gui(rule_target), self.automatic, |delivery| {
-                capture_target(delivery, expected, &mut original)
-            });
+        let prepared = self.prepare_start_with(
+            StartProfile::Gui(rule_target, start.trace_origin()),
+            self.automatic,
+            |delivery| capture_target(delivery, expected, &mut original),
+        );
         if let Some(name) = original.name {
             self.gui_result_context.target = Some(name);
         }
@@ -1554,16 +1688,20 @@ impl Controller {
             self.message = audio::AUDIO_BUSY.into();
             return None;
         }
+        let trigger = match profile {
+            StartProfile::Gui(_, origin) => Some(GuiTrigger { origin, automatic }),
+            StartProfile::Pinned(..) => None,
+        };
         let (source, language, app_assets, gui_settings) = match profile {
             StartProfile::Pinned(source, language) => (source, language, None, None),
-            StartProfile::Gui(target) => {
+            StartProfile::Gui(target, origin) => {
                 let GuiProfile {
                     source,
                     app_assets,
                     language,
                     context,
                     output,
-                } = self.gui_profile(target, automatic)?;
+                } = self.gui_profile(target, GuiTrigger { origin, automatic })?;
                 (source, language, app_assets, Some((context, output)))
             }
         };
@@ -1572,8 +1710,8 @@ impl Controller {
             || matches!(&source, SessionSource::Local(model) if !model.kind.supports_language(&language))
         {
             let message = "所选模型不支持此语言，请更改语言或模型。";
-            if gui {
-                self.reject_gui_start(message, BlockReason::UnsupportedLanguage, automatic);
+            if let Some(trigger) = trigger {
+                self.reject_gui_start(message, BlockReason::UnsupportedLanguage, trigger);
             } else {
                 self.message = message.into();
             }
@@ -1589,7 +1727,8 @@ impl Controller {
         }
         let generation = self.state.begin()?;
         self.first_run_trial = None;
-        if gui {
+        if let Some(trigger) = trigger {
+            self.gui_traces.begin(generation, trigger.origin, automatic);
             self.begin_gui_receipt(generation, automatic);
             self.gui_owns_delivery = automatic;
         }
@@ -1603,6 +1742,7 @@ impl Controller {
             }
             if let Err(message) = target {
                 self.delivery_status = message.clone();
+                self.observe_gui_delivery(true);
                 if self.acceptance.is_some() || self.delivery.blocks_recording() {
                     self.report_gui_transcription(TranscriptionState::NotStarted, None);
                     self.mark_start_rejected(&message);
@@ -1618,7 +1758,7 @@ impl Controller {
         } else {
             OutputPipeline::default()
         };
-        self.cancel_capture();
+        self.cancel_capture(TraceOutcome::Cancelled);
         self.discard_recording();
         self.interrupted_recording = None;
         self.testing = false;
@@ -1684,15 +1824,15 @@ impl Controller {
         self.submit();
         Some(generation)
     }
-    pub(crate) fn stop_from_menu(&mut self, target_restored: bool) {
+    pub(crate) fn stop_from_menu(&mut self, blocked: Option<crate::delivery::model::Failure>) {
         if let Some(controls) = &self.recorded_menu {
             controls.restoring_for_stop.set(false);
         }
-        if !target_restored
+        if let Some(failure) = blocked
             && self.gui_owns_delivery
             && matches!(self.state.phase, Phase::Recording | Phase::Transcribing)
         {
-            self.delivery.mark_menu_focus_lost();
+            self.delivery.block_menu_delivery(failure);
             self.gui_diagnostics.abandon_stages();
         }
         if self.state.phase == Phase::Recording {
@@ -1702,12 +1842,16 @@ impl Controller {
 
     pub fn stop(&mut self) {
         if self.opening_microphone() {
+            self.gui_traces
+                .record(self.state.generation(), TraceEvent::StopRequested);
             self.cancel();
             return;
         }
         if self.state.phase != Phase::Recording || self.capture_stop.is_some() {
             return;
         }
+        self.gui_traces
+            .record(self.state.generation(), TraceEvent::StopRequested);
         self.started = None;
         if let Some(capture) = &self.capture {
             match capture.stop() {
@@ -1768,7 +1912,7 @@ impl Controller {
         // can use the finalized fragment; its old completion is not a result.
         self.started = None;
         let lost = fragment.is_some() || self.capture_has_input_loss();
-        self.cancel_capture();
+        self.cancel_capture(TraceOutcome::Failed);
         let fragment = fragment.filter(|_| self.first_run_trial().is_none());
         let offered = fragment.is_some();
         self.recording = fragment;
@@ -1951,6 +2095,9 @@ impl Controller {
         }
         self.detach_gui_delivery();
         if gui && let Some(receipt) = self.gui_receipt.as_mut() {
+            self.gui_traces.continue_from(previous, generation);
+            self.gui_traces
+                .record(generation, TraceEvent::RetryRequested { incomplete });
             receipt.generation = generation;
             receipt.transcription = TranscriptionState::Pending;
             receipt.block_reason = Some(if incomplete {
@@ -2009,6 +2156,7 @@ impl Controller {
                 incoming,
                 partial: self.partial.clone(),
                 incomplete: self.fragment_generation(self.state.generation()),
+                trace: self.gui_traces.get(self.state.generation()).cloned(),
             };
             self.active = Some(ActiveJob {
                 generation: self.state.generation(),
@@ -2105,7 +2253,7 @@ impl Controller {
         self.gui_diagnostics.abandon_stages();
         self.delivery.clear();
         self.started = None;
-        self.cancel_capture();
+        self.cancel_capture(TraceOutcome::Failed);
         self.show_cleanup_warning();
     }
     fn show_cleanup_warning(&mut self) {
@@ -2206,17 +2354,26 @@ impl Controller {
         }
         let delivery_pending = self.delivery.has_pending();
         let gui_pending = self.current_gui_receipt().is_some_and(|receipt| {
-            if receipt.transcription == TranscriptionState::Pending {
-                receipt.transcription = TranscriptionState::Cancelled;
+            let pending = receipt.transcription == TranscriptionState::Pending;
+            if !pending && delivery_pending {
                 receipt.block_reason = Some(BlockReason::Cancelled);
-                true
-            } else {
-                if delivery_pending {
-                    receipt.block_reason = Some(BlockReason::Cancelled);
-                }
-                false
             }
+            pending
         });
+        if gui_pending
+            || delivery_pending
+            || self.gui_fragment_retained()
+            || self.can_retry_recording()
+        {
+            self.gui_traces
+                .record(self.state.generation(), TraceEvent::CancelRequested);
+        }
+        if gui_pending {
+            self.report_gui_transcription(
+                TranscriptionState::Cancelled,
+                Some(BlockReason::Cancelled),
+            );
+        }
         if !gui_pending && !delivery_pending {
             self.detach_gui_delivery();
         }
@@ -2229,9 +2386,10 @@ impl Controller {
         self.discard_recent_dictation_candidate();
         self.gui_diagnostics.abandon_stages();
         self.delivery.clear();
+        self.observe_gui_delivery(!self.delivery.has_pending());
         self.observe_recent_dictation();
         self.started = None;
-        self.cancel_capture();
+        self.cancel_capture(TraceOutcome::Cancelled);
         if let Some(active) = &self.active {
             active.cancel.cancel();
             self.message = "正在取消并释放录音…".into();
@@ -2267,6 +2425,7 @@ impl Controller {
         // An append-only target also cannot undo raw partial text after correction.
         if self.recorded_menu.is_none() && self.recorded_output.is_identity() {
             self.delivery_status = self.delivery.preview(&self.transcript);
+            self.observe_gui_delivery(false);
         }
     }
 
@@ -2332,8 +2491,8 @@ impl Controller {
             TranscriptionState::NotStarted,
             Some(BlockReason::CaptureFailed),
         );
-        self.seal_gui_capture(Some(CaptureDiagnostics::default()));
-        self.cancel_capture();
+        self.seal_gui_capture(Some(CaptureDiagnostics::default()), TraceOutcome::Failed);
+        self.cancel_capture(TraceOutcome::Failed);
         self.discard_recording();
         self.gui_diagnostics.abandon_stages();
         self.delivery.clear();
@@ -2357,6 +2516,8 @@ impl Controller {
             self.retained_gui_result = None;
             self.raw_transcript = None;
         }
+        self.gui_traces
+            .record(generation, TraceEvent::CaptureStarted);
         self.started = Some(Instant::now());
         if let Some(incoming) = incoming {
             self.recording = lease;
@@ -2398,7 +2559,7 @@ impl Controller {
         };
         let generation = capture.generation;
         if !self.state.accepts(generation) {
-            self.cancel_capture();
+            self.cancel_capture(TraceOutcome::Cancelled);
             return;
         }
         let now = Instant::now();
@@ -2514,7 +2675,14 @@ impl Controller {
                         };
                         self.describe_audio_failure(message, Some(stage), AudioOutcome::Failed)
                     });
-                self.seal_gui_capture(diagnostics);
+                self.seal_gui_capture(
+                    diagnostics,
+                    if recording.is_ok() {
+                        TraceOutcome::Completed
+                    } else {
+                        TraceOutcome::Failed
+                    },
+                );
                 if recording.is_ok() {
                     self.capture = None;
                     self.input_check = None;
@@ -2527,7 +2695,14 @@ impl Controller {
             } if !opening => {
                 let fragment = capture.take_finalized();
                 self.capture = None;
-                self.seal_gui_capture(diagnostics);
+                self.seal_gui_capture(
+                    diagnostics,
+                    if fragment.is_ok() {
+                        TraceOutcome::Retained
+                    } else {
+                        TraceOutcome::Failed
+                    },
+                );
                 match fragment {
                     Ok(fragment) => {
                         let stage = if self.capture_stop.is_some() {
@@ -2563,7 +2738,7 @@ impl Controller {
     }
 
     fn finish_stopping(&mut self) {
-        self.cancel_capture();
+        self.cancel_capture(TraceOutcome::Cancelled);
         if self.interrupted_recording.is_none() {
             self.discard_recording();
         }
@@ -2765,7 +2940,7 @@ impl Controller {
                     );
                     self.state.phase = Phase::Failed;
                     self.started = None;
-                    self.cancel_capture();
+                    self.cancel_capture(TraceOutcome::Failed);
                     self.report_gui_transcription(
                         TranscriptionState::Failed,
                         Some(BlockReason::CaptureFailed),
@@ -2870,7 +3045,7 @@ impl Controller {
                             }
                             Err(error) => self.trial_failure_message(error.message),
                         };
-                        self.cancel_capture();
+                        self.cancel_capture(TraceOutcome::Completed);
                     }
                     (None, Ok(text)) => {
                         let incomplete = self.fragment_generation(completion.generation);
@@ -2907,12 +3082,32 @@ impl Controller {
                         } else {
                             VisibleTranscript::Final(completion.generation)
                         });
+                        if has_text {
+                            let kind = if incomplete {
+                                ResultKind::Incomplete
+                            } else if self
+                                .gui_receipt
+                                .as_ref()
+                                .is_some_and(|receipt| receipt.session != receipt.generation)
+                            {
+                                ResultKind::Retry
+                            } else {
+                                ResultKind::Final
+                            };
+                            self.gui_traces
+                                .record(completion.generation, TraceEvent::ResultReady { kind });
+                        }
                         if !incomplete {
+                            if self.gui_diagnostics.delivery.is_some() {
+                                self.gui_traces
+                                    .record(completion.generation, TraceEvent::DeliveryStarted);
+                            }
                             self.delivery_status =
                                 self.delivery.deliver(&self.transcript, self.allow_delivery);
                         }
                         self.gui_diagnostics
                             .finish_delivery_if_settled(&self.delivery);
+                        self.observe_gui_delivery(!self.delivery.has_pending());
                         self.message = match (self.testing, has_text) {
                             (true, false) => "样例接口已响应：没有识别到语音（内置样例为一秒静音）；未验证识别质量。",
                             (true, true) => "样例接口已响应，返回文字见面板；静音样例不能证明识别质量。",
@@ -2931,7 +3126,7 @@ impl Controller {
                         {
                             self.message = self.delivery_status.clone();
                         }
-                        self.cancel_capture();
+                        self.cancel_capture(TraceOutcome::Completed);
                         self.discard_recording();
                     }
                     (None, Err(error)) => {
@@ -2983,6 +3178,19 @@ impl Controller {
         }
     }
 
+    fn observe_gui_delivery(&mut self, settled: bool) {
+        if self.gui_owns_delivery
+            && let Some(receipt) = &self.gui_receipt
+        {
+            self.gui_traces.observe_delivery(
+                receipt.generation,
+                self.delivery.trace_observation(),
+                settled,
+                millis(self.gui_diagnostics.timings.delivery),
+            );
+        }
+    }
+
     fn poll_delivery(&mut self) {
         let status = if self.capture_suspends_preview() && !self.opening_microphone() {
             None
@@ -2992,6 +3200,12 @@ impl Controller {
         };
         self.gui_diagnostics
             .finish_delivery_if_settled(&self.delivery);
+        let settled = !self.delivery.has_pending()
+            && self
+                .gui_receipt
+                .as_ref()
+                .is_some_and(|receipt| receipt.transcription != TranscriptionState::Pending);
+        self.observe_gui_delivery(settled);
         if let Some(status) = status {
             self.delivery_status = status;
             if self.delivery.uses_clipboard() {
@@ -3253,7 +3467,7 @@ pub(crate) mod stop_failure_regression {
                 .unwrap();
             c.workflows.apply_preset_output(&manual);
             c.language = "zh".into();
-            c.prepare_start_with(StartProfile::Gui(Some(&editor)), false, |_| {
+            c.prepare_start_with(StartProfile::gui(Some(&editor)), false, |_| {
                 panic!("synthetic panel-only session cannot capture an input target")
             })
             .unwrap()
@@ -3597,7 +3811,7 @@ pub(crate) mod stop_failure_regression {
             let receiver = receiver();
             c.language = "zh".into();
             let (generation, _) = c
-                .prepare_start_with(StartProfile::Gui(None), true, |delivery| {
+                .prepare_start_with(StartProfile::gui(None), true, |delivery| {
                     delivery.begin_fixture(Box::new(Receiver(receiver.clone())))
                 })
                 .unwrap();
@@ -3713,7 +3927,9 @@ pub(crate) mod stop_failure_regression {
                 assert_eq!(receiver.borrow().writes, 0);
             }
             match case {
-                "menu-target-lost" => c.delivery.mark_menu_focus_lost(),
+                "menu-target-lost" => c
+                    .delivery
+                    .block_menu_delivery(crate::delivery::model::Failure::FocusApplicationChanged),
                 "focus-change" => receiver.borrow_mut().focused = false,
                 "user-edit" => receiver.borrow_mut().snapshot.text = "A用户B".into(),
                 "unknown-write" => receiver.borrow_mut().write_error = true,
@@ -3808,7 +4024,7 @@ pub(crate) mod stop_failure_regression {
         assert_eq!(c.gui_result_context().target, None);
         assert_eq!(c.transcript, "测试");
         let (panel, _) = c
-            .prepare_start_with(StartProfile::Gui(None), false, |_| {
+            .prepare_start_with(StartProfile::gui(None), false, |_| {
                 panic!("panel-only GUI must not capture a target");
             })
             .unwrap();
@@ -4239,7 +4455,7 @@ pub(crate) mod stop_failure_regression {
                 let mut field = None;
                 let mut fixture = Fixture::with_start(Input::Valid, |c| {
                     c.language = "zh".into();
-                    c.prepare_start_with(StartProfile::Gui(None), true, |delivery| {
+                    c.prepare_start_with(StartProfile::gui(None), true, |delivery| {
                         field = Some(surface.bind(delivery, "A|B", 1));
                         Ok(())
                     })
@@ -4350,11 +4566,15 @@ pub(crate) mod stop_failure_regression {
     }
 
     fn menu_terminal_stop() {
-        use crate::delivery::{
-            MenuControls, MenuInput,
-            model::{Failure, TerminalTarget},
+        use crate::{
+            delivery::{
+                MenuControls, MenuInput,
+                model::{Failure, TerminalTarget},
+            },
+            input_target::{self, ApplicationTarget},
         };
         use std::{cell::RefCell, rc::Rc};
+        use voiceport_control::trace::{DeliveryCheck, DeliveryGuard};
 
         #[derive(Default)]
         struct Focus {
@@ -4406,6 +4626,8 @@ pub(crate) mod stop_failure_regression {
             ("other-voiceport-window-during-handoff", Some("focus")),
             ("external-input", Some("userInput")),
             ("restore-failed", Some("focus")),
+            ("application-changed-at-stop", Some("focus")),
+            ("missing-application-at-stop", Some("focus")),
             ("limit-expired", Some("focus")),
             ("toggle-expired", Some("focus")),
             ("toggle-restored", None),
@@ -4417,7 +4639,7 @@ pub(crate) mod stop_failure_regression {
             }));
             let mut fixture = Fixture::with_start(Input::Valid, |c| {
                 let (generation, _) = c
-                    .prepare_start_with(StartProfile::Gui(None), true, |delivery| {
+                    .prepare_start_with(StartProfile::gui(None), true, |delivery| {
                         delivery.begin_fixture_terminal(Box::new(Receiver(
                             controls.clone(),
                             focus.clone(),
@@ -4494,8 +4716,32 @@ pub(crate) mod stop_failure_regression {
                 assert!(focus.borrow().writes.is_empty());
             }
             controls.panel_window.set(0);
-            let restored = !matches!(case, "restore-failed" | "limit-expired" | "toggle-expired");
-            c.stop_from_menu(restored);
+            let original = ApplicationTarget {
+                pid: 12,
+                bundle: "fixture.original".into(),
+            };
+            let different = ApplicationTarget {
+                pid: 24,
+                bundle: "fixture.different".into(),
+            };
+            let (current, elapsed, expected_guard) = match case {
+                "restore-failed" | "limit-expired" | "toggle-expired" => (
+                    Some(&original),
+                    input_target::START_DEADLINE,
+                    Some(DeliveryGuard::MenuRestoreExpired),
+                ),
+                "application-changed-at-stop" => (
+                    Some(&different),
+                    Duration::ZERO,
+                    Some(DeliveryGuard::FocusApplicationChanged),
+                ),
+                "missing-application-at-stop" => {
+                    (None, Duration::ZERO, Some(DeliveryGuard::FocusUnknown))
+                }
+                _ => (Some(&original), Duration::ZERO, None),
+            };
+            let route = input_target::route(1, Some(&original), current, elapsed);
+            c.stop_from_menu(route.menu_stop_failure());
             assert!(!controls.restoring_for_stop.get());
             focus.borrow_mut().original = true;
             if !early_completion {
@@ -4506,6 +4752,12 @@ pub(crate) mod stop_failure_regression {
             let receipt = c.gui_dictation_receipt().unwrap();
             assert_eq!(receipt.method.as_deref(), Some("terminal"));
             assert_eq!(receipt.failure_stage.as_deref(), failure, "{case}");
+            if let Some(guard) = expected_guard {
+                let observation = c.delivery.trace_observation();
+                assert_eq!(observation.guard, Some(guard), "{case}");
+                assert_eq!(observation.check, Some(DeliveryCheck::MenuFocusRestore));
+                assert!(receipt.delivery.stopped, "{case}");
+            }
             assert_eq!(
                 receipt.delivery.submitted_operations,
                 usize::from(failure.is_none()),
@@ -5160,7 +5412,7 @@ pub(crate) mod tests {
     fn late_permission_after_shortcut_release_cannot_capture_or_transcribe() {
         let mut c = Controller::new();
         let (generation, _) = c
-            .prepare_start_with(StartProfile::Gui(None), false, |_| {
+            .prepare_start_with(StartProfile::gui(None), false, |_| {
                 panic!("panel-only start must not capture a target")
             })
             .unwrap();

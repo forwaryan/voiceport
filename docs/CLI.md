@@ -16,7 +16,7 @@ These examples use the README's default installation at `~/Applications/VoicePor
 
 ## Commands and automation
 
-The single versioned detailed command reference is [skills/voiceport/references/cli.md](../skills/voiceport/references/cli.md). It is compiled into both CLI entry points, together with [the core Skill](../skills/voiceport/SKILL.md) and [workflows](../skills/voiceport/references/workflows.md). `voiceport skills list` and `voiceport skills get [GUIDE]` work without an App or network and return the matching installed version; with `--json` the content is in `data.text`. Guides include `core`, `cli`, `workflows`, `plugins`, `plugin-examples`, `plugin-protocol`, and `plugin-template`. The last four expose the [plugin onboarding Skill](../skills/voiceport-plugins/SKILL.md), [three examples](../skills/voiceport-plugins/references/examples.md), the existing manifest/protocol document, and the example Python bridge source. Reading the template does not execute it.
+The single versioned detailed command reference is [skills/voiceport/references/cli.md](../skills/voiceport/references/cli.md). It is compiled into both CLI entry points, together with [the core Skill](../skills/voiceport/SKILL.md) and [workflows](../skills/voiceport/references/workflows.md). `voiceport skills list` and `voiceport skills get [GUIDE]` work without an App or network and return the matching installed version; with `--json` the content is in `data.text`. Guides include `core`, `cli`, `workflows`, `trace`, `plugins`, `plugin-examples`, `plugin-protocol`, and `plugin-template`. `voiceport skills get trace` includes the installed [Trace ID guide](../skills/voiceport/references/operation-trace.md) and source-checkout test commands. The last four expose the [plugin onboarding Skill](../skills/voiceport-plugins/SKILL.md), [three examples](../skills/voiceport-plugins/references/examples.md), the existing manifest/protocol document, and the example Python bridge source. Reading the template does not execute it.
 
 Use `app capabilities` alongside `--version` to confirm which groups the running App supports. `--version` identifies the CLI binary and `app status` identifies the running App. Use `app update status` for its update snapshot and `app update check` to explicitly request a release lookup. Confirm downloads and installations in the workbench’s Software Updates page. The quick panel and the context menu’s update status item both open that page. The CLI reference documents the [App and native panels](../skills/voiceport/references/cli.md#app-commands-macos), [sources and plugins](../skills/voiceport/references/cli.md#sources-and-plugins), [dictation](../skills/voiceport/references/cli.md#dictation-and-test-operations), [preferences](../skills/voiceport/references/cli.md#preferences), [microphones](../skills/voiceport/references/cli.md#microphone), [models](../skills/voiceport/references/cli.md#local-models), [dictionary and scenes](../skills/voiceport/references/cli.md#dictionary-and-scenes), [recent dictation](../skills/voiceport/references/cli.md#recent-dictation), and [file transcription](../skills/voiceport/references/cli.md#single-file-transcription).
 
@@ -80,9 +80,13 @@ voiceport --json sources probe-cancel OPERATION
 
 ## GUI 听写失败或没有文字
 
-排查录音故障时，先看 `data.audio_capture.fault`、`data.audio_capture.lane_held` 和 `data.audio_input_busy`。`data.audio_capture_log` 提供退出后仍可读取的文件路径。详见[本机录音诊断](MICROPHONE.md#录音故障与本机诊断)。
+排查录音故障时，先看 `data.audio_capture.fault`、`data.audio_capture.lane_held` 和 `data.audio_input_busy`。`data.audio_capture.attempt` 可用于查询同一轮录音证据。详见[本机录音诊断](MICROPHONE.md#录音故障与本机诊断)。
 
 使用同一个 `--socket` 执行 `voiceport --json status`，将 `data.input.gui_diagnostics` 的 `session`、`generation` 与 `data.input.gui_receipt` 及正在排查的 GUI 尝试对齐。`capture.signal` 可用于区分未采到帧、静音、低电平以及已采到信号。需要打开下一步页面时，使用 `app open microphone` 查看输入设备和测试控件，或用 `app open settings` 查看来源与识别语言。页面内的操作仍由使用者触发。[信号档位和结果页规则](INPUT_DELIVERY.md#听写结果的投递详情)
+
+## 听写 Trace ID
+
+在工作台展开「投递详情」，或从 `status.data.input.trace.trace_id` 取得最近一次 GUI Trace ID。执行 `voiceport --json --socket ABSOLUTE_SOCKET dictation trace TRACE_ID` 导出本机保留的结构化事件，App 可以处于退出状态。`not_found` 表示这个实例的留存范围内无匹配记录。`dictation result` 仍用于显式取回 CLI 听写正文。[留存、阶段解释和复现流程](OPERATION_TRACE.md)
 
 ## 已识别但未输入
 

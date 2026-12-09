@@ -67,7 +67,7 @@ fn keyboard_timer_input_activity(mtm: MainThreadMarker) {
             };
             c.language = "en".into();
             c.set_stop_shortcut(Some(AcceptanceFixture::STOP));
-            c.prepare_start_with(StartProfile::Gui(Some(&target)), true, |delivery| {
+            c.prepare_start_with(StartProfile::gui(Some(&target)), true, |delivery| {
                 delivery.begin_in_application_reporting(Some(&target), None, Some(prefs))
             })
             .unwrap()

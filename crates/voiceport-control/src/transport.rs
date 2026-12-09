@@ -79,7 +79,7 @@ fn validate_path(path: &Path) -> Result<(), Response> {
     }
     Ok(())
 }
-fn private_parent(path: &Path, create: bool) -> Result<(), Response> {
+pub(crate) fn private_parent(path: &Path, create: bool) -> Result<(), Response> {
     validate_path(path)?;
     let parent = path.parent().ok_or_else(|| failure("unsafe_socket"))?;
     // Refuse all linked ancestors; only the immediate private directory may be created.

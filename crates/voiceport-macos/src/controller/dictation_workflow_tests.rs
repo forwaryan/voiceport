@@ -36,7 +36,7 @@ fn dictation_workflow_frozen_gui_profile_preserves_original_and_keeps_cli_litera
         assert!(c.state.can_start());
         c.language = "zh".into();
         let profile = if gui {
-            StartProfile::Gui(None)
+            StartProfile::gui(None)
         } else {
             StartProfile::Pinned(SessionSource::ChatGpt, "zh".into())
         };
@@ -121,7 +121,7 @@ fn app_rules_gui_start_freezes_scene_or_global_output_only() {
             .unwrap();
         c.language = "zh".into();
         let profile = if gui {
-            StartProfile::Gui(target)
+            StartProfile::gui(target)
         } else {
             StartProfile::Pinned(SessionSource::ChatGpt, "zh".into())
         };
@@ -256,7 +256,7 @@ fn app_local_rejects_unavailable_and_external_sources_without_dispatch() {
         set_local_rule(&mut c, id, language, false);
         c.transcript = "之前的结果".into();
         assert!(
-            c.prepare_start_with(StartProfile::Gui(Some(&editor())), true, |_| {
+            c.prepare_start_with(StartProfile::gui(Some(&editor())), true, |_| {
                 panic!("invalid app source reached target capture: {id}")
             })
             .is_none()
@@ -277,7 +277,7 @@ fn app_local_rejects_unavailable_and_external_sources_without_dispatch() {
     c.workflows.presets.clear(); // Stale persisted mapping, unlike explicit scene deletion.
     assert!(
         c.prepare_start_with(
-            StartProfile::Gui(Some(&editor())),
+            StartProfile::gui(Some(&editor())),
             false,
             |_| unreachable!()
         )
@@ -297,7 +297,7 @@ fn app_local_rejects_unavailable_and_external_sources_without_dispatch() {
         ..editor()
     };
     for target in [None, Some(&unknown), Some(&own), Some(&no_match)] {
-        c.prepare_start_with(StartProfile::Gui(target), false, |_| unreachable!())
+        c.prepare_start_with(StartProfile::gui(target), false, |_| unreachable!())
             .unwrap();
         assert_eq!(c.active_app_rule(), Some("全局规则"));
         assert_eq!(c.recorded_source, SessionSource::ChatGpt);
@@ -314,7 +314,7 @@ fn app_local_rejects_unavailable_and_external_sources_without_dispatch() {
         c.workflows.add_preset(manual.clone()).unwrap();
         c.workflows.apply_preset_output(&manual);
         c.prepare_start_with(
-            StartProfile::Gui(Some(&editor())),
+            StartProfile::gui(Some(&editor())),
             false,
             |_| unreachable!(),
         )
@@ -332,7 +332,7 @@ fn app_local_rejects_unavailable_and_external_sources_without_dispatch() {
     c.workflows.app_rules.enable_fixture();
     assert!(
         c.prepare_start_with(
-            StartProfile::Gui(Some(&editor())),
+            StartProfile::gui(Some(&editor())),
             false,
             |_| unreachable!()
         )
@@ -416,7 +416,7 @@ pub(super) fn verify_app_local_delivery_and_retry() {
         let (replies, results) = mpsc::channel();
         c.worker = Some(Worker { jobs, results });
         let (generation, speech) = c
-            .prepare_start_with(StartProfile::Gui(Some(&editor())), true, |delivery| {
+            .prepare_start_with(StartProfile::gui(Some(&editor())), true, |delivery| {
                 delivery.begin_fixture(Box::new(SyntheticTarget(receiver.clone())))
             })
             .unwrap();

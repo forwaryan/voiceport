@@ -13,7 +13,9 @@ pub(crate) use native::acceptance_fixture::{
 #[doc(hidden)]
 pub mod model;
 mod native;
+mod trace;
 pub(crate) use native::overlay_focus::{MenuFocus, OverlayFocus};
+use voiceport_control::trace::DeliveryCheck;
 
 /// The controls for one menu recording, shared with the input monitor.
 pub(crate) type MenuInput = std::rc::Rc<MenuControls>;
@@ -97,6 +99,7 @@ impl Session {
 pub struct Delivery {
     session: Option<Session>,
     failure: Option<Failure>,
+    failure_check: Option<DeliveryCheck>,
     preparing: Option<Box<dyn native::Preparation>>,
     prepared_text: Option<(String, bool)>,
     method: Option<&'static str>,
@@ -117,6 +120,7 @@ impl Delivery {
         Self {
             session: None,
             failure: None,
+            failure_check: None,
             preparing: None,
             prepared_text: None,
             method: None,
@@ -139,6 +143,7 @@ impl Delivery {
             Ok(())
         } else {
             self.failure = Some(Failure::MainThread);
+            self.failure_check = None;
             Err(Failure::MainThread)
         }
     }
@@ -232,6 +237,7 @@ impl Delivery {
             return Err("正在确认上一轮输入，请稍后重新开始。".into());
         }
         self.failure = None;
+        self.failure_check = None;
         self.method = None;
         self.receipt = model::DeliveryReceipt::default();
         self.final_accepted = false;
@@ -240,6 +246,7 @@ impl Delivery {
             Ok(()) => Ok(()),
             Err(failure) => {
                 self.failure = Some(failure);
+                self.failure_check = Some(DeliveryCheck::TargetCapture);
                 Err(failure.message())
             }
         }
@@ -311,6 +318,7 @@ impl Delivery {
         if let Err(failure) = result {
             self.discard_preparation();
             self.failure = Some(failure);
+            self.failure_check = Some(DeliveryCheck::TargetCapture);
         }
         result
     }
@@ -328,15 +336,19 @@ impl Delivery {
     pub fn failure_stage(&self) -> Option<&'static str> {
         self.failure.map(Failure::stage)
     }
-    pub(crate) fn mark_menu_focus_lost(&mut self) {
-        self.failure.get_or_insert(Failure::FocusApplicationChanged);
+    pub(crate) fn block_menu_delivery(&mut self, failure: Failure) {
+        if self.failure.is_none() {
+            self.failure = Some(failure);
+            self.failure_check = Some(DeliveryCheck::MenuFocusRestore);
+        }
     }
 
-    pub(crate) fn original_focus_changed(&self) -> bool {
-        matches!(
-            self.failure,
-            Some(Failure::FocusApplicationChanged | Failure::FocusElementChanged)
-        )
+    pub(crate) fn original_focus_unavailable(&self) -> bool {
+        self.failure_check == Some(DeliveryCheck::MenuFocusRestore)
+            || matches!(
+                self.failure,
+                Some(Failure::FocusApplicationChanged | Failure::FocusElementChanged)
+            )
     }
 
     /// Content-free evidence retained after completion or failure. Submitted
@@ -434,7 +446,9 @@ impl Delivery {
                 "正在向原 Orca 终端追加稳定文字；不会删除内容或自动发送。",
             ),
             Some(Session::Keyboard(input)) => {
-                (input.verify(), "实时预览保留在面板；停录后输入最终文字。")
+                let result = input.verify();
+                self.failure_check = result.is_err().then(|| input.last_check());
+                (result, "实时预览保留在面板；停录后输入最终文字。")
             }
             Some(Session::MenuPaste(paste)) => (
                 paste.verify(),
@@ -540,6 +554,7 @@ impl Delivery {
                 } else {
                     input.submit(text)
                 };
+                self.failure_check = result.is_err().then(|| input.last_check());
                 self.receipt = input.receipt();
                 if result.is_ok() && input.has_pending() {
                     self.session = Some(session);
@@ -694,6 +709,7 @@ impl Delivery {
         }
         if let Some(Session::Keyboard(input)) = self.session.as_mut() {
             let result = input.poll();
+            self.failure_check = result.is_err().then(|| input.last_check());
             self.receipt = input.receipt();
             return match result {
                 Ok(true) => {

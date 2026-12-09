@@ -1,7 +1,7 @@
 //! Real AppKit timer, local socket and CLI with a synthetic input and ASR worker.
 use super::*;
 use crate::{
-    audio::{capture_trace::journal_path, devices::fixture::Backend, inline_open_fixture},
+    audio::{devices::fixture::Backend, inline_open_fixture},
     hotkey::{HotKeyEvent, KeyPress, Stroke},
     local_models::{CHATGPT, Catalog},
     shortcut::ShortcutMode,
@@ -151,6 +151,20 @@ fn binding_retry(
         .find(|record| record["attempt"] == capture["attempt"] && record["event"] == "failure")
         .unwrap();
     assert_eq!(logged["system_error"], fault["system_error"]);
+    let trace = &status["data"]["input"]["trace"];
+    assert_eq!(trace["trace_id"], capture["attempt"]);
+    assert_eq!(trace["generation"], logged["generation"]);
+    let rows = fixture.call(
+        &["dictation", "trace", trace["trace_id"].as_str().unwrap()],
+        0,
+    );
+    let rows = rows["data"]["events"].as_array().unwrap();
+    assert_eq!(rows[0]["event"], "triggered");
+    assert!(rows.contains(&logged));
+    assert!(
+        rows.iter()
+            .all(|row| row["event"] != "transcription_started")
+    );
     assert_eq!(
         backend.counts(),
         (before.0 + 2, before.1, before.2, before.3)
@@ -215,6 +229,182 @@ fn binding_retry(
     );
 }
 
+fn operation_trace_failures(
+    fixture: &Fixture<'_>,
+    backend: &Backend,
+    asr: &crate::controller::AudioFixtureAsr,
+) {
+    let owner = &fixture.owner;
+    let (edges, incoming) = std::sync::mpsc::channel();
+    owner.ivars().hotkey_rx.replace(Some(incoming));
+    owner.ivars().shortcut_mode.set(ShortcutMode::Toggle);
+    let press = |sequence| {
+        edges
+            .send(HotKeyEvent::Press(KeyPress {
+                stroke: Stroke::fixture_stroke(sequence),
+                at: Instant::now(),
+                application: None,
+                target: None,
+            }))
+            .unwrap();
+    };
+    let status = || fixture.call(&["status"], 0)["data"].clone();
+    let export = |id: &str| fixture.call(&["dictation", "trace", id], 0)["data"].clone();
+    owner.with_controller(|c| c.automatic = false);
+
+    backend.set_samples(0, 0.);
+    press(400);
+    phase(fixture, Phase::Recording);
+    phase(fixture, Phase::Failed);
+    released(fixture);
+    let failed = status();
+    let id = failed["input"]["trace"]["trace_id"].as_str().unwrap();
+    assert_eq!(failed["audio_capture"]["attempt"], id);
+    let frame_failure = export(id);
+    let rows = frame_failure["events"].as_array().unwrap();
+    assert!(rows.iter().any(|row| row["event"] == "capture_started"));
+    assert!(
+        rows.iter()
+            .any(|row| row["event"] == "failure" && row["stage"] == "first_frame")
+    );
+    assert!(
+        rows.iter()
+            .all(|row| row["event"] != "transcription_started")
+    );
+    asr.assert_no_job();
+
+    backend.set_samples(1024, 0.125);
+    press(401);
+    phase(fixture, Phase::Recording);
+    sampled(fixture);
+    let started = status();
+    let trace = &started["input"]["trace"];
+    let id = trace["trace_id"].as_str().unwrap();
+    let generation = trace["generation"].as_u64().unwrap();
+    press(402);
+    until(|| asr.fail(generation));
+    phase(fixture, Phase::Failed);
+    released(fixture);
+    let transcription = export(id);
+    let rows = transcription["events"].as_array().unwrap();
+    assert!(
+        !transcription
+            .to_string()
+            .contains("Synthetic transcription failure")
+    );
+    let position = |event| rows.iter().position(|row| row["event"] == event).unwrap();
+    assert!(position("stop_requested") < position("capture_sealed"));
+    assert!(position("capture_sealed") < position("transcription_started"));
+    assert_eq!(
+        rows[position("transcription")]["reason"],
+        "transcription_failed"
+    );
+    assert_eq!(rows[position("recovery_available")]["incomplete"], false);
+    owner.with_controller(Controller::retry);
+    let retried = status();
+    let retry = &retried["input"]["trace"];
+    assert_eq!(retry["trace_id"], id);
+    let retried_generation = retry["generation"].as_u64().unwrap();
+    assert!(retried_generation > generation);
+    asr.stale_reply(generation);
+    until(|| asr.complete(retried_generation));
+    phase(fixture, Phase::Ready);
+    let retried = export(id);
+    let rows = retried["events"].as_array().unwrap();
+    assert!(rows.iter().any(|row| row["event"] == "retry_requested" && row["generation"] == retried_generation));
+    assert!(rows.iter().any(|row| row["event"] == "result_ready"
+        && row["kind"] == "retry"
+        && row["generation"] == retried_generation));
+    assert_eq!(
+        &rows[..transcription["events"].as_array().unwrap().len()],
+        transcription["events"].as_array().unwrap()
+    );
+
+    press(405);
+    phase(fixture, Phase::Recording);
+    sampled(fixture);
+    let active = status();
+    let cancelled_id = active["input"]["trace"]["trace_id"].as_str().unwrap();
+    assert_ne!(cancelled_id, id);
+    assert_eq!(active["audio_input_busy"], true);
+    owner.cancel_action(objc2::sel!(cancel:), None);
+    phase(fixture, Phase::Idle);
+    released(fixture);
+    let cancelled = status();
+    assert_eq!(cancelled["pid"], active["pid"]);
+    assert_eq!(cancelled["audio_input_busy"], false);
+    assert_eq!(cancelled["input"]["trace"]["trace_id"], cancelled_id);
+    assert_eq!(
+        cancelled["input"]["gui_receipt"]["transcription"],
+        "cancelled"
+    );
+    let cancelled = export(cancelled_id);
+    let cancelled_rows = cancelled["events"].as_array().unwrap();
+    let event = |name| {
+        cancelled_rows
+            .iter()
+            .find(|row| row["event"] == name)
+            .unwrap()
+    };
+    assert_eq!(event("transcription")["state"], "cancelled");
+    let sealed = event("capture_sealed");
+    assert_eq!(sealed["outcome"], "cancelled");
+    assert_eq!(sealed["summary"]["signal"], "unknown");
+    assert_eq!(sealed["summary"]["callbacks"], serde_json::Value::Null);
+    assert_eq!(
+        sealed["summary"]["observed_frames"],
+        serde_json::Value::Null
+    );
+    assert_eq!(sealed["first_frame_ms"], serde_json::Value::Null);
+    assert_eq!(
+        event("cancel_requested")["generation"],
+        sealed["generation"]
+    );
+    assert!(cancelled_rows.iter().all(|row| !matches!(
+        row["event"].as_str(),
+        Some("released" | "transcription_started" | "result_ready" | "delivery_started" | "copied")
+    )));
+    assert_eq!(export(id), retried);
+    asr.assert_no_job();
+
+    let journal_lock = fixture
+        .socket
+        .with_file_name("control.sock.audio-capture.lock");
+    let held = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(journal_lock)
+        .unwrap();
+    held.try_lock().unwrap();
+    press(403);
+    phase(fixture, Phase::Recording);
+    sampled(fixture);
+    let started = status();
+    let trace = &started["input"]["trace"];
+    assert_eq!(trace["write_failed"], true);
+    let generation = trace["generation"].as_u64().unwrap();
+    press(404);
+    until(|| asr.complete(generation));
+    phase(fixture, Phase::Ready);
+    released(fixture);
+    assert_eq!(
+        status()["input"]["gui_receipt"]["transcription"],
+        "completed"
+    );
+    owner.with_controller(|c| assert_eq!(c.transcript, "Synthetic capture result"));
+    drop(held);
+    assert_eq!(
+        fixture.call(
+            &["dictation", "trace", trace["trace_id"].as_str().unwrap()],
+            6
+        )["error"]["code"],
+        "not_found"
+    );
+    println!(
+        "operation trace: first-frame fault, ASR failure and same-ID retry, cancellation and prior trace, and locked journal degradation passed"
+    );
+}
+
 fn baseline_comparison(fixture: &Fixture<'_>, backend: &Backend) {
     let opens = backend.counts().0;
     let resume = backend.block_next_open();
@@ -251,8 +441,9 @@ fn baseline_comparison(fixture: &Fixture<'_>, backend: &Backend) {
 }
 
 pub(super) fn journal(socket: &Path) -> Vec<Value> {
-    let path = journal_path(socket);
-    let metadata = std::fs::symlink_metadata(&path).unwrap();
+    let journal = voiceport_control::trace::Journal::for_socket(socket);
+    let path = journal.current_path();
+    let metadata = std::fs::symlink_metadata(path).unwrap();
     assert!(metadata.is_file());
     assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
     assert!(metadata.len() <= 64 * 1024);
@@ -260,8 +451,9 @@ pub(super) fn journal(socket: &Path) -> Vec<Value> {
         .unwrap()
         .split_inclusive('\n')
         .filter(|line| line.ends_with('\n'))
-        .map(|line| {
-            let record: Value = serde_json::from_str(line).unwrap();
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .filter(|record| matches!(record["event"].as_str(), Some("failure" | "released")))
+        .inspect(|record| {
             let fields = record.as_object().unwrap();
             let mut expected = BTreeSet::from([
                 "schema",
@@ -288,7 +480,6 @@ pub(super) fn journal(socket: &Path) -> Vec<Value> {
             );
             assert_eq!(record["schema"], 1);
             assert!(uuid::Uuid::parse_str(record["attempt"].as_str().unwrap()).is_ok());
-            record
         })
         .collect()
 }
@@ -350,6 +541,17 @@ fn quit_during_release(cli: &Path) {
     assert_eq!(record["stage"], "releasing");
     assert_eq!(record["outcome"], "timeout");
     assert_eq!(record["lane_held"], true);
+    let output = std::process::Command::new(cli)
+        .arg("--json")
+        .arg("--socket")
+        .arg(&socket)
+        .args(["dictation", "trace", record["attempt"].as_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let response: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(response["data"]["trigger_retained"], false);
+    assert_eq!(response["data"]["events"].as_array().unwrap(), &records);
     let restarted_socket = Server::bind(&socket).unwrap();
     assert_eq!(journal(&socket), records);
     drop(restarted_socket);
@@ -644,7 +846,8 @@ pub fn isolated_audio_start_regression(
     assert_eq!(failure["fault"]["stage"], "input_node");
     assert_eq!(failure["fault"]["outcome"], "timeout");
     assert!(failure["fault"].get("system_error").is_none());
-    let path = journal_path(&fixture.socket);
+    let trace_journal = voiceport_control::trace::Journal::for_socket(&fixture.socket);
+    let path = trace_journal.current_path();
     assert_eq!(failed["data"]["audio_capture_log"].as_str(), path.to_str());
     let records = || {
         journal(&fixture.socket)
@@ -1838,6 +2041,7 @@ pub fn isolated_audio_start_regression(
 
     prepare();
     binding_retry(&fixture, &backend, &asr);
+    operation_trace_failures(&fixture, &backend, &asr);
 
     prepare();
     let first = backend.counts();
