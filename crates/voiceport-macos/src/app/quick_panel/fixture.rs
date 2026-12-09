@@ -94,10 +94,10 @@ pub(in crate::app) fn run(
     assert_eq!(panel.header.effectiveAppearance().name(), light.name());
     assert_eq!(panel.current.stringValue().to_string(), "当前来源：短来源");
     assert!(primary(&panel).1.isEnabled());
-    assert!(panel.disclosure.isHidden());
+    assert_eq!(panel.disclosure.title().to_string(), "切换来源：短来源");
     assert!(panel.sources.isHidden());
     check_viewport(&panel, &panel.open);
-    check_viewport(&panel, &panel.current);
+    check_viewport(&panel, &panel.disclosure);
     check_viewport(&panel, &panel.status);
     check_viewport(&panel, &panel.shortcut);
     check_viewport(&panel, &panel.manage);
@@ -109,6 +109,43 @@ pub(in crate::app) fn run(
     println!("light: short name, persistent status and shortcut, add and full window");
     let dark = NSAppearance::appearanceNamed(unsafe { NSAppearanceNameDarkAqua }).unwrap();
     c.catalog.entries[0].title = "ChatGPT".into();
+    c.language.clear();
+    render(&panel, &d, &c);
+    assert_eq!(panel.disclosure.title().to_string(), "切换来源：ChatGPT");
+    assert_eq!(panel.language.stringValue().to_string(), "语言：自动检测");
+    assert!(panel.disclosure.isEnabled() && !panel.disclosure.isHidden());
+    assert!(
+        panel.disclosure.cell().unwrap().cellSize().width <= panel.disclosure.frame().size.width
+    );
+    let frame = panel.disclosure.frame();
+    assert!(frame.max().x <= panel.language.frame().min().x);
+    let center = NSPoint::new(
+        frame.origin.x + frame.size.width / 2.,
+        frame.origin.y + frame.size.height / 2.,
+    );
+    let hit = panel
+        .header
+        .convertPoint_toView(center, Some(&panel.document));
+    assert_eq!(
+        panel.header.hitTest(hit).as_deref(),
+        Some(&***panel.disclosure)
+    );
+    panel.toggle_source_list();
+    render(&panel, &d, &c);
+    assert!(panel.rows.borrow().is_empty());
+    assert!(panel.disclosure.isAccessibilityExpanded());
+    assert_eq!(
+        panel.source_notice.stringValue().to_string(),
+        "没有其他可用来源，可添加转写方式。"
+    );
+    assert!(panel.source_notice.isAccessibilityElement());
+    assert!(!panel.manage.isHidden() && panel.manage.isEnabled());
+    panel.scroll_to_top();
+    check_viewport(&panel, &panel.source_notice);
+    capture(&panel, &window, output, "light-single-source.png");
+    panel.toggle_source_list();
+    render(&panel, &d, &c);
+    assert!(panel.sources.isHidden() && !panel.disclosure.isAccessibilityExpanded());
     for (id, title) in [
         ("fixture-paraformer", "Paraformer"),
         ("fixture-whisper", "Whisper Tiny"),
@@ -122,8 +159,21 @@ pub(in crate::app) fn run(
         c.catalog.entries.push(entry);
     }
     panel.set_device("系统默认 · 合成麦克风");
-    panel.expanded.set(true);
+    panel.toggle_source_list();
     render(&panel, &d, &c);
+    assert!(panel.source_notice.isHidden());
+    assert!(panel.rows.borrow()[0].button.isEnabled());
+    assert!(!panel.rows.borrow()[1].button.isEnabled());
+    let available = c.catalog.entries.remove(1);
+    render(&panel, &d, &c);
+    assert!(!panel.source_notice.isHidden());
+    assert!(!panel.rows.borrow()[0].button.isEnabled());
+    c.catalog.entries.insert(1, available);
+    render(&panel, &d, &c);
+    assert!(panel.source_notice.isHidden());
+    println!(
+        "source entry: native hit test, auto language, one source, mixed availability and unavailable-only alternatives passed"
+    );
     for (appearance, file) in [
         (&light, "light-source-picker.png"),
         (&dark, "dark-source-picker.png"),
@@ -134,7 +184,15 @@ pub(in crate::app) fn run(
         check_viewport(&panel, &panel.rows.borrow()[0].button);
         capture(&panel, &window, output, file);
     }
-    panel.expanded.set(false);
+    let available_button = panel.rows.borrow()[0].button.clone();
+    assert!(window.makeFirstResponder(Some(&available_button)));
+    panel.toggle_source_list();
+    render(&panel, &d, &c);
+    assert!(panel.sources.isHidden());
+    assert_eq!(
+        window.firstResponder().as_deref(),
+        Some(&****panel.disclosure)
+    );
     panel.set_device("");
     c.catalog.entries = vec![template.clone()];
     window.setAppearance(Some(&light));
@@ -179,7 +237,7 @@ pub(in crate::app) fn run(
     assert!(panel.sources.isHidden());
     assert_eq!(
         panel.disclosure.title().to_string(),
-        format!("当前来源：{long}")
+        format!("切换来源：{long}")
     );
     assert_eq!(panel.disclosure.action(), Some(sel!(toggleQuickSources:)));
     let mut right = 0.;
