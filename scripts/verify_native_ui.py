@@ -45,6 +45,8 @@ SCENES.update({
     'light-source-picker': '浅色快捷面板显示当前来源与展开的可用和停用选项',
     'dark-source-picker': '深色快捷面板显示同一来源选择场景',
 })
+PREVIOUS_EXTENDED_SCENES.append(tuple(SCENES))
+SCENES['light-single-source'] = '唯一来源展开后说明没有其他可用项，并保留添加入口'
 MARKERS = (
     'stable IDs, disabled reason, key-view links and scroll-to-last focus',
     'waiting recovery and once-per-generation copy verified',
@@ -54,6 +56,7 @@ MARKERS = (
 EXTENDED_MARKERS = (
     'native-ui: owned, non-presented AppKit captures completed without activation',
     'update badge: native routes, manual check, focus order, idle/latest collapse, active phases and staged-to-current refresh',
+    'source entry: native hit test, auto language, one source, mixed availability and unavailable-only alternatives passed',
 )
 TIMINGS = {'first_offscreen_frame_us', 'busy_offscreen_refresh_us'}
 

@@ -126,12 +126,7 @@ define_class!(
                 && !panel.disclosure.isHidden()
                 && std::ptr::eq(&*panel.disclosure, sender)
             {
-                if panel.expanded.get() {
-                    for row in panel.rows.borrow().iter() {
-                        panel.move_focus(&row.button, &panel.disclosure);
-                    }
-                }
-                panel.expanded.set(!panel.expanded.get());
+                panel.toggle_source_list();
                 owner.refresh();
             }
         }
@@ -244,6 +239,7 @@ pub(super) struct QuickPanel {
     expanded: Cell<bool>,
     actions: Retained<PanelActions>,
     sources: Retained<NSView>,
+    source_notice: Retained<NSTextField>,
     rows: RefCell<Vec<SourceRow>>,
 }
 
@@ -258,6 +254,14 @@ struct SourceRow {
 }
 
 impl QuickPanel {
+    fn toggle_source_list(&self) {
+        if self.expanded.replace(!self.expanded.get()) {
+            for row in self.rows.borrow().iter() {
+                self.move_focus(&row.button, &self.disclosure);
+            }
+        }
+    }
+
     fn set_primary(&self, d: &Delegate, action: Option<Action>, settings_changed: bool) -> bool {
         if !settings_changed && self.primary.borrow().as_ref().map(|(action, _)| *action) == action
         {
@@ -737,7 +741,16 @@ impl Delegate {
             }
             Action::Add => unsafe { msg_send![self, quickManageSources: sender] },
             Action::Refresh => unsafe { msg_send![self, refreshModels: sender] },
-            Action::Source if !panel.disclosure.isHidden() && panel.is_shown() => {
+            Action::Source
+                if !panel.disclosure.isHidden()
+                    && panel.is_shown()
+                    && self.ivars().controller.borrow().as_ref().is_some_and(|c| {
+                        c.catalog
+                            .entries
+                            .iter()
+                            .any(|entry| entry.id != c.source_id)
+                    }) =>
+            {
                 panel.expanded.set(true);
                 self.refresh();
                 if let Some(window) = panel.disclosure.window() {
@@ -802,6 +815,10 @@ impl Delegate {
         let toolbar = section(0., TOOLBAR_HEIGHT);
         let sources = section(0., 0.);
         sources.setHidden(true);
+        let source_notice = self.caption(&sources, "", rect(16., 0., WIDTH - 32., SETTING_HEIGHT));
+        source_notice.setAccessibilityRole(Some(unsafe { NSAccessibilityStaticTextRole }));
+        source_notice.setHidden(true);
+        source_notice.setAccessibilityElement(false);
         let actions = PanelActions::new(self);
 
         let icon = self.icon(&chrome, "waveform.circle.fill", rect(16., 7., 19., 19.));
@@ -983,6 +1000,8 @@ impl Delegate {
         disclosure.setImagePosition(NSCellImagePosition::ImageRight);
         disclosure.setImage(symbol_image("chevron.down", 9.).as_deref());
         disclosure.setHidden(true);
+        disclosure.setAccessibilityElement(false);
+        disclosure.setAccessibilityRole(Some(unsafe { NSAccessibilityButtonRole }));
         disclosure.setAccessibilityIdentifier(Some(ns_string!("voiceport.quick.more-sources")));
         disclosure.setAccessibilityHelp(Some(ns_string!("展开后用 Tab 或滚动查看其他来源")));
         unsafe { disclosure.setTarget(Some(&*actions)) };
@@ -1034,6 +1053,7 @@ impl Delegate {
             expanded: Cell::new(false),
             actions,
             sources,
+            source_notice,
             rows: RefCell::new(Vec::new()),
         }
     }
@@ -1223,13 +1243,7 @@ impl QuickPanel {
             self.manage.setAccessibilityHelp(disabled.as_deref());
         }
 
-        let row_count = c
-            .catalog
-            .entries
-            .iter()
-            .filter(|entry| entry.id != c.source_id)
-            .count();
-        let show_selector = row_count > 0
+        let show_selector = !c.catalog.entries.is_empty()
             && active_source.is_none()
             && readiness.local_preset.is_none()
             && readiness.action != Some(Action::AppRule);
@@ -1248,17 +1262,49 @@ impl QuickPanel {
         }
         if disclosure_changed {
             self.disclosure.setHidden(!show_selector);
+            self.disclosure.setAccessibilityElement(show_selector);
         }
-        if show_selector && !self.disclosure.title().isEqualToString(&source_name) {
-            self.disclosure.setTitle(&source_name);
+        if show_selector && (current_changed || disclosure_changed) {
+            self.disclosure
+                .setTitle(&NSString::from_str(&format!("切换来源：{title}")));
             self.disclosure.setToolTip(Some(&source_name));
             self.disclosure
                 .setAccessibilityLabel(Some(&NSString::from_str(&format!(
-                    "{source_name}，切换转写来源"
+                    "切换转写来源，{source_name}"
                 ))));
         }
         let expanded = self.expanded.get();
-        let changed = expanded && self.update_source_rows(d, c, row_count, lock_reason);
+        let (row_count, notice, changed) = if expanded {
+            let mut alternatives = c.catalog.entries.iter().filter(|e| e.id != c.source_id);
+            let row_count = alternatives.clone().count();
+            let notice = match lock_reason {
+                Some(reason) if row_count == 0 => Some(reason),
+                None if !alternatives
+                    .any(|entry| source_unavailable(entry, &c.language).is_none()) =>
+                {
+                    Some("没有其他可用来源，可添加转写方式。")
+                }
+                _ => None,
+            };
+            (
+                row_count,
+                notice,
+                self.update_source_rows(d, c, row_count, lock_reason),
+            )
+        } else {
+            (0, None, false)
+        };
+        if let Some(notice) = notice {
+            if set_label_text(&self.source_notice, notice) || self.source_notice.isHidden() {
+                set_setting_name(&self.source_notice, Some(&self.source_notice.stringValue()));
+            }
+            let y = row_count as f64 * ROW_HEIGHT + (ROW_HEIGHT - SETTING_HEIGHT) / 2.;
+            if self.source_notice.frame().origin.y != y {
+                self.source_notice.setFrameOrigin(NSPoint::new(16., y));
+            }
+        } else if !self.source_notice.isHidden() {
+            set_setting_name(&self.source_notice, None);
+        }
         if self.sources.isHidden() == expanded {
             self.sources.setHidden(!expanded);
         }
@@ -1274,7 +1320,7 @@ impl QuickPanel {
         }
 
         let layout = self.layout_for(
-            if expanded { row_count } else { 0 },
+            row_count + usize::from(notice.is_some()),
             history_height,
             recovery_height,
         );
