@@ -163,21 +163,47 @@ def make_attachments(directory, archive, archive_sha256, version):
     (directory / SUMS).write_text(f'{archive_sha256}  {archive}\n{install_sha256}  {INSTALL}\n', encoding='ascii')
 
 
-def prepare(args):
+def preview_environment(args):
     require(sys.platform == 'darwin' and platform.machine() == 'arm64', 'preview requires native arm64 macOS')
     require(FINGERPRINT.fullmatch(args.identity), 'preview requires a 40-digit certificate SHA-1 fingerprint')
-    require(artifacts.valid_sha256(args.previous_sha256), 'previous ZIP requires its trusted lowercase SHA-256')
-    identity = args.identity.upper()
-    output = real_path(args.output)
-    require(not os.path.lexists(output), 'preview output already exists')
-    previous_path = args.previous_zip.absolute()
     require(args.signing_home.is_absolute(), 'preview requires an explicit absolute signing login HOME')
     login_home = args.signing_home.resolve(strict=True)
     rust_bin = args.rust_bin.resolve(strict=True)
+    require(all(os.access(rust_bin / name, os.X_OK) for name in ('cargo', 'rustc')), 'real Cargo and rustc are required')
+    return args.identity.upper(), login_home, rust_bin
+
+
+def preflight(args):
+    identity, login_home, rust_bin = preview_environment(args)
+    with build_directory() as stage:
+        env = build_env(stage, rust_bin, login_home)
+
+        def check(name, argv, *, cwd=stage, env, read_stdout=False, timeout=30):
+            result, output = run_check(argv, stage / f'{name}.out', stage / f'{name}.err',
+                                       cwd=cwd, env=env, read_stdout=read_stdout, timeout=timeout)
+            if not result['passed']:
+                detail = (stage / f'{name}.err').read_text(errors='replace').strip()
+                raise ValueError(f"{name} failed ({result['status']}, exit {result['exit_code']}): {detail}")
+            return output
+
+        versions = {}
+        for tool in ('rustc', 'cargo'):
+            report = check(tool, [rust_bin / tool, '--version', '--verbose'], env=env, read_stdout=True).decode()
+            require(report.startswith(f'{tool} ') and 'host: aarch64-apple-darwin' in report.splitlines(),
+                    f'{tool} did not identify a native aarch64-apple-darwin toolchain')
+            versions[tool] = report.splitlines()[0]
+        _, probe = signing_probe(stage, ROOT, env, login_home, identity, check)
+    return {'status': 'preflight-passed', 'toolchain': versions, 'certificate_sha1': identity, 'signing_probe': probe}
+
+
+def prepare(args):
+    identity, login_home, rust_bin = preview_environment(args)
+    require(artifacts.valid_sha256(args.previous_sha256), 'previous ZIP requires its trusted lowercase SHA-256')
+    output = real_path(args.output)
+    require(not os.path.lexists(output), 'preview output already exists')
+    previous_path = args.previous_zip.absolute()
     registry = args.cargo_registry.resolve(strict=True)
     require(registry.is_dir(), 'cached Cargo registry directory is required')
-    require(all(os.access(rust_bin / name, os.X_OK) for name in ('cargo', 'rustc')), 'real Cargo and rustc are required')
-
     with termination_signals(), full_suite_lock(ROOT):
         output.mkdir(mode=0o700)
         receipt = {'schema_version': 1, 'status': 'preparing', 'notarization': 'not_performed',
@@ -292,19 +318,33 @@ def prepare(args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('output', type=Path, help='unused private run directory with an existing parent')
+    parser.add_argument('--preflight', action='store_true', help='probe native Rust and signing without building')
+    parser.add_argument('output', type=Path, nargs='?', help='unused private run directory with an existing parent')
     parser.add_argument('--source', default='HEAD', help='committed candidate source (default: HEAD)')
-    parser.add_argument('--previous-source', required=True, help='commit or tag for the previous updater fixture')
-    parser.add_argument('--previous-zip', type=Path, required=True)
-    parser.add_argument('--previous-sha256', required=True)
+    parser.add_argument('--previous-source', help='commit or tag for the previous updater fixture')
+    parser.add_argument('--previous-zip', type=Path)
+    parser.add_argument('--previous-sha256')
     parser.add_argument('--identity', required=True, help='40 hexadecimal digits from the existing signing certificate')
     parser.add_argument('--signing-home', type=Path, required=True, help='current account login HOME')
     parser.add_argument('--rust-bin', type=Path, required=True, help='actual native Rust toolchain bin directory')
     parser.add_argument('--cargo-registry', type=Path,
                         default=Path(os.environ.get('CARGO_HOME', Path.home() / '.cargo')) / 'registry')
     args = parser.parse_args()
+    package_inputs = (args.output, args.previous_source, args.previous_zip, args.previous_sha256)
+    if args.preflight and any(package_inputs):
+        parser.error('--preflight does not take a package output or previous version inputs')
+    if not args.preflight and not all(package_inputs):
+        parser.error('packaging requires output, --previous-source, --previous-zip and --previous-sha256')
     try:
-        print(prepare(args))
+        if args.preflight:
+            result = preflight(args)
+        else:
+            path = prepare(args)
+            receipt = json.loads(path.read_bytes())
+            source = receipt['source']
+            result = {'status': receipt['status'], 'receipt': str(path), 'commit': source['commit'],
+                      'version': source['version'], 'build': source['build']}
+        print(json.dumps(result), flush=True)
     except (OSError, ValueError, AssertionError, KeyError, tarfile.TarError, zipfile.BadZipFile,
             subprocess.SubprocessError, KeyboardInterrupt) as error:
         print(f'Preview failed: {error or type(error).__name__}', file=sys.stderr)

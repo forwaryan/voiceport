@@ -113,10 +113,10 @@ python3 -I scripts/ci_checks.py
 
 在实际发布授权范围内，对最终拟发布的 ZIP 计算 SHA-256，核对归档成员后在全新独占目录解包。检查解包后的文件清单和实际内容，扫描二进制可见字符串、随包文本和元数据中的本机绝对路径、用户与工作区标识、凭据及私有内容。发布核验绑定实际解包的 ZIP 摘要。扫描范围及命中数量写入报告，原始命中仅保存在私有证据中。包内文件、应用与 CLI 对应关系参照 [打包检查](PACKAGING.md#packaging-and-product-correspondence)。
 
-1. 发版 PR 的完整 head 须经同版独评和 macOS、Windows CI，合并后确认实际远端 `main` SHA。用该提交出包：预览核对 `preview.json` 的 `source.commit`，正式发行核对[实际检出提交的记录](MACOS_UPDATES.md#正式发布与首次配置)。见 [精确版本合并门槛](LOOP_METHODS.md#84-完成门槛与-git-接续)。
+1. 发版 PR 建立后立即交接 PR、完整 head、base 和可复核范围，启动同版独评，与 macOS、Windows PR CI 并行。合并前等三项都通过，开发预览同时可预检实际 Rust 工具链及签名身份。合并后确认实际远端 `main` SHA，用该提交出包，让开发预览签包与同一 SHA 的主线双端 CI 并行。预览使用 `preview.json` 的 `source.commit`，正式发行核对[实际检出提交的记录](MACOS_UPDATES.md#正式发布与首次配置)。见 [精确版本合并门槛](LOOP_METHODS.md#84-完成门槛与-git-接续)。
 2. 复用已验收的包体、版本、App/CLI 签名、文件范围和隐私扫描结果。核对候选与上一发布版的 designated requirement 连续性及适用的隔离升级、回退。开发预览可从 `preview.json` 取已通过的检查和附件摘要。正式 Developer ID 发行另须完成适用的公证、staple、票据核验和 Gatekeeper 检查。见 [本机预览入口](PACKAGING.md#local-certificate-signed-preview)和[正式发布](MACOS_UPDATES.md#正式发布与首次配置)。
 3. 摘要、签名或扫描不符时暂停发布并保留原候选和回执。能由编译路径映射解决的命中，使用同一冻结源码和独立输出目录重建，记录工具链与映射，再对新签名 ZIP 完成上述检查。见 [v0.3.14 的复盘](LOOP_LESSONS.md#签名通过后仍须扫描最终-zip2026-11-25)。
-4. 获准后将已验收的附件上传到草稿，逐项比对远端资产名称、大小、SHA-256 和本地回执。公开后重新读回标签及资产，从公开下载入口取回附件并比对同一份摘要。写入回执未知时核对原尝试和远端状态。
+4. 开发预览获准后，将签包命令返回的 `receipt` 传给[发布与续跑入口](PACKAGING.md#publish-or-resume-a-development-preview)。该入口验收同一 SHA 的双端主线 CI，复用签包回执，核对草稿及公开后的标签和三件资产，下载公开附件并复验。收到 `public-verified` 即回报。正式发行继续按授权暂存草稿，逐项比对远端资产名称、大小、SHA-256 和本地回执。公开后读回标签与资产，从公开入口下载并核对同一份摘要。写入回执未知时核对原尝试和远端状态。
 
 ## 冻结补丁的实际物化
 
