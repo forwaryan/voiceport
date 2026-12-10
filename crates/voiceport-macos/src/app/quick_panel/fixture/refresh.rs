@@ -74,7 +74,7 @@ pub(super) fn run(mtm: MainThreadMarker, cli: &Path) {
     assert!(panel.device.stringValue().is_empty());
     d.with_controller(|c| d.refresh_quick_panel(c, false));
     assert!(panel.device.stringValue().is_empty());
-    d.prepare_quick_panel(panel);
+    d.prepare_quick_panel();
     assert_eq!(primary(panel).0, Action::Start);
     assert_eq!(panel.device.stringValue().to_string(), "指定输入");
     assert!(panel.update.isHidden());
@@ -120,7 +120,7 @@ pub(super) fn run(mtm: MainThreadMarker, cli: &Path) {
     let mut open = Vec::new();
     for _ in 0..24 {
         let start = Instant::now();
-        d.prepare_quick_panel(panel);
+        d.prepare_quick_panel();
         assert_eq!(primary(panel).0, Action::Start);
         assert!(panel.files.isEnabled());
         open.push(start.elapsed());
@@ -186,7 +186,7 @@ pub(super) fn run(mtm: MainThreadMarker, cli: &Path) {
         .poll(Some("fixture-b"), false, Instant::now(), no_query);
     d.with_controller(|c| d.refresh_quick_panel(c, false));
     assert_eq!(panel.device.stringValue().to_string(), "指定输入");
-    d.prepare_quick_panel(panel);
+    d.prepare_quick_panel();
     assert_eq!(panel.device.stringValue().to_string(), "指定输入 · 新设备");
     assert_eq!(
         panel.device.accessibilityLabel().unwrap().to_string(),
@@ -258,7 +258,7 @@ fn source_switch(
         c.language = "zh".into();
         c.microphone_uid = None;
     });
-    d.prepare_quick_panel(panel);
+    d.prepare_quick_panel();
     assert_eq!(panel.disclosure.title().to_string(), "切换来源：ChatGPT");
     d.with_controller(|c| {
         c.automatic = true;
@@ -273,12 +273,107 @@ fn source_switch(
         c.automatic = false;
     });
     let render_open = || d.with_controller(|c| d.refresh_quick_panel(c, true));
-    panel.expanded.set(true);
+    let draw_menu = || {
+        let slot = d.ivars().controller.borrow();
+        SourceMenu::new(panel, d, slot.as_ref().unwrap())
+    };
+    panel.source_menu.replace(Some(draw_menu()));
     render_open();
-    let model = panel.rows.borrow()[0].button.clone();
-    assert_eq!(panel.source_for_sender(&model).as_deref(), Some(PARAFORMER));
+    {
+        let tracking = panel.source_menu.borrow();
+        let menu = tracking.as_ref().unwrap();
+        menu.choose(&menu.menu.itemArray().objectAtIndex(0));
+        assert_eq!(menu.chosen.take().as_deref(), Some(CHATGPT));
+        menu.choose(&menu.menu.itemArray().objectAtIndex(0));
+    }
+    assert_eq!(
+        cli_call(d, cli, socket, &["sources", "select", PARAFORMER], 0)["data"]["source"],
+        PARAFORMER
+    );
+    render_open();
+    {
+        let tracking = panel.source_menu.borrow();
+        let old = tracking.as_ref().unwrap();
+        let current_when_opened = old.menu.itemArray().objectAtIndex(0);
+        assert!(
+            old.chosen.take().is_none(),
+            "queued choice survived CLI selection"
+        );
+        assert_eq!(current_when_opened.state(), status_overlay::checked(true));
+        old.choose(&current_when_opened);
+        assert!(
+            old.chosen.take().is_none(),
+            "old current item remained selectable after CLI selection"
+        );
+    }
+    panel.source_menu.take();
+    assert_eq!(
+        cli_call(d, cli, socket, &["status"], 0)["data"]["source"],
+        PARAFORMER
+    );
+    assert_eq!(
+        Delegate::load_controller_preferences(&defaults.store).source_id,
+        PARAFORMER
+    );
+    assert_eq!(
+        cli_call(d, cli, socket, &["sources", "select", CHATGPT], 0)["data"]["source"],
+        CHATGPT
+    );
+    render_open();
 
-    // A press dispatched before the next paint must recheck catalog availability.
+    panel.source_menu.replace(Some(draw_menu()));
+    let (mut catalog, reply) = {
+        let mut slot = d.ivars().controller.borrow_mut();
+        let c = slot.as_mut().unwrap();
+        (c.catalog.clone(), c.fixture_catalog_refresh())
+    };
+    render_open();
+    {
+        let tracking = panel.source_menu.borrow();
+        let old = tracking.as_ref().unwrap();
+        old.choose(&old.menu.itemArray().objectAtIndex(1));
+        assert!(
+            old.chosen.take().is_none(),
+            "old menu accepted a choice during discovery"
+        );
+    }
+    let available = std::mem::replace(&mut catalog.entries[1].source, Err("模型已失效".into()));
+    reply.send(catalog).unwrap();
+    d.with_controller(|c| c.poll_with_start_gate(|_| false));
+    render_open();
+    {
+        let tracking = panel.source_menu.borrow();
+        let old = tracking.as_ref().unwrap();
+        let formerly_available = old.menu.itemArray().objectAtIndex(1);
+        assert!(formerly_available.isEnabled());
+        old.choose(&formerly_available);
+        assert!(
+            old.chosen.take().is_none(),
+            "old alternative remained selectable after catalog refresh"
+        );
+    }
+    panel.source_menu.take();
+    assert!(!draw_menu().menu.itemArray().objectAtIndex(1).isEnabled());
+    assert_eq!(
+        cli_call(d, cli, socket, &["status"], 0)["data"]["source"],
+        CHATGPT
+    );
+    assert_eq!(
+        Delegate::load_controller_preferences(&defaults.store).source_id,
+        CHATGPT
+    );
+    d.with_controller(|c| c.catalog.entries[1].source = available);
+    render_open();
+    println!(
+        "source menu invalidation: the same menu rejected its stale items after CLI selection or catalog refresh; CLI and preferences retained the expected source"
+    );
+
+    let before = draw_menu();
+    before.choose(&before.menu.itemArray().objectAtIndex(1));
+    let model = before.chosen.take().unwrap();
+    assert_eq!(model, PARAFORMER);
+
+    // A choice dispatched before the next paint must recheck catalog availability.
     let mut saved = None;
     d.with_controller(|c| {
         saved = Some(std::mem::replace(
@@ -286,28 +381,23 @@ fn source_switch(
             Err("模型已失效".into()),
         ));
     });
-    d.choose_quick_source(panel, &model);
+    d.apply_quick_source(&model);
     assert_eq!(
         Delegate::load_controller_preferences(&defaults.store).source_id,
         CHATGPT
     );
-    render_open();
-    assert!(!model.isEnabled());
+    assert!(!draw_menu().menu.itemArray().objectAtIndex(1).isEnabled());
     d.with_controller(|c| c.catalog.entries[1].source = saved.take().unwrap());
-    render_open();
-    d.choose_quick_source(panel, &model);
-    assert!(!panel.expanded.get());
-    render_open();
+    d.apply_quick_source(&model);
+    d.prepare_quick_panel();
     assert_eq!(
         panel.disclosure.title().to_string(),
         format!("切换来源：{}", title(PARAFORMER))
     );
-    assert!(panel.sources.isHidden() && !panel.disclosure.isAccessibilityExpanded());
-    panel.toggle_source_list();
-    render_open();
-    assert!(!panel.sources.isHidden());
-    d.prepare_quick_panel(panel);
-    assert!(panel.sources.isHidden() && !panel.disclosure.isAccessibilityExpanded());
+    assert_eq!(
+        draw_menu().menu.itemArray().objectAtIndex(1).state(),
+        status_overlay::checked(true)
+    );
     assert_eq!(
         Delegate::load_controller_preferences(&defaults.store).source_id,
         PARAFORMER
@@ -342,9 +432,14 @@ fn source_switch(
         panel.dictation.readiness(c, snapshot).action
     });
     wait(&|c| c.state.phase == Phase::Recording && c.capture_level().is_some());
-    panel.expanded.set(true);
     render_open();
-    assert!(panel.rows.borrow().iter().all(|r| !r.button.isEnabled()));
+    assert!(
+        draw_menu()
+            .menu
+            .itemArray()
+            .iter()
+            .all(|item| !item.isEnabled())
+    );
     let mut generation = 0;
     d.with_controller(|c| {
         generation = c.state.generation();
@@ -365,9 +460,9 @@ fn source_switch(
         Delegate::load_controller_preferences(&defaults.store).source_id,
         CHATGPT
     );
-    d.prepare_quick_panel(panel);
+    d.prepare_quick_panel();
     assert_eq!(panel.disclosure.title().to_string(), "切换来源：ChatGPT");
     println!(
-        "source switch: native row, stale selection, isolated preferences, settings picker, CLI parity and next synthetic dictation passed"
+        "source switch: native menu item, stale selection, isolated preferences, settings picker, CLI parity and next synthetic dictation passed"
     );
 }

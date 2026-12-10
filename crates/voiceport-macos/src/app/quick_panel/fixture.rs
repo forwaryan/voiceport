@@ -95,18 +95,16 @@ pub(in crate::app) fn run(
     assert_eq!(panel.current.stringValue().to_string(), "当前来源：短来源");
     assert!(primary(&panel).1.isEnabled());
     assert_eq!(panel.disclosure.title().to_string(), "切换来源：短来源");
-    assert!(panel.sources.isHidden());
     check_viewport(&panel, &panel.open);
     check_viewport(&panel, &panel.disclosure);
     check_viewport(&panel, &panel.status);
-    check_viewport(&panel, &panel.shortcut);
     check_viewport(&panel, &panel.manage);
     let rendered_at = capture(&panel, &window, output, "light-short.png");
     println!(
         "native-ui-timing: first_offscreen_frame_us {}",
         rendered_at.duration_since(first_frame).as_micros()
     );
-    println!("light: short name, persistent status and shortcut, add and full window");
+    println!("light: short name, compact settings, status, add and full window");
     let dark = NSAppearance::appearanceNamed(unsafe { NSAppearanceNameDarkAqua }).unwrap();
     c.catalog.entries[0].title = "ChatGPT".into();
     c.language.clear();
@@ -130,22 +128,23 @@ pub(in crate::app) fn run(
         panel.header.hitTest(hit).as_deref(),
         Some(&***panel.disclosure)
     );
-    panel.toggle_source_list();
-    render(&panel, &d, &c);
-    assert!(panel.rows.borrow().is_empty());
-    assert!(panel.disclosure.isAccessibilityExpanded());
+    let compact = panel.document.frame();
+    assert_eq!(panel.settings.frame().size.height, 42.);
     assert_eq!(
-        panel.source_notice.stringValue().to_string(),
+        panel.current.frame().min().y - panel.device.frame().min().y,
+        20.
+    );
+    let single = SourceMenu::new(&panel, &d, &c);
+    let items = single.menu.itemArray().to_vec();
+    assert_eq!(items.len(), 3);
+    assert_eq!(items[0].state(), status_overlay::checked(true));
+    assert!(items[0].isEnabled());
+    assert_eq!(
+        items[2].title().to_string(),
         "没有其他可用来源，可添加转写方式。"
     );
-    assert!(panel.source_notice.isAccessibilityElement());
+    assert!(!items[2].isEnabled());
     assert!(!panel.manage.isHidden() && panel.manage.isEnabled());
-    panel.scroll_to_top();
-    check_viewport(&panel, &panel.source_notice);
-    capture(&panel, &window, output, "light-single-source.png");
-    panel.toggle_source_list();
-    render(&panel, &d, &c);
-    assert!(panel.sources.isHidden() && !panel.disclosure.isAccessibilityExpanded());
     for (id, title) in [
         ("fixture-paraformer", "Paraformer"),
         ("fixture-whisper", "Whisper Tiny"),
@@ -158,44 +157,39 @@ pub(in crate::app) fn run(
         }
         c.catalog.entries.push(entry);
     }
-    panel.set_device("系统默认 · 合成麦克风");
-    panel.toggle_source_list();
     render(&panel, &d, &c);
-    assert!(panel.source_notice.isHidden());
-    assert!(panel.rows.borrow()[0].button.isEnabled());
-    assert!(!panel.rows.borrow()[1].button.isEnabled());
-    let available = c.catalog.entries.remove(1);
-    render(&panel, &d, &c);
-    assert!(!panel.source_notice.isHidden());
-    assert!(!panel.rows.borrow()[0].button.isEnabled());
-    c.catalog.entries.insert(1, available);
-    render(&panel, &d, &c);
-    assert!(panel.source_notice.isHidden());
-    println!(
-        "source entry: native hit test, auto language, one source, mixed availability and unavailable-only alternatives passed"
+    let mixed = SourceMenu::new(&panel, &d, &c);
+    let items = mixed.menu.itemArray().to_vec();
+    assert_eq!(items.len(), 3);
+    assert!(items[1].isEnabled() && !items[2].isEnabled());
+    assert_eq!(items[1].state(), status_overlay::checked(false));
+    assert!(
+        items[2]
+            .title()
+            .to_string()
+            .contains("找不到合成目录中的模型文件")
     );
-    for (appearance, file) in [
-        (&light, "light-source-picker.png"),
-        (&dark, "dark-source-picker.png"),
-    ] {
-        window.setAppearance(Some(appearance));
-        panel.scroll_to_top();
-        check_viewport(&panel, &panel.disclosure);
-        check_viewport(&panel, &panel.rows.borrow()[0].button);
-        capture(&panel, &window, output, file);
-    }
-    let available_button = panel.rows.borrow()[0].button.clone();
-    assert!(window.makeFirstResponder(Some(&available_button)));
-    panel.toggle_source_list();
-    render(&panel, &d, &c);
-    assert!(panel.sources.isHidden());
+    assert_eq!(panel.document.frame(), compact);
+    mixed.choose(&items[2]);
+    assert!(mixed.chosen.take().is_none());
+    mixed.choose(&single.menu.itemArray().objectAtIndex(0));
+    assert!(mixed.chosen.take().is_none());
+    mixed.choose(&items[1]);
+    assert_eq!(mixed.chosen.take().as_deref(), Some("fixture-paraformer"));
+    assert_eq!(c.source_id, template.id);
+    c.catalog.entries.remove(1);
+    let disabled = SourceMenu::new(&panel, &d, &c);
+    let items = disabled.menu.itemArray().to_vec();
+    assert_eq!(items.len(), 4);
+    assert!(!items[1].isEnabled());
     assert_eq!(
-        window.firstResponder().as_deref(),
-        Some(&****panel.disclosure)
+        items[3].title().to_string(),
+        "没有其他可用来源，可添加转写方式。"
     );
-    panel.set_device("");
+    println!(
+        "source entry: native hit test, compact settings, current mark, one source, mixed availability and unavailable-only alternatives passed"
+    );
     c.catalog.entries = vec![template.clone()];
-    window.setAppearance(Some(&light));
     render(&panel, &d, &c);
     update::run(&panel, &d, &window, output);
 
@@ -231,15 +225,13 @@ pub(in crate::app) fn run(
         NSLineBreakMode::ByTruncatingTail
     );
     check_viewport(&panel, &panel.disclosure);
-    assert_ne!(panel.status.stringValue(), panel.shortcut.stringValue());
     assert!(!panel.manage.isEnabled());
     assert!(panel.manage.accessibilityHelp().is_some());
-    assert!(panel.sources.isHidden());
     assert_eq!(
         panel.disclosure.title().to_string(),
         format!("切换来源：{long}")
     );
-    assert_eq!(panel.disclosure.action(), Some(sel!(toggleQuickSources:)));
+    assert_eq!(panel.disclosure.action(), Some(sel!(showQuickSources:)));
     let mut right = 0.;
     for (button, action) in [
         (&panel.files, sel!(showFileTranscription:)),
@@ -269,146 +261,79 @@ pub(in crate::app) fn run(
     );
     assert_eq!(panel.language.toolTip().unwrap().to_string(), language);
     c.language = previous_language;
-    panel.expanded.set(true);
+    let busy = SourceMenu::new(&panel, &d, &c);
+    assert!(busy.menu.itemArray().iter().all(|item| !item.isEnabled()));
+    assert_eq!(panel.scroll.bounds().size.height, collapsed);
+
     c.state.phase = Phase::Idle;
     render(&panel, &d, &c);
-    assert!(panel.disclosure.isAccessibilityExpanded());
-    assert!(panel.scroll.bounds().size.height > collapsed);
-    assert!(panel.document.bounds().size.height > panel.scroll.bounds().size.height);
-    {
-        let rows = panel.rows.borrow();
-        assert_eq!(rows.len(), 40);
-        assert!(!rows.iter().any(|r| r.id == c.source_id));
-        assert_eq!(
-            panel.source_for_sender(&rows[0].button).as_deref(),
-            Some("fixture-0")
-        );
-        assert!(!rows[1].button.isEnabled());
-        assert!(
-            rows[1]
-                .button
-                .accessibilityHelp()
-                .unwrap()
-                .to_string()
-                .contains("找不到合成目录")
-        );
-        assert_eq!(panel.source_for_sender(&rows[1].button), None);
-        assert_eq!(
-            rows[39].button.lineBreakMode(),
-            NSLineBreakMode::ByTruncatingTail
-        );
-        assert!(
-            NSAccessibility::accessibilityLabel(&*rows[39].button)
-                .unwrap()
-                .to_string()
-                .contains(&long)
-        );
-        assert_eq!(
-            unsafe { panel.disclosure.nextKeyView() }.as_deref(),
-            Some(&***rows[0].button)
-        );
-        let (_, start) = primary(&panel);
-        let mut history_keys = Vec::new();
-        panel.history.append_key_views(&mut history_keys);
-        assert_eq!(
-            unsafe { rows[39].button.nextKeyView() }.as_deref(),
-            history_keys.first().map(|view| &**view)
-        );
-        assert_eq!(
-            unsafe { start.nextKeyView() }.as_deref(),
-            Some(&***panel.open)
-        );
-        assert_eq!(
-            unsafe { panel.open.nextKeyView() }.as_deref(),
-            Some(&***panel.disclosure)
-        );
-        assert!(panel.update.isHidden());
-        assert!(
-            window.makeFirstResponder(Some(&rows[39].button)),
-            "last source accepts native keyboard focus"
-        );
-        check_viewport(&panel, &rows[39].button);
-        assert_eq!(
-            unsafe { rows[39].button.previousKeyView() }.as_deref(),
-            Some(&***rows[38].button)
-        );
-        if NSApplication::sharedApplication(mtm).isFullKeyboardAccessEnabled() {
-            window.selectPreviousKeyView(None);
-            assert_eq!(
-                window.firstResponder().as_deref(),
-                Some(&****rows[38].button)
-            );
-            window.selectNextKeyView(None);
-            assert_eq!(
-                window.firstResponder().as_deref(),
-                Some(&****rows[39].button)
-            );
-            assert!(window.makeFirstResponder(Some(&rows[0].button)));
-            window.selectNextKeyView(None);
-            assert_eq!(
-                window.firstResponder().as_deref(),
-                Some(&****rows[2].button)
-            );
-        }
-    }
-    let retained = panel.rows.borrow()[2].button.clone();
-    assert!(window.makeFirstResponder(Some(&retained)));
-    assert_eq!(window.firstResponder().as_deref(), Some(&****retained));
+    let long_menu = SourceMenu::new(&panel, &d, &c);
+    let items = long_menu.menu.itemArray().to_vec();
+    assert_eq!(items.len(), 41);
+    assert_eq!(items[0].state(), status_overlay::checked(true));
+    assert!(!items[2].isEnabled());
+    assert_eq!(items[40].title().to_string(), long);
+    long_menu.choose(&items[40]);
+    assert_eq!(long_menu.chosen.take().as_deref(), Some("fixture-39"));
+    let (_, start) = primary(&panel);
+    assert_eq!(
+        unsafe { start.nextKeyView() }.as_deref(),
+        Some(&***panel.open)
+    );
+    assert_eq!(
+        unsafe { panel.open.nextKeyView() }.as_deref(),
+        Some(&***panel.disclosure)
+    );
+    let mut history_keys = Vec::new();
+    panel.history.append_key_views(&mut history_keys);
+    assert_eq!(
+        unsafe { panel.disclosure.nextKeyView() }.as_deref(),
+        history_keys.first().map(|view| &**view)
+    );
+    assert!(window.makeFirstResponder(Some(&panel.disclosure)));
     let reply = c.fixture_catalog_refresh();
     render(&panel, &d, &c);
-    assert!(!retained.isEnabled());
-    assert_eq!(
-        window.firstResponder().as_deref(),
-        Some(&****panel.disclosure)
+    let checking = SourceMenu::new(&panel, &d, &c);
+    assert!(
+        checking
+            .menu
+            .itemArray()
+            .iter()
+            .all(|item| !item.isEnabled())
     );
-    check_viewport(&panel, &panel.disclosure);
-    let visible = panel.scroll.documentVisibleRect();
     let mut updated = c.catalog.clone();
     updated.entries[3].title = "合成来源更新".into();
     updated.entries.remove(4);
     reply.send(updated).unwrap();
     c.poll_with_start_gate(|_| false);
     render(&panel, &d, &c);
-    assert!(std::ptr::eq(&*panel.rows.borrow()[2].button, &*retained));
-    assert!(retained.isEnabled());
+    let updated = SourceMenu::new(&panel, &d, &c);
+    let items = updated.menu.itemArray().to_vec();
+    assert_eq!(items.len(), 40);
+    assert_eq!(items[3].title().to_string(), "合成来源更新");
     assert_eq!(
         window.firstResponder().as_deref(),
         Some(&****panel.disclosure)
     );
-    assert_eq!(
-        panel.rows.borrow()[2].button.title().to_string(),
-        "合成来源更新"
-    );
     assert_eq!(c.source_id, template.id);
-    let new_visible = panel.scroll.documentVisibleRect();
-    assert_eq!(visible.origin.y - new_visible.origin.y, ROW_HEIGHT);
-    assert!(window.makeFirstResponder(Some(&retained)));
-    c.catalog.entries[3].title = "合成来源标题".into();
-    render(&panel, &d, &c);
-    assert_eq!(window.firstResponder().as_deref(), Some(&****retained));
-    println!(
-        "source delta: retained native control, responder, selection and viewport inset; disabled focus moves to disclosure"
-    );
-
     panel.scroll_to_top();
     check_viewport(&panel, &panel.status);
     capture(&panel, &window, output, "dark-long.png");
     println!(
-        "dark: long duplicate titles, 40 alternatives, stable IDs, disabled reason, key-view links and scroll-to-last focus"
+        "dark: long duplicate titles, stable menu IDs, disabled reason and panel key-view links passed"
     );
 
-    panel.expanded.set(false);
     c.catalog.entries[0].source = Err("合成来源不可用".into());
     panel.screen_height.set(260.);
     render(&panel, &d, &c);
     assert!(!panel.reason.isHidden());
     let (recovery, show, copy) = panel.fixture_recovery(&d, false);
-    panel.position(panel.layout_for(0, panel.history.view.frame().size.height, recovery));
+    panel.position(panel.layout_for(panel.history.view.frame().size.height, recovery));
     panel.relink_key_views();
     panel.scroll_to_top();
     assert_eq!(panel.scroll.bounds().size.height, 236.);
     check_viewport(&panel, &panel.open);
-    check_viewport(&panel, &panel.shortcut);
+    check_viewport(&panel, &panel.disclosure);
     assert_eq!(unsafe { copy.nextKeyView() }.as_deref(), Some(&***show));
     assert_eq!(unsafe { show.previousKeyView() }.as_deref(), Some(&***copy));
     assert!(window.makeFirstResponder(Some(&copy)));
@@ -426,7 +351,7 @@ pub(in crate::app) fn run(
         window.setAppearance(Some(&dark));
     }
     let (recovery, _, copy) = panel.fixture_recovery(&d, true);
-    panel.position(panel.layout_for(0, panel.history.view.frame().size.height, recovery));
+    panel.position(panel.layout_for(panel.history.view.frame().size.height, recovery));
     panel.relink_key_views();
     assert!(window.makeFirstResponder(Some(&copy)));
     check_viewport(&panel, &copy);

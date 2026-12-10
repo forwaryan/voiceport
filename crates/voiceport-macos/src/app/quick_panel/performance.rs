@@ -16,7 +16,7 @@ pub(in crate::app) fn refresh_detached(owner: &Delegate) {
     let panel = owner.ivars().quick_panel.get().unwrap();
     assert!(!panel.popover.isShown());
     owner.refresh();
-    owner.prepare_quick_panel(panel);
+    owner.prepare_quick_panel();
     panel.scroll_to_top();
     assert!(panel.open.isEnabled());
     assert!(panel.open.window().is_none());

@@ -21,11 +21,11 @@ ROOT = Path(__file__).resolve().parent.parent
 TARGET = ROOT / '.voiceport' / 'target-native-ui'
 SCENES = {
     'light-short': '快捷面板就绪，单一来源与持久状态',
-    'dark-long': '快捷面板展开，长标题、禁用来源与键盘遍历',
+    'dark-long': '深色快捷面板的长来源名称与来源菜单入口',
     'dark-small-recovery': '短视口内展示待找回的听写结果',
     'dark-small-history': '短视口内选中旧听写并复制到内存',
     'light-empty': '未配置来源时仍可添加',
-    'dark-busy': '尝试转写时保留状态与快捷键，锁定配置动作',
+    'dark-busy': '转写时保留状态，锁定配置动作',
     'dark-small-revealed': '短视口内显示合成正文和复制操作',
     'light-result': '原生听写页显示最终正文与投递状态',
     'light-result-edit': '原生听写页编辑临时副本',
@@ -41,14 +41,11 @@ SCENES.update({
 PREVIOUS_EXTENDED_SCENES.append(tuple(SCENES))
 SCENES["workbench-history"] = "升级后在工作台查看最近听写和选中正文"
 PREVIOUS_EXTENDED_SCENES.append(tuple(SCENES))
-SCENES.update({
-    'light-source-picker': '浅色快捷面板显示当前来源与展开的可用和停用选项',
-    'dark-source-picker': '深色快捷面板显示同一来源选择场景',
-})
-PREVIOUS_EXTENDED_SCENES.append(tuple(SCENES))
-SCENES['light-single-source'] = '唯一来源展开后说明没有其他可用项，并保留添加入口'
+PREVIOUS_EXTENDED_SCENES.extend([
+    (*SCENES, 'light-source-picker', 'dark-source-picker'),
+    (*SCENES, 'light-source-picker', 'dark-source-picker', 'light-single-source'),
+])
 MARKERS = (
-    'stable IDs, disabled reason, key-view links and scroll-to-last focus',
     'waiting recovery and once-per-generation copy verified',
     'two real Controller finals, one old-entry memory copy, one target write each',
     'never showed or made the fixture window key',
@@ -56,7 +53,8 @@ MARKERS = (
 EXTENDED_MARKERS = (
     'native-ui: owned, non-presented AppKit captures completed without activation',
     'update badge: native routes, manual check, focus order, idle/latest collapse, active phases and staged-to-current refresh',
-    'source entry: native hit test, auto language, one source, mixed availability and unavailable-only alternatives passed',
+    'source entry: native hit test, compact settings, current mark, one source, mixed availability and unavailable-only alternatives passed',
+    'stable menu IDs, disabled reason and panel key-view links passed',
 )
 TIMINGS = {'first_offscreen_frame_us', 'busy_offscreen_refresh_us'}
 
@@ -241,7 +239,9 @@ def verify(args, out):
         if suite != args.suite:
             raise ValueError(f'expected {args.suite} scene set, captured {suite}')
         replay_log = Path(replay['stdout']).read_text()
-        required = MARKERS + (EXTENDED_MARKERS if suite == 'extended' else ())
+        required = MARKERS + (EXTENDED_MARKERS if suite == 'extended' else (
+            'stable IDs, disabled reason, key-view links and scroll-to-last focus',
+        ))
         if any(marker not in replay_log for marker in required):
             raise ValueError('replay did not report every expected interaction checkpoint')
         if log_facts(binary, None)[0] != binary_facts:

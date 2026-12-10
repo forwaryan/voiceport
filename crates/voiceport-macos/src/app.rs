@@ -459,8 +459,6 @@ define_class!(
         }
         #[unsafe(method(showQuickPanel:))]
         fn quick_panel_action(&self, _sender: Option<&AnyObject>) { self.toggle_quick_panel(); }
-        #[unsafe(method(selectQuickSource:))]
-        fn quick_source_action(&self, sender: &NSButton) { self.select_quick_source(sender); }
         #[unsafe(method(quickManageSources:))]
         fn quick_manage_action(&self, _sender: Option<&AnyObject>) {
             self.show_workbench_page(workbench::Page::Settings);
