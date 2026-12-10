@@ -137,7 +137,7 @@ pub(super) fn run(panel: &QuickPanel, d: &Delegate, window: &NSWindow) {
         true,
         None,
     );
-    assert!(panel.shortcut.stringValue().to_string().contains("未注册"));
+    assert_eq!(d.hotkey_registration(), Hotkey::Conflict);
 
     window.setAppearance(
         NSAppearance::appearanceNamed(unsafe { NSAppearanceNameDarkAqua }).as_deref(),
@@ -229,7 +229,7 @@ pub(super) fn run(panel: &QuickPanel, d: &Delegate, window: &NSWindow) {
         );
         c.catalog.entries[1].source = local_source;
         check_local(&c, "app-local", "就绪", Action::Start);
-        assert!(panel.disclosure.isHidden() && panel.sources.isHidden());
+        assert!(panel.disclosure.isHidden());
         assert!(
             panel
                 .current
@@ -598,14 +598,13 @@ fn settings_values(
     let original_language = std::mem::replace(&mut c.language, "id".into());
     let normal_size = panel.document.frame().size;
     let history_height = panel.history.view.frame().size.height;
-    assert_eq!(normal_size, NSSize::new(320., 245. + history_height));
+    assert_eq!(normal_size, NSSize::new(320., 225. + history_height));
     assert!(window.makeFirstResponder(Some(&panel.manage)));
     panel.set_device(DEVICE);
     render(c);
 
     let fields = [
         (&panel.language, "语言：Bahasa Indonesia"),
-        (&panel.shortcut, "快捷键："),
         (
             &panel.device,
             "麦克风：合成麦克风 Device with a long display name",
@@ -650,7 +649,7 @@ fn settings_values(
     };
     let device_fits = fits(&panel.device);
     let language_fits = fits(&panel.language);
-    assert_eq!((present, device_fits, language_fits), (3, true, true));
+    assert_eq!((present, device_fits, language_fits), (2, true, true));
     let disclosure: &objc2::runtime::AnyObject = &panel.disclosure;
     assert!(
         children
@@ -707,7 +706,7 @@ fn settings_values(
         panel.document.frame().size.height,
         normal_size.height + growth
     );
-    assert!(panel.shortcut.frame().min().y > device_frame.max().y);
+    assert!(panel.disclosure.frame().min().y > device_frame.max().y);
     assert_eq!(
         panel.device.lineBreakMode(),
         NSLineBreakMode::ByWordWrapping
@@ -751,7 +750,7 @@ fn capture_collapsed_comparison(panel: &QuickPanel, d: &Delegate, window: &NSWin
     for state in ["confirmed", "submitted"] {
         if state == "submitted" {
             let (height, _, _) = panel.fixture_recovery(d, false);
-            panel.position(panel.layout_for(0, panel.history.view.frame().size.height, height));
+            panel.position(panel.layout_for(panel.history.view.frame().size.height, height));
             panel.relink_key_views();
         }
         panel.scroll_to_top();

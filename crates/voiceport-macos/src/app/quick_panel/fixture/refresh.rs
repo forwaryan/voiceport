@@ -74,7 +74,7 @@ pub(super) fn run(mtm: MainThreadMarker, cli: &Path) {
     assert!(panel.device.stringValue().is_empty());
     d.with_controller(|c| d.refresh_quick_panel(c, false));
     assert!(panel.device.stringValue().is_empty());
-    d.prepare_quick_panel(panel);
+    d.prepare_quick_panel();
     assert_eq!(primary(panel).0, Action::Start);
     assert_eq!(panel.device.stringValue().to_string(), "指定输入");
     assert!(panel.update.isHidden());
@@ -120,7 +120,7 @@ pub(super) fn run(mtm: MainThreadMarker, cli: &Path) {
     let mut open = Vec::new();
     for _ in 0..24 {
         let start = Instant::now();
-        d.prepare_quick_panel(panel);
+        d.prepare_quick_panel();
         assert_eq!(primary(panel).0, Action::Start);
         assert!(panel.files.isEnabled());
         open.push(start.elapsed());
@@ -186,7 +186,7 @@ pub(super) fn run(mtm: MainThreadMarker, cli: &Path) {
         .poll(Some("fixture-b"), false, Instant::now(), no_query);
     d.with_controller(|c| d.refresh_quick_panel(c, false));
     assert_eq!(panel.device.stringValue().to_string(), "指定输入");
-    d.prepare_quick_panel(panel);
+    d.prepare_quick_panel();
     assert_eq!(panel.device.stringValue().to_string(), "指定输入 · 新设备");
     assert_eq!(
         panel.device.accessibilityLabel().unwrap().to_string(),
@@ -258,7 +258,7 @@ fn source_switch(
         c.language = "zh".into();
         c.microphone_uid = None;
     });
-    d.prepare_quick_panel(panel);
+    d.prepare_quick_panel();
     assert_eq!(panel.disclosure.title().to_string(), "切换来源：ChatGPT");
     d.with_controller(|c| {
         c.automatic = true;
@@ -273,12 +273,16 @@ fn source_switch(
         c.automatic = false;
     });
     let render_open = || d.with_controller(|c| d.refresh_quick_panel(c, true));
-    panel.expanded.set(true);
-    render_open();
-    let model = panel.rows.borrow()[0].button.clone();
-    assert_eq!(panel.source_for_sender(&model).as_deref(), Some(PARAFORMER));
+    let draw_menu = || {
+        let slot = d.ivars().controller.borrow();
+        SourceMenu::new(panel, d, slot.as_ref().unwrap())
+    };
+    let before = draw_menu();
+    before.choose(&before.menu.itemArray().objectAtIndex(1));
+    let model = before.chosen.take().unwrap();
+    assert_eq!(model, PARAFORMER);
 
-    // A press dispatched before the next paint must recheck catalog availability.
+    // A choice dispatched before the next paint must recheck catalog availability.
     let mut saved = None;
     d.with_controller(|c| {
         saved = Some(std::mem::replace(
@@ -286,28 +290,23 @@ fn source_switch(
             Err("模型已失效".into()),
         ));
     });
-    d.choose_quick_source(panel, &model);
+    d.apply_quick_source(&model);
     assert_eq!(
         Delegate::load_controller_preferences(&defaults.store).source_id,
         CHATGPT
     );
-    render_open();
-    assert!(!model.isEnabled());
+    assert!(!draw_menu().menu.itemArray().objectAtIndex(1).isEnabled());
     d.with_controller(|c| c.catalog.entries[1].source = saved.take().unwrap());
-    render_open();
-    d.choose_quick_source(panel, &model);
-    assert!(!panel.expanded.get());
-    render_open();
+    d.apply_quick_source(&model);
+    d.prepare_quick_panel();
     assert_eq!(
         panel.disclosure.title().to_string(),
         format!("切换来源：{}", title(PARAFORMER))
     );
-    assert!(panel.sources.isHidden() && !panel.disclosure.isAccessibilityExpanded());
-    panel.toggle_source_list();
-    render_open();
-    assert!(!panel.sources.isHidden());
-    d.prepare_quick_panel(panel);
-    assert!(panel.sources.isHidden() && !panel.disclosure.isAccessibilityExpanded());
+    assert_eq!(
+        draw_menu().menu.itemArray().objectAtIndex(1).state(),
+        status_overlay::checked(true)
+    );
     assert_eq!(
         Delegate::load_controller_preferences(&defaults.store).source_id,
         PARAFORMER
@@ -342,9 +341,14 @@ fn source_switch(
         panel.dictation.readiness(c, snapshot).action
     });
     wait(&|c| c.state.phase == Phase::Recording && c.capture_level().is_some());
-    panel.expanded.set(true);
     render_open();
-    assert!(panel.rows.borrow().iter().all(|r| !r.button.isEnabled()));
+    assert!(
+        draw_menu()
+            .menu
+            .itemArray()
+            .iter()
+            .all(|item| !item.isEnabled())
+    );
     let mut generation = 0;
     d.with_controller(|c| {
         generation = c.state.generation();
@@ -365,9 +369,9 @@ fn source_switch(
         Delegate::load_controller_preferences(&defaults.store).source_id,
         CHATGPT
     );
-    d.prepare_quick_panel(panel);
+    d.prepare_quick_panel();
     assert_eq!(panel.disclosure.title().to_string(), "切换来源：ChatGPT");
     println!(
-        "source switch: native row, stale selection, isolated preferences, settings picker, CLI parity and next synthetic dictation passed"
+        "source switch: native menu item, stale selection, isolated preferences, settings picker, CLI parity and next synthetic dictation passed"
     );
 }
