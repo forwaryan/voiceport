@@ -1,8 +1,14 @@
 use super::*;
+use crate::local_models::Catalog;
 
 pub(super) struct SourceMenu {
     pub(super) menu: Retained<NSMenu>,
     pub(super) chosen: Cell<Option<String>>,
+    source_id: String,
+    language: String,
+    catalog: Catalog,
+    lock: Option<&'static str>,
+    invalidated: Cell<bool>,
 }
 
 impl SourceMenu {
@@ -51,11 +57,21 @@ impl SourceMenu {
         Self {
             menu,
             chosen: Cell::new(None),
+            source_id: c.source_id.clone(),
+            language: c.language.clone(),
+            catalog: c.catalog.clone(),
+            lock,
+            invalidated: Cell::new(false),
         }
     }
 
+    fn matches(&self, c: &Controller) -> bool {
+        self.source_id == c.source_id && self.language == c.language && self.catalog == c.catalog
+    }
+
     pub(super) fn choose(&self, sender: &NSMenuItem) {
-        if sender.isEnabled()
+        if !self.invalidated.get()
+            && sender.isEnabled()
             && self
                 .menu
                 .itemArray()
@@ -72,13 +88,24 @@ impl SourceMenu {
 
 impl QuickPanel {
     pub(super) fn cancel_source_menu(&self) {
-        let menu = self
-            .source_menu
-            .borrow()
-            .as_ref()
-            .map(|surface| surface.menu.clone());
+        let menu = self.source_menu.borrow().as_ref().and_then(|surface| {
+            if surface.invalidated.replace(true) {
+                return None;
+            }
+            surface.chosen.set(None);
+            Some(surface.menu.clone())
+        });
         if let Some(menu) = menu {
             menu.cancelTracking();
+        }
+    }
+
+    pub(super) fn refresh_source_menu(&self, c: &Controller, visible: bool) {
+        let stale = self.source_menu.borrow().as_ref().is_some_and(|surface| {
+            !visible || surface.lock != self.source_lock.get() || !surface.matches(c)
+        });
+        if stale {
+            self.cancel_source_menu();
         }
     }
 }
@@ -125,6 +152,16 @@ impl Delegate {
         let chosen = panel
             .source_menu
             .take()
+            .filter(|surface| {
+                // A selection may return before the next panel refresh sees the mutation.
+                !surface.invalidated.get()
+                    && self
+                        .ivars()
+                        .controller
+                        .borrow()
+                        .as_ref()
+                        .is_some_and(|c| surface.matches(c))
+            })
             .and_then(|surface| surface.chosen.into_inner());
         if picked
             && panel.is_shown()

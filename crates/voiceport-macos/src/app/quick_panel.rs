@@ -1120,6 +1120,7 @@ impl QuickPanel {
             && active_source.is_none()
             && readiness.local_preset.is_none()
             && readiness.action != Some(Action::AppRule);
+        self.refresh_source_menu(c, show_selector);
         let disclosure_changed = self.disclosure.isHidden() == show_selector;
         if !show_selector {
             self.move_focus(&self.disclosure, &self.open);

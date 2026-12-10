@@ -277,6 +277,97 @@ fn source_switch(
         let slot = d.ivars().controller.borrow();
         SourceMenu::new(panel, d, slot.as_ref().unwrap())
     };
+    panel.source_menu.replace(Some(draw_menu()));
+    render_open();
+    {
+        let tracking = panel.source_menu.borrow();
+        let menu = tracking.as_ref().unwrap();
+        menu.choose(&menu.menu.itemArray().objectAtIndex(0));
+        assert_eq!(menu.chosen.take().as_deref(), Some(CHATGPT));
+        menu.choose(&menu.menu.itemArray().objectAtIndex(0));
+    }
+    assert_eq!(
+        cli_call(d, cli, socket, &["sources", "select", PARAFORMER], 0)["data"]["source"],
+        PARAFORMER
+    );
+    render_open();
+    {
+        let tracking = panel.source_menu.borrow();
+        let old = tracking.as_ref().unwrap();
+        let current_when_opened = old.menu.itemArray().objectAtIndex(0);
+        assert!(
+            old.chosen.take().is_none(),
+            "queued choice survived CLI selection"
+        );
+        assert_eq!(current_when_opened.state(), status_overlay::checked(true));
+        old.choose(&current_when_opened);
+        assert!(
+            old.chosen.take().is_none(),
+            "old current item remained selectable after CLI selection"
+        );
+    }
+    panel.source_menu.take();
+    assert_eq!(
+        cli_call(d, cli, socket, &["status"], 0)["data"]["source"],
+        PARAFORMER
+    );
+    assert_eq!(
+        Delegate::load_controller_preferences(&defaults.store).source_id,
+        PARAFORMER
+    );
+    assert_eq!(
+        cli_call(d, cli, socket, &["sources", "select", CHATGPT], 0)["data"]["source"],
+        CHATGPT
+    );
+    render_open();
+
+    panel.source_menu.replace(Some(draw_menu()));
+    let (mut catalog, reply) = {
+        let mut slot = d.ivars().controller.borrow_mut();
+        let c = slot.as_mut().unwrap();
+        (c.catalog.clone(), c.fixture_catalog_refresh())
+    };
+    render_open();
+    {
+        let tracking = panel.source_menu.borrow();
+        let old = tracking.as_ref().unwrap();
+        old.choose(&old.menu.itemArray().objectAtIndex(1));
+        assert!(
+            old.chosen.take().is_none(),
+            "old menu accepted a choice during discovery"
+        );
+    }
+    let available = std::mem::replace(&mut catalog.entries[1].source, Err("模型已失效".into()));
+    reply.send(catalog).unwrap();
+    d.with_controller(|c| c.poll_with_start_gate(|_| false));
+    render_open();
+    {
+        let tracking = panel.source_menu.borrow();
+        let old = tracking.as_ref().unwrap();
+        let formerly_available = old.menu.itemArray().objectAtIndex(1);
+        assert!(formerly_available.isEnabled());
+        old.choose(&formerly_available);
+        assert!(
+            old.chosen.take().is_none(),
+            "old alternative remained selectable after catalog refresh"
+        );
+    }
+    panel.source_menu.take();
+    assert!(!draw_menu().menu.itemArray().objectAtIndex(1).isEnabled());
+    assert_eq!(
+        cli_call(d, cli, socket, &["status"], 0)["data"]["source"],
+        CHATGPT
+    );
+    assert_eq!(
+        Delegate::load_controller_preferences(&defaults.store).source_id,
+        CHATGPT
+    );
+    d.with_controller(|c| c.catalog.entries[1].source = available);
+    render_open();
+    println!(
+        "source menu invalidation: the same menu rejected its stale items after CLI selection or catalog refresh; CLI and preferences retained the expected source"
+    );
+
     let before = draw_menu();
     before.choose(&before.menu.itemArray().objectAtIndex(1));
     let model = before.chosen.take().unwrap();
