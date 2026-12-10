@@ -1,5 +1,5 @@
 import argparse
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import nullcontext, redirect_stderr, redirect_stdout
 from copy import deepcopy
 import io
 import json
@@ -30,6 +30,7 @@ class FakeGitHub(publish.GitHub):
         self.assets = []
         self.writes = []
         self.latest_id = 0
+        self.latest_after_publish = 100
         self.interrupt = None
         self.lost_reply = None
         self.late_effect = None
@@ -77,7 +78,7 @@ class FakeGitHub(publish.GitHub):
             action = 'publish'
             self.release['draft'] = False
             self.tag = {'type': 'commit', 'sha': COMMIT}
-            self.latest_id = 100
+            self.latest_id = self.latest_after_publish
             result = self.release
         else:
             raise AssertionError((method, route))
@@ -121,7 +122,8 @@ class PublishTests(unittest.TestCase):
 
     def publish(self):
         publication = publish.Publication(self.github, self.target, self.journal)
-        return publication.publish(self.attachments, self.notes, self.stage)
+        release, assets, _ = publication.publish(self.attachments, self.notes, self.stage)
+        return release, assets
 
     def matched_draft(self):
         self.github.create_draft()
@@ -183,6 +185,71 @@ class PublishTests(unittest.TestCase):
         self.github.release['draft'] = False
         self.github.tag = {'type': 'commit', 'sha': COMMIT}
         self.assertFalse(self.publish()[0]['draft'])
+        self.assertEqual(self.github.writes, ['publish'])
+
+    def run_publication_cli(self):
+        args = ['publish_preview_macos.py', str(self.receipt_path), '--commit', COMMIT]
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with patch.object(sys, 'argv', args), patch.object(publish, 'GitHub', return_value=self.github), \
+             patch.object(publish, 'check_source'), \
+             patch.object(publish, 'publication_lock', return_value=nullcontext(self.journal)), \
+             redirect_stdout(stdout), redirect_stderr(stderr):
+            result = publish.main()
+        return result, stdout.getvalue(), stderr.getvalue()
+
+    @unittest.skipUnless(sys.platform == 'darwin', 'publication CLI uses macOS')
+    def test_resumes_acknowledged_public_release_after_newer_latest(self):
+        self.matched_draft()
+        # The first call publishes as Latest but cannot download the public files.
+        with patch.object(publish.subprocess, 'run', side_effect=OSError('interrupted download')) as download:
+            result, _, error = self.run_publication_cli()
+        self.assertEqual(result, 1)
+        self.assertIn('interrupted download', error)
+        download.assert_called_once()
+        state = publish.json_file(self.journal)
+        self.assertEqual(state['attempts'][-1]['status'], 'acknowledged')
+        self.assertNotIn('verified', state)
+
+        self.github.latest_id = 200
+        downloads = []
+
+        def download_asset(command, **kwargs):
+            destination, url = command[-2:]
+            self.assertEqual(url, f'https://github.com/{publish.REPO}/releases/download/{TAG}/{destination.name}')
+            destination.write_bytes((self.attachments / destination.name).read_bytes())
+            downloads.append(destination.name)
+
+        with patch.object(publish.subprocess, 'run', side_effect=download_asset), \
+             patch.object(publish.artifacts, 'verify') as verify, \
+             patch.object(publish.subprocess, 'check_output', return_value=b'{"data":{"version":"1.2.3"}}') as cli:
+            result, output, error = self.run_publication_cli()
+        self.assertEqual(result, 0, error)
+        report = json.loads(output)
+        self.assertEqual((report['status'], report['release_id'], report['latest']), ('public-verified', 100, False))
+        self.assertEqual(set(downloads), set(NAMES))
+        verify.assert_called_once()
+        self.assertEqual(verify.call_args.kwargs['signature'], 'preview')
+        self.assertEqual((verify.call_args.kwargs['version'], verify.call_args.kwargs['build']), ('1.2.3', '10'))
+        self.assertEqual(cli.call_args.args[0][1:], ['--json', '--version'])
+        self.assertFalse(publish.json_file(self.journal)['verified']['latest'])
+        self.assertEqual(self.github.writes, ['publish'])
+
+    @unittest.skipUnless(sys.platform == 'darwin', 'publication CLI uses macOS')
+    def test_initial_publish_checks_latest_and_resume_rejects_conflicting_release_id(self):
+        self.matched_draft()
+        self.github.latest_after_publish = 200
+        with patch.object(publish.subprocess, 'run') as download:
+            result, _, error = self.run_publication_cli()
+            self.assertEqual(result, 1)
+            self.assertIn('published Release is not Latest', error)
+            state = publish.json_file(self.journal)
+            self.assertNotIn('verified', state)
+            state['release_id'] = 300
+            publish.write_report(self.journal, state)
+            result, _, error = self.run_publication_cli()
+            self.assertEqual(result, 1)
+            self.assertIn('previously observed Release is missing or changed', error)
+        download.assert_not_called()
         self.assertEqual(self.github.writes, ['publish'])
 
     def test_acknowledged_publish_never_retries_after_stale_read(self):

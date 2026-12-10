@@ -281,7 +281,7 @@ class Publication:
         target = self.target
         release, assets = self.observe()
         if release is not None and not release['draft']:
-            return release, assets
+            return release, assets, False
         missing = sorted(set(target['files']) - assets)
         if missing:
             artifacts.exact_directory(attachments, target['files'])
@@ -310,10 +310,11 @@ class Publication:
         if assets != set(target['files']):
             release, assets = self.observe()
         require(release is not None and assets == set(target['files']), 'Release is missing preview assets')
-        if release['draft']:
+        published_now = release['draft']
+        if published_now:
             observed = self.write('publish', f'releases/{release_id}', payload={'draft': False, 'make_latest': 'true'})
             release, assets = observed if observed is not None else self.observe()
-        return release, assets
+        return release, assets, published_now
 
 
 def verify_public(github, target, release, assets, directory, *, expect_latest):
@@ -370,11 +371,9 @@ def main():
                 root = login_home / '.local/state/voiceport/preview-publication'
                 with publication_lock(root, target['tag']) as journal:
                     publication = Publication(github, target, journal)
-                    release, assets = publication.publish(receipt.parent / 'attachments', args.notes_file, stage)
-                    expect_latest = ('verified' not in publication.state and any(
-                        attempt['action'] == 'publish' and attempt['status'] in ('observed', 'acknowledged')
-                        for attempt in publication.state['attempts']))
-                    report = verify_public(github, target, release, assets, stage / 'public', expect_latest=expect_latest)
+                    release, assets, published_now = publication.publish(
+                        receipt.parent / 'attachments', args.notes_file, stage)
+                    report = verify_public(github, target, release, assets, stage / 'public', expect_latest=published_now)
                     publication.state['verified'] = dict(report, main_ci=ci, verified_at=timestamp())
                     publication.save()
         print(json.dumps(dict(report, main_ci=ci, github_api_commands=github.calls,
