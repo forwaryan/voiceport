@@ -257,8 +257,8 @@
   ],
   "lock_only_policy": "Not in this native target metadata graph; not labelled shipped or linked. Cargo.lock records public source/checksum. These excluded-platform packages are not included as runtime license material.",
   "build_inputs": {
-    "Cargo.toml": "175a19b380347cd3c325a4bdf4d7a37b5a9c434e7d90f95cfb23dbec8e18e41f",
-    "Cargo.lock": "297287c6b98734b9b5090714c8c82710e2cc020ae0875c23969394f229104773",
+    "Cargo.toml": "fed811d19892ebd9809ad5f4a843a3020880269af9388674ff5e650cb90a7630",
+    "Cargo.lock": "bbb515379f14e45b5aadd070f5829b2056691f0681662fe8fe9b365bc78ca0fd",
     "crates/voiceport-cli/Cargo.toml": "633e4b2c7675f36cbecc1b8cee832b397e8b3187b7e316a8948c6a7034ea82df",
     "crates/voiceport-control/Cargo.toml": "9a5c936d881673e69a8fa603231a51a52139a17482092a5593bc208bb627b50c",
     "crates/voiceport-core/Cargo.toml": "1c57e8973ff392e21970f70fcc63cd100132f16e4f4aa428c6102ffba15e9eaf",
@@ -267,7 +267,7 @@
   },
   "schema": 1,
   "target": "aarch64-apple-darwin",
-  "cargo_lock_sha256": "297287c6b98734b9b5090714c8c82710e2cc020ae0875c23969394f229104773",
+  "cargo_lock_sha256": "bbb515379f14e45b5aadd070f5829b2056691f0681662fe8fe9b365bc78ca0fd",
   "policy": "Overinclusive source materials. runtime means reachable normal target dependency, NOT proof every object is linked; build includes proc macros/build tools; dev and other-platform/lock-only are separately labelled. Complete notice-bearing source files are supplementary attribution material, not build inputs.",
   "packages": [
     {
