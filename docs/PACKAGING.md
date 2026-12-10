@@ -80,11 +80,38 @@ python3 -I scripts/preview_macos.py dist/preview-run \
 
 Use an unused run directory with an existing parent. The command holds the host and checkout verification locks and exports both committed source trees under a private directory in `/private/tmp`. Cargo uses its own HOME, registry copy and separate targets. The command rejects Cargo configuration in staging ancestors and records any configuration shipped at either frozen source root. Use `--cargo-registry` if the cache is outside the caller's Cargo home. Only the native certificate lookup and the selected fingerprint's native signature calls use the explicit login HOME. `preview.json` and private logs record the actual signature probe and strict verification before any cold build. Inspect the original probe receipt if it fails or times out. Keychain authorization stays with macOS and the operator.
 
-For publication, set `MAIN_SHA` to the confirmed full commit on remote `main` and check that `preview.json` reports the same `source.commit`. Use the [release acceptance checks](LOOP_EXECUTION.md#发布包隐私扫描与重新验签) for the PR, draft and public download.
+Set `MAIN_SHA` to the actual merged release commit on remote `main`. Start the signed build as soon as that commit is known, while its macOS and Windows CI runs proceed. The publisher checks both main runs before any release write. See the [release acceptance checks](LOOP_EXECUTION.md#发布包隐私扫描与重新验签) for the version PR and independent review.
 
 The frozen verifier checks both ZIPs and retains the verified candidate App in the private staging directory for executable correspondence and the CLI version check. The command also scans the candidate attachments for host paths and runs the exact updater test from the previous ZIP's source. That fixture checks private staging, signed replacement, busy IPC refusal and rollback after a synthetic process exit.
 
-Use `preview.json` with `status: ready` as the local acceptance receipt. Match a fresh readback of `attachments/` to its `attachments` records for the versioned arm64 ZIP, `INSTALL.zh-CN.md` and `SHA256SUMS.txt`. The receipt links the checked files to the source commits, signer and upgrade test result. Preserve the run directory after a failure and use a new directory for a retry. See [preview signing and trust](MACOS_UPDATES.md#本机签名预览).
+On success, stdout returns one JSON object with `status: ready`, `receipt`, `commit`, `version` and `build`. The receipt points to the private `preview.json` with the exact signed files, signer and isolated upgrade/rollback checks. Preserve the run directory after a build failure and use a new directory for a build retry. See [preview signing and trust](MACOS_UPDATES.md#本机签名预览).
+
+Before merge, run the actual toolchain and signing probe on the host that will build the preview:
+
+```sh
+python3 -I scripts/preview_macos.py --preflight \
+  --identity "$CERTIFICATE_SHA1" --signing-home "$HOME" \
+  --rust-bin "$(dirname "$(rustup which rustc)")"
+```
+
+This runs native `rustc` and `cargo` with a private build HOME, signs a temporary native probe and verifies its exact leaf certificate. The result includes the observed toolchain versions and signing proof. Keep it with the private release evidence.
+
+### Publish or resume a development preview
+
+After the release is authorized and the signed build is ready, run the publisher with the existing GitHub CLI login and the approved public release notes. Identify the local signing and lack of Apple notarization in the release notes. Use the same native arm64 Mac and login account through completion.
+
+```sh
+python3 -I scripts/publish_preview_macos.py dist/preview-run/preview.json \
+  --commit "$MAIN_SHA" --notes-file "$PUBLIC_RELEASE_NOTES"
+```
+
+- The publisher checks the version/build against the exact committed source, checks remote `main` ancestry and reads the two successful `main` push workflow runs for that SHA. If CI is still pending, rerun after both runs finish.
+- A new draft records the commit as `target_commitish`. An existing tag must resolve to the same commit, including annotated tags. Without a tag, an existing draft must pin the full commit. The notes file is used for draft creation. Review reused draft notes before authorizing publication.
+- The three required assets are the versioned arm64 ZIP, `INSTALL.zh-CN.md` and `SHA256SUMS.txt`. Already matched assets are reused by name, size and GitHub SHA-256 digest. The publisher reads and hashes the local bytes only for missing assets. Conflicting assets or multiple releases for a tag stop the command. Matching draft assets are checked before publication as Latest.
+- The version lock and write journal live in `~/.local/state/voiceport/preview-publication/vX.Y.Z/` under the publishing account's login home. The same version is locked across that account's worktrees and run directories on this host. Coordinate a single writer across hosts and tools. Rerun the same command after an interruption. An uncertain write is reconciled against the actual draft, asset or public Release before anything else is written. If its effect is still unconfirmed, preserve the journal and inspect the original request and remote state. Matching assets are never uploaded twice or replaced.
+- A command that publishes the draft requires it to be Latest on read-back. A later invocation that finds the same Release already public verifies it and reports its current `latest` status, including when a newer version became Latest before the original verification finished. Add `--verify-only` for a read-only GitHub check. The command downloads all three assets from their public URLs in a fresh directory, checks the original digests, strictly verifies the App and CLI signatures, checks the App version/build and runs `voiceport --json --version`. Report the `public-verified` JSON as soon as it returns.
+
+GitHub CLI creates a draft before uploading assets and publishes after upload. GoReleaser looks up existing drafts by paging the releases list. VoicePort combines these two steps with exact commit and digest checks so a matching draft can be resumed. [GitHub CLI draft and publish](https://github.com/cli/cli/blob/560ea94fc7d63ab1f56ca47713599be5e8966fd3/pkg/cmd/release/create/create.go#L496-L562) · [GoReleaser draft lookup](https://github.com/goreleaser/goreleaser/blob/2d07c80923ac8a85886544b5dfb40160aa9ba90b/internal/client/github.go#L695-L718).
 
 ## Private same-bundle macOS acceptance
 
