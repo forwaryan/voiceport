@@ -193,6 +193,10 @@ pub(super) fn resolve(pid: libc::pid_t) -> Result<Resolved, Failure> {
 // Web-backed inputs can advertise AX setters that acknowledge a write without
 // applying it to the editor. Classify the field before choosing a write path.
 pub(super) fn web_content(element: &OwnedCf) -> Result<bool, Failure> {
+    #[cfg(test)]
+    if let Some(web) = acceptance_fixture::web_content(element.0) {
+        return Ok(web);
+    }
     let tree = NativeTree {
         started: Instant::now(),
     };

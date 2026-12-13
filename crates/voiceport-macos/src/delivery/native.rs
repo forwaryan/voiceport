@@ -173,6 +173,10 @@ fn bundle_identifier(app: &NSRunningApplication) -> String {
 }
 
 fn frontmost() -> Result<(libc::pid_t, String), Failure> {
+    #[cfg(test)]
+    if let Some(pid) = acceptance_fixture::pid() {
+        return Ok((pid, ORCA.into()));
+    }
     let app = frontmost_application()?;
     Ok((app.processIdentifier(), bundle_identifier(&app)))
 }
@@ -234,6 +238,10 @@ fn set(element: CFTypeRef, name: &str, value: CFTypeRef) -> Result<(), Failure> 
 }
 
 fn focused(pid: libc::pid_t) -> Result<OwnedCf, Failure> {
+    #[cfg(test)]
+    if let Some(element) = acceptance_fixture::application_element(pid, "AXFocusedUIElement") {
+        return element;
+    }
     focus::resolve(pid).map(|resolved| resolved.element)
 }
 
@@ -669,6 +677,48 @@ pub(super) fn capture_repaste(expected: &model::ApplicationTarget) -> Result<Cap
     captured_target(pid, bundle, element, monitor, true, None)
 }
 
+// The Orca terminal's hidden input forwards keystrokes without retaining the
+// terminal buffer. Localized labels must not turn an unrelated editor into an
+// unacknowledged append target. Keep the original English route intact.
+fn orca_terminal(element: &OwnedCf, description: &str) -> Result<bool, Failure> {
+    if !crate::acceptance::orca_terminal_label(description) {
+        return Ok(false);
+    }
+    if description == "Terminal input" {
+        return Ok(true);
+    }
+    let role = attribute(element.0, "AXRole")
+        .ok()
+        .and_then(|value| value.string(100))
+        .ok_or(Failure::Role)?;
+    if role != "AXTextField" || !focus::web_content(element)? {
+        return Ok(false);
+    }
+    // Some Chromium builds also expose the actual DOM classes. A different
+    // control with the same accessible name must not override that evidence.
+    match attribute(element.0, "AXDOMClassList") {
+        Err(AX_UNSUPPORTED) => Ok(true),
+        Err(AX_NO_VALUE) => Ok(false),
+        Err(_) => Err(Failure::Role),
+        Ok(classes) => {
+            use core_foundation::array::{CFArrayContainsValue, CFArrayGetCount, CFArrayGetTypeID};
+            let marker = CFString::new("xterm-helper-textarea");
+            // SAFETY: the owned array and search string outlive the comparison.
+            unsafe {
+                if CFGetTypeID(classes.0) != CFArrayGetTypeID() {
+                    return Err(Failure::Role);
+                }
+                let array = classes.0.cast();
+                let range = CFRange {
+                    location: 0,
+                    length: CFArrayGetCount(array),
+                };
+                Ok(CFArrayContainsValue(array, range, marker.as_CFTypeRef()) != 0)
+            }
+        }
+    }
+}
+
 fn captured_target(
     pid: libc::pid_t,
     bundle: String,
@@ -689,7 +739,10 @@ fn captured_target(
     } else {
         None
     };
-    let terminal = description.as_deref() == Some("Terminal input");
+    let terminal = match description.as_deref() {
+        Some(label) => orca_terminal(&element, label)?,
+        None => false,
+    };
     if repaste && terminal {
         return Err(Failure::Selection);
     }
@@ -963,13 +1016,15 @@ impl PendingWrite {
 }
 
 impl NativeTarget {
-    fn is_terminal(&self) -> bool {
-        self.bundle == ORCA
-            && attribute(self.element.0, "AXDescription")
-                .ok()
-                .and_then(|v| v.string(1_000))
-                .as_deref()
-                == Some("Terminal input")
+    fn is_terminal(&self) -> Result<bool, Failure> {
+        if self.bundle != ORCA {
+            return Ok(false);
+        }
+        let description = attribute(self.element.0, "AXDescription")
+            .ok()
+            .and_then(|v| v.string(1_000))
+            .ok_or(Failure::Role)?;
+        orca_terminal(&self.element, &description)
     }
 
     fn validate(&self) -> Result<(), Failure> {
@@ -977,7 +1032,7 @@ impl NativeTarget {
             return Err(Failure::MainThread);
         }
         #[cfg(test)]
-        let fixture = self.acceptance.is_some() && acceptance_fixture::active();
+        let fixture = acceptance_fixture::active();
         #[cfg(not(test))]
         let fixture = false;
         if !fixture && !trusted() {
@@ -1001,14 +1056,8 @@ impl NativeTarget {
                 return Err(Failure::FocusElementChanged);
             }
         }
-        if self.bundle == ORCA {
-            let description = attribute(self.element.0, "AXDescription")
-                .ok()
-                .and_then(|v| v.string(1_000))
-                .ok_or(Failure::Role)?;
-            if (description == "Terminal input") != self.terminal {
-                return Err(Failure::Focus);
-            }
+        if self.is_terminal()? != self.terminal {
+            return Err(Failure::Focus);
         }
         let role = attribute(self.element.0, "AXRole")
             .ok()
@@ -1254,7 +1303,7 @@ impl TerminalTarget for NativeTarget {
             .ok_or(Failure::Monitor)?
             .check("terminal")?;
         self.read()?;
-        if !self.is_terminal() {
+        if !self.is_terminal()? {
             return Err(Failure::Focus);
         }
         Ok(())
@@ -1287,6 +1336,11 @@ impl TerminalTarget for NativeTarget {
 
     fn post(&mut self, raw: &str) -> Result<(), Failure> {
         self.current()?;
+        #[cfg(test)]
+        if acceptance_fixture::active() {
+            self.current()?;
+            return acceptance_fixture::post(self.pid, raw);
+        }
         let (_source, down, up) = unicode_events(raw)?;
         // Construct both events before posting either; key-up must pair a
         // posted key-down even if a later validation would fail. The next

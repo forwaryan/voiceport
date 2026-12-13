@@ -51,7 +51,7 @@ fn main() {
             "failureStage":stage, "success":success,
             "beforeFocusError":before["focusedElementAXError"],
             "afterRole":after["AXRole"], "afterPid":after["pid"],
-            "isTerminal":after["AXDescription"] == "Terminal input", "textSubmitted":false,
+            "isTerminal":delivery.method() == Some("terminal"), "textSubmitted":false,
         })
     );
     // Capture alone owns no edited span; clear never writes to the target.
