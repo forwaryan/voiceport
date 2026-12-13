@@ -398,13 +398,27 @@ fn cli_archive(
     total: Duration,
 ) -> Result<Vec<u8>> {
     let deadline = std::time::Instant::now() + total;
+    cli_attempts(
+        size,
+        progress,
+        || std::time::Instant::now() >= deadline,
+        || bounded_output_with_progress(command, size, deadline, Some((progress, idle))),
+    )
+}
+
+fn cli_attempts(
+    size: u64,
+    progress: &DownloadProgress,
+    expired: impl Fn() -> bool,
+    mut download: impl FnMut() -> io::Result<Vec<u8>>,
+) -> Result<Vec<u8>> {
     loop {
         progress.begin_attempt(DownloadRoute::GithubCli);
-        let result = bounded_output_with_progress(command, size, deadline, Some((progress, idle)));
+        let result = download();
         let (outcome, result) = match result {
             Ok(bytes) if bytes.len() as u64 == size => (TransferOutcome::Received, Ok(bytes)),
             Err(err) if err.kind() == io::ErrorKind::TimedOut => {
-                if std::time::Instant::now() >= deadline {
+                if expired() {
                     (
                         TransferOutcome::Deadline,
                         Err("GitHub CLI 下载已达总时限，请检查网络后重试。"),
