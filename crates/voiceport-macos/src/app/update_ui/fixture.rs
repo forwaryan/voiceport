@@ -346,7 +346,10 @@ impl Delegate {
         );
         assert!(item.title().to_string().starts_with("无法准备更新…"));
         assert!(item.isEnabled());
-        assert_eq!(self.update_snapshot()["busy"], false);
+        let failed = self.update_snapshot();
+        assert_eq!(failed["busy"], false);
+        assert_eq!(failed["state"], "download_failed");
+        assert_eq!(failed["reason"], "合成夹具校验失败。");
         read(&|page| {
             assert!(
                 page.detail

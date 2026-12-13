@@ -1,3 +1,4 @@
+use super::download_progress::{DownloadRoute, TransferOutcome};
 use super::{
     CommandFailed, DownloadProgress, INVALID_DOWNLOAD, RELEASES_PAGE, Result, Update,
     bounded_output, bounded_output_with_progress,
@@ -29,8 +30,31 @@ enum PublicError {
     RateLimited,
     Connection,
     TimedOut,
+    Deadline,
     Response,
     InvalidAsset,
+}
+
+// A reqwest connect error can also be a TLS or proxy protocol rejection.
+// Only retry known transport failures. EOF and malformed framing stay terminal.
+fn network_error(error: &reqwest::Error, otherwise: PublicError) -> PublicError {
+    use std::error::Error;
+    use std::io::ErrorKind::*;
+    if error.is_timeout() {
+        return PublicError::TimedOut;
+    }
+    let mut cause = error.source();
+    while let Some(err) = cause {
+        if let Some(io) = err.downcast_ref::<io::Error>() {
+            return match io.kind() {
+                ConnectionReset | ConnectionAborted | ConnectionRefused | BrokenPipe
+                | HostUnreachable | NetworkUnreachable => PublicError::Connection,
+                _ => otherwise,
+            };
+        }
+        cause = err.source();
+    }
+    otherwise
 }
 
 fn public_client() -> reqwest::ClientBuilder {
@@ -74,13 +98,8 @@ async fn get(
         .map_err(|error| {
             if error.is_redirect() {
                 PublicError::Response
-            } else if error.is_timeout() {
-                PublicError::TimedOut
-            } else if error.is_connect() {
-                PublicError::Connection
             } else {
-                // Invalid HTTP can fail before send() returns a Response.
-                PublicError::Response
+                network_error(&error, PublicError::Response)
             }
         })?;
     match response.status() {
@@ -111,17 +130,23 @@ async fn read_body(
     let length = response.content_length();
     let invalid_body = if progress.is_some() {
         let headers = response.headers();
-        let json = headers
-            .get(header::CONTENT_TYPE)
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.split(';').next())
-            .is_some_and(|mime| {
-                let mime = mime.trim().to_ascii_lowercase();
-                mime == "application/json" || mime.ends_with("+json")
-            });
-        if json
+        let non_archive = headers.get_all(header::CONTENT_TYPE).iter().any(|value| {
+            let Ok(value) = value.to_str() else {
+                return true;
+            };
+            let mime = value
+                .split(';')
+                .next()
+                .unwrap_or_default()
+                .trim()
+                .to_ascii_lowercase();
+            mime == "application/json" || mime.ends_with("+json") || mime.starts_with("text/")
+        });
+        if non_archive
             || headers.contains_key(header::CONTENT_RANGE)
             || headers.contains_key(header::CONTENT_ENCODING)
+            || (headers.contains_key(header::CONTENT_LENGTH)
+                && headers.contains_key(header::TRANSFER_ENCODING))
             || length.is_some_and(|size| size != limit)
         {
             return Err(PublicError::InvalidAsset);
@@ -134,15 +159,11 @@ async fn read_body(
         return Err(invalid_body);
     }
     let mut bytes = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(|error| {
-        if error.is_timeout() {
-            PublicError::TimedOut
-        } else if progress.is_some() {
-            PublicError::InvalidAsset
-        } else {
-            PublicError::Connection
-        }
-    })? {
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|error| network_error(&error, invalid_body))?
+    {
         if bytes.len() as u64 + chunk.len() as u64 > limit {
             return Err(invalid_body);
         }
@@ -165,20 +186,31 @@ async fn download_public(
     progress: &DownloadProgress,
     deadline: Duration,
 ) -> std::result::Result<Vec<u8>, PublicError> {
-    // Both routes share one elapsed budget. Restart only before any body bytes
-    // arrive, so a working slow connection or corrupt response cannot trigger it.
-    tokio::time::timeout(deadline, async {
-        match get(client, direct, limit, Some(progress)).await {
-            Err(PublicError::Connection | PublicError::TimedOut)
-                if progress.snapshot().received == 0 =>
-            {
-                get(client, asset, limit, Some(progress)).await
-            }
-            result => result,
+    let until = tokio::time::Instant::now() + deadline;
+    let mut route = DownloadRoute::Release;
+    let mut url = direct;
+    loop {
+        progress.begin_attempt(route);
+        // Each GET owns a fresh buffer. Drop the response before starting over.
+        let result = tokio::time::timeout_at(until, get(client, url, limit, Some(progress)))
+            .await
+            .unwrap_or(Err(PublicError::Deadline));
+        let outcome = match result {
+            Ok(_) => TransferOutcome::Received,
+            Err(PublicError::TimedOut) => TransferOutcome::TimedOut,
+            Err(PublicError::Connection) => TransferOutcome::Connection,
+            Err(PublicError::Deadline) => TransferOutcome::Deadline,
+            Err(PublicError::InvalidAsset) => TransferOutcome::InvalidAsset,
+            Err(PublicError::Restricted) => TransferOutcome::Restricted,
+            Err(PublicError::RateLimited) => TransferOutcome::RateLimited,
+            Err(PublicError::Response) => TransferOutcome::Response,
+        };
+        if !progress.finish_attempt(outcome) || tokio::time::Instant::now() >= until {
+            return result;
         }
-    })
-    .await
-    .map_err(|_| PublicError::TimedOut)?
+        route = DownloadRoute::AssetApi;
+        url = asset;
+    }
 }
 
 fn public_runtime() -> std::result::Result<tokio::runtime::Runtime, PublicError> {
@@ -241,7 +273,7 @@ fn latest_with(
         Err(PublicError::RateLimited) => {
             "GitHub 限制了公开查询，且未找到 GitHub CLI（gh）；请稍后重试。"
         }
-        Err(PublicError::Connection | PublicError::TimedOut) => {
+        Err(PublicError::Connection | PublicError::TimedOut | PublicError::Deadline) => {
             return Err("无法连接 GitHub 或查询超时，请检查网络后重试。");
         }
         Err(PublicError::Response | PublicError::InvalidAsset) => {
@@ -321,17 +353,69 @@ fn public_archive(update: &Update, progress: &DownloadProgress) -> Result<Vec<u8
                 ASSET_TOTAL_TIMEOUT,
             ))
         })
-        .map_err(public_download_message)
+        .map_err(|error| public_download_message(error, progress))
 }
 
-fn public_download_message(error: PublicError) -> &'static str {
+fn network_message(progress: &DownloadProgress) -> &'static str {
+    let current = progress.snapshot();
+    if current.total == Some(current.received) {
+        "已收到预期字节，但未能确认传输完成。请检查网络后重试。"
+    } else if current.received > 0 && current.route == Some(DownloadRoute::GithubCli) {
+        "GitHub CLI 下载中途无进展，请检查网络后重试。"
+    } else if current.received > 0 {
+        "更新包下载中途停止，请检查网络或代理后重试。"
+    } else if progress
+        .previous_attempt()
+        .is_some_and(|old| old.last_progress.is_some())
+    {
+        "更新包下载中断，重试后未收到数据。请检查网络或代理后重试。"
+    } else {
+        "未收到更新包数据，请检查网络或代理后重试。"
+    }
+}
+
+fn public_download_message(error: PublicError, progress: &DownloadProgress) -> &'static str {
     match error {
-        PublicError::TimedOut => "更新包下载超时，请检查网络后重试。",
+        PublicError::TimedOut | PublicError::Connection => network_message(progress),
+        PublicError::Deadline => "更新包下载已达总时限，请检查网络后重试。",
         PublicError::InvalidAsset => INVALID_DOWNLOAD,
         PublicError::RateLimited => "GitHub 限制了更新包下载，请稍后重试。",
-        PublicError::Response => "GitHub 返回了异常的下载响应，请稍后重试。",
-        PublicError::Connection | PublicError::Restricted => {
-            "无法从 GitHub 下载更新包，请检查网络后重试。"
+        PublicError::Response => "GitHub 返回了异常的下载响应，请重新检查更新。",
+        PublicError::Restricted => "无法访问更新包，请重新检查更新或查看发布页。",
+    }
+}
+
+fn cli_archive(
+    command: &mut Command,
+    size: u64,
+    progress: &DownloadProgress,
+    idle: Duration,
+    total: Duration,
+) -> Result<Vec<u8>> {
+    let deadline = std::time::Instant::now() + total;
+    loop {
+        progress.begin_attempt(DownloadRoute::GithubCli);
+        let result = bounded_output_with_progress(command, size, deadline, Some((progress, idle)));
+        let (outcome, result) = match result {
+            Ok(bytes) if bytes.len() as u64 == size => (TransferOutcome::Received, Ok(bytes)),
+            Err(err) if err.kind() == io::ErrorKind::TimedOut => {
+                if std::time::Instant::now() >= deadline {
+                    (
+                        TransferOutcome::Deadline,
+                        Err("GitHub CLI 下载已达总时限，请检查网络后重试。"),
+                    )
+                } else {
+                    (TransferOutcome::TimedOut, Err(network_message(progress)))
+                }
+            }
+            Err(err) if err.kind() != io::ErrorKind::InvalidData => (
+                TransferOutcome::CliFailure,
+                Err("GitHub CLI 下载失败，请检查 GitHub 登录状态、仓库权限和网络后重试。"),
+            ),
+            _ => (TransferOutcome::InvalidAsset, Err(INVALID_DOWNLOAD)),
+        };
+        if !progress.finish_attempt(outcome) {
+            return result;
         }
     }
 }
@@ -344,7 +428,7 @@ pub(super) fn download(
     progress.set_total(Some(update.bytes));
     match &update.source {
         Source::Public => public_archive(update, progress),
-        Source::Cli(gh) => bounded_output_with_progress(
+        Source::Cli(gh) => cli_archive(
             &mut github(
                 gh,
                 home,
@@ -352,10 +436,10 @@ pub(super) fn download(
                 "Accept: application/octet-stream",
             ),
             update.bytes,
+            progress,
+            ASSET_IDLE_TIMEOUT,
             REQUEST_TIMEOUT,
-            Some(progress.clone()),
-        )
-        .map_err(|_| "GitHub CLI 下载失败，请检查 GitHub 登录状态、仓库权限和网络。"),
+        ),
     }
 }
 

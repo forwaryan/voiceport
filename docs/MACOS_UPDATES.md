@@ -166,7 +166,11 @@ python3 -I scripts/macos_artifacts.py verify /absolute/attachments \
 
 在更新页点击一次「下载并重启」，即可开始下载、校验和暂存。校验通过且可以安全退出时，VoicePort 会自动安装，由更新助手从原安装位置打开新版。再次打开菜单或更新页会读到同一次下载的最新进度。下载、校验或等待重启期间都可以选择「取消自动安装」。下载和校验仍会继续，准备好后可手动选择「安装并重启」。重新检查也会撤销已验包的自动安装。
 
-公开下载先尝试该仓库的 GitHub 发行链接。尚未收到包体且出现连接失败或超时时，使用同一发行资产 ID 在 `api.github.com` 上匿名请求一次二进制包。跳转仅限 HTTPS 443 端口的 `release-assets.githubusercontent.com` 或 `objects.githubusercontent.com`，最多三次。公开下载的连接上限为 10 秒，等待响应或新数据的上限为 20 秒，两条路径合计最多 10 分钟。有数据持续到达时可在总时限内继续下载。出现无效或截断的响应、大小不符或摘要不匹配时，更新页单独提示包体错误。
+公开下载先使用该仓库的 GitHub 发行链接。连接上限为 10 秒，等待响应或新数据的上限为 20 秒。收到完整包体前遇到超时、连接重置等明确的网络中断，应用丢弃残包，用同一客户端和同一资产 ID 在 `api.github.com` 上匿名重新下载一次。两次合计最多 10 分钟。每次最多跳转三次，目标限 HTTPS 443 端口的 `release-assets.githubusercontent.com` 或 `objects.githubusercontent.com`。恢复时不切换代理，也不拼接部分内容。
+
+通过 GitHub CLI 获取发行信息时，仍使用该 CLI 下载同一资产。连续 20 秒未收到输出且包体未收齐时，结束并回收原下载进程，再从头尝试一次。两次共用原有的 60 秒总时限。CLI 报错退出时不自动重试。
+
+只要持续收到新数据，下载就能在总时限内继续。HTTP 请求被拒、响应格式异常、正常关闭时内容截断、包大小不符、摘要或签名校验失败时均停止，不自动重试。每次点击最多产生两次下载尝试，只有完整下载并通过全部校验的包才能交给安装助手。
 
 应用检查固定 GitHub 仓库的正式发行。公开查询遇到限流或访问限制时，使用在常见固定位置找到的 GitHub CLI（`gh`）及其现有 GitHub 登录。私有发布需要已登录且有仓库权限的 `gh`。应用接受 `vX.Y.Z` 标签下明确上传的 `VoicePort-vX.Y.Z-macos-arm64.zip` 或签名发布脚本生成的 `VoicePort-macos-arm64.zip`，同一个发行只能有一个候选，且 GitHub 必须提供有效的资产 SHA-256。
 
@@ -192,13 +196,13 @@ python3 -I scripts/macos_artifacts.py verify /absolute/attachments \
 
 连接时，页面显示发行信息中的包大小。下载时显示已收字节数和可用速度，例如「下载中 42% · 1.8 MB/s」。总量可信时同时显示百分比和进度条。两秒没有收到新数据时显示等待提示并隐藏旧速度。已收到全部预期字节且传输成功后，页面可以显示 `100%` 和「正在校验并暂存」。
 
-下载或校验失败时，页面会保留错误和本次已收字节数。「重试并重启」从零开始，重新下载、校验并尝试安装同一候选。也可以「重新检查」获取新的发行信息，或打开发布页查看手动安装说明。
+自动重试时，页面显示「正在从头重新下载」，进度和速度从零重新计算。取消自动安装的选择对第二次尝试仍有效。下载或校验失败时，页面保留原因和最后一次收到数据时的字节数。后台检查会等到用户手动操作或重启应用后再恢复。若网络或代理暂时不可用，恢复后可选「重试并重启」，从零开始下载、校验并尝试安装同一候选。若校验失败，请「重新检查」获取新的发行信息，或打开发布页查看手动安装说明。
 
 ### 在命令行查询更新
 
 运行 `voiceport --json app capabilities` 检查当前 App 是否公布 `app_update`，然后用同一控制端点执行 `voiceport --json app update status`。这是进程内快照，只读当前版本、最近一次验证的发行版本及检查结果。新查询正在运行或失败时，如果仍有上次已知版本，`latest_version_stale` 为 `true`。启动后尚无成功查询时，`latest_version` 为 `null`。快照随 App 退出清除。
 
-需要重新查询时，明确执行一次 `voiceport --json app update check`，随后用 `app update status` 查看结果。退出码 0 表示请求已接收或快照已读取，查询结论见 `last_check_state` 和 `reason`。忙碌时检查请求返回退出码 4，并带有当前快照。两条命令与 App 的软件更新页共用状态。`app capabilities` 的 `app_open_workbench` 含 `updates` 时，可用 `voiceport app open updates` 直达。该命令只打开页面。用户在页面内确认下载和安装，重启前 App 会检查任务与待保留结果。完整字段见 [CLI 命令参考](../skills/voiceport/references/cli.md#app-commands-macos)。
+需要重新查询时，明确执行一次 `voiceport --json app update check`，随后用 `app update status` 查看结果。退出码 0 表示请求已接收或快照已读取，上次查询结论见 `last_check_state`。下载或验包失败时，`state` 为 `download_failed`，`reason` 给出本次失败原因，`last_check_state` 仍单独反映版本查询结果。忙碌时检查请求返回退出码 4，并带有当前快照。两条命令与 App 的软件更新页共用状态。`app capabilities` 的 `app_open_workbench` 含 `updates` 时，可用 `voiceport app open updates` 直达。该命令只打开页面。用户在页面内确认下载和安装，重启前 App 会检查任务与待保留结果。完整字段见 [CLI 命令参考](../skills/voiceport/references/cli.md#app-commands-macos)。
 
 ## 安装到同一个位置
 

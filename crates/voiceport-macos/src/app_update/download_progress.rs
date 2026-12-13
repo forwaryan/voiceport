@@ -4,12 +4,43 @@ use std::time::{Duration, Instant};
 const SAMPLE_INTERVAL: Duration = Duration::from_millis(500);
 const STALE_AFTER: Duration = Duration::from_secs(2);
 
-/// A single latest-value slot for this attempt, shared by the worker and menu.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DownloadRoute {
+    Release,
+    AssetApi,
+    GithubCli,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TransferOutcome {
+    Received,
+    TimedOut,
+    Connection,
+    Deadline,
+    Restricted,
+    RateLimited,
+    Response,
+    InvalidAsset,
+    CliFailure,
+}
+
+/// One slot per user action. A restart keeps the first attempt's final observation.
 #[derive(Clone, Default)]
-pub(crate) struct DownloadProgress(Arc<Mutex<DownloadSnapshot>>);
+pub(crate) struct DownloadProgress(Arc<Mutex<Transfer>>);
+
+#[derive(Default)]
+struct Transfer {
+    current: DownloadSnapshot,
+    previous: Option<DownloadSnapshot>,
+}
 
 #[derive(Clone, Copy, Default)]
 pub(crate) struct DownloadSnapshot {
+    pub(crate) attempt: u8,
+    pub(crate) route: Option<DownloadRoute>,
+    pub(crate) outcome: Option<TransferOutcome>,
+    pub(crate) last_progress: Option<Duration>,
+    started: Option<Instant>,
     pub(crate) received: u64,
     pub(crate) verifying: bool,
     pub(crate) total: Option<u64>,
@@ -20,7 +51,49 @@ pub(crate) struct DownloadSnapshot {
 
 impl DownloadProgress {
     pub(crate) fn set_total(&self, total: Option<u64>) {
-        self.0.lock().unwrap().total = total.filter(|&total| total > 0);
+        self.0.lock().unwrap().current.total = total.filter(|&total| total > 0);
+    }
+
+    pub(super) fn begin_attempt(&self, route: DownloadRoute) {
+        let mut slot = self.0.lock().unwrap();
+        let old = slot.current;
+        slot.previous = old.outcome.map(|_| old);
+        slot.current = DownloadSnapshot {
+            attempt: old.attempt + 1,
+            route: Some(route),
+            started: Some(Instant::now()),
+            total: old.total,
+            ..Default::default()
+        };
+    }
+
+    /// Only a confirmed network failure before a complete body permits a restart.
+    pub(super) fn finish_attempt(&self, outcome: TransferOutcome) -> bool {
+        let mut slot = self.0.lock().unwrap();
+        let current = &mut slot.current;
+        current.outcome = Some(outcome);
+        current.attempt == 1
+            && current.total.is_some_and(|size| current.received < size)
+            && matches!(
+                outcome,
+                TransferOutcome::TimedOut | TransferOutcome::Connection
+            )
+    }
+
+    pub(crate) fn previous_attempt(&self) -> Option<DownloadSnapshot> {
+        self.0.lock().unwrap().previous
+    }
+
+    /// Keep the last non-empty byte count visible if the restart never got a body.
+    pub(crate) fn failure_progress(&self) -> DownloadSnapshot {
+        let slot = self.0.lock().unwrap();
+        if slot.current.received == 0
+            && let Some(first) = slot.previous
+            && first.received > 0
+        {
+            return first;
+        }
+        slot.current
     }
 
     pub(crate) fn received(&self, bytes: u64) {
@@ -28,7 +101,7 @@ impl DownloadProgress {
     }
 
     fn received_at(&self, bytes: u64, now: Instant) {
-        let mut slot = self.0.lock().unwrap();
+        let slot = &mut self.0.lock().unwrap().current;
         if bytes <= slot.received {
             return;
         }
@@ -47,14 +120,15 @@ impl DownloadProgress {
         }
         slot.received = bytes;
         slot.last_chunk = Some(now);
+        slot.last_progress = slot.started.map(|start| now.duration_since(start));
     }
 
     pub(crate) fn verifying(&self) {
-        self.0.lock().unwrap().verifying = true;
+        self.0.lock().unwrap().current.verifying = true;
     }
 
     pub(crate) fn snapshot(&self) -> DownloadSnapshot {
-        *self.0.lock().unwrap()
+        self.0.lock().unwrap().current
     }
 }
 
@@ -111,6 +185,33 @@ mod tests {
         let next = resume + SAMPLE_INTERVAL;
         progress.received_at(1400, next);
         assert_eq!(progress.snapshot().rate(next), Some(400.0));
+    }
+
+    #[test]
+    fn retry_keeps_first_evidence_but_resets_bytes_rate_and_verification() {
+        let progress = DownloadProgress::default();
+        progress.set_total(Some(8));
+        progress.begin_attempt(DownloadRoute::Release);
+        let start = Instant::now();
+        progress.received_at(1, start);
+        progress.received_at(4, start + SAMPLE_INTERVAL);
+        assert!(progress.finish_attempt(TransferOutcome::TimedOut));
+        progress.begin_attempt(DownloadRoute::AssetApi);
+        let first = progress.previous_attempt().unwrap();
+        assert_eq!(first.received, 4);
+        assert_eq!(first.rate(start + SAMPLE_INTERVAL), Some(6.0));
+        assert_eq!(progress.failure_progress().received, 4);
+        let fresh = progress.snapshot();
+        assert_eq!(fresh.percent(), Some(0));
+        assert_eq!(fresh.rate(start), None);
+        assert_eq!(fresh.last_progress, None);
+        progress.received(1);
+        assert_eq!(progress.failure_progress().received, 1);
+        progress.received(8);
+        assert!(!progress.finish_attempt(TransferOutcome::Received));
+        assert_eq!(progress.snapshot().percent(), Some(99));
+        progress.verifying();
+        assert_eq!(progress.snapshot().percent(), Some(100));
     }
 
     #[test]
