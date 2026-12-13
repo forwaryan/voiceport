@@ -1,5 +1,5 @@
 import argparse
-from contextlib import nullcontext
+from contextlib import nullcontext, redirect_stderr, redirect_stdout
 import io
 import json
 from pathlib import Path
@@ -20,6 +20,17 @@ IDENTITY = 'A' * 40
 
 
 class PreviewTests(unittest.TestCase):
+    def test_preview_cli_reports_exception_message_or_type(self):
+        argv = ['preview_macos.py', 'run', '--previous-source', 'previous', '--previous-zip', 'old.zip',
+                '--previous-sha256', '0' * 64, '--identity', IDENTITY, '--signing-home', '.', '--rust-bin', '.']
+        for error, reason in ((KeyboardInterrupt(), 'KeyboardInterrupt'), (ValueError('probe failed'), 'probe failed')):
+            stdout, stderr = io.StringIO(), io.StringIO()
+            with self.subTest(error=error), patch.object(sys, 'argv', argv), \
+                 patch.object(preview, 'prepare', side_effect=error), redirect_stdout(stdout), redirect_stderr(stderr):
+                self.assertEqual(preview.main(), 1)
+                self.assertEqual(stdout.getvalue(), '')
+                self.assertEqual(stderr.getvalue(), f'Preview failed: {reason}\n')
+
     def test_probe_uses_login_home_for_only_native_sign_and_stops_on_failure(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

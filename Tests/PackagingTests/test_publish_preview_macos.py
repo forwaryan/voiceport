@@ -198,13 +198,32 @@ class PublishTests(unittest.TestCase):
         return result, stdout.getvalue(), stderr.getvalue()
 
     @unittest.skipUnless(sys.platform == 'darwin', 'publication CLI uses macOS')
+    def test_cli_reports_interrupted_upload_and_resumes_without_repeating_it(self):
+        self.github.create_draft()
+        self.github.interrupt = ARCHIVE
+        with patch.object(publish, 'verify_public', return_value={}) as verify:
+            result, output, error = self.run_publication_cli()
+            self.assertEqual((result, output, error), (1, '', 'Preview publication failed: KeyboardInterrupt\n'))
+            attempt = publish.json_file(self.journal)['attempts'][-1]
+            self.assertEqual((attempt['action'], attempt['name'], attempt['status']), ('upload', ARCHIVE, 'intent'))
+            verify.assert_not_called()
+
+            self.github.interrupt = None
+            result, _, error = self.run_publication_cli()
+            self.assertEqual(result, 0, error)
+            verify.assert_called_once()
+        self.assertEqual(self.github.writes, [*sorted(NAMES), 'publish'])
+        attempts = publish.json_file(self.journal)['attempts']
+        self.assertEqual([a['status'] for a in attempts if a.get('name') == ARCHIVE], ['observed'])
+
+    @unittest.skipUnless(sys.platform == 'darwin', 'publication CLI uses macOS')
     def test_resumes_acknowledged_public_release_after_newer_latest(self):
         self.matched_draft()
         # The first call publishes as Latest but cannot download the public files.
         with patch.object(publish.subprocess, 'run', side_effect=OSError('interrupted download')) as download:
             result, _, error = self.run_publication_cli()
         self.assertEqual(result, 1)
-        self.assertIn('interrupted download', error)
+        self.assertEqual(error, 'Preview publication failed: interrupted download\n')
         download.assert_called_once()
         state = publish.json_file(self.journal)
         self.assertEqual(state['attempts'][-1]['status'], 'acknowledged')
