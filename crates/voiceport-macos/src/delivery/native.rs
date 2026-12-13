@@ -677,28 +677,32 @@ pub(super) fn capture_repaste(expected: &model::ApplicationTarget) -> Result<Cap
     captured_target(pid, bundle, element, monitor, true, None)
 }
 
-// The Orca terminal's hidden input forwards keystrokes without retaining the
-// terminal buffer. Localized labels must not turn an unrelated editor into an
-// unacknowledged append target. Keep the original English route intact.
-fn orca_terminal(element: &OwnedCf, description: &str) -> Result<bool, Failure> {
+#[derive(PartialEq, Eq)]
+enum OrcaField {
+    Editor,
+    Terminal,
+    // A localized name alone also matches ordinary web inputs. Bind the
+    // original label but decide the route only after a guarded snapshot.
+    Unmarked(String),
+}
+
+fn orca_field(element: &OwnedCf, description: &str) -> Result<OrcaField, Failure> {
     if !crate::acceptance::orca_terminal_label(description) {
-        return Ok(false);
+        return Ok(OrcaField::Editor);
     }
     if description == "Terminal input" {
-        return Ok(true);
+        return Ok(OrcaField::Terminal);
     }
     let role = attribute(element.0, "AXRole")
         .ok()
         .and_then(|value| value.string(100))
         .ok_or(Failure::Role)?;
     if role != "AXTextField" || !focus::web_content(element)? {
-        return Ok(false);
+        return Ok(OrcaField::Editor);
     }
-    // Some Chromium builds also expose the actual DOM classes. A different
-    // control with the same accessible name must not override that evidence.
     match attribute(element.0, "AXDOMClassList") {
-        Err(AX_UNSUPPORTED) => Ok(true),
-        Err(AX_NO_VALUE) => Ok(false),
+        Err(AX_UNSUPPORTED) => Ok(OrcaField::Unmarked(description.to_owned())),
+        Err(AX_NO_VALUE) => Ok(OrcaField::Editor),
         Err(_) => Err(Failure::Role),
         Ok(classes) => {
             use core_foundation::array::{CFArrayContainsValue, CFArrayGetCount, CFArrayGetTypeID};
@@ -713,7 +717,11 @@ fn orca_terminal(element: &OwnedCf, description: &str) -> Result<bool, Failure> 
                     location: 0,
                     length: CFArrayGetCount(array),
                 };
-                Ok(CFArrayContainsValue(array, range, marker.as_CFTypeRef()) != 0)
+                if CFArrayContainsValue(array, range, marker.as_CFTypeRef()) != 0 {
+                    Ok(OrcaField::Terminal)
+                } else {
+                    Ok(OrcaField::Editor)
+                }
             }
         }
     }
@@ -739,11 +747,11 @@ fn captured_target(
     } else {
         None
     };
-    let terminal = match description.as_deref() {
-        Some(label) => orca_terminal(&element, label)?,
-        None => false,
+    let field = match description.as_deref() {
+        Some(label) => orca_field(&element, label)?,
+        None => OrcaField::Editor,
     };
-    if repaste && terminal {
+    if repaste && field != OrcaField::Editor {
         return Err(Failure::Selection);
     }
     // Fix the generic route before mutation, but never replace Orca's dedicated
@@ -763,7 +771,7 @@ fn captured_target(
         pid,
         bundle,
         element,
-        terminal,
+        field,
         // All targets are monitored before the first snapshot. Reuse the
         // preparation monitor without restarting it or losing invalidation.
         monitor: Some(monitor),
@@ -774,11 +782,24 @@ fn captured_target(
     // The explicit action takes its initial selection snapshot in the owned
     // span or keyboard session. Do not read a second, replaceable baseline here.
     if !repaste {
-        target.read()?;
+        let initial = target.read()?;
+        // A validated empty snapshot necessarily has a 0/0 selection. Drafts
+        // and selected text keep the normal final-only web keyboard readback.
+        if matches!(target.field, OrcaField::Unmarked(_)) && !initial.text.is_empty() {
+            return Ok(Captured::Keyboard(
+                Box::new(KeyboardTarget::new(target, None)),
+                KeyboardPacing::Chunked,
+            ));
+        }
     }
-    if terminal {
-        target.current()?;
-        Ok(Captured::Terminal(Box::new(target)))
+    if target.field != OrcaField::Editor {
+        let mut terminal = OrcaTerminal {
+            target,
+            sent: String::new(),
+            echoed: false,
+        };
+        terminal.current()?;
+        Ok(Captured::Terminal(Box::new(terminal)))
     } else {
         let role = attribute(target.element.0, "AXRole")
             .ok()
@@ -950,7 +971,7 @@ struct NativeTarget {
     pid: libc::pid_t,
     bundle: String,
     element: OwnedCf,
-    terminal: bool,
+    field: OrcaField,
     monitor: Option<UserMonitor>,
     acceptance: Option<acceptance_target::Binding>,
     pending: Option<PendingWrite>,
@@ -1016,15 +1037,17 @@ impl PendingWrite {
 }
 
 impl NativeTarget {
-    fn is_terminal(&self) -> Result<bool, Failure> {
-        if self.bundle != ORCA {
-            return Ok(false);
+    fn check_field(&self) -> Result<(), Failure> {
+        if self.bundle == ORCA {
+            let description = attribute(self.element.0, "AXDescription")
+                .ok()
+                .and_then(|v| v.string(1_000))
+                .ok_or(Failure::Role)?;
+            if orca_field(&self.element, &description)? != self.field {
+                return Err(Failure::Focus);
+            }
         }
-        let description = attribute(self.element.0, "AXDescription")
-            .ok()
-            .and_then(|v| v.string(1_000))
-            .ok_or(Failure::Role)?;
-        orca_terminal(&self.element, &description)
+        Ok(())
     }
 
     fn validate(&self) -> Result<(), Failure> {
@@ -1056,9 +1079,7 @@ impl NativeTarget {
                 return Err(Failure::FocusElementChanged);
             }
         }
-        if self.is_terminal()? != self.terminal {
-            return Err(Failure::Focus);
-        }
+        self.check_field()?;
         let role = attribute(self.element.0, "AXRole")
             .ok()
             .and_then(|v| v.string(100))
@@ -1296,21 +1317,41 @@ fn unicode_events(raw: &str) -> Result<(OwnedCf, OwnedCf, OwnedCf), Failure> {
     Ok((source, down, up))
 }
 
-impl TerminalTarget for NativeTarget {
+struct OrcaTerminal {
+    target: NativeTarget,
+    sent: String,
+    echoed: bool,
+}
+
+impl TerminalTarget for OrcaTerminal {
+    fn allows_preview(&self) -> bool {
+        self.target.field == OrcaField::Terminal
+    }
+
     fn current(&mut self) -> Result<(), Failure> {
-        self.monitor
+        self.target
+            .monitor
             .as_ref()
             .ok_or(Failure::Monitor)?
             .check("terminal")?;
-        self.read()?;
-        if !self.is_terminal()? {
-            return Err(Failure::Focus);
+        let snapshot = self.target.read()?;
+        self.target.check_field()?;
+        // An unmarked xterm helper can stay empty. If a field does echo, it
+        // must retain exactly our prefix with the caret at its end from then on.
+        if !self.allows_preview() && (self.echoed || !snapshot.text.is_empty()) {
+            if snapshot.text != self.sent
+                || snapshot.selection.length != 0
+                || snapshot.selection.location != self.sent.encode_utf16().count()
+            {
+                return Err(Failure::Ownership);
+            }
+            self.echoed = true;
         }
         Ok(())
     }
 
     fn idle(&mut self) -> Result<(), Failure> {
-        let monitor = self.monitor.as_ref().ok_or(Failure::Monitor)?;
+        let monitor = self.target.monitor.as_ref().ok_or(Failure::Monitor)?;
         if let Some(controls) = &monitor.activity.menu
             && let Some(mtm) = MainThreadMarker::new()
             && (controls.panel_window.get() > 0 || controls.restoring_for_stop.get())
@@ -1336,25 +1377,43 @@ impl TerminalTarget for NativeTarget {
 
     fn post(&mut self, raw: &str) -> Result<(), Failure> {
         self.current()?;
-        #[cfg(test)]
-        if acceptance_fixture::active() {
-            self.current()?;
-            return acceptance_fixture::post(self.pid, raw);
-        }
-        let (_source, down, up) = unicode_events(raw)?;
-        // Construct both events before posting either; key-up must pair a
-        // posted key-down even if a later validation would fail. The next
-        // chunk waits for another main run-loop turn and monitor callbacks.
-        self.current()?;
-        unsafe {
-            CGEventPostToPid(self.pid, down.0);
-            CGEventPostToPid(self.pid, up.0);
+        self.post_events(raw)?;
+        if !self.allows_preview() {
+            self.sent.push_str(raw);
         }
         Ok(())
     }
 
     fn end(&mut self) {
-        self.monitor = None;
+        self.target.monitor = None;
+    }
+}
+
+impl OrcaTerminal {
+    fn check_before_post(&mut self) -> Result<(), Failure> {
+        self.current()?;
+        if !self.allows_preview() && modifiers::held(KeyboardTarget::physical_modifiers()) {
+            return Err(Failure::ModifiersHeld);
+        }
+        Ok(())
+    }
+
+    fn post_events(&mut self, raw: &str) -> Result<(), Failure> {
+        #[cfg(test)]
+        if acceptance_fixture::active() {
+            self.check_before_post()?;
+            return acceptance_fixture::post(self.target.pid, raw);
+        }
+        let (_source, down, up) = unicode_events(raw)?;
+        // Construct both events before posting either; key-up must pair a
+        // posted key-down even if a later validation would fail. The next
+        // chunk waits for another main run-loop turn and monitor callbacks.
+        self.check_before_post()?;
+        unsafe {
+            CGEventPostToPid(self.target.pid, down.0);
+            CGEventPostToPid(self.target.pid, up.0);
+        }
+        Ok(())
     }
 }
 

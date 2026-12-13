@@ -27,6 +27,7 @@ struct State {
     role: &'static str,
     web: bool,
     dom_class: Option<&'static str>,
+    unreadable: Option<&'static str>,
     echo: bool,
     move_window_after_read: Option<usize>,
     posts: usize,
@@ -66,6 +67,7 @@ impl Fixture {
                 role: "AXTextArea",
                 web: true,
                 dom_class: None,
+                unreadable: None,
                 echo: true,
                 move_window_after_read: None,
                 posts: 0,
@@ -265,6 +267,9 @@ pub(super) fn application_element(pid: i32, key: &str) -> Option<Result<OwnedCf,
 pub(super) fn attribute(element: CFTypeRef, name: &str) -> Option<Result<OwnedCf, i32>> {
     STATE.with_borrow_mut(|slot| {
         let state = slot.as_mut()?;
+        if state.unreadable == Some(name) {
+            return Some(Err(AX_NO_VALUE));
+        }
         let value = match (handle(element), name) {
             (WINDOW | OTHER_WINDOW, "AXTitle") => string(&state.prefs.orca_window_title),
             (WINDOW, "AXIdentifier") => string(&format!(

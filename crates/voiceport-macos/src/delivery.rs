@@ -443,7 +443,11 @@ impl Delivery {
             }
             Some(Session::Terminal(terminal)) => (
                 terminal.update(text, false),
-                "正在向原 Orca 终端追加稳定文字；不会删除内容或自动发送。",
+                if terminal.allows_preview() {
+                    "正在向原 Orca 终端追加稳定文字；不会删除内容或自动发送。"
+                } else {
+                    "实时预览保留在面板；停录后输入最终文字。"
+                },
             ),
             Some(Session::Keyboard(input)) => {
                 let result = input.verify();
@@ -483,6 +487,9 @@ impl Delivery {
             Session::MenuPaste(paste) => {
                 let result = paste.verify();
                 self.result_message(result, "正在等待最终文字，完成后复制并请求原输入位置粘贴。")
+            }
+            Session::Terminal(terminal) if !terminal.allows_preview() => {
+                "正在等待最终转写，完成后输入原光标。".into()
             }
             Session::Terminal(terminal) => {
                 let result = terminal.flush();

@@ -97,7 +97,7 @@ pub(super) fn capture(
         pid,
         bundle: ORCA.into(),
         element,
-        terminal: false,
+        field: OrcaField::Editor,
         monitor: Some(monitor),
         acceptance: Some(Binding {
             launch,
