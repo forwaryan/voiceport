@@ -339,7 +339,7 @@ Compare `preferred_uid` with `active_route`. When asked to change the next recor
 
 When asked to check for a release, verify that `data.app_update` includes `check`, run `vp_same && vp app update check` once, and read `app update status` for `last_check_state` and `reason`. To show the GUI for the user's confirmation of download or install, use `vp_same && vp app open updates` when `data.app_open_workbench` includes `updates`. This foregrounds the app.
 
-For a stalled release check, save the check ID from Software Updates or `data.trace.trace_id` and use `voiceport --json app update trace TRACE_ID` with the same socket, even after exit. See the [offline trace guide](operation-trace.md) to interpret the lookup. A successful read only confirms the query.
+For a stalled update, save the current ID from Software Updates or `data.trace.trace_id` and use `voiceport --json app update trace TRACE_ID` with the same socket, even after exit. See the [offline trace guide](operation-trace.md) to interpret the last recorded stage. A successful read only confirms the query.
 
 ## Install the matching Skill
 

@@ -143,7 +143,7 @@ impl Page {
         root.addSubview(&progress);
         let detail = label("voiceport.update.detail", 308., 92., 13.);
         detail.setTextColor(Some(&NSColor::secondaryLabelColor()));
-        let trace_label = owner.label(&root, "检查 Trace ID", rect(16., top - 340., 94., 22.), 13.);
+        let trace_label = owner.label(&root, "更新 Trace ID", rect(16., top - 340., 94., 22.), 13.);
         trace_label.setAutoresizingMask(anchor);
         trace_label.setTextColor(Some(&NSColor::secondaryLabelColor()));
         let trace: Retained<UpdateTraceField> = unsafe {

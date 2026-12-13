@@ -1,0 +1,201 @@
+use super::*;
+use std::{fs, os::unix::fs::PermissionsExt};
+
+fn instance() -> (tempfile::TempDir, Journal) {
+    let dir = tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir_in(if cfg!(target_os = "macos") {
+            "/private/tmp"
+        } else {
+            "/tmp"
+        })
+        .unwrap();
+    let journal = Journal::for_socket(&dir.path().canonicalize().unwrap().join("control.sock"));
+    (dir, journal)
+}
+
+#[test]
+fn only_a_matching_retained_handoff_can_continue() {
+    let (_dir, journal) = instance();
+    let (_other_dir, other) = instance();
+    let check = Trace::start(Some(journal.clone()), Origin::CliCheck, "1.0.0");
+    let download = Trace::download(
+        Some(journal.clone()),
+        "1.0.0",
+        "1.0.1",
+        Some(check.id()),
+        None,
+    );
+    download.record(Event::Ready);
+    let install = Trace::install(Some(journal.clone()), "1.0.1", Some(download.id()));
+    let id = install.id();
+    assert_ne!(id, download.id());
+    install.record(Event::Handoff);
+    assert!(journal.resume_install(id, "1.0.1").is_none());
+    install.record(Event::HelperStarted);
+    drop(install);
+    assert!(journal.resume_install(check.id(), "1.0.1").is_none());
+    assert!(journal.resume_install(download.id(), "1.0.1").is_none());
+    assert!(other.resume_install(id, "1.0.1").is_none());
+    assert!(journal.resume_install(id, "1.0.2").is_none());
+    let helper = journal.resume_install(id, "1.0.1").unwrap();
+    helper.record(Event::Shutdown { acknowledged: true });
+    helper.record(Event::Replaced);
+    helper.record(Event::LaunchRequested);
+    drop(helper); // Interrupted before readback. A later check cannot complete this operation.
+    let later = Trace::start(Some(journal.clone()), Origin::AutomaticCheck, "1.0.1");
+    assert_ne!(id, later.id());
+    assert!(journal.resume_install(id, "1.0.1").is_none());
+    let report = journal.query(id).unwrap();
+    assert!(report.start_retained);
+    assert!(
+        matches!(report.events[0].event, Event::InstallStarted { download_id: Some(link), .. } if link == download.id())
+    );
+    assert!(matches!(
+        report.events.last().unwrap().event,
+        Event::LaunchRequested
+    ));
+    assert!(
+        report
+            .events
+            .iter()
+            .all(|row| row.trace_id == id && !matches!(row.event, Event::RestartConfirmed))
+    );
+    assert!(
+        report
+            .events
+            .windows(2)
+            .all(|pair| pair[0].elapsed_ms <= pair[1].elapsed_ms)
+    );
+    assert_eq!(
+        report
+            .events
+            .iter()
+            .filter(|row| row.helper_elapsed_ms.is_some())
+            .count(),
+        3
+    );
+}
+
+#[test]
+fn samples_are_bounded_and_cannot_hide_terminal_evidence() {
+    use TransferStage::*;
+    let (_dir, journal) = instance();
+    let private = "https://PRIVATE.invalid/a?sig=PRIVATE";
+    let trace = Trace::download(Some(journal.clone()), private, private, None, None);
+    let transfer = |stage| Event::Transfer {
+        stage,
+        attempt: 1,
+        received: u64::MAX,
+        total: Some(u64::MAX),
+        last_progress_ms: Some(u64::MAX),
+        idle_ms: Some(u64::MAX),
+    };
+    let mut budget = Samples::default();
+    assert!(budget.admit(&transfer(Progress), 0));
+    assert!(!budget.admit(&transfer(Progress), 5999));
+    for n in 1..100 {
+        assert!(budget.admit(&transfer(Progress), n * 6000));
+    }
+    assert!(!budget.admit(&transfer(Progress), 600_000));
+    for _ in 0..1000 {
+        trace.record(transfer(FirstBody));
+        trace.record(transfer(Progress));
+        trace.record(transfer(Stalled));
+    }
+    trace.record(transfer(BodyComplete));
+    trace.record(transfer(CliExited));
+    trace.record(transfer(Received));
+    trace.record(Event::VerificationStarted);
+    trace.record(Event::Failed {
+        reason: Failure::Verification,
+    });
+    let rows = journal.query(trace.id()).unwrap().events;
+    assert_eq!(rows.len(), 2 + 1 + 16 + 5);
+    assert!(matches!(
+        rows.last().unwrap().event,
+        Event::Failed {
+            reason: Failure::Verification
+        }
+    ));
+    let raw = fs::read_to_string(journal.0.current_path()).unwrap();
+    assert!(!raw.contains("PRIVATE"));
+    assert!(raw.lines().all(|line| line.len() < 1024));
+    assert!(raw.lines().map(str::len).max().unwrap() * 150 < 64 * 1024);
+    assert!(!trace.write_failed());
+    // Exhausted transitions are intentionally dropped, even on a writable journal.
+    trace.record(Event::WaitingForInstall);
+    assert!(!trace.write_failed());
+    assert_eq!(journal.query(trace.id()).unwrap().events.len(), rows.len());
+}
+
+#[test]
+fn contention_drops_an_admitted_event_without_stopping_the_update() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+    let (_dir, journal) = instance();
+    let trace = Trace::download(Some(journal.clone()), "1.0.0", "1.1.0", None, None);
+    trace.record(Event::Ready);
+    trace.record(Event::WaitingForInstall);
+    assert!(!trace.write_failed());
+    let before = journal.query(trace.id()).unwrap().events;
+    assert_eq!(before.len(), 3);
+    assert!(matches!(before[2].event, Event::WaitingForInstall));
+    let lock = fs::File::open(journal.0.current_path().with_extension("lock")).unwrap();
+    lock.try_lock().unwrap();
+    let (tx, rx) = mpsc::channel();
+    std::thread::scope(|scope| {
+        let operation = &trace;
+        scope.spawn(move || {
+            operation.record(Event::WaitingForInstall);
+            tx.send(operation.write_failed()).unwrap();
+        });
+        let outcome = rx.recv_timeout(Duration::from_secs(2));
+        drop(lock);
+        assert_eq!(outcome, Ok(true));
+    });
+    assert_eq!(
+        journal.query(trace.id()).unwrap().events.len(),
+        before.len()
+    );
+    trace.record(Event::WaitingForInstall);
+    trace.record(Event::Handoff);
+    let rows = journal.query(trace.id()).unwrap().events;
+    assert_eq!(rows.len(), 5);
+    assert!(matches!(rows[3].event, Event::WaitingForInstall));
+    assert!(matches!(rows[4].event, Event::Handoff));
+    assert!(trace.write_failed()); // Earlier evidence is still missing.
+}
+
+#[test]
+fn rotated_or_incomplete_handoffs_never_create_a_new_origin() {
+    let (_dir, journal) = instance();
+    let broken = Trace::install(Some(journal.clone()), "1.2.3", None);
+    broken.record(Event::HelperStarted);
+    assert!(journal.resume_install(broken.id(), "1.2.3").is_none());
+    let operation = Trace::download(Some(journal.clone()), "1.0.0", "1.2.3", None, None);
+    let id = operation.id();
+    let rotate = || {
+        let path = journal.0.current_path();
+        let previous = path.with_added_extension("previous");
+        let last = fs::read(&previous).ok();
+        for _ in 0..600 {
+            let _ = Trace::start(Some(journal.clone()), Origin::CliCheck, "1.0.0");
+            if fs::read(&previous).ok() != last {
+                return;
+            }
+        }
+        panic!("rotation missing");
+    };
+    rotate();
+    operation.record(Event::Handoff);
+    operation.record(Event::HelperStarted);
+    assert!(journal.resume_install(id, "1.2.3").is_some());
+    rotate();
+    let partial = journal.query(id).unwrap();
+    assert!(!partial.start_retained);
+    assert_eq!(partial.events.len(), 2);
+    assert!(journal.resume_install(id, "1.2.3").is_none());
+    rotate();
+    assert_eq!(journal.query(id).unwrap_err().exit_code(), 6);
+}

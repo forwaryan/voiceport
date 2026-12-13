@@ -2,9 +2,9 @@
 
 This guide is available offline with `voiceport skills get trace` or in the installed Skill's `references/operation-trace.md`.
 
-## Inspect a release check on macOS
+## Inspect an update on macOS
 
-On 软件更新 select the UUID beside 检查 Trace ID and press ⌘C, or read `data.trace.trace_id` from `app update status`. This ID covers the release lookup only. Download and installation results are outside its scope. Save it before requesting another check. A busy rejection keeps the current ID. Older builds can omit `trace`.
+On 软件更新 select the UUID beside 更新 Trace ID and press ⌘C, or read `data.trace.trace_id` from `app update status`. Save it before starting another operation. A busy rejection keeps the current ID. Older builds may omit `trace` or only record release checks.
 
 ```sh
 voiceport --json app update status
@@ -12,6 +12,8 @@ voiceport --json app update trace TRACE_ID
 ```
 
 Use the same `--socket ABSOLUTE_PATH` before `app` in both commands for a custom instance. The second command reads local records without contacting the App or GitHub. It works after exit. Read `data.events` in order and compare `elapsed_ms` within this ID. The `started` event records `origin` (`manual_check`, `automatic_check` or `cli_check`) and `current_version`. The `checked` event records `outcome` and the verified `latest_version`. `unsupported_installation`, `worker_unavailable` and `interrupted` identify local failures. `lookup_failed` leaves the exact cause unknown. A failed lookup has no new `latest_version` even if the live snapshot retains a stale one.
+
+`download_started.check_id` identifies the check that supplied the candidate. Automatic retries and automatic installation keep the download ID. A manual retry links back with `retry_of`, and a manual installation uses `install_started.download_id`. Cancelling automatic installation leaves the download running. `ready` means the verified package is staged. After `helper_started`, look for `shutdown.acknowledged` and the restart result. Only `restart_confirmed` confirms the expected replacement is running. A launch request or restored backup alone cannot establish that. `helper_elapsed_ms` measures the helper segment. `elapsed_ms` continues from the last recorded value and excludes the unknown handoff gap.
 
 Missing events leave the outcome unknown. Check `data.start_retained` and the live `data.trace.write_failed` flag. The private journal keeps two batches of up to 64 KiB each, separate from dictation. `not_found` (6) means no matching retained rows, `busy` (4) allows a later read, and `trace_unavailable` means the journal could not be read safely. Do not run a new check just to read an old trace.
 

@@ -246,7 +246,7 @@ impl Delegate {
         &self,
         version: &str,
         reject_refresh: impl FnOnce(),
-    ) {
+    ) -> [String; 2] {
         let mtm = self.mtm();
         let menu = NSMenu::new(mtm);
         menu.setAutoenablesItems(false);
@@ -392,6 +392,8 @@ impl Delegate {
         assert_eq!(failed["busy"], false);
         assert_eq!(failed["state"], "download_failed");
         assert_eq!(failed["reason"], "合成夹具校验失败。");
+        assert_eq!(failed["trace"], busy["trace"]);
+        self.verify_update_trace_field(failed["trace"]["trace_id"].as_str());
         read(&|page| {
             assert!(
                 page.detail
@@ -408,6 +410,11 @@ impl Delegate {
         assert!(self.take_staged_for_install(false).is_none());
 
         let (done, retry) = begin();
+        let retry_status = self.update_snapshot();
+        assert_ne!(retry_status["trace"]["trace_id"], busy["trace"]["trace_id"]);
+        self.verify_update_trace_field(retry_status["trace"]["trace_id"].as_str());
+        let mut expected_retry = busy.clone();
+        expected_retry["trace"]["trace_id"] = retry_status["trace"]["trace_id"].clone();
         retry.set_total(None);
         retry.received(500);
         std::thread::sleep(Duration::from_millis(550));
@@ -427,7 +434,7 @@ impl Delegate {
             assert!(page.progress.isHidden());
             assert!(!page.install.isEnabled());
         });
-        assert_eq!(self.update_snapshot(), busy);
+        assert_eq!(self.update_snapshot(), expected_retry);
         assert!(item.isEnabled());
         retry.verifying();
         std::thread::sleep(DOWNLOAD_REFRESH);
@@ -466,6 +473,7 @@ impl Delegate {
             assert!(page.install.isEnabled());
             assert!(!page.download.isEnabled());
         });
+        assert_eq!(self.update_snapshot()["trace"], retry_status["trace"]);
         reject_refresh();
         assert!(self.take_staged_for_install(true).is_none());
         let prepared = self
@@ -479,5 +487,6 @@ impl Delegate {
         println!(
             "PASS detached AppKit update views: versions, bytes, speed, stall, reopen, unknown total, verifying, failure/retry, and staged-only installation gate"
         );
+        [busy, retry_status].map(|value| value["trace"]["trace_id"].as_str().unwrap().to_owned())
     }
 }

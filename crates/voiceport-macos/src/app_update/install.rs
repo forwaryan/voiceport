@@ -11,7 +11,35 @@ use std::path::{Path, PathBuf};
 use std::process::{ChildStdin, Command, Stdio};
 use std::time::{Duration, Instant};
 use tempfile::{Builder, TempDir};
-use voiceport_control::{Action, transport};
+use voiceport_control::{
+    Action,
+    trace::update::{Event, Failure, Journal, Trace},
+    transport,
+};
+
+// Optional diagnostic context for this one helper. The six installation
+// arguments, control endpoint, receipt and normal-quit byte remain unchanged.
+const TRACE_ENV: &str = "VOICEPORT_UPDATE_TRACE_ID";
+
+fn observe(trace: Option<&Trace>, event: Event) {
+    if let Some(trace) = trace {
+        trace.record(event);
+    }
+}
+
+fn bind_trace(command: &mut Command, trace: Option<&Trace>) {
+    command.env_remove(TRACE_ENV);
+    if let Some(trace) = trace {
+        command.env(TRACE_ENV, trace.id().to_string());
+    }
+}
+
+fn helper_trace(socket: &Path, version: &str, acknowledged: bool) -> Option<Trace> {
+    let id = std::env::var(TRACE_ENV).ok()?.parse().ok()?;
+    let trace = Journal::for_socket(socket).resume_install(id, version)?;
+    trace.record(Event::Shutdown { acknowledged });
+    acknowledged.then_some(trace)
+}
 
 use crate::file_acl as acl;
 
@@ -45,7 +73,27 @@ impl Staged {
         }
     }
 
-    pub(crate) fn handoff(&mut self, installed: &Path) -> Result<ChildStdin> {
+    pub(crate) fn handoff(
+        &mut self,
+        installed: &Path,
+        trace: Option<&Trace>,
+    ) -> Result<ChildStdin> {
+        observe(trace, Event::Handoff);
+        let result = self.spawn_helper(installed, trace);
+        observe(
+            trace,
+            if result.is_ok() {
+                Event::HelperStarted
+            } else {
+                Event::Failed {
+                    reason: Failure::Handoff,
+                }
+            },
+        );
+        result
+    }
+
+    fn spawn_helper(&mut self, installed: &Path, trace: Option<&Trace>) -> Result<ChildStdin> {
         let target = PersonalInstall::current(installed)?;
         target.staging_bundle(self.directory.path())?;
         if target.verify()? != self.original {
@@ -54,7 +102,9 @@ impl Staged {
         let executable = installed.join(MAIN);
         let original = &self.original;
         let other = self.directory.path();
-        let mut helper = Command::new(&executable)
+        let mut cmd = Command::new(&executable);
+        bind_trace(&mut cmd, trace);
+        let mut helper = cmd
             .arg("--apply-staged-update")
             .arg(std::process::id().to_string())
             .arg(installed)
@@ -590,6 +640,7 @@ fn apply_after_quit(
     pid: i32,
     version: &str,
     original: BundleId,
+    trace: Option<&Trace>,
 ) -> Result<()> {
     if target.verify()? != original {
         return Err("安装位置已变化，未替换应用。");
@@ -606,6 +657,7 @@ fn apply_after_quit(
         }
         std::thread::sleep(Duration::from_millis(100));
     }
+    observe(trace, Event::OldProcessExited);
     // Keep manual and automatic installers out until launch or rollback settles.
     let installation = lock_installation(target)?;
     let socket = transport::default_path();
@@ -626,9 +678,14 @@ fn apply_after_quit(
             return Err(error);
         }
     };
+    observe(trace, Event::Replaced);
     let launch = reopen_verified(target, &replacement, open);
-    let confirmed = running_update(&target.app, &socket, pid, version)
-        && target.verify().is_ok_and(|id| id == replacement);
+    let confirmed = observe_launch(
+        trace,
+        launch,
+        || running_update(&target.app, &socket, pid, version),
+        || target.verify().is_ok_and(|id| id == replacement),
+    );
     finish_launch(launch, confirmed, || {
         restore_previous(
             target,
@@ -638,6 +695,7 @@ fn apply_after_quit(
             &original,
             &replacement,
         )?;
+        observe(trace, Event::RollbackRestored);
         if reopen_verified(target, &original, open).is_ok() {
             Err("无法确认新版启动，已恢复旧版并请求重新打开。")
         } else {
@@ -659,25 +717,74 @@ fn finish_launch(
     recover()
 }
 
-fn running_update(installed: &Path, socket: &Path, pid: i32, version: &str) -> bool {
+// Keep the existing installer decision even with an older status response.
+// Trace success additionally requires the expected control instance.
+struct Readback {
+    same_instance: bool,
+}
+
+fn match_update(
+    v: &serde_json::Value,
+    installed: &Path,
+    socket: &Path,
+    pid: i32,
+    version: &str,
+) -> Option<Readback> {
+    let new = v.get("pid")?.as_i64()?;
+    if new == i64::from(pid)
+        || v.get("version")?.as_str()? != version
+        || v.get("bundle_path").and_then(|x| x.as_str()) != installed.to_str()
+    {
+        return None;
+    }
+    Some(Readback {
+        same_instance: (2..=i64::from(i32::MAX)).contains(&new)
+            && installed.to_str().is_some()
+            && socket
+                .to_str()
+                .is_some_and(|expected| v.get("socket").and_then(|x| x.as_str()) == Some(expected)),
+    })
+}
+
+fn observe_launch(
+    trace: Option<&Trace>,
+    launch: Result<()>,
+    read: impl FnOnce() -> Option<Readback>,
+    verify: impl FnOnce() -> bool,
+) -> bool {
+    observe(
+        trace,
+        if launch.is_ok() {
+            Event::LaunchRequested
+        } else {
+            Event::LaunchUncertain
+        },
+    );
+    let reply = read();
+    let confirmed = reply.is_some() && verify();
+    observe(
+        trace,
+        if confirmed && reply.is_some_and(|r| r.same_instance) {
+            Event::RestartConfirmed
+        } else {
+            Event::RestartUnconfirmed
+        },
+    );
+    confirmed
+}
+
+fn running_update(installed: &Path, socket: &Path, pid: i32, version: &str) -> Option<Readback> {
     let deadline = Instant::now() + Duration::from_secs(15);
     loop {
-        if transport::call(socket, Action::Status)
+        if let Some(reply) = transport::call(socket, Action::Status)
             .ok()
             .filter(|r| r.status == "ok")
-            .map(|r| r.data)
-            .is_some_and(|v| {
-                v.get("version").and_then(|x| x.as_str()) == Some(version)
-                    && v.get("bundle_path").and_then(|x| x.as_str()) == installed.to_str()
-                    && v.get("pid")
-                        .and_then(|x| x.as_i64())
-                        .is_some_and(|new| new != i64::from(pid))
-            })
+            .and_then(|r| match_update(&r.data, installed, socket, pid, version))
         {
-            return true;
+            return Some(reply);
         }
         if Instant::now() >= deadline {
-            return false;
+            return None;
         }
         std::thread::sleep(Duration::from_millis(200));
     }
@@ -740,11 +847,20 @@ pub(crate) fn apply(args: &[String]) -> Result<()> {
         ino: ino.parse().map_err(|_| "应用身份无效。")?,
     };
     let acknowledged = confirmed_shutdown(io::stdin().lock(), 15_000);
+    let trace = helper_trace(&transport::default_path(), version, acknowledged);
     let result = if acknowledged {
-        apply_after_quit(&target, stage_dir, pid, version, original)
+        apply_after_quit(&target, stage_dir, pid, version, original, trace.as_ref())
     } else {
         Err("没有收到正常退出确认；未替换应用。")
     };
+    if let Err(error) = result {
+        let reason = if error == MANUAL_RECOVERY {
+            Failure::ManualRecovery
+        } else {
+            Failure::Installation
+        };
+        observe(trace.as_ref(), Event::Failed { reason });
+    }
     let message = result
         .as_ref()
         .map(|_| "新版已启动，旧应用包保留在此目录。\n")

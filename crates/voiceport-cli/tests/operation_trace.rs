@@ -142,6 +142,36 @@ fn check_update_trace(socket: &Path) {
     assert_eq!(query(socket, &id, 6)["error"]["code"], "not_found");
     assert_eq!(read("../invalid", 2)["error"]["code"], "invalid_arguments");
     assert!(!socket.exists());
+
+    let journal = Journal::for_socket(socket);
+    let download = Trace::download(
+        Some(journal.clone()),
+        private,
+        "1.2.3",
+        id.parse().ok(),
+        None,
+    );
+    let operation = download.id();
+    let key = operation.to_string();
+    download.record(Event::Ready);
+    download.record(Event::Handoff);
+    download.record(Event::HelperStarted);
+    drop(download);
+    let before = read(&key, 0);
+    assert_eq!(before["data"]["events"][0]["check_id"], id);
+    assert_eq!(before["data"]["events"][3]["event"], "helper_started");
+    let helper = journal.resume_install(operation, "1.2.3").unwrap();
+    helper.record(Event::Shutdown { acknowledged: true });
+    helper.record(Event::LaunchRequested);
+    helper.record(Event::RestartUnconfirmed);
+    drop(helper);
+    let after = read(&key, 0);
+    assert_eq!(after["data"]["trace_id"], key);
+    assert_eq!(after["data"]["start_retained"], true);
+    assert_eq!(after["data"]["events"][6]["event"], "restart_unconfirmed");
+    assert!(!after.to_string().contains("PRIVATE"));
+    assert_eq!(read(&id, 0), reply);
+    assert!(!socket.exists());
 }
 
 fn check_legacy_and_unverified_rows(socket: &Path) {

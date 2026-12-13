@@ -27,7 +27,7 @@ fn wait_for(fixture: &Fixture<'_>, expected: &str) -> Value {
     }
 }
 
-pub(super) fn verify(fixture: &Fixture<'_>, folder: &Path) -> [Value; 4] {
+pub(super) fn verify(fixture: &Fixture<'_>, folder: &Path) -> [Value; 6] {
     let installed = folder.join("Applications/VoicePort.app");
     let (requests, received) = mpsc::channel();
     fixture
@@ -223,9 +223,9 @@ pub(super) fn verify(fixture: &Fixture<'_>, folder: &Path) -> [Value; 4] {
     assert_eq!(incompatible["reason"], "此版本缺少 macOS arm64 更新包。");
     fixture.owner.verify_update_release_link(true);
     begin().send(Ok(release(newer, true))).unwrap();
-    wait_for(fixture, "update_available");
+    let candidate = wait_for(fixture, "update_available");
     drop(host);
-    fixture.owner.verify_update_progress_views(newer, || {
+    let [first_id, retry_id] = fixture.owner.verify_update_progress_views(newer, || {
         fs::rename(&installed, &moved).unwrap();
         let ready = fixture.call(CHECK, 7);
         assert_eq!(ready["data"]["state"], "ready_to_install");
@@ -245,5 +245,28 @@ pub(super) fn verify(fixture: &Fixture<'_>, folder: &Path) -> [Value; 4] {
     println!(
         "PASS production update IPC: versions, explicit lookup, duplicate busy, cached stale after refresh failure, no update, local newer, incompatible release, read-only status and untouched fixture bundle"
     );
-    [failure, success, invalid, start_only]
+    let [first, retry] = [&first_id, &retry_id].map(|key| {
+        let report = fixture.call(&["app", "update", "trace", key], 0)["data"].clone();
+        assert_eq!(report["trace_id"], key.as_str());
+        assert_eq!(
+            report["events"][0]["check_id"],
+            candidate["trace"]["trace_id"]
+        );
+        assert_eq!(report["events"][0]["event"], "download_started");
+        assert!(!report.to_string().contains("合成夹具"));
+        report
+    });
+    assert_eq!(first["events"][0]["retry_of"], Value::Null);
+    assert_eq!(
+        first["events"].as_array().unwrap().last().unwrap()["event"],
+        "failed"
+    );
+    assert_eq!(retry["events"][0]["retry_of"], first_id);
+    let rows = retry["events"].as_array().unwrap();
+    assert_eq!(rows[rows.len() - 2]["event"], "auto_install_cancelled");
+    assert_eq!(rows.last().unwrap()["event"], "ready");
+    println!(
+        "PASS update operation IDs link the candidate, failure, manual retry and cancelled auto-install"
+    );
+    [failure, success, invalid, start_only, first, retry]
 }
