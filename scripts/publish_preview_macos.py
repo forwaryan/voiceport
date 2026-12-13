@@ -380,7 +380,7 @@ def main():
                               elapsed_seconds=round(time.monotonic() - started, 3))), flush=True)
     except (OSError, ValueError, TypeError, KeyError, zipfile.BadZipFile, subprocess.SubprocessError,
             KeyboardInterrupt) as error:
-        print(f'Preview publication failed: {error or type(error).__name__}', file=sys.stderr)
+        print(f'Preview publication failed: {str(error) or type(error).__name__}', file=sys.stderr)
         return 1
     return 0
 

@@ -347,7 +347,7 @@ def main():
         print(json.dumps(result), flush=True)
     except (OSError, ValueError, AssertionError, KeyError, tarfile.TarError, zipfile.BadZipFile,
             subprocess.SubprocessError, KeyboardInterrupt) as error:
-        print(f'Preview failed: {error or type(error).__name__}', file=sys.stderr)
+        print(f'Preview failed: {str(error) or type(error).__name__}', file=sys.stderr)
         return 1
     return 0
 
