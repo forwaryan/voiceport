@@ -108,7 +108,10 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         use voiceport_control::{
             DeliveryReceipt, DeliveryState,
-            trace::{CopyKind, DeliveryCheck, DeliveryGuard, DeliveryMethod, Evidence, Outcome},
+            trace::{
+                CopyKind, DeliveryCheck, DeliveryGuard, DeliveryMethod, DeliveryProgress, Evidence,
+                Outcome,
+            },
         };
 
         let scope = tempfile::Builder::new()
@@ -123,6 +126,8 @@ mod tests {
         let mut observation = DeliveryObservation {
             receipt: DeliveryReceipt::default(),
             method: Some(DeliveryMethod::KeyboardFinal),
+            route: None,
+            progress: None,
             guard: None,
             check: None,
         };
@@ -142,6 +147,23 @@ mod tests {
         traces.continue_from(11, 12);
         assert_eq!(traces.get(12).unwrap().id(), id);
         traces.record(12, Event::TranscriptionStarted);
+        let mut terminal = DeliveryObservation {
+            receipt: DeliveryReceipt::default(),
+            method: Some(DeliveryMethod::Terminal),
+            route: None,
+            progress: None,
+            guard: None,
+            check: None,
+        };
+        for n in 1..=500 {
+            terminal.receipt.submitted(false);
+            terminal.progress = Some(DeliveryProgress {
+                expected_utf16: Some(10_000),
+                submitted_utf16: n * 20,
+                ..Default::default()
+            });
+            traces.observe_delivery(12, terminal, n == 500, None);
+        }
         traces.begin(13, Origin::Menu, true);
         let adjacent = traces.get(13).unwrap().id();
         assert_ne!(adjacent, id);
@@ -161,7 +183,15 @@ mod tests {
                 .iter()
                 .map(|row| row.generation)
                 .collect::<Vec<_>>(),
-            [11, 11, 11, 11, 12, 11]
+            [11, 11, 11, 11, 12, 12, 12, 11]
+        );
+        assert_eq!(
+            report.events[6].evidence,
+            Evidence::Operation(Event::Delivery {
+                observation: terminal,
+                settled: true,
+                duration_ms: None,
+            })
         );
         let final_receipt = DeliveryReceipt {
             submitted_operations: 2,

@@ -4752,8 +4752,21 @@ pub(crate) mod stop_failure_regression {
             let receipt = c.gui_dictation_receipt().unwrap();
             assert_eq!(receipt.method.as_deref(), Some("terminal"));
             assert_eq!(receipt.failure_stage.as_deref(), failure, "{case}");
+            let observation = c.delivery.trace_observation();
+            assert_eq!(observation.receipt, receipt.delivery, "{case}");
+            let progress = observation.progress.unwrap();
+            assert_eq!(progress.confirmed_utf16, None, "{case}");
+            assert_eq!(
+                progress.submitted_utf16,
+                if failure.is_none() { 4 } else { 0 },
+                "{case}"
+            );
+            assert_eq!(
+                progress.expected_utf16,
+                failure.is_none().then_some(4),
+                "{case}"
+            );
             if let Some(guard) = expected_guard {
-                let observation = c.delivery.trace_observation();
                 assert_eq!(observation.guard, Some(guard), "{case}");
                 assert_eq!(observation.check, Some(DeliveryCheck::MenuFocusRestore));
                 assert!(receipt.delivery.stopped, "{case}");

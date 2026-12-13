@@ -25,10 +25,37 @@ App 退出后可以继续查询。`not_found`（退出 6）表示这个实例的
 4. 最后一条结算的 `delivery` 显示提交、确认、停写标志与观察到的守卫。`confirmed` 表示全部提交操作都已读回。`submitted` 只确认请求已提交。`partiallySent` 与 `uncertain` 需要在目标位置检查。若 `keyboard_final` 显示 2 次提交、1 次确认且 `check=readback`，说明第二次写入提交后未成功确认。`check=menu_focus_restore` 标明停在菜单回到原输入位置的检查，`menu_restore_expired` 表示回切超过时限。`focus_application_changed` 和 `focus_element_changed` 分别表示观测到了不同的应用或元素，`focus_read_cannot_complete` 表示焦点查询返回 AX 无法完成，`focus_unknown` 表示现有证据无法细分。守卫只说明实际观测，发起原因仍需独立证据。已有写入不明时请先检查原输入框；主动复制产生的 `copied` 可按同一个 ID 和代次读回。[投递回执与恢复](INPUT_DELIVERY.md)
 5. 经授权后，用合成短句在隔离目标里走原快捷键或快捷面板流程。保留稳定对照与失败复现的两个 ID。修复后用同样的入口、条件和合成句再取新的 ID，比较首次异常阶段、边界、先后时序、提交/确认计数以及手动复制。需要验证用户原输入框接收时，由操作者查看目标。查询 Trace 本身无需读取目标、正文或剪贴板。
 
+## 分段写入停在哪里
+
+先用同一 ID 和 `generation` 找 `settled=true` 的最后一条 `delivery`。原有的 `method` 是选中的方式，`receipt` 记录状态、停写标志、提交和读回确认的**操作次数**。`check` 指向检查步骤，`guard` 记录实际观察到的停止原因。`duration_ms` 沿用最终投递阶段计时，可能为空。缺少结算事件时只能描述最后一次可见进度。工作台仍按操作显示回执，重试只沿用原尝试的投递证据。
+
+同一事件新增可选的 `route` 和 `progress`。旧 schema 1 日志可直接读回。缺项或 `null` 表示未观测，不按零补齐。以下为同一百字合成输入的对照，每字占一个 UTF-16 单元。
+
+| 合成条件 | 原有方式、次数（提交 / 确认）与结论 | 新增分类与依据 | 新增预期 / 提交 / 确认单元 | 快照比较 |
+| --- | --- | --- | --- | --- |
+| 网页输入框持续返回旧快照 | `keyboard_final` 1 / 0，`uncertain`，`check=readback`，`guard=readback` | `web_editor` / `web_ancestor` | 100 / 20 / 0 | `unchanged` |
+| 英文标签命中终端 | `terminal` 5 / 0，`submitted` | `terminal` / `terminal_label` | 100 / 100 / `null` | `null` |
+| 简繁中文标签、网页文本框和终端类均匹配 | `terminal` 5 / 0，`submitted` | `terminal` / `terminal_label_web_field_class` | 100 / 100 / `null` | `null` |
+| 同名空框不支持类查询，始终无回显 | `terminal` 5 / 0，`submitted` | `ambiguous_web_field` / `unmarked_empty_final_only` | 100 / 100 / `null` | `null` |
+| 同名空框提交两段后只回显第一段 | `terminal` 2 / 0，`partiallySent`，`check=pre_write`，`guard=ownership` | `ambiguous_web_field` / `unmarked_empty_final_only` | 100 / 40 / `null` | `shorter_prefix`，`observed_prefix_utf16=20` |
+| 同名网页框不支持类查询，已有草稿 | `keyboard_final` 5 / 5，`confirmed` | `web_editor` / `unmarked_nonempty` | 100 / 100 / 100 | `matched` |
+| 网页输入框逐段读回 | `keyboard_final` 5 / 5，`confirmed` | `web_editor` / `web_ancestor` | 100 / 100 / 100 | `matched` |
+| 应用编辑区逐标量读回 | `keyboard_final` 100 / 100，`confirmed` | `app_editor` / `app_rule` | 100 / 100 / 100 | `matched` |
+
+首行用普通网页框固定截断时的键盘路径。合成接收器在首段后分别保留 20 或 0 个单元，返回的旧快照和整条诊断相同。Trace 可以证明后续 80 个单元未提交，无法推算目标实际收到多少。同名空框落后回显的例子中，第三段写前检查停止追加。此时只能证明已提交 40、快照显示前 20，后续 60 未提交。检查原目标后再决定是否补写。复验使用 `cargo test --offline --locked -p voiceport-macos --test stop_failure -- --case orca-input-routes`，覆盖真实选路和投递代码，焦点、AX 和接收器均为替身，不代表桌面实测。
+
+- `route.target` 是捕获时的分类。`route.basis` 是实际命中的分支。`app_rule` 表示应用兼容规则，`web_ancestor` 表示网页控件检查。`method=terminal` 包含已识别终端和只投递最终稿的同名空框。后者的真实用途未知，预览和停录时都不向它追加本地草稿。[当前选路条件](INPUT_DELIVERY.md#输入路径)
+- `progress.expected_utf16` 是经自动输入规整的最终载荷长度。`submitted_utf16` 累加成功提交段的长度，终端已提交的稳定预览只计一次。没有可用最终稿时总量未知。`confirmed_utf16` 只累计整段文字及选区都读回匹配的长度。终端没有内容确认，始终为 `null`。计数不含原字段或被替换的选区，`🙂` 占两个单元，`e` 加组合重音占两个，CRLF 规整为空格后占一个。普通 AX 替换、兼容粘贴和未进入分段会话的路径不提供该进度。边界报错可能已有副作用，即使提交计数为零也应检查原目标。
+- `progress.comparison` 只描述当前步骤取得的快照。`matched` 表示匹配预期，`unchanged` 表示仍与写前相同。`text_matched_selection_differs` 表示文字匹配预期而选区不符。`selection_changed`、`text_changed`、`text_and_selection_changed` 分别表示相对原快照只有选区、只有文字或两者变化。文字发生部分变化也不能推断某个前缀已被接收。失焦或读不到快照时不沿用上次比较。
+- 同名空框的追加保护只比较已有回显。`shorter_prefix` 表示可见文字恰好是已提交文字的非空严格前缀，只有此时 `progress.observed_prefix_utf16` 才给出可见长度。`prefix_mismatch` 表示其他文字不符，`echo_lost` 表示先前出现过回显、当前为空。文字完整而选区不符仍记 `text_matched_selection_differs`。这些观察均不增加确认量。`comparison=null` 本身也无法证明从未出现过回显。
+- `check=readback` 只说明检查位置，`guard=readback` 才表示读回超时。相同超时可能看到旧快照或文字已匹配而光标未跟上。`guard=ownership` 表示与允许的快照不符，`guard=selection` 表示选区无法读取或无效。终端检查原目标时的失败在 `pre_write`，调用提交边界时的失败在 `submission`。取消结合 `cancel_requested` 检查。短暂无变化后成功读回按最终结果解释。
+
 ## 留存和接入
 
 日志沿用录音诊断的 `<socket>.audio-capture.jsonl`，在实例的私有控制目录创建，一次保留当前与上一批，每批最多 64 KiB。目录由当前用户所有且权限为 `0700`，单链接普通文件权限为 `0600`。追加、轮转与读取有同一非阻塞锁。失败时继续听写；无权限、文件不可用、其他访问正在持锁时可能缺少事件。日记随 macOS 临时目录保留，仅在本机，无自动上传。导出由明确的 CLI 查询触发。
 
 可持久化字段限定为随机 ID、代次、时间、固定阶段/枚举、状态和计数，另保留录音系统实际返回的固定错误域及数字状态。没有录音、转写或输入框正文、设备或应用标识、按键、凭据、剪贴板内容或自由文本错误。查询对日记按类型解析后重编码，未知字段不会随导出返回。
+
+分段诊断借鉴 OpenTelemetry 的[事件属性](https://github.com/open-telemetry/opentelemetry-specification/blob/f4e8561cda3d325bf588c9fc19ea13ed3e113a2b/specification/trace/api.md#add-events)、[低基数错误分类](https://github.com/open-telemetry/semantic-conventions/blob/2a74abc0e06bf342acd10730469043daaabc368f/docs/registry/attributes/error.md#error-type)和[已恢复状态及隐私处理](https://github.com/open-telemetry/semantic-conventions/blob/2a74abc0e06bf342acd10730469043daaabc368f/docs/general/recording-errors.md)。在原有里程碑附固定枚举与累计量，只在实际停写时报告守卫。无需引入 SDK、外部上报、自由文本错误或逐段日志。比较复用原有快照，不为诊断增加目标读取、写入、等待或重试。
 
 可复用入口在 `voiceport_control::trace`。生产者在开始时分配 `Trace`，给异步任务传递绑定代次的句柄，通过结构化 `Event` 记录实际观察。显式继续同一操作时用 `continuing` 绑定新的代次。采集原生错误继续通过录音诊断的 `CaptureRecord` 写到相同日记。覆盖面以 macOS GUI 听写及已绑定结果的显式复制为主。CLI 发起的听写仍用自己的 operation ID，音频故障保留可查询的 `audio_capture.attempt`。文件转写、来源测试、麦克风电平测试、手工从文本视图选择并复制正文和 Windows 暂未接入。记录自动投递里程碑和最终确认数，逐段输入事件不单独写盘。`result_ready` 表示当前结果已经可以显示，近期听写历史的独立保存状态由历史页管理。重启后从历史恢复的正文没有当前进程的代次。

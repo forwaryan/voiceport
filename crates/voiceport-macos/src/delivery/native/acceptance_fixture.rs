@@ -29,6 +29,7 @@ struct State {
     dom_class: Option<&'static str>,
     unreadable: Option<&'static str>,
     echo: bool,
+    delayed_echo: Option<Snapshot>,
     move_window_after_read: Option<usize>,
     posts: usize,
     after_first_post: Option<fn()>,
@@ -69,6 +70,7 @@ impl Fixture {
                 dom_class: None,
                 unreadable: None,
                 echo: true,
+                delayed_echo: None,
                 move_window_after_read: None,
                 posts: 0,
                 after_first_post: None,
@@ -300,7 +302,13 @@ pub(super) fn attribute(element: CFTypeRef, name: &str) -> Option<Result<OwnedCf
             }
             (COMPOSER | OTHER_COMPOSER, "AXValue") => {
                 state.body_reads += 1;
-                string(if state.echo { &state.text } else { "" })
+                string(if !state.echo {
+                    ""
+                } else if let Some(snapshot) = &state.delayed_echo {
+                    &snapshot.text
+                } else {
+                    &state.text
+                })
             }
             (COMPOSER | OTHER_COMPOSER, "AXSelectedTextRange") if !state.echo => {
                 NativeTarget::selection_value(TextRange {
@@ -314,7 +322,11 @@ pub(super) fn attribute(element: CFTypeRef, name: &str) -> Option<Result<OwnedCf
                     state.window = OTHER_WINDOW;
                     state.owner = OTHER_WINDOW;
                 }
-                NativeTarget::selection_value(state.selection).unwrap()
+                let selection = state
+                    .delayed_echo
+                    .as_ref()
+                    .map_or(state.selection, |s| s.selection);
+                NativeTarget::selection_value(selection).unwrap()
             }
             _ => return Some(Err(AX_UNSUPPORTED)),
         };

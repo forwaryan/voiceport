@@ -15,7 +15,7 @@ pub mod model;
 mod native;
 mod trace;
 pub(crate) use native::overlay_focus::{MenuFocus, OverlayFocus};
-use voiceport_control::trace::DeliveryCheck;
+use voiceport_control::trace::{DeliveryCheck, DeliveryProgress, DeliveryRoute};
 
 /// The controls for one menu recording, shared with the input monitor.
 pub(crate) type MenuInput = std::rc::Rc<MenuControls>;
@@ -103,6 +103,8 @@ pub struct Delivery {
     preparing: Option<Box<dyn native::Preparation>>,
     prepared_text: Option<(String, bool)>,
     method: Option<&'static str>,
+    route: Option<DeliveryRoute>,
+    progress: Option<DeliveryProgress>,
     receipt: model::DeliveryReceipt,
     final_accepted: bool,
     keyboard_timer_owned: bool,
@@ -124,6 +126,8 @@ impl Delivery {
             preparing: None,
             prepared_text: None,
             method: None,
+            route: None,
+            progress: None,
             receipt: model::DeliveryReceipt::default(),
             final_accepted: false,
             keyboard_timer_owned: false,
@@ -239,6 +243,8 @@ impl Delivery {
         self.failure = None;
         self.failure_check = None;
         self.method = None;
+        self.route = None;
+        self.progress = None;
         self.receipt = model::DeliveryReceipt::default();
         self.final_accepted = false;
         let result = capture().and_then(|capture| self.accept_capture(capture));
@@ -260,11 +266,17 @@ impl Delivery {
             }
             native::Captured::Keyboard(target, pacing) => {
                 self.method = Some("keyboard_final");
-                Session::Keyboard(ChunkedInput::capture_with_pacing(target, pacing)?)
+                self.route = target.route();
+                let input = ChunkedInput::capture_with_pacing(target, pacing)?;
+                self.progress = Some(input.progress);
+                Session::Keyboard(input)
             }
             native::Captured::Terminal(target) => {
                 self.method = Some("terminal");
-                Session::Terminal(Terminal::capture(target)?)
+                self.route = target.route();
+                let terminal = Terminal::capture(target)?;
+                self.progress = Some(terminal.progress);
+                Session::Terminal(terminal)
             }
             native::Captured::ClipboardPaste(target) => {
                 self.method = Some("clipboard_final");
@@ -441,16 +453,22 @@ impl Delivery {
                     },
                 )
             }
-            Some(Session::Terminal(terminal)) => (
-                terminal.update(text, false),
-                if terminal.allows_preview() {
-                    "正在向原 Orca 终端追加稳定文字；不会删除内容或自动发送。"
-                } else {
-                    "实时预览保留在面板；停录后输入最终文字。"
-                },
-            ),
+            Some(Session::Terminal(terminal)) => {
+                let result = terminal.update(text, false);
+                self.failure_check = result.is_err().then_some(DeliveryCheck::PreWrite);
+                self.progress = Some(terminal.progress);
+                (
+                    result,
+                    if terminal.allows_preview() {
+                        "正在向原 Orca 终端追加稳定文字；不会删除内容或自动发送。"
+                    } else {
+                        "实时预览保留在面板；停录后输入最终文字。"
+                    },
+                )
+            }
             Some(Session::Keyboard(input)) => {
                 let result = input.verify();
+                self.progress = Some(input.progress);
                 self.failure_check = result.is_err().then(|| input.last_check());
                 (result, "实时预览保留在面板；停录后输入最终文字。")
             }
@@ -493,6 +511,8 @@ impl Delivery {
             }
             Session::Terminal(terminal) => {
                 let result = terminal.flush();
+                self.progress = Some(terminal.progress);
+                self.failure_check = result.is_err().then_some(DeliveryCheck::PreWrite);
                 self.result_message(
                     result,
                     "已安排向原 Orca 终端追加本地识别文字，请检查后自行发送。",
@@ -563,6 +583,7 @@ impl Delivery {
                 };
                 self.failure_check = result.is_err().then(|| input.last_check());
                 self.receipt = input.receipt();
+                self.progress = Some(input.progress);
                 if result.is_ok() && input.has_pending() {
                     self.session = Some(session);
                     "正在向原输入框键入最终文字，请等待完成。".into()
@@ -582,7 +603,9 @@ impl Delivery {
             }
             Session::Terminal(terminal) => {
                 let result = terminal.update(text, true);
+                self.failure_check = result.is_err().then_some(DeliveryCheck::PreWrite);
                 self.receipt = terminal.receipt();
+                self.progress = Some(terminal.progress);
                 match result {
                     Ok(()) => {
                         if terminal.has_pending() {
@@ -718,6 +741,7 @@ impl Delivery {
             let result = input.poll();
             self.failure_check = result.is_err().then(|| input.last_check());
             self.receipt = input.receipt();
+            self.progress = Some(input.progress);
             return match result {
                 Ok(true) => {
                     self.session = None;
@@ -759,7 +783,11 @@ impl Delivery {
         };
         let pending = terminal.has_pending();
         let result = terminal.poll();
+        if result.is_err() {
+            self.failure_check.get_or_insert(terminal.last_check);
+        }
         self.receipt = terminal.receipt();
+        self.progress = Some(terminal.progress);
         match result {
             Ok(true) => {
                 self.session = None;
@@ -846,10 +874,12 @@ impl Delivery {
                 Session::Terminal(terminal) => {
                     terminal.end();
                     self.receipt = terminal.receipt();
+                    self.progress = Some(terminal.progress);
                 }
                 Session::Keyboard(input) => {
                     input.end();
                     self.receipt = input.receipt();
+                    self.progress = Some(input.progress);
                 }
                 Session::MenuPaste(paste) => {
                     paste.end();
