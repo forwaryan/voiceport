@@ -17,7 +17,8 @@ pub(super) use install::{QUIT_ACK, Staged, apply, checkable_installation};
 
 pub(super) const RELEASES_PAGE: &str = "https://github.com/forwaryan/voiceport/releases";
 const MAX_ZIP: u64 = 64 * 1024 * 1024;
-const INVALID_DOWNLOAD: &str = "更新包不完整或未通过大小、SHA-256 校验。";
+const INVALID_DOWNLOAD: &str = "更新包不完整、格式异常或大小与发布信息不符。";
+const HASH_MISMATCH: &str = "更新包未通过 SHA-256 校验，已停止安装。";
 pub(super) const TEST_BUILD_UPDATES_DISABLED: &str = "VoicePort Test 已停用软件更新。";
 pub(super) type Result<T> = std::result::Result<T, &'static str>;
 
@@ -183,15 +184,22 @@ impl std::fmt::Display for CommandFailed {
 impl std::error::Error for CommandFailed {}
 
 fn bounded_output(command: &mut Command, limit: u64, timeout: Duration) -> io::Result<Vec<u8>> {
-    bounded_output_with_progress(command, limit, timeout, None)
+    bounded_output_with_progress(command, limit, Instant::now() + timeout, None)
 }
 
 fn bounded_output_with_progress(
     command: &mut Command,
     limit: u64,
-    timeout: Duration,
-    progress: Option<DownloadProgress>,
+    deadline: Instant,
+    progress: Option<(&DownloadProgress, Duration)>,
 ) -> io::Result<Vec<u8>> {
+    enum Output {
+        Received(u64),
+        Done(io::Result<Vec<u8>>),
+    }
+    if Instant::now() >= deadline {
+        return Err(io::ErrorKind::TimedOut.into());
+    }
     let mut child = command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -199,8 +207,9 @@ fn bounded_output_with_progress(
         .spawn()?;
     let mut output = child.stdout.take().expect("piped stdout").take(limit + 1);
     let (tx, rx) = mpsc::sync_channel(1);
+    let streaming = progress.is_some();
     let read_thread = thread::Builder::new().spawn(move || {
-        let result = if let Some(progress) = progress {
+        let result = if streaming {
             let mut bytes = Vec::new();
             let mut chunk = [0; 8192];
             loop {
@@ -208,8 +217,9 @@ fn bounded_output_with_progress(
                     Ok(0) => break Ok(bytes),
                     Ok(n) => {
                         bytes.extend_from_slice(&chunk[..n]);
-                        if bytes.len() as u64 <= limit {
-                            progress.received(bytes.len() as u64);
+                        let count = bytes.len() as u64;
+                        if count <= limit && tx.send(Output::Received(count)).is_err() {
+                            return;
                         }
                     }
                     Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
@@ -220,14 +230,42 @@ fn bounded_output_with_progress(
             let mut bytes = Vec::new();
             output.read_to_end(&mut bytes).map(|_| bytes)
         };
-        let _ = tx.send(result);
+        let _ = tx.send(Output::Done(result));
     });
-    let deadline = Instant::now() + timeout;
     let result = (|| {
         read_thread?;
-        let bytes = rx
-            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "command output deadline"))??;
+        // EOF isn't progress. Keep the same cutoff while waiting for exit, and
+        // require only the overall deadline once all expected bytes have arrived.
+        let cutoff = |received| match progress {
+            Some((_, idle)) if received < limit => deadline.min(Instant::now() + idle),
+            _ => deadline,
+        };
+        let mut until = cutoff(0);
+        let bytes = loop {
+            let wait = until.saturating_duration_since(Instant::now());
+            if wait.is_zero() {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            match rx.recv_timeout(wait) {
+                Ok(Output::Received(count)) => {
+                    // Only this receiver can update the current attempt.
+                    if let Some((progress, _)) = progress {
+                        progress.received(count);
+                        until = cutoff(count);
+                    }
+                }
+                Ok(Output::Done(result)) => break result?,
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err(io::Error::other("command output interrupted"));
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    if let Some(status) = child.try_wait()? {
+                        return Err(io::Error::other(CommandFailed(status)));
+                    }
+                    return Err(io::ErrorKind::TimedOut.into());
+                }
+            }
+        };
         if bytes.len() as u64 > limit {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -242,27 +280,29 @@ fn bounded_output_with_progress(
                     Err(io::Error::other(CommandFailed(status)))
                 };
             }
-            if Instant::now() >= deadline {
+            let remaining = until.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
                 return Err(io::Error::new(
                     io::ErrorKind::TimedOut,
                     "command exit deadline",
                 ));
             }
-            thread::sleep(Duration::from_millis(20));
+            thread::sleep(remaining.min(Duration::from_millis(20)));
         }
     })();
     if result.is_err() {
         let _ = child.kill();
-        let _ = child.wait();
+        child.wait().map_err(io::Error::other)?;
     }
     result
 }
 
 fn verify_download(bytes: &[u8], update: &Update) -> Result<()> {
-    if bytes.len() as u64 != update.bytes
-        || digest::digest(&digest::SHA256, bytes).as_ref() != update.digest
-    {
+    if bytes.len() as u64 != update.bytes {
         return Err(INVALID_DOWNLOAD);
+    }
+    if digest::digest(&digest::SHA256, bytes).as_ref() != update.digest {
+        return Err(HASH_MISMATCH);
     }
     Ok(())
 }

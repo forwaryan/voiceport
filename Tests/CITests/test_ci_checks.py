@@ -426,12 +426,13 @@ sys.exit(m.unittest_owner({arguments!r}, pathlib.Path({str(receipt)!r})))
             path.touch()
         commands = dict(ci_checks.check_commands(self.root, self.evidence))
         self.assertEqual(list(commands)[:3], ['packaging-bundle', 'packaging-boundaries', 'rust'])
-        self.assertEqual(commands['rust'], ['bash', 'scripts/test_rust.sh'])
+        self.assertEqual(commands['rust'], ['bash', 'scripts/test_rust.sh', '--test-and-clippy'])
+        self.assertEqual(commands['fmt-streaming'], ['bash', 'scripts/test_rust.sh', '--fmt-and-streaming'])
         self.assertEqual(commands['qq-node'], ['node', '--test', *map(str, sorted(paths))])
         for name, directory in [('loop', 'Tests/LoopTests'), ('hooks', '.claude/hooks'), ('qq-python', 'Tests/QQBridgeTests')]:
             self.assertIn(directory, commands[name])
             self.assertEqual(commands[name][:2], [sys.executable, '-I'])
-        self.assertEqual(len(commands), 8)
+        self.assertEqual(len(commands), 9)
         self.assertEqual(list(commands)[-1], 'ci-runner')
         self.assertEqual(commands['ci-runner'], [sys.executable, '-I', '-B', '-m', 'unittest', 'discover',
                                                 '-s', 'Tests/CITests', '-p', 'test_ci_checks.py', '-v'])
@@ -439,6 +440,34 @@ sys.exit(m.unittest_owner({arguments!r}, pathlib.Path({str(receipt)!r})))
             path.unlink()
         with self.assertRaisesRegex(ValueError, 'no QQ Node'):
             ci_checks.check_commands(self.root, self.evidence)
+
+    def test_split_rust_checks_match_the_default_entry_and_propagate_failures(self):
+        for tool in ('cargo', 'python3'):
+            stub = self.root / tool
+            stub.write_text('#!/bin/bash\nprintf "%s %s\\n" "${0##*/}" "$*"\n'
+                            'if [[ $1 == "$FAIL_ON" ]]; then exit 17; fi\n')
+            stub.chmod(0o755)
+        commands = dict(ci_checks.check_commands(ROOT, self.evidence))
+        expected = [
+            'cargo test --workspace --all-targets --locked',
+            'cargo fmt --all -- --check',
+            'cargo clippy --workspace --all-targets --locked -- -D warnings',
+            'python3 -I -S -B -m unittest discover -s Tests/StreamingTests -v',
+        ]
+
+        def invoke(command, fail_on=''):
+            env = dict(ENV, PATH=str(self.root) + os.pathsep + ENV['PATH'], FAIL_ON=fail_on)
+            result = subprocess.run(command, cwd=ROOT, env=env, capture_output=True, text=True, timeout=10)
+            return result.returncode, result.stdout.splitlines()
+
+        self.assertEqual(invoke(['bash', 'scripts/test_rust.sh']), (0, expected))
+        for name, indexes in [('rust', (0, 2)), ('fmt-streaming', (1, 3))]:
+            steps = [expected[i] for i in indexes]
+            self.assertEqual(invoke(commands[name]), (0, steps))
+            for i, step in enumerate(steps):
+                with self.subTest(step=step):
+                    self.assertEqual(invoke(commands[name], step.split()[1]), (17, steps[:i + 1]))
+        self.assertEqual(invoke(['bash', 'scripts/test_rust.sh', '--unknown']), (2, []))
 
     def test_timing_summary_appends_to_github_summary(self):
         report = self.run_checks([('ok', self.command('print("full stdout"); import sys; print("full stderr", file=sys.stderr)'))])

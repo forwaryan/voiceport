@@ -70,6 +70,7 @@ pub(in crate::app) struct UpdateTransfer {
     pub percent: Option<u64>,
     pub bytes_per_second: Option<f64>,
     pub stalled: bool,
+    pub retrying: bool,
 }
 
 impl UpdateTransfer {
@@ -80,6 +81,7 @@ impl UpdateTransfer {
             percent: progress.percent(),
             bytes_per_second: if receiving { progress.rate(now) } else { None },
             stalled: receiving && progress.stalled(now),
+            retrying: receiving && progress.attempt > 1,
         }
     }
 }

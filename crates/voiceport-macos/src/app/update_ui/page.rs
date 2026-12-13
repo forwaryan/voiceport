@@ -269,6 +269,9 @@ impl Page {
             LocalNewer => "当前版本较新",
             Incompatible => "更新包不可用",
             CheckFailed => "无法检查更新",
+            Connecting | Downloading if snapshot.transfer.is_some_and(|t| t.retrying) => {
+                "正在从头重新下载…"
+            }
             Connecting => "正在连接下载…",
             Downloading => "下载中",
             Verifying => "正在校验并暂存…",
@@ -304,7 +307,8 @@ impl Page {
         }
         let mut detail = snapshot.reason.or(guidance).unwrap_or_default().to_owned();
         let install_guidance = match phase {
-            Available | DownloadFailed => Some("下载并校验后，VoicePort 会自动安装并重启。"),
+            Available => Some("下载并校验后，VoicePort 会自动安装并重启。"),
+            DownloadFailed => Some("可以重新检查更新，或打开发布页手动安装。"),
             Connecting | Downloading | Verifying if snapshot.auto_install => {
                 Some("校验通过后将自动安装并重启。取消自动安装可保留本次下载。")
             }

@@ -2,6 +2,7 @@
 import hashlib
 import importlib.util
 import json
+import os
 from pathlib import Path
 import tempfile
 import unittest
@@ -68,6 +69,32 @@ class SourceScanTests(unittest.TestCase):
         self.header.rename(outside)
         self.header.symlink_to(outside)
         self.assertNotIn('header.rs', self.entries())
+
+    def test_nested_sources_are_scanned_once_without_following_directory_links(self):
+        nested = self.source / '.hidden' / 'src'
+        nested.mkdir(parents=True)
+        (nested / 'NOTICE').write_bytes(b'nested notice')
+        (self.source / 'linked').symlink_to(nested, target_is_directory=True)
+        with patch('os.scandir', wraps=os.scandir) as scan:
+            rows = self.entries()
+        self.assertIn('.hidden/src/NOTICE', rows)
+        self.assertNotIn('linked/NOTICE', rows)
+        source_dirs = [Path(call.args[0]) for call in scan.call_args_list
+                       if Path(call.args[0]).is_relative_to(self.source)]
+        self.assertCountEqual(source_dirs, [self.source, nested.parent, nested])
+
+    def test_source_scan_error_cannot_silently_omit_a_subdirectory(self):
+        nested = self.source / 'src'
+        nested.mkdir()
+        scandir = os.scandir
+
+        def denied(path):
+            if Path(path) == nested:
+                raise PermissionError('cannot enumerate source')
+            return scandir(path)
+
+        with patch('os.scandir', side_effect=denied), self.assertRaises(PermissionError):
+            self.entries()
 
     def test_mpl_keeps_binary_files_and_written_bytes_match_manifest(self):
         self.package['license'] = 'MPL-2.0'
