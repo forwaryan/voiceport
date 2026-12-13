@@ -26,16 +26,21 @@ pub struct Journal {
 
 impl Journal {
     pub fn for_socket(socket: &Path) -> Self {
+        Self::sidecar(socket, ".audio-capture")
+    }
+
+    pub(super) fn sidecar(socket: &Path, kind: &str) -> Self {
         let sidecar = |suffix: &str| {
             let mut name = socket.as_os_str().to_owned();
+            name.push(kind);
             name.push(suffix);
             PathBuf::from(name)
         };
         Self {
             socket: socket.to_owned(),
-            current: sidecar(".audio-capture.jsonl"),
-            previous: sidecar(".audio-capture.jsonl.previous"),
-            lock: sidecar(".audio-capture.lock"),
+            current: sidecar(".jsonl"),
+            previous: sidecar(".jsonl.previous"),
+            lock: sidecar(".lock"),
             write_order: Arc::new(Mutex::new(())),
         }
     }
@@ -44,7 +49,7 @@ impl Journal {
         &self.current
     }
 
-    fn append(&self, record: Record) -> io::Result<()> {
+    pub(super) fn append(&self, record: impl serde::Serialize) -> io::Result<()> {
         let _order = self.write_order.lock().map_err(|_| io::ErrorKind::Other)?;
         private_parent(&self.socket, false).map_err(|_| io::ErrorKind::PermissionDenied)?;
         let lock = open_private(&self.lock, true)?;
@@ -77,7 +82,10 @@ impl Journal {
         file.write_all(&line)
     }
 
-    pub fn query(&self, id: TraceId) -> Result<Report, Response> {
+    pub(super) fn rows<T: serde::de::DeserializeOwned>(
+        &self,
+        matches: impl Fn(&T) -> bool,
+    ) -> Result<Vec<T>, Response> {
         private_parent(&self.socket, false).map_err(|error| {
             if error.error.is_some_and(|e| e.code == "app_not_running") {
                 missing()
@@ -100,9 +108,8 @@ impl Journal {
                 for line in BufReader::new(file.take(BATCH_LIMIT)).split(b'\n') {
                     let line = line.map_err(|_| unavailable())?;
                     if line.len() < ROW_LIMIT
-                        && let Ok(row) = serde_json::from_slice::<Record>(&line)
-                        && row.schema == SCHEMA
-                        && row.attempt == id
+                        && let Ok(row) = serde_json::from_slice::<T>(&line)
+                        && matches(&row)
                     {
                         events.push(row);
                     }
@@ -112,6 +119,11 @@ impl Journal {
         if events.is_empty() {
             return Err(missing());
         }
+        Ok(events)
+    }
+
+    pub fn query(&self, id: TraceId) -> Result<Report, Response> {
+        let events = self.rows(|row: &Record| row.schema == SCHEMA && row.attempt == id)?;
         let trigger_retained = events
             .iter()
             .any(|event| matches!(event.evidence, Evidence::Operation(Event::Triggered { .. })));

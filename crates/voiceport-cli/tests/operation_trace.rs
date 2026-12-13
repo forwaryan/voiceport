@@ -99,6 +99,49 @@ fn dictation_trace_exports_typed_records_without_a_running_app() {
     // Keep process spawning separate from journal writes. A concurrent CLI
     // launch can leave the nonblocking journal lock briefly busy on macOS.
     check_legacy_and_unverified_rows(&scope.path().join("legacy.sock"));
+    check_update_trace(&socket);
+}
+
+fn check_update_trace(socket: &Path) {
+    use voiceport_control::trace::update::{CheckResult, Event, Journal, Origin, Trace};
+    let journal = Journal::for_socket(socket);
+    let private = "https://user:PRIVATE@example.invalid/path?signature=PRIVATE";
+    let trace = Trace::start(Some(journal), Origin::CliCheck, private);
+    let id = trace.id().to_string();
+    let read = |id: &str, code| {
+        let output = Command::new(env!("CARGO_BIN_EXE_voiceport"))
+            .args(["--json", "--socket"])
+            .arg(socket)
+            .args(["app", "update", "trace", id])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(code), "{output:?}");
+        serde_json::from_slice::<Value>(&output.stdout).unwrap()
+    };
+    assert_eq!(read(&id, 0)["data"]["events"][0]["origin"], "cli_check");
+    trace.record(Event::Checked {
+        outcome: CheckResult::UpdateAvailable,
+        latest_version: Some("1.2.3".to_string().try_into().unwrap()),
+    });
+    drop(trace);
+    let file = socket.with_file_name("control.sock.update.jsonl");
+    let saved = fs::read_to_string(&file).unwrap();
+    assert!(!saved.contains("PRIVATE"));
+    let mut row: Value = serde_json::from_str(saved.lines().last().unwrap()).unwrap();
+    row["headers"] = private.into();
+    let mut bad = row.clone();
+    bad["latest_version"] = private.into();
+    fs::write(&file, format!("{saved}{row}\n{bad}\n{{")).unwrap();
+    let reply = read(&id, 0);
+    assert!(!reply.to_string().contains("PRIVATE"));
+    let report = &reply["data"];
+    assert_eq!(report["trace_id"], id);
+    assert_eq!(report["start_retained"], true);
+    assert_eq!(report["events"].as_array().unwrap().len(), 3);
+    assert_eq!(report["events"][1]["latest_version"], "1.2.3");
+    assert_eq!(query(socket, &id, 6)["error"]["code"], "not_found");
+    assert_eq!(read("../invalid", 2)["error"]["code"], "invalid_arguments");
+    assert!(!socket.exists());
 }
 
 fn check_legacy_and_unverified_rows(socket: &Path) {

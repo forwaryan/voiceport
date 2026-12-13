@@ -4,6 +4,38 @@ use objc2::rc::Weak;
 const ACTION_LEFT: f64 = 16.;
 const ACTION_WIDTH: f64 = 108.;
 
+// VoicePort has no global Edit menu. Route only this field's selected text
+// through its active AppKit editor, leaving all other shortcuts to AppKit.
+define_class!(
+    #[unsafe(super = NSTextField)]
+    #[thread_kind = MainThreadOnly]
+    struct UpdateTraceField;
+
+    impl UpdateTraceField {
+        #[unsafe(method(performKeyEquivalent:))]
+        fn perform_key_equivalent(&self, event: &NSEvent) -> bool {
+            use NSEventModifierFlags as Flags;
+            if event.r#type() == NSEventType::KeyDown
+                && event.modifierFlags() & Flags::DeviceIndependentFlagsMask == Flags::Command
+                && event.charactersIgnoringModifiers().as_deref() == Some(ns_string!("c"))
+                && !self.isHiddenOrHasHiddenAncestor()
+                && let Some(editor) = self.currentEditor()
+                && let Some(window) = self.window()
+                && window.firstResponder().is_some_and(|first| {
+                    let responder: &NSResponder = &editor;
+                    std::ptr::eq(&*first, responder)
+                })
+                && editor.selectedRange().length > 0
+            {
+                unsafe { editor.copy(None) };
+                true
+            } else {
+                unsafe { msg_send![super(self), performKeyEquivalent: event] }
+            }
+        }
+    }
+);
+
 pub(super) struct Page {
     root: Retained<NSView>,
     pub(super) versions: Retained<NSTextField>,
@@ -11,6 +43,8 @@ pub(super) struct Page {
     pub(super) metrics: Retained<NSTextField>,
     pub(super) progress: Retained<NSProgressIndicator>,
     pub(super) detail: Retained<NSTextField>,
+    trace_label: Retained<NSTextField>,
+    pub(super) trace: Retained<NSTextField>,
     pub(super) check: Retained<NSButton>,
     pub(super) download: Retained<NSButton>,
     pub(super) install: Retained<NSButton>,
@@ -30,7 +64,7 @@ define_class!(
         #[unsafe(method(check:))]
         fn check(&self, _sender: &NSButton) {
             if let Some(owner) = self.ivars().load() {
-                let _ = owner.request_update_check(true);
+                let _ = owner.request_update_check(Origin::ManualCheck);
             }
         }
 
@@ -109,6 +143,23 @@ impl Page {
         root.addSubview(&progress);
         let detail = label("voiceport.update.detail", 308., 92., 13.);
         detail.setTextColor(Some(&NSColor::secondaryLabelColor()));
+        let trace_label = owner.label(&root, "检查 Trace ID", rect(16., top - 340., 94., 22.), 13.);
+        trace_label.setAutoresizingMask(anchor);
+        trace_label.setTextColor(Some(&NSColor::secondaryLabelColor()));
+        let trace: Retained<UpdateTraceField> = unsafe {
+            msg_send![UpdateTraceField::alloc(mtm), initWithFrame: rect(110., top - 340., width - 94., 22.)]
+        };
+        let trace: Retained<NSTextField> = trace.into_super();
+        trace.setBordered(false);
+        trace.setDrawsBackground(false);
+        trace.setFont(Some(&NSFont::systemFontOfSize(13.)));
+        root.addSubview(&trace);
+        trace.setAutoresizingMask(stretch);
+        trace.setEditable(false);
+        trace.setSelectable(true);
+        trace.setAccessibilityIdentifier(Some(ns_string!("voiceport.update.trace-id")));
+        trace.setAccessibilityLabel(Some(ns_string!("软件更新 Trace ID")));
+        trace.setToolTip(Some(ns_string!("选中编号后按 ⌘C 复制")));
         let button = |id: &str, title: &str, action, slot: u32| {
             let button = unsafe {
                 NSButton::buttonWithTitle_target_action(
@@ -152,6 +203,8 @@ impl Page {
             metrics,
             progress,
             detail,
+            trace_label,
+            trace,
             check,
             download,
             install,
@@ -181,7 +234,7 @@ impl Page {
         let actions = self.actions();
         let available = [
             phase.can_check(),
-            phase.can_download(),
+            phase.can_download() && snapshot.refresh_error != Some(UNSUPPORTED_LOCATION),
             phase.can_install() && !snapshot.auto_install,
             snapshot.auto_install,
             phase.can_view_release(),
@@ -227,6 +280,17 @@ impl Page {
         if rendered.as_ref() == Some(snapshot) {
             return;
         }
+        // Refreshing progress must not interrupt selection of the same ID.
+        if rendered.as_ref().map(|view| view.trace_id) != Some(snapshot.trace_id) {
+            self.trace.abortEditing();
+            self.trace_label.setHidden(snapshot.trace_id.is_none());
+            self.trace.setHidden(snapshot.trace_id.is_none());
+            let id = snapshot
+                .trace_id
+                .map(|id| id.to_string())
+                .unwrap_or_default();
+            self.trace.setStringValue(&NSString::from_str(&id));
+        }
         let phase = snapshot.phase;
         let version_text = match snapshot.latest_version.as_deref() {
             Some(latest) if snapshot.latest_version_stale => {
@@ -239,6 +303,7 @@ impl Page {
             Idle => "尚未检查更新",
             Disabled => app_update::TEST_BUILD_UPDATES_DISABLED,
             Checking => "正在检查更新…",
+            Available if snapshot.refresh_error.is_some() => "重新检查失败",
             Available => "发现新版本",
             Current => "已是最新版本",
             LocalNewer => "当前版本较新",
@@ -282,6 +347,9 @@ impl Page {
         }
         let mut detail = snapshot.reason.or(guidance).unwrap_or_default().to_owned();
         let install_guidance = match phase {
+            Available if snapshot.refresh_error.is_some() => {
+                Some("仍可下载上次查到的版本，校验通过后将自动安装并重启。")
+            }
             Available => Some("下载并校验后，VoicePort 会自动安装并重启。"),
             DownloadFailed => Some("可以重新检查更新，或打开发布页手动安装。"),
             Connecting | Downloading | Verifying if snapshot.auto_install => {

@@ -1,6 +1,7 @@
 use super::*;
 use serde_json::json;
 
+mod trace_copy;
 mod workbench_actions;
 pub(super) use workbench_actions::WorkbenchActions;
 
@@ -194,6 +195,39 @@ impl Delegate {
         }
     }
 
+    pub(in crate::app) fn verify_update_trace_field(&self, id: Option<&str>) {
+        // Observe the mounted field without forcing another render.
+        let update = self.ivars().update.borrow();
+        let page = update.page.as_ref().unwrap();
+        let field = &page.trace;
+        assert_eq!(field.isHidden(), id.is_none());
+        assert_eq!(field.stringValue().to_string(), id.unwrap_or_default());
+        assert!(field.isSelectable() && !field.isEditable());
+        let frame = field.frame();
+        assert!(frame.origin.y >= 0.);
+        assert!(frame.origin.y + frame.size.height <= page.detail.frame().origin.y);
+        assert!(field.cell().unwrap().cellSizeForBounds(frame).height <= frame.size.height);
+    }
+
+    pub(in crate::app) fn verify_invalid_update_location(&self, host: &NSView) {
+        let update = self.ivars().update.borrow();
+        let page = update.page.as_ref().unwrap();
+        let title = page.status.stringValue();
+        let detail = page.detail.stringValue().to_string();
+        println!(
+            "Invalid location: {title}, {detail}, download enabled={}",
+            page.download.isEnabled()
+        );
+        trace_copy::verify(host, &page.trace);
+        assert_eq!(title.to_string(), "无法检查更新");
+        assert_eq!(detail, format!("重新检查失败：{UNSUPPORTED_LOCATION}"));
+        assert!(page.versions.stringValue().to_string().contains("上次已知"));
+        assert!(page.check.isEnabled());
+        assert!(page.download.isHidden() && !page.download.isEnabled());
+        drop(update);
+        assert!(!self.begin_update_download(|_, _| Err("不应发起下载")));
+    }
+
     pub(in crate::app) fn verify_update_release_link(&self, visible: bool) {
         let (_, key_views) = self.build_update_page(rect(0., 0., 480., 360.));
         let update = self.ivars().update.borrow();
@@ -208,7 +242,11 @@ impl Delegate {
         assert!(!page.install.isEnabled());
     }
 
-    pub(in crate::app) fn verify_update_progress_views(&self, version: &str) {
+    pub(in crate::app) fn verify_update_progress_views(
+        &self,
+        version: &str,
+        reject_refresh: impl FnOnce(),
+    ) {
         let mtm = self.mtm();
         let menu = NSMenu::new(mtm);
         menu.setAutoenablesItems(false);
@@ -270,7 +308,11 @@ impl Delegate {
         let busy = self.update_snapshot();
         assert_eq!(busy["state"], "downloading");
         assert_eq!(busy["busy"], true);
-        assert_eq!(busy.as_object().unwrap().len(), 7);
+        assert_eq!(busy.as_object().unwrap().len(), 8);
+        assert_eq!(
+            busy["trace"]["trace_id"],
+            self.update_view_snapshot().trace_id.unwrap().to_string()
+        );
 
         progress.set_total(Some(5_000_000));
         progress.received(2_100_000);
@@ -424,6 +466,8 @@ impl Delegate {
             assert!(page.install.isEnabled());
             assert!(!page.download.isEnabled());
         });
+        reject_refresh();
+        assert!(self.take_staged_for_install(true).is_none());
         let prepared = self
             .take_staged_for_install(false)
             .expect("staged installation gate");

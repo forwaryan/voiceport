@@ -98,6 +98,53 @@ fn persisted_capture_and_operation_records_keep_their_original_generation() {
 }
 
 #[test]
+fn updates_keep_their_ids_under_contention_and_rotate_separately() {
+    use crate::trace::update::{CheckResult, Event, Journal, Origin, Trace};
+    let (dir, socket) = scope();
+    let audio = super::Journal::for_socket(&socket);
+    let dictation = super::Trace::new(1, Some(audio.clone()));
+    trigger(&dictation);
+    let journal = Journal::for_socket(&socket);
+    let start = |origin| Trace::start(Some(journal.clone()), origin, "1.0.0");
+    let first = start(Origin::ManualCheck);
+    let second = start(Origin::AutomaticCheck);
+    let id = first.id();
+    let finish = |trace: &Trace, outcome| {
+        trace.record(Event::Checked {
+            outcome,
+            latest_version: None,
+        });
+    };
+    std::thread::scope(|s| {
+        s.spawn(|| finish(&first, CheckResult::Interrupted));
+        finish(&second, CheckResult::LookupFailed);
+    });
+    for (trace, expected) in [(&first, "interrupted"), (&second, "lookup_failed")] {
+        let rows = journal.query(trace.id()).unwrap().events;
+        assert_eq!(rows.len(), 2);
+        assert_eq!(serde_json::json!(rows[1])["outcome"], expected);
+    }
+    let lock = open_private(&dir.path().join("control.sock.update.lock"), false).unwrap();
+    lock.try_lock().unwrap();
+    let missing = start(Origin::CliCheck);
+    assert!(missing.write_failed());
+    assert_eq!(journal.query(id).unwrap_err().exit_code(), 4);
+    drop(lock);
+    finish(&missing, CheckResult::UpToDate);
+    assert!(!journal.query(missing.id()).unwrap().start_retained);
+    for _ in 0..1000 {
+        assert!(!start(Origin::CliCheck).write_failed());
+    }
+    for suffix in [".update.jsonl", ".update.jsonl.previous"] {
+        let meta = fs::metadata(dir.path().join(format!("control.sock{suffix}"))).unwrap();
+        assert!(meta.len() <= BATCH_LIMIT);
+        assert_eq!(meta.mode() & 0o777, 0o600);
+    }
+    assert_eq!(journal.query(id).unwrap_err().exit_code(), 6);
+    assert!(audio.query(dictation.id()).unwrap().trigger_retained);
+}
+
+#[test]
 fn rotates_with_a_fixed_byte_bound_and_preserves_the_previous_batch() {
     let (_dir, socket) = scope();
     let journal = Journal::for_socket(&socket);

@@ -31,6 +31,10 @@ fn main() {
     let mtm = objc2::MainThreadMarker::new().unwrap();
     match args.next().as_deref() {
         None => voiceport_macos::isolated_control_regression(mtm, &cli),
+        Some(mode) if mode == "--updates" => {
+            assert!(args.next().is_none());
+            voiceport_macos::isolated_update_regression(mtm, &cli);
+        }
         Some(mode) if mode == "--history-restart" => {
             let phase = args.next();
             assert!(args.next().is_none());

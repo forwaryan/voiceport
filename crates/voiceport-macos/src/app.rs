@@ -22,7 +22,7 @@ mod control;
 pub use control::{
     isolated_audio_start_regression, isolated_control_regression,
     isolated_dictionary_exchange_regression, isolated_history_restart_regression,
-    isolated_performance_baseline,
+    isolated_performance_baseline, isolated_update_regression,
 };
 mod control_probes;
 mod dictation_page;

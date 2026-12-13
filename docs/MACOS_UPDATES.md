@@ -192,7 +192,9 @@ python3 -I scripts/macos_artifacts.py verify /absolute/attachments \
 
 打开工作台的「软件更新」，可查看当前版本、最近查到的发行版本和更新状态。状态下方只显示当前可用的操作，每个操作的位置固定。Tab 从左向右浏览可用按钮。操作结束且该按钮收起时，键盘焦点回到工作台侧栏。
 
-重新检查期间或失败后，已有发行版本标为「上次已知」。页面和菜单使用同一次检查与下载；切换页面或关闭工作台后再打开，会读到仍在运行的更新进度。
+重新检查期间或失败后，已有发行版本标为「上次已知」。页面显示本次检查失败的原因。查询发行信息失败时，仍可下载上次查到的更新。如果安装位置无效，页面会收起下载和重试按钮。恢复安装位置后请重新检查。已有的下载失败原因和已校验的暂存包会在刷新失败时保留。
+
+页面和菜单使用同一次检查与下载。切换页面或关闭工作台后再打开，会读到仍在运行的更新进度。
 
 连接时，页面显示发行信息中的包大小。下载时显示已收字节数和可用速度，例如「下载中 42% · 1.8 MB/s」。总量可信时同时显示百分比和进度条。两秒没有收到新数据时显示等待提示并隐藏旧速度。已收到全部预期字节且传输成功后，页面可以显示 `100%` 和「正在校验并暂存」。
 
@@ -203,6 +205,14 @@ python3 -I scripts/macos_artifacts.py verify /absolute/attachments \
 运行 `voiceport --json app capabilities` 检查当前 App 是否公布 `app_update`，然后用同一控制端点执行 `voiceport --json app update status`。这是进程内快照，只读当前版本、最近一次验证的发行版本及检查结果。新查询正在运行或失败时，如果仍有上次已知版本，`latest_version_stale` 为 `true`。启动后尚无成功查询时，`latest_version` 为 `null`。快照随 App 退出清除。
 
 需要重新查询时，明确执行一次 `voiceport --json app update check`，随后用 `app update status` 查看结果。退出码 0 表示请求已接收或快照已读取，上次查询结论见 `last_check_state`。下载或验包失败时，`state` 为 `download_failed`，`reason` 给出本次失败原因，`last_check_state` 仍单独反映版本查询结果。忙碌时检查请求返回退出码 4，并带有当前快照。两条命令与 App 的软件更新页共用状态。`app capabilities` 的 `app_open_workbench` 含 `updates` 时，可用 `voiceport app open updates` 直达。该命令只打开页面。用户在页面内确认下载和安装，重启前 App 会检查任务与待保留结果。完整字段见 [CLI 命令参考](../skills/voiceport/references/cli.md#app-commands-macos)。
+
+### 用 Trace ID 复查一次版本检查
+
+在「软件更新」页选中「检查 Trace ID」旁的编号，按 `⌘C` 复制。`app update check` 和 `app update status` 在 `data.trace.trace_id` 返回同一编号。检查开始前 `trace` 为空，旧版可能没有该字段。每次手动、自动或命令行检查都有新编号。忙碌时拒绝的重复请求保留当前编号。
+
+用 `voiceport --json app update trace TRACE_ID` 查询，指定实例时在 `app` 前加上原来的 `--socket ABSOLUTE_PATH`。查询直接读取本机记录，在检查中和 App 退出后都可用。`data.events` 按写入顺序列出入口、当前版本、相对耗时 `elapsed_ms` 和检查结果。`started` 表示开始检查，`checked` 给出本次结果。查询失败时保留的旧版本不会被当作本次发行版本。只有开始记录时，检查结果未知。这个编号仅追踪版本检查，下载或验包失败请另看上述状态和原因。
+
+每个实例在私有控制目录单独保留 `<socket>.update.jsonl` 和上一批，各最多 64 KiB。记录仅含随机编号、数字版本、时间和固定分类，不含地址、路径、凭据或错误正文。写入失败时检查继续，`data.trace.write_failed` 提示可能缺项。轮转、中断或临时目录清理会丢失记录，`start_retained` 表示是否仍有起点。[离线排查指南](../skills/voiceport/references/operation-trace.md)
 
 ## 安装到同一个位置
 

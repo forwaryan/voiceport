@@ -26,7 +26,7 @@ pub(super) use fixture::Defaults as FixtureDefaults;
 pub use fixture::{
     isolated_audio_start_regression, isolated_control_regression,
     isolated_dictionary_exchange_regression, isolated_history_restart_regression,
-    isolated_performance_baseline,
+    isolated_performance_baseline, isolated_update_regression,
 };
 mod history;
 mod models;
@@ -314,8 +314,13 @@ impl Delegate {
     }
 
     pub(super) fn start_control(&self) -> Result<(), Response> {
-        let path = Self::control_path()?;
-        self.ivars().control.borrow_mut().server = Some(Server::bind(&path)?);
+        self.bind_control(&Self::control_path()?)
+    }
+
+    fn bind_control(&self, path: &std::path::Path) -> Result<(), Response> {
+        self.ivars().control.borrow_mut().server = Some(Server::bind(path)?);
+        self.ivars().update.borrow_mut().journal =
+            Some(voiceport_control::trace::update::Journal::for_socket(path));
         Ok(())
     }
     pub(super) fn set_source(&self, c: &mut Controller, id: String) {

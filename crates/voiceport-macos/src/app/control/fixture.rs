@@ -57,6 +57,36 @@ struct Fixture<'a> {
     owner: Retained<Delegate>,
 }
 impl Fixture<'_> {
+    fn verify_check_trace(
+        &self,
+        snapshot: &Value,
+        outcome: Option<&str>,
+        latest: Option<&str>,
+    ) -> Value {
+        let id = snapshot["trace"]["trace_id"].as_str().unwrap();
+        assert_eq!(snapshot["trace"]["write_failed"], false);
+        self.owner.verify_update_trace_field(Some(id));
+        let reply = self.call(&["app", "update", "trace", id], 0);
+        let report = &reply["data"];
+        assert_eq!(report["trace_id"], id);
+        assert_eq!(report["start_retained"], true);
+        let rows = report["events"].as_array().unwrap();
+        assert!(rows.iter().all(|row| row["trace_id"] == id));
+        assert_eq!(rows[0]["event"], "started");
+        assert_eq!(rows[0]["origin"], "cli_check");
+        assert_eq!(rows[0]["current_version"], env!("CARGO_PKG_VERSION"));
+        assert_eq!(rows.len(), if outcome.is_some() { 2 } else { 1 });
+        if let Some(expected) = outcome {
+            assert!(
+                rows[1]["elapsed_ms"].as_u64().unwrap() >= rows[0]["elapsed_ms"].as_u64().unwrap()
+            );
+            assert_eq!(rows[1]["event"], "checked");
+            assert_eq!(rows[1]["outcome"], expected);
+            assert_eq!(rows[1]["latest_version"], json!(latest));
+        }
+        report.clone()
+    }
+
     fn spawn(&self, words: &[&str]) -> Child {
         Command::new(self.cli)
             .arg("--json")
@@ -300,6 +330,14 @@ fn synthetic_audio(folder: &Path) -> [PathBuf; 3] {
 }
 
 pub fn isolated_control_regression(mtm: MainThreadMarker, cli: &Path) {
+    run_control(mtm, cli, false);
+}
+
+pub fn isolated_update_regression(mtm: MainThreadMarker, cli: &Path) {
+    run_control(mtm, cli, true);
+}
+
+fn run_control(mtm: MainThreadMarker, cli: &Path, updates_only: bool) {
     let app = NSApplication::sharedApplication(mtm);
     app.setActivationPolicy(NSApplicationActivationPolicy::Prohibited);
     assert_eq!(
@@ -321,8 +359,26 @@ pub fn isolated_control_regression(mtm: MainThreadMarker, cli: &Path) {
         .ivars()
         .controller
         .replace(Some(std::mem::take(&mut rig.controller)));
-    owner.ivars().control.borrow_mut().server = Some(Server::bind(&socket).unwrap());
+    owner.bind_control(&socket).unwrap();
     let fixture = Fixture { cli, socket, owner };
+    if updates_only {
+        let reports = update::verify(&fixture, &folder);
+        fixture.owner.ivars().control.borrow_mut().server.take();
+        assert!(!fixture.socket.exists());
+        let other = Fixture {
+            cli,
+            socket: fixture.socket.with_file_name("second.sock"),
+            owner: fixture.owner.clone(),
+        };
+        for report in reports {
+            let id = report["trace_id"].as_str().unwrap();
+            let command = &["app", "update", "trace", id];
+            assert_eq!(fixture.call(command, 0)["data"], report);
+            assert_eq!(other.call(command, 6)["error"]["code"], "not_found");
+        }
+        println!("PASS update check traces from the page and CLI before and after socket removal");
+        return;
+    }
     let call = |words: &[&str], exit| fixture.call(words, exit);
     let capabilities = call(&["app", "capabilities"], 0);
     assert_eq!(

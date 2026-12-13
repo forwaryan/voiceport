@@ -48,6 +48,7 @@ fn offline_help_and_invalid_arguments_never_connect() {
             vec!["app", "update", "--help"],
             vec!["help", "app", "update", "check"],
             vec!["app", "update", "status", "-h"],
+            vec!["app", "update", "trace", "--help"],
         ] {
             let output = Command::new(bin)
                 .args(["--json", "--socket", "intentionally-invalid"])
@@ -59,6 +60,7 @@ fn offline_help_and_invalid_arguments_never_connect() {
             let help = reply["data"]["text"].as_str().unwrap();
             assert!(help.contains("app update check"));
             assert!(help.contains("app update status"));
+            assert!(help.contains("app update trace TRACE_ID"));
         }
         let output = Command::new(bin)
             .args([
@@ -83,6 +85,8 @@ fn offline_help_and_invalid_arguments_never_connect() {
         for args in [
             vec!["dictionary", "output", "set", "arbitrary", "on"],
             vec!["app", "update", "install"],
+            vec!["app", "update", "trace"],
+            vec!["app", "update", "trace", "invalid", "extra"],
             vec!["app", "update", "check", "--confirm"],
             vec!["app", "open", "arbitrary-url"],
             vec!["file", "plan", "relative.wav", "--source", "chatgpt"],

@@ -5,7 +5,10 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, Instant};
-use voiceport_control::Response;
+use voiceport_control::{
+    Response,
+    trace::update::{self as diagnostics, Origin},
+};
 
 #[cfg(debug_assertions)]
 mod fixture;
@@ -29,6 +32,8 @@ pub(super) struct UpdateUi {
     next: Option<Instant>,
     state: State,
     last_check: CheckSummary,
+    pub(super) journal: Option<diagnostics::Journal>,
+    trace: Option<diagnostics::Trace>,
     page: Option<page::Page>,
     page_was_visible: bool,
     #[cfg(debug_assertions)]
@@ -38,6 +43,19 @@ pub(super) struct UpdateUi {
 }
 
 impl UpdateUi {
+    fn finish_check(
+        &mut self,
+        manual: bool,
+        result: app_update::Result<Check>,
+        previous: Option<Cached>,
+    ) -> State {
+        let event = self.last_check.record(&result);
+        if let Some(trace) = &self.trace {
+            trace.record(event);
+        }
+        State::checked(manual, result, previous)
+    }
+
     pub(super) fn running_version(&self) -> String {
         #[cfg(debug_assertions)]
         if self.fixture.is_some() {
@@ -54,31 +72,53 @@ struct CheckSummary {
     reason: Option<&'static str>,
 }
 
+const UNSUPPORTED_LOCATION: &str = "请使用应用程序目录中的 VoicePort.app。";
+const CHECK_UNAVAILABLE: &str = "无法启动后台检查，请稍后重试。";
+const CHECK_INTERRUPTED: &str = "检查更新已中断。";
+
 impl CheckSummary {
-    fn record(&mut self, result: &app_update::Result<Check>) {
-        let (state, latest, reason) = match result {
-            Ok(Check::Available(update)) => ("update_available", Some(&update.version), None),
+    fn record(&mut self, result: &app_update::Result<Check>) -> diagnostics::Event {
+        use diagnostics::CheckResult::*;
+        let (state, outcome, latest, reason) = match result {
+            Ok(Check::Available(update)) => (
+                "update_available",
+                UpdateAvailable,
+                Some(&update.version),
+                None,
+            ),
             Ok(Check::Current {
                 latest,
                 local_newer,
-            }) => (
-                if *local_newer {
-                    "local_newer"
+            }) => {
+                let (state, outcome) = if *local_newer {
+                    ("local_newer", LocalNewer)
                 } else {
-                    "up_to_date"
-                },
-                Some(latest),
-                None,
-            ),
-            Ok(Check::Incompatible { latest, reason }) => {
-                ("incompatible", Some(latest), Some(*reason))
+                    ("up_to_date", UpToDate)
+                };
+                (state, outcome, Some(latest), None)
             }
-            Err(reason) => ("failed", None, Some(*reason)),
+            Ok(Check::Incompatible { latest, reason }) => {
+                ("incompatible", Incompatible, Some(latest), Some(*reason))
+            }
+            Err(reason) => {
+                let outcome = match *reason {
+                    UNSUPPORTED_LOCATION => UnsupportedInstallation,
+                    CHECK_UNAVAILABLE => WorkerUnavailable,
+                    CHECK_INTERRUPTED => Interrupted,
+                    _ => LookupFailed,
+                };
+                ("failed", outcome, None, Some(*reason))
+            }
         };
         self.state = Some(state);
         self.reason = reason;
         if let Some(latest) = latest {
             self.latest = Some(latest.clone());
+        }
+        // The cached version may predate a failed check. Only use this result.
+        diagnostics::Event::Checked {
+            outcome,
+            latest_version: latest.and_then(|v| v.clone().try_into().ok()),
         }
     }
 }
@@ -509,6 +549,7 @@ impl Delegate {
         let snapshot = self.update_view_snapshot();
         Some(match snapshot.phase {
             Checking => ns_string!("检查中"),
+            Available if snapshot.refresh_error.is_some() => ns_string!("检查失败"),
             Available => ns_string!("有新版"),
             Connecting | Downloading => ns_string!("下载中"),
             Verifying => ns_string!("校验中"),
@@ -586,7 +627,12 @@ impl Delegate {
     }
 
     pub(super) fn start_update_check(&self, manual: bool) {
-        if let Err(("unsupported", reason)) = self.request_update_check(manual)
+        let origin = if manual {
+            Origin::ManualCheck
+        } else {
+            Origin::AutomaticCheck
+        };
+        if let Err(("unsupported", reason)) = self.request_update_check(origin)
             && manual
         {
             let notice = Notice::failure("无法检查更新", reason);
@@ -599,7 +645,7 @@ impl Delegate {
     }
 
     pub(super) fn control_update_check(&self) -> Response {
-        match self.request_update_check(true) {
+        match self.request_update_check(Origin::CliCheck) {
             Ok(()) => Response::ok(self.update_snapshot()),
             Err((code, reason)) => {
                 let mut response = Response::error(code, reason);
@@ -642,6 +688,10 @@ impl UpdateUi {
             "latest_version_stale": self.latest_version_stale(),
             "last_check_state": last.state,
             "reason": reason,
+            "trace": self.trace.as_ref().map(|trace| serde_json::json!({
+                "trace_id": trace.id(),
+                "write_failed": trace.write_failed(),
+            })),
         })
     }
 
@@ -653,7 +703,7 @@ impl UpdateUi {
 }
 
 impl Delegate {
-    fn request_update_check(&self, manual: bool) -> Result<(), (&'static str, &'static str)> {
+    fn request_update_check(&self, origin: Origin) -> Result<(), (&'static str, &'static str)> {
         if test_build::active() {
             return Err(("unsupported", app_update::TEST_BUILD_UPDATES_DISABLED));
         }
@@ -664,6 +714,14 @@ impl Delegate {
         if let Some((_, reason)) = update.state.busy() {
             return Err(("busy", reason));
         }
+        // Only one check can be active. Busy requests retain the active ID.
+        let running = update.running_version();
+        let manual = !matches!(origin, Origin::AutomaticCheck);
+        update.trace = Some(diagnostics::Trace::start(
+            update.journal.clone(),
+            origin,
+            &running,
+        ));
         update.next = Some(Instant::now() + CHECK_INTERVAL);
         #[cfg(debug_assertions)]
         let fixture = update.fixture.clone();
@@ -673,14 +731,21 @@ impl Delegate {
         });
         #[cfg(not(debug_assertions))]
         let (installed, home) = location();
+        // Even a synchronous refusal is a new check against the cached result.
+        let previous = match std::mem::take(&mut update.state) {
+            State::Offered(offer) => Some(Cached::Offer(offer)),
+            State::Ready(mut prepared) => {
+                prepared.cancel_auto_install();
+                Some(Cached::Download(prepared))
+            }
+            _ => None,
+        };
         if !app_update::checkable_installation(&installed, &home) {
-            let reason = "请使用应用程序目录中的 VoicePort.app。";
-            update.last_check.record(&Err(reason));
+            update.state = update.finish_check(manual, Err(UNSUPPORTED_LOCATION), previous);
             drop(update);
             self.refresh_update_views();
-            return Err(("unsupported", reason));
+            return Err(("unsupported", UNSUPPORTED_LOCATION));
         }
-        let running = update.running_version();
         let (sender, receiver) = mpsc::channel();
         let worker = std::thread::Builder::new()
             .name("voiceport-update-check".into())
@@ -695,20 +760,12 @@ impl Delegate {
                         .and_then(|()| release.recv_timeout(Duration::from_secs(8)).ok());
                     let _ = sender.send(app_update::check_fixture_release(
                         &running,
-                        result.unwrap_or(Err("检查更新已中断。")),
+                        result.unwrap_or(Err(CHECK_INTERRUPTED)),
                     ));
                     return;
                 }
                 let _ = sender.send(app_update::check(&home, &running));
             });
-        let previous = match std::mem::take(&mut update.state) {
-            State::Offered(offer) => Some(Cached::Offer(offer)),
-            State::Ready(mut prepared) => {
-                prepared.cancel_auto_install();
-                Some(Cached::Download(prepared))
-            }
-            _ => None,
-        };
         let result = if worker.is_ok() {
             update.state = State::Checking {
                 manual,
@@ -717,10 +774,8 @@ impl Delegate {
             };
             Ok(())
         } else {
-            let reason = "无法启动后台检查，请稍后重试。";
-            update.last_check.record(&Err(reason));
-            update.state = State::checked(manual, Err(reason), previous);
-            Err(("update_check_failed", reason))
+            update.state = update.finish_check(manual, Err(CHECK_UNAVAILABLE), previous);
+            Err(("update_check_failed", CHECK_UNAVAILABLE))
         };
         drop(update);
         self.refresh_update_views();
@@ -779,7 +834,7 @@ impl Delegate {
         }
         let mut update = self.ivars().update.borrow_mut();
         let mut offer = match std::mem::take(&mut update.state) {
-            State::Offered(offer) => offer,
+            State::Offered(offer) if offer.refresh_error != Some(UNSUPPORTED_LOCATION) => offer,
             state => {
                 update.state = state;
                 return false;
@@ -1046,7 +1101,7 @@ impl Delegate {
             } => match receiver.try_recv() {
                 Ok(result) => Some(Completion::Check(*manual, result)),
                 Err(TryRecvError::Disconnected) => {
-                    Some(Completion::Check(*manual, Err("检查更新已中断。")))
+                    Some(Completion::Check(*manual, Err(CHECK_INTERRUPTED)))
                 }
                 Err(TryRecvError::Empty) => None,
             },
@@ -1091,8 +1146,7 @@ impl Delegate {
         let previous = std::mem::take(&mut update.state);
         update.state = match (finished, previous) {
             (Completion::Check(manual, result), State::Checking { previous, .. }) => {
-                update.last_check.record(&result);
-                State::checked(manual, result, previous)
+                update.finish_check(manual, result, previous)
             }
             (
                 Completion::Stage(result),
@@ -1250,7 +1304,18 @@ mod tests {
         assert_eq!(view.transfer.unwrap().percent, Some(25));
         assert!(!ui.automatic_check_due(now));
         assert!(ui.state.can_refresh());
-        ui.state = State::checked(true, app_update::fixture_release_check("0.3.13"), None);
+        let State::Offered(offer) = std::mem::take(&mut ui.state) else {
+            panic!()
+        };
+        ui.state = ui.finish_check(true, Err(UNSUPPORTED_LOCATION), Some(Cached::Offer(offer)));
+        let status = ui.status_snapshot(false);
+        assert_eq!(status["state"], "download_failed");
+        assert_eq!(status["last_check_state"], "failed");
+        assert_eq!(status["reason"], "合成下载中断，请重试。");
+        let view = ui.view_snapshot(false, now);
+        assert_eq!(view.refresh_error, Some(UNSUPPORTED_LOCATION));
+        assert_eq!(view.transfer.unwrap().percent, Some(25));
+        ui.state = ui.finish_check(true, app_update::fixture_release_check("0.3.13"), None);
         assert_eq!(ui.status_snapshot(false)["state"], "update_available");
         assert!(ui.status_snapshot(false)["reason"].is_null());
         assert!(ui.automatic_check_due(now));
