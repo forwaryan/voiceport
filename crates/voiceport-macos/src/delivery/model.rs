@@ -946,6 +946,10 @@ impl<T: PasteTarget> MenuPaste<T> {
 }
 
 pub trait TerminalTarget {
+    /// Ambiguous inputs may receive the final result only, never a preview.
+    fn allows_preview(&self) -> bool {
+        true
+    }
     /// Includes exact app/element, permissions, monitor and user input checks.
     fn current(&mut self) -> Result<(), Failure>;
     /// Check an idle recording with no text queued for the terminal.
@@ -958,6 +962,9 @@ pub trait TerminalTarget {
 }
 
 impl<T: TerminalTarget + ?Sized> TerminalTarget for Box<T> {
+    fn allows_preview(&self) -> bool {
+        (**self).allows_preview()
+    }
     fn current(&mut self) -> Result<(), Failure> {
         (**self).current()
     }
@@ -1008,6 +1015,10 @@ impl<T: TerminalTarget> Terminal<T> {
         self.target.current()
     }
 
+    pub(super) fn allows_preview(&self) -> bool {
+        self.target.allows_preview()
+    }
+
     fn append(&mut self, candidate: &str) -> Result<(), Failure> {
         let suffix = candidate
             .strip_prefix(&self.committed)
@@ -1029,6 +1040,10 @@ impl<T: TerminalTarget> Terminal<T> {
             self.check()?;
             if raw.encode_utf16().count() > MAX_TEXT {
                 return Err(Failure::Content);
+            }
+            if !final_text && !self.allows_preview() {
+                // Do not retain a local candidate for flush() at Stop either.
+                return Ok(());
             }
             let text = automatic(raw);
             let stable = if final_text {

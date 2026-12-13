@@ -44,6 +44,9 @@ fn same(left: &OwnedCf, right: &OwnedCf) -> bool {
 
 impl Binding {
     pub(super) fn validate(&self, element: &OwnedCf) -> Result<(), Failure> {
+        if crate::acceptance::orca_terminal_label(&self.prefs.orca_composer_description) {
+            return Err(Failure::AcceptanceTarget);
+        }
         let pid = self.prefs.orca_pid;
         if launch_time(pid)? != self.launch {
             return Err(Failure::FocusApplicationChanged);
@@ -94,7 +97,7 @@ pub(super) fn capture(
         pid,
         bundle: ORCA.into(),
         element,
-        terminal: false,
+        field: OrcaField::Editor,
         monitor: Some(monitor),
         acceptance: Some(Binding {
             launch,

@@ -6,6 +6,8 @@ use objc2_app_kit::NSEventModifierFlags;
 use objc2_foundation::NSPoint;
 use std::cell::RefCell;
 
+mod orca_routes;
+
 const WINDOW: i64 = 10;
 const OTHER_WINDOW: i64 = 11;
 const COMPOSER: i64 = 100;
@@ -22,6 +24,11 @@ struct State {
     selection: TextRange,
     character_count: Option<i64>,
     body_reads: usize,
+    role: &'static str,
+    web: bool,
+    dom_class: Option<&'static str>,
+    unreadable: Option<&'static str>,
+    echo: bool,
     move_window_after_read: Option<usize>,
     posts: usize,
     after_first_post: Option<fn()>,
@@ -57,6 +64,11 @@ impl Fixture {
                 },
                 character_count: Some(0),
                 body_reads: 0,
+                role: "AXTextArea",
+                web: true,
+                dom_class: None,
+                unreadable: None,
+                echo: true,
                 move_window_after_read: None,
                 posts: 0,
                 after_first_post: None,
@@ -153,6 +165,19 @@ impl Drop for Fixture {
     }
 }
 
+pub(super) fn pid() -> Option<i32> {
+    STATE.with_borrow(|slot| slot.as_ref().map(|s| s.prefs.orca_pid))
+}
+
+pub(super) fn web_content(element: CFTypeRef) -> Option<bool> {
+    STATE.with_borrow(|slot| {
+        slot.as_ref().map(|state| {
+            assert_eq!(handle(element), COMPOSER);
+            state.web
+        })
+    })
+}
+
 pub(super) fn active() -> bool {
     STATE.with_borrow(Option::is_some)
 }
@@ -242,6 +267,9 @@ pub(super) fn application_element(pid: i32, key: &str) -> Option<Result<OwnedCf,
 pub(super) fn attribute(element: CFTypeRef, name: &str) -> Option<Result<OwnedCf, i32>> {
     STATE.with_borrow_mut(|slot| {
         let state = slot.as_mut()?;
+        if state.unreadable == Some(name) {
+            return Some(Err(AX_NO_VALUE));
+        }
         let value = match (handle(element), name) {
             (WINDOW | OTHER_WINDOW, "AXTitle") => string(&state.prefs.orca_window_title),
             (WINDOW, "AXIdentifier") => string(&format!(
@@ -257,14 +285,29 @@ pub(super) fn attribute(element: CFTypeRef, name: &str) -> Option<Result<OwnedCf
                 state.prefs.run_id()
             )),
             (OTHER_COMPOSER, "AXIdentifier") => string("other-composer"),
-            (COMPOSER | OTHER_COMPOSER, "AXRole") => string("AXTextArea"),
+            (COMPOSER | OTHER_COMPOSER, "AXRole") => string(state.role),
+            (COMPOSER, "AXDOMClassList") => {
+                let Some(class) = state.dom_class else {
+                    return Some(Err(AX_UNSUPPORTED));
+                };
+                owned(core_foundation::array::CFArray::from_CFTypes(&[
+                    CFString::new(class),
+                ]))
+            }
             (COMPOSER | OTHER_COMPOSER, "AXWindow") => number(state.owner),
             (COMPOSER | OTHER_COMPOSER, "AXNumberOfCharacters") => {
                 return Some(state.character_count.map(number).ok_or(AX_UNSUPPORTED));
             }
             (COMPOSER | OTHER_COMPOSER, "AXValue") => {
                 state.body_reads += 1;
-                string(&state.text)
+                string(if state.echo { &state.text } else { "" })
+            }
+            (COMPOSER | OTHER_COMPOSER, "AXSelectedTextRange") if !state.echo => {
+                NativeTarget::selection_value(TextRange {
+                    location: 0,
+                    length: 0,
+                })
+                .unwrap()
             }
             (COMPOSER | OTHER_COMPOSER, "AXSelectedTextRange") => {
                 if state.move_window_after_read == Some(state.body_reads) {

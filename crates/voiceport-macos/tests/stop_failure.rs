@@ -147,6 +147,7 @@ fn main() {
             "acceptance-draft",
             "acceptance-other-window",
             "acceptance-window-changed",
+            "orca-input-routes",
             "acceptance-start-stop",
             "gui-delivery",
             "final-delivery-fast",

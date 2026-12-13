@@ -24,6 +24,12 @@ const KEY: &str = "configurationV1";
 pub(crate) const ORCA: &str = "com.stablyai.orca";
 const ROOT: &str = "Library/Application Support/VoicePort Acceptance";
 
+// Orca localizes xterm's terminal.inputAriaLabel. Never accept a terminal
+// label as a private composer, even when the other fixture IDs match.
+pub(crate) fn orca_terminal_label(description: &str) -> bool {
+    matches!(description, "Terminal input" | "终端输入" | "終端機輸入")
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Preferences {
@@ -166,7 +172,7 @@ fn parse_preference(raw: &str, run_id: &str) -> Result<Preferences, String> {
         || !valid_text(&prefs.microphone_uid)
         || !valid_text(&prefs.orca_window_title)
         || !valid_text(&prefs.orca_composer_description)
-        || prefs.orca_composer_description == "Terminal input"
+        || orca_terminal_label(&prefs.orca_composer_description)
     {
         return Err(invalid());
     }
@@ -248,13 +254,11 @@ pub(crate) mod tests {
         let loaded = load_preferences(home.path(), RUN).unwrap();
         assert_eq!(loaded.microphone_uid, "synthetic-built-in");
         assert!(load_preferences(home.path(), "1123456789abcdef0123456789abcdef").is_err());
-        assert!(
-            parse_preference(
-                &PREFERENCES.replace("Synthetic composer", "Terminal input"),
-                RUN
-            )
-            .is_err()
-        );
+        for label in ["Terminal input", "终端输入", "終端機輸入"] {
+            assert!(
+                parse_preference(&PREFERENCES.replace("Synthetic composer", label), RUN).is_err()
+            );
+        }
         assert!(parse_preference(&PREFERENCES.replace("orca_pid", "proxy"), RUN).is_err());
         write_plist(&isolated, "invalid");
         assert!(load_preferences(home.path(), RUN).is_err());
