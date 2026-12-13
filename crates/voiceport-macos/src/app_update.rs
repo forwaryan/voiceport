@@ -8,7 +8,7 @@ use serde::Deserialize;
 use std::io::{self, Read};
 use std::path::Path;
 use std::process::{Command, ExitStatus, Stdio};
-use std::sync::mpsc;
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -187,16 +187,83 @@ fn bounded_output(command: &mut Command, limit: u64, timeout: Duration) -> io::R
     bounded_output_with_progress(command, limit, Instant::now() + timeout, None)
 }
 
+// The single channel slot is only a wakeup. All reads, including those made
+// while the slot is full, advance this attempt's clock and rate sample in order.
+struct CommandOutput {
+    snapshot: DownloadSnapshot,
+    until: Instant,
+    result: Option<io::Result<Vec<u8>>>,
+}
+
+impl CommandOutput {
+    fn received(
+        &mut self,
+        count: u64,
+        at: Instant,
+        idle: Duration,
+        deadline: Instant,
+        wake: &mpsc::SyncSender<()>,
+    ) -> io::Result<()> {
+        if at >= self.until {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        self.snapshot.received_at(count, at);
+        self.until = if self.snapshot.total == Some(count) {
+            deadline
+        } else {
+            deadline.min(at + idle)
+        };
+        match wake.try_send(()) {
+            Ok(()) | Err(mpsc::TrySendError::Full(())) => Ok(()),
+            Err(mpsc::TrySendError::Disconnected(())) => Err(io::ErrorKind::BrokenPipe.into()),
+        }
+    }
+}
+
+fn receive_output(
+    output: &Mutex<CommandOutput>,
+    mut wait: impl FnMut(Duration) -> std::result::Result<(), mpsc::RecvTimeoutError>,
+    deadline: Instant,
+    progress: Option<&DownloadProgress>,
+    now: impl Fn() -> Instant,
+) -> io::Result<(Vec<u8>, Instant)> {
+    let mut until = output.lock().unwrap().until;
+    loop {
+        // Even a timeout can race a timely read. Inspect the state before deciding.
+        let wake = wait(until.saturating_duration_since(now()));
+        let mut state = output.lock().unwrap();
+        let observed = now();
+        if observed >= deadline {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        until = state.until;
+        let snapshot = state.snapshot;
+        let result = state.result.take();
+        drop(state);
+        // Never hold the reader's lock while publishing to the UI.
+        if let Some(progress) = progress {
+            progress.publish(snapshot);
+        }
+        if let Some(result) = result {
+            return Ok((result?, until));
+        }
+        if observed >= until {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        if wake == Err(mpsc::RecvTimeoutError::Disconnected) {
+            return Err(io::Error::other("command output interrupted"));
+        }
+    }
+}
+
 fn bounded_output_with_progress(
     command: &mut Command,
     limit: u64,
     deadline: Instant,
     progress: Option<(&DownloadProgress, Duration)>,
 ) -> io::Result<Vec<u8>> {
-    enum Output {
-        Received(u64),
-        Done(io::Result<Vec<u8>>),
-    }
+    let snapshot = progress.map(|(p, _)| p.snapshot()).unwrap_or_default();
+    let idle = progress.map(|(_, idle)| idle);
     if Instant::now() >= deadline {
         return Err(io::ErrorKind::TimedOut.into());
     }
@@ -207,20 +274,31 @@ fn bounded_output_with_progress(
         .spawn()?;
     let mut output = child.stdout.take().expect("piped stdout").take(limit + 1);
     let (tx, rx) = mpsc::sync_channel(1);
-    let streaming = progress.is_some();
+    let state = Arc::new(Mutex::new(CommandOutput {
+        snapshot,
+        until: idle.map_or(deadline, |d| deadline.min(Instant::now() + d)),
+        result: None,
+    }));
+    let reader = Arc::clone(&state);
     let read_thread = thread::Builder::new().spawn(move || {
-        let result = if streaming {
+        let result = if let Some(idle) = idle {
             let mut bytes = Vec::new();
             let mut chunk = [0; 8192];
             loop {
                 match output.read(&mut chunk) {
                     Ok(0) => break Ok(bytes),
                     Ok(n) => {
-                        bytes.extend_from_slice(&chunk[..n]);
-                        let count = bytes.len() as u64;
-                        if count <= limit && tx.send(Output::Received(count)).is_err() {
-                            return;
+                        let at = Instant::now();
+                        let count = (bytes.len() + n) as u64;
+                        if count <= limit
+                            && let Err(error) = reader
+                                .lock()
+                                .unwrap()
+                                .received(count, at, idle, deadline, &tx)
+                        {
+                            break Err(error);
                         }
+                        bytes.extend_from_slice(&chunk[..n]);
                     }
                     Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
                     Err(error) => break Err(error),
@@ -230,41 +308,22 @@ fn bounded_output_with_progress(
             let mut bytes = Vec::new();
             output.read_to_end(&mut bytes).map(|_| bytes)
         };
-        let _ = tx.send(Output::Done(result));
+        // Closing the sender wakes the receiver even for commands without progress.
+        reader.lock().unwrap().result = Some(result);
+        drop(tx);
     });
     let result = (|| {
         read_thread?;
-        // EOF isn't progress. Keep the same cutoff while waiting for exit, and
-        // require only the overall deadline once all expected bytes have arrived.
-        let cutoff = |received| match progress {
-            Some((_, idle)) if received < limit => deadline.min(Instant::now() + idle),
-            _ => deadline,
-        };
-        let mut until = cutoff(0);
-        let bytes = loop {
-            let wait = until.saturating_duration_since(Instant::now());
-            if wait.is_zero() {
-                return Err(io::ErrorKind::TimedOut.into());
+        let progress = progress.map(|(p, _)| p);
+        let wait = |timeout| rx.recv_timeout(timeout);
+        let (bytes, until) = match receive_output(&state, wait, deadline, progress, Instant::now) {
+            Err(error) if error.kind() == io::ErrorKind::TimedOut && Instant::now() < deadline => {
+                if let Some(status) = child.try_wait()? {
+                    return Err(io::Error::other(CommandFailed(status)));
+                }
+                return Err(error);
             }
-            match rx.recv_timeout(wait) {
-                Ok(Output::Received(count)) => {
-                    // Only this receiver can update the current attempt.
-                    if let Some((progress, _)) = progress {
-                        progress.received(count);
-                        until = cutoff(count);
-                    }
-                }
-                Ok(Output::Done(result)) => break result?,
-                Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    return Err(io::Error::other("command output interrupted"));
-                }
-                Err(mpsc::RecvTimeoutError::Timeout) => {
-                    if let Some(status) = child.try_wait()? {
-                        return Err(io::Error::other(CommandFailed(status)));
-                    }
-                    return Err(io::ErrorKind::TimedOut.into());
-                }
-            }
+            result => result?,
         };
         if bytes.len() as u64 > limit {
             return Err(io::Error::new(
@@ -273,6 +332,9 @@ fn bounded_output_with_progress(
             ));
         }
         loop {
+            if Instant::now() >= deadline {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
             if let Some(status) = child.try_wait()? {
                 return if status.success() {
                     Ok(bytes)
