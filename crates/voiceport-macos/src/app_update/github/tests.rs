@@ -618,43 +618,52 @@ fn fixture_cli(
     (result, progress)
 }
 
-// Each chunk specifies cumulative bytes, pipe read time and consumer time in ms.
-// Preload the events so scheduling an external sleep cannot change the input.
+// Cumulative bytes, pipe read time and consumer time in ms. Reads with the
+// same consumer time must all complete before the single wakeup is taken.
 fn scheduled_cli(chunks: &[(u64, u64, u64)]) -> (Result<Vec<u8>>, DownloadProgress) {
     use crate::app_update::{CommandOutput, receive_output};
+    use std::sync::{Mutex, mpsc};
     let progress = DownloadProgress::default();
     progress.set_total(Some(8));
-    let start = Instant::now();
-    let at = |ms| start + Duration::from_millis(ms);
-    let deadline = at(900);
-    let now = || {
-        let received = progress.snapshot().received;
-        let next = chunks.iter().find(|&&(count, _, _)| count > received);
-        at(next.unwrap_or_else(|| chunks.last().unwrap()).2)
-    };
+    let current = std::cell::Cell::new(0);
     let result = cli_attempts(
         8,
         &progress,
-        || now() >= deadline,
+        || current.get() >= 900,
         || {
             if progress.snapshot().attempt == 2 {
                 progress.received(8);
                 return Ok(b"12345678".to_vec());
             }
-            let (tx, rx) = std::sync::mpsc::sync_channel(chunks.len() + 1);
-            for &(count, read, consumed) in chunks {
-                assert!(read <= consumed);
-                tx.send(CommandOutput::Received(count, at(read))).unwrap();
-            }
-            tx.send(CommandOutput::Done(Ok(b"12345678".to_vec())))
-                .unwrap();
-            receive_output(
-                &rx,
-                8,
-                deadline,
-                Some((&progress, Duration::from_millis(200))),
-                now,
-            )
+            let start = Instant::now();
+            let at = |ms| start + Duration::from_millis(ms);
+            let deadline = at(900);
+            let idle = Duration::from_millis(200);
+            let (tx, rx) = mpsc::sync_channel(1);
+            let output = Mutex::new(CommandOutput {
+                snapshot: progress.snapshot(),
+                until: at(200),
+                result: None,
+            });
+            let mut batches = chunks.chunk_by(|a, b| a.2 == b.2);
+            let wait = |_| {
+                let mut state = output.lock().unwrap();
+                for &(count, read, consumed) in batches.next().unwrap() {
+                    assert!(read <= consumed);
+                    current.set(consumed);
+                    if let Err(err) = state.received(count, at(read), idle, deadline, &tx) {
+                        state.result = Some(Err(err));
+                        break;
+                    }
+                    if count == 8 {
+                        state.result = Some(Ok(b"12345678".to_vec()));
+                    }
+                }
+                rx.recv_timeout(Duration::ZERO)
+            };
+            receive_output(&output, wait, deadline, Some(&progress), || {
+                at(current.get())
+            })
             .map(|(bytes, _)| bytes)
         },
     );
@@ -664,10 +673,11 @@ fn scheduled_cli(chunks: &[(u64, u64, u64)]) -> (Result<Vec<u8>>, DownloadProgre
 #[test]
 fn recovery_cli_uses_pipe_read_times_even_when_the_consumer_is_late() {
     // 12, 34, 5678 at 120 ms intervals cross the first 200 ms cutoff.
-    // In the second case the last six bytes are already queued at 24 ms.
+    // The last two cases delay the consumer past the previous cutoff.
     for chunks in [
         &[(2, 0, 0), (4, 120, 120), (8, 240, 240)][..],
         &[(2, 6, 6), (8, 24, 285)],
+        &[(2, 1, 1), (4, 2, 266), (8, 3, 266)],
     ] {
         let (result, progress) = scheduled_cli(chunks);
         assert_eq!(result.unwrap(), b"12345678");
@@ -677,6 +687,33 @@ fn recovery_cli_uses_pipe_read_times_even_when_the_consumer_is_late() {
         assert_eq!(last.received, 8);
         assert!(!last.verifying);
     }
+}
+
+#[test]
+fn recovery_cli_full_slot_preserves_rate_and_the_first_missed_cutoff() {
+    let mut chunks = std::array::from_fn::<_, 8, _>(|i| (i as u64 + 1, i as u64 * 100, 850));
+    let before = Instant::now();
+    let (result, progress) = scheduled_cli(&chunks);
+    assert_eq!(result.unwrap(), b"12345678");
+    let last = progress.snapshot();
+    assert_eq!((last.attempt, last.received), (1, 8));
+    let read = Duration::from_millis(700);
+    assert!((read..=read + before.elapsed()).contains(&last.last_progress.unwrap()));
+    assert_eq!(last.rate(before + read), Some(10.0));
+
+    // A gap exactly at the cutoff followed by a fast final chunk must stay a stall.
+    chunks[6].1 = 700;
+    chunks[7].1 = 710;
+    let before = Instant::now();
+    let (result, progress) = scheduled_cli(&chunks);
+    assert_eq!(result.unwrap(), b"12345678");
+    assert_eq!(progress.snapshot().attempt, 2);
+    let first = progress.previous_attempt().unwrap();
+    assert_eq!(first.outcome, Some(TransferOutcome::TimedOut));
+    assert_eq!(first.received, 6);
+    let read = Duration::from_millis(500);
+    assert!((read..=read + before.elapsed()).contains(&first.last_progress.unwrap()));
+    assert_eq!(first.rate(before + read), Some(10.0));
 }
 
 #[test]
@@ -693,6 +730,7 @@ fn recovery_cli_delayed_consumption_cannot_extend_idle_or_total_time() {
     assert!(result.is_err());
     assert_eq!(progress.snapshot().attempt, 1);
     assert_eq!(progress.snapshot().outcome, Some(TransferOutcome::Deadline));
+    assert_eq!(progress.snapshot().received, 2);
 }
 
 #[test]
@@ -768,6 +806,24 @@ fn cli_does_not_retry_rejection_invalid_output_or_elapsed_deadline() {
         assert_eq!(progress.snapshot().attempt, 1);
         assert!(!progress.snapshot().verifying);
     }
+}
+
+#[test]
+fn cli_retry_waits_for_complete_output_only_until_the_shared_deadline() {
+    let (result, progress) = fixture_cli(
+        "printf 12; exec /bin/sleep 3",
+        "printf 12345678; exec 1>&-; exec /bin/sleep 3",
+        Duration::from_millis(200),
+        Duration::from_millis(900),
+    );
+    assert!(result.is_err());
+    let first = progress.previous_attempt().unwrap();
+    assert_eq!(first.outcome, Some(TransferOutcome::TimedOut));
+    assert_eq!(first.received, 2);
+    let last = progress.snapshot();
+    assert_eq!((last.attempt, last.received), (2, 8));
+    assert_eq!(last.outcome, Some(TransferOutcome::Deadline));
+    assert!(!last.verifying);
 }
 
 #[test]

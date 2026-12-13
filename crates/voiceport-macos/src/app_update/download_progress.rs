@@ -100,27 +100,15 @@ impl DownloadProgress {
         self.received_at(bytes, Instant::now());
     }
 
-    pub(super) fn received_at(&self, bytes: u64, now: Instant) {
-        let slot = &mut self.0.lock().unwrap().current;
-        if bytes <= slot.received {
-            return;
+    fn received_at(&self, bytes: u64, now: Instant) {
+        self.0.lock().unwrap().current.received_at(bytes, now);
+    }
+
+    pub(super) fn publish(&self, snapshot: DownloadSnapshot) {
+        let current = &mut self.0.lock().unwrap().current;
+        if current.attempt == snapshot.attempt && snapshot.received > current.received {
+            *current = snapshot;
         }
-        if slot
-            .last_chunk
-            .is_none_or(|last| now.duration_since(last) >= STALE_AFTER)
-        {
-            slot.sample = Some((now, bytes));
-            slot.rate = None;
-        } else if let Some((at, received)) = slot.sample {
-            let elapsed = now.duration_since(at);
-            if elapsed >= SAMPLE_INTERVAL {
-                slot.rate = Some((bytes - received) as f64 / elapsed.as_secs_f64());
-                slot.sample = Some((now, bytes));
-            }
-        }
-        slot.received = bytes;
-        slot.last_chunk = Some(now);
-        slot.last_progress = slot.started.map(|start| now.duration_since(start));
     }
 
     pub(crate) fn verifying(&self) {
@@ -133,6 +121,28 @@ impl DownloadProgress {
 }
 
 impl DownloadSnapshot {
+    pub(super) fn received_at(&mut self, bytes: u64, now: Instant) {
+        if bytes <= self.received {
+            return;
+        }
+        if self
+            .last_chunk
+            .is_none_or(|last| now.duration_since(last) >= STALE_AFTER)
+        {
+            self.sample = Some((now, bytes));
+            self.rate = None;
+        } else if let Some((at, received)) = self.sample {
+            let elapsed = now.duration_since(at);
+            if elapsed >= SAMPLE_INTERVAL {
+                self.rate = Some((bytes - received) as f64 / elapsed.as_secs_f64());
+                self.sample = Some((now, bytes));
+            }
+        }
+        self.received = bytes;
+        self.last_chunk = Some(now);
+        self.last_progress = self.started.map(|start| now.duration_since(start));
+    }
+
     pub(crate) fn percent(self) -> Option<u64> {
         let total = self.total?;
         if self.verifying {
