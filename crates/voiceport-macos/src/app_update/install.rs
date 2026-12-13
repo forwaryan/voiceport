@@ -466,19 +466,24 @@ fn preflight(installed: &Path, candidate: &Path, expected: &str) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn stage(target: &PersonalInstall, version: &str, bytes: &[u8]) -> Result<Staged> {
-    let original = target.verify()?;
+pub(super) fn stage(target: &PersonalInstall, version: &str, bytes: &[u8]) -> super::StageResult {
+    let identity = |error| (error, Failure::InstallationIdentity);
+    let original = target.verify().map_err(identity)?;
     let directory = Builder::new()
         .prefix(STAGE)
         .permissions(fs::Permissions::from_mode(0o700))
         .tempdir_in(target.parent())
-        .map_err(|_| "应用程序目录不可写，请手动更新。")?;
-    owned_directory(directory.path(), target.uid, true)?;
-    extract(bytes, directory.path())?;
-    let candidate = target.staging_bundle(directory.path())?;
-    preflight(&target.app, &candidate, version)?;
-    if target.verify()? != original {
-        return Err("已安装应用发生变化，请重新检查更新。");
+        .map_err(|_| ("应用程序目录不可写，请手动更新。", Failure::Staging))?;
+    owned_directory(directory.path(), target.uid, true)
+        .map_err(|error| (error, Failure::Staging))?;
+    extract(bytes, directory.path()).map_err(|error| (error, Failure::Extraction))?;
+    let candidate = target
+        .staging_bundle(directory.path())
+        .map_err(|error| (error, Failure::Staging))?;
+    preflight(&target.app, &candidate, version)
+        .map_err(|error| (error, Failure::PackagePreflight))?;
+    if target.verify().map_err(identity)? != original {
+        return Err(identity("已安装应用发生变化，请重新检查更新。"));
     }
     Ok(Staged {
         directory,
@@ -641,7 +646,7 @@ fn apply_after_quit(
     version: &str,
     original: BundleId,
     trace: Option<&Trace>,
-) -> Result<()> {
+) -> Result<LaunchEvidence> {
     if target.verify()? != original {
         return Err("安装位置已变化，未替换应用。");
     }
@@ -680,13 +685,13 @@ fn apply_after_quit(
     };
     observe(trace, Event::Replaced);
     let launch = reopen_verified(target, &replacement, open);
-    let confirmed = observe_launch(
+    let evidence = observe_launch(
         trace,
         launch,
         || running_update(&target.app, &socket, pid, version),
         || target.verify().is_ok_and(|id| id == replacement),
     );
-    finish_launch(launch, confirmed, || {
+    finish_launch(launch, evidence.accepted(), || {
         restore_previous(
             target,
             &installation.directory,
@@ -701,7 +706,8 @@ fn apply_after_quit(
         } else {
             Err("无法启动新版。旧版已恢复到应用程序目录，请手动打开 VoicePort。")
         }
-    })
+    })?;
+    Ok(evidence)
 }
 
 fn finish_launch(
@@ -717,10 +723,19 @@ fn finish_launch(
     recover()
 }
 
-// Keep the existing installer decision even with an older status response.
-// Trace success additionally requires the expected control instance.
-struct Readback {
-    same_instance: bool,
+// An older status reply may satisfy the existing installation policy without
+// proving that the expected instance is running. Both receipts use this result.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LaunchEvidence {
+    Missing,
+    Compatible,
+    Confirmed,
+}
+
+impl LaunchEvidence {
+    fn accepted(self) -> bool {
+        self != Self::Missing
+    }
 }
 
 fn match_update(
@@ -729,7 +744,7 @@ fn match_update(
     socket: &Path,
     pid: i32,
     version: &str,
-) -> Option<Readback> {
+) -> Option<LaunchEvidence> {
     let new = v.get("pid")?.as_i64()?;
     if new == i64::from(pid)
         || v.get("version")?.as_str()? != version
@@ -737,21 +752,24 @@ fn match_update(
     {
         return None;
     }
-    Some(Readback {
-        same_instance: (2..=i64::from(i32::MAX)).contains(&new)
-            && installed.to_str().is_some()
-            && socket
-                .to_str()
-                .is_some_and(|expected| v.get("socket").and_then(|x| x.as_str()) == Some(expected)),
+    let same_instance = (2..=i64::from(i32::MAX)).contains(&new)
+        && installed.to_str().is_some()
+        && socket
+            .to_str()
+            .is_some_and(|expected| v.get("socket").and_then(|x| x.as_str()) == Some(expected));
+    Some(if same_instance {
+        LaunchEvidence::Confirmed
+    } else {
+        LaunchEvidence::Compatible
     })
 }
 
 fn observe_launch(
     trace: Option<&Trace>,
     launch: Result<()>,
-    read: impl FnOnce() -> Option<Readback>,
+    read: impl FnOnce() -> Option<LaunchEvidence>,
     verify: impl FnOnce() -> bool,
-) -> bool {
+) -> LaunchEvidence {
     observe(
         trace,
         if launch.is_ok() {
@@ -760,20 +778,26 @@ fn observe_launch(
             Event::LaunchUncertain
         },
     );
-    let reply = read();
-    let confirmed = reply.is_some() && verify();
+    let evidence = read()
+        .filter(|_| verify())
+        .unwrap_or(LaunchEvidence::Missing);
     observe(
         trace,
-        if confirmed && reply.is_some_and(|r| r.same_instance) {
+        if evidence == LaunchEvidence::Confirmed {
             Event::RestartConfirmed
         } else {
             Event::RestartUnconfirmed
         },
     );
-    confirmed
+    evidence
 }
 
-fn running_update(installed: &Path, socket: &Path, pid: i32, version: &str) -> Option<Readback> {
+fn running_update(
+    installed: &Path,
+    socket: &Path,
+    pid: i32,
+    version: &str,
+) -> Option<LaunchEvidence> {
     let deadline = Instant::now() + Duration::from_secs(15);
     loop {
         if let Some(reply) = transport::call(socket, Action::Status)
@@ -826,6 +850,24 @@ fn confirmed_shutdown(mut input: impl Read + AsRawFd, timeout_ms: i32) -> bool {
         && ack == QUIT_ACK
 }
 
+fn write_receipt(stage_dir: &Path, result: Result<LaunchEvidence>) {
+    let message = match result {
+        Ok(LaunchEvidence::Confirmed) => "新版已启动，旧应用包保留在此目录。",
+        Ok(_) => "未能确认新版是否已启动，旧应用包保留在此目录。",
+        Err(error) => error,
+    };
+    // Each install uses a new private directory; never overwrite a previous receipt.
+    use std::io::Write;
+    if let Ok(mut file) = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(stage_dir.join("update-result.txt"))
+    {
+        let _ = writeln!(file, "{message}");
+    }
+}
+
 pub(crate) fn apply(args: &[String]) -> Result<()> {
     let [pid, app, dir, version, dev, ino] = args else {
         return Err("更新交接参数无效。");
@@ -861,20 +903,7 @@ pub(crate) fn apply(args: &[String]) -> Result<()> {
         };
         observe(trace.as_ref(), Event::Failed { reason });
     }
-    let message = result
-        .as_ref()
-        .map(|_| "新版已启动，旧应用包保留在此目录。\n")
-        .unwrap_or_else(|e| e);
-    // Each install uses a new private directory; never overwrite a previous receipt.
-    use std::io::Write;
-    if let Ok(mut file) = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(stage_dir.join("update-result.txt"))
-    {
-        let _ = writeln!(file, "{message}");
-    }
+    write_receipt(stage_dir, result);
     if acknowledged && let Err(error) = result {
         // This runs in the separate installer, after releasing both locks.
         // Pass text as arguments so filesystem paths cannot change the script.
@@ -888,7 +917,7 @@ pub(crate) fn apply(args: &[String]) -> Result<()> {
             .arg(stage_dir);
         let _ = bounded_output(&mut dialog, 4096, Duration::from_secs(35));
     }
-    result
+    result.map(|_| ())
 }
 
 #[cfg(test)]

@@ -40,7 +40,12 @@ fn helper_continues_only_the_handed_off_operation() {
             || match_update(&status, app, &socket, 41, VERSION),
             || true,
         );
-        assert!(finish_launch(launch, confirmed, || panic!("unexpected recovery")).is_ok());
+        assert!(
+            finish_launch(launch, confirmed.accepted(), || panic!(
+                "unexpected recovery"
+            ))
+            .is_ok()
+        );
         return;
     }
     let dir = private_dir();
@@ -48,12 +53,22 @@ fn helper_continues_only_the_handed_off_operation() {
     let journal = Journal::for_socket(&socket);
     for (case, byte) in [
         ("confirmed", QUIT_ACK),
+        ("manual", QUIT_ACK),
         ("interrupted", [0]),
         ("lost-after-request", QUIT_ACK),
     ] {
-        let trace = Trace::download(Some(journal.clone()), "9.1.1", VERSION, None, None);
+        let download = Trace::download(Some(journal.clone()), "9.1.1", VERSION, None, None);
+        let source = download.id();
+        if case == "manual" {
+            download.record(Event::AutoInstallCancelled { refresh: false });
+        }
+        download.record(Event::Ready);
+        let trace = if case == "manual" {
+            Trace::install(Some(journal.clone()), VERSION, Some(source))
+        } else {
+            download
+        };
         let id = trace.id();
-        trace.record(Event::Ready);
         trace.record(Event::Handoff);
         let mut command = Command::new(std::env::current_exe().unwrap());
         bind_trace(&mut command, Some(&trace));
@@ -70,26 +85,36 @@ fn helper_continues_only_the_handed_off_operation() {
         drop(trace);
         child.stdin.take().unwrap().write_all(&byte).unwrap();
         assert!(child.wait().unwrap().success());
-        let report = Journal::for_socket(&socket).query(id).unwrap();
-        let rows = &report.events;
-        assert!(rows.iter().all(|r| r.trace_id == id));
-        assert!(rows[4].helper_elapsed_ms.is_some());
+        let offline = Journal::for_socket(&socket);
+        let saved = offline.query(source).unwrap();
+        let report = if case == "manual" {
+            assert_eq!(saved.install_ids, [id]);
+            assert!(matches!(saved.events.last().unwrap().event, Event::Ready));
+            offline.query(saved.install_ids[0]).unwrap()
+        } else {
+            assert!(saved.install_ids.is_empty());
+            saved
+        };
+        assert!(report.events.iter().all(|r| r.trace_id == id));
+        let offset = if case == "manual" { 3 } else { 4 };
+        let rows = &report.events[offset..];
+        assert!(rows[0].helper_elapsed_ms.is_some());
         assert!(
-            matches!(rows[4].event, Event::Shutdown { acknowledged } if acknowledged == (byte==QUIT_ACK))
+            matches!(rows[0].event, Event::Shutdown {acknowledged} if acknowledged==(byte==QUIT_ACK))
         );
         if byte == QUIT_ACK {
-            assert!(matches!(rows[5].event, Event::OldProcessExited));
-            assert!(matches!(rows[6].event, Event::Replaced));
+            assert!(matches!(rows[1].event, Event::OldProcessExited));
+            assert!(matches!(rows[2].event, Event::Replaced));
             if case == "lost-after-request" {
-                assert_eq!(rows.len(), 8);
-                assert!(matches!(rows[7].event, Event::LaunchRequested));
+                assert_eq!(rows.len(), 4);
+                assert!(matches!(rows[3].event, Event::LaunchRequested));
             } else {
-                assert!(matches!(rows[7].event, Event::LaunchUncertain));
-                assert!(matches!(rows[8].event, Event::RestartConfirmed));
-                assert_eq!(rows.len(), 9);
+                assert!(matches!(rows[3].event, Event::LaunchUncertain));
+                assert!(matches!(rows[4].event, Event::RestartConfirmed));
+                assert_eq!(rows.len(), 5);
             }
         } else {
-            assert_eq!(rows.len(), 5);
+            assert_eq!(rows.len(), 1);
         }
         assert!(!serde_json::to_string(&report).unwrap().contains("PRIVATE"));
         assert!(journal.resume_install(id, VERSION).is_none());
@@ -107,6 +132,9 @@ fn requested_launch_needs_a_matching_live_instance_and_replacement() {
         ("version", json!("9.1.1")),
         ("pid", json!(41)),
         ("pid", json!(-1)),
+        ("pid", json!(1)),
+        ("pid", json!(i64::from(i32::MAX) + 1)),
+        ("absent_socket", json!(null)),
         ("bundle_path", json!("/wrong.app")),
         ("socket", json!("/wrong.sock")),
         ("socket", json!(null)),
@@ -116,7 +144,11 @@ fn requested_launch_needs_a_matching_live_instance_and_replacement() {
     ] {
         let trace = Trace::install(Some(journal.clone()), VERSION, None);
         let mut reply = valid.clone();
-        reply[field] = value;
+        if field == "absent_socket" {
+            reply.as_object_mut().unwrap().remove("socket");
+        } else {
+            reply[field] = value;
+        }
         let confirmed = observe_launch(
             Some(&trace),
             Ok(()),
@@ -128,11 +160,17 @@ fn requested_launch_needs_a_matching_live_instance_and_replacement() {
             },
             || field != "replacement",
         );
-        // The additional instance evidence must never change rollback policy.
-        assert_eq!(
-            confirmed,
-            matches!(field, "valid" | "socket") || (field == "pid" && reply[field] == -1)
-        );
+        let compatible =
+            matches!(field, "socket" | "absent_socket") || (field == "pid" && reply[field] != 41);
+        assert_eq!(confirmed.accepted(), field == "valid" || compatible);
+        let receipt = private_dir();
+        let result = finish_launch(Ok(()), confirmed.accepted(), || Err("synthetic rollback"));
+        write_receipt(receipt.path(), result.map(|_| confirmed));
+        let text = fs::read_to_string(receipt.path().join("update-result.txt")).unwrap();
+        assert_eq!(text.starts_with("新版已启动"), field == "valid");
+        assert_eq!(text.starts_with("未能确认"), compatible);
+        assert_eq!(text.trim() == "synthetic rollback", !confirmed.accepted());
+        println!("{field}: {confirmed:?} {}", text.trim());
         let rows = journal.query(trace.id()).unwrap().events;
         assert!(matches!(rows[1].event, Event::LaunchRequested));
         assert_eq!(
@@ -153,15 +191,30 @@ fn uncertain_request_without_readback_cannot_confirm_or_blindly_retry() {
     let trace = Trace::install(Some(journal.clone()), VERSION, None);
     let launch = Err("PRIVATE timeout");
     let matched = observe_launch(Some(&trace), launch, || None, || panic!("no live bundle"));
-    assert!(!matched);
+    assert_eq!(matched, LaunchEvidence::Missing);
     assert_eq!(
-        finish_launch(launch, matched, || panic!("no rollback")),
+        finish_launch(launch, matched.accepted(), || panic!("no rollback")),
         Err(MANUAL_RECOVERY)
     );
     let rows = journal.query(trace.id()).unwrap().events;
     assert_eq!(rows.len(), 3);
     assert!(matches!(rows[1].event, Event::LaunchUncertain));
     assert!(matches!(rows[2].event, Event::RestartUnconfirmed));
+}
+
+#[test]
+fn synthetic_staging_classifies_extraction_and_identity_failures() {
+    let home = private_dir();
+    let target = fixture_target(home.path());
+    assert!(matches!(
+        stage(&target, VERSION, b"not a zip"),
+        Err((_, Failure::Extraction))
+    ));
+    fs::rename(&target.app, home.path().join("moved")).unwrap();
+    assert!(matches!(
+        stage(&target, VERSION, b"not a zip"),
+        Err((_, Failure::InstallationIdentity))
+    ));
 }
 
 #[test]
@@ -185,4 +238,34 @@ fn rejected_handoff_keeps_the_package_and_records_no_launch() {
             reason: Failure::Handoff
         }
     ));
+}
+
+#[test]
+fn a_failed_or_absent_journal_cannot_change_the_install_decision() {
+    let trace = Trace::install(None, VERSION, None);
+    assert!(trace.write_failed());
+    for journal in [Some(&trace), None] {
+        for observed in [LaunchEvidence::Compatible, LaunchEvidence::Confirmed] {
+            let evidence = observe_launch(journal, Ok(()), || Some(observed), || true);
+            assert_eq!(evidence, observed);
+            assert!(
+                finish_launch(Ok(()), evidence.accepted(), || panic!(
+                    "unexpected rollback"
+                ))
+                .is_ok()
+            );
+            let dir = private_dir();
+            write_receipt(dir.path(), Ok(evidence));
+            write_receipt(dir.path(), Err("must not overwrite"));
+            let message = fs::read_to_string(dir.path().join("update-result.txt")).unwrap();
+            assert_eq!(
+                message.starts_with("新版已启动"),
+                evidence == LaunchEvidence::Confirmed
+            );
+            assert_eq!(
+                message.starts_with("未能确认"),
+                evidence == LaunchEvidence::Compatible
+            );
+        }
+    }
 }

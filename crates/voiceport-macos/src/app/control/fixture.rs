@@ -373,7 +373,11 @@ fn run_control(mtm: MainThreadMarker, cli: &Path, updates_only: bool) {
         for report in reports {
             let id = report["trace_id"].as_str().unwrap();
             let command = &["app", "update", "trace", id];
-            assert_eq!(fixture.call(command, 0)["data"], report);
+            let offline = fixture.call(command, 0)["data"].clone();
+            assert_eq!(offline, report);
+            if offline["events"][0]["retry_of"].is_string() {
+                update::verify_manual_installs(&fixture, &other, &offline);
+            }
             assert_eq!(other.call(command, 6)["error"]["code"], "not_found");
         }
         println!("PASS update check traces from the page and CLI before and after socket removal");

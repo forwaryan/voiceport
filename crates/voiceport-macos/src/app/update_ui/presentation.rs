@@ -5,6 +5,7 @@ use super::*;
 pub(in crate::app) struct UpdateViewSnapshot {
     pub phase: UpdateViewPhase,
     pub trace_id: Option<voiceport_control::trace::TraceId>,
+    pub trace_operation: Option<diagnostics::Operation>,
     pub current_version: String,
     pub latest_version: Option<String>,
     pub latest_version_stale: bool,
@@ -74,13 +75,20 @@ pub(in crate::app) struct UpdateTransfer {
 }
 
 impl UpdateTransfer {
+    pub(super) fn awaiting_confirmation(self) -> bool {
+        self.received_bytes > 0
+            && self.total_bytes == Some(self.received_bytes)
+            && self.percent == Some(99)
+    }
     pub(super) fn read(progress: DownloadSnapshot, receiving: bool, now: Instant) -> Self {
         Self {
             received_bytes: progress.received,
             total_bytes: progress.total,
             percent: progress.percent(),
             bytes_per_second: if receiving { progress.rate(now) } else { None },
-            stalled: receiving && progress.stalled(now),
+            stalled: receiving
+                && progress.total != Some(progress.received)
+                && progress.stalled(now),
             retrying: receiving && progress.attempt > 1,
         }
     }
@@ -98,6 +106,7 @@ impl UpdateUi {
         let mut snapshot = UpdateViewSnapshot {
             phase: Idle,
             trace_id: self.trace.as_ref().map(|trace| trace.id()),
+            trace_operation: self.trace.as_ref().map(|trace| trace.operation()),
             current_version: self.running_version(),
             latest_version: self.last_check.latest.clone(),
             latest_version_stale: self.latest_version_stale(),

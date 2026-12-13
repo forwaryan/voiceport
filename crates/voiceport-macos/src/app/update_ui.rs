@@ -36,7 +36,7 @@ pub(super) struct UpdateUi {
     state: State,
     last_check: CheckSummary,
     pub(super) journal: Option<diagnostics::Journal>,
-    trace: Option<diagnostics::Trace>,
+    trace: Option<Arc<diagnostics::Trace>>,
     page: Option<page::Page>,
     page_was_visible: bool,
     #[cfg(debug_assertions)]
@@ -57,7 +57,7 @@ impl UpdateUi {
         let fresh = matches!(result, Ok(Check::Available(_)));
         let mut state = State::checked(manual, result, previous);
         if fresh && let State::Offered(offer) = &mut state {
-            offer.check_id = self.trace.as_ref().map(diagnostics::Trace::id);
+            offer.check_id = self.trace.as_deref().map(diagnostics::Trace::id);
         }
         state
     }
@@ -157,7 +157,7 @@ enum State {
     },
     Offered(Offer),
     Downloading {
-        receiver: Receiver<app_update::Result<Staged>>,
+        receiver: Receiver<app_update::StageResult>,
         offer: Offer,
         progress: DownloadProgress,
         next_refresh: Instant,
@@ -428,6 +428,9 @@ fn download_title(transfer: presentation::UpdateTransfer, verifying: bool) -> St
             Some(percent) => format!("下载完成 {percent}% · 正在校验并暂存…"),
             None => "下载完成 · 正在校验并暂存…".into(),
         };
+    }
+    if transfer.awaiting_confirmation() {
+        return "已收齐，等待传输确认…".into();
     }
     if transfer.received_bytes == 0 {
         return match transfer.total_bytes {
@@ -707,6 +710,7 @@ impl UpdateUi {
             "reason": reason,
             "trace": self.trace.as_ref().map(|trace| serde_json::json!({
                 "trace_id": trace.id(),
+                "operation": trace.operation(),
                 "write_failed": trace.write_failed(),
             })),
         })
@@ -737,11 +741,11 @@ impl Delegate {
         if matches!(&update.state, State::Ready(prepared) if prepared.auto_install) {
             update.record(UpdateEvent::AutoInstallCancelled { refresh: true });
         }
-        update.trace = Some(diagnostics::Trace::start(
+        update.trace = Some(Arc::new(diagnostics::Trace::start(
             update.journal.clone(),
             origin,
             &running,
-        ));
+        )));
         update.next = Some(Instant::now() + CHECK_INTERVAL);
         #[cfg(debug_assertions)]
         let fixture = update.fixture.clone();
@@ -831,10 +835,13 @@ impl Delegate {
             if let Some(requests) = fixture {
                 self.begin_update_download(move |_, _| {
                     let (done, finish) = mpsc::channel();
-                    requests.send(done).map_err(|_| "合成下载已经关闭。")?;
+                    requests
+                        .send(done)
+                        .map_err(|_| ("合成下载已经关闭。", UpdateFailure::Interrupted))?;
                     finish
                         .recv_timeout(Duration::from_secs(8))
-                        .map_err(|_| "合成下载未完成。")?
+                        .map_err(|_| ("合成下载未完成。", UpdateFailure::Interrupted))?
+                        .map_err(|error| (error, UpdateFailure::Preparation))
                 });
                 return;
             }
@@ -847,7 +854,7 @@ impl Delegate {
 
     fn begin_update_download(
         &self,
-        stage: impl FnOnce(&Update, &DownloadProgress) -> app_update::Result<Staged> + Send + 'static,
+        stage: impl FnOnce(&Update, &DownloadProgress) -> app_update::StageResult + Send + 'static,
     ) -> bool {
         if self.ivars().quitting.get() {
             return false;
@@ -860,17 +867,17 @@ impl Delegate {
                 return false;
             }
         };
-        let trace = diagnostics::Trace::download(
+        let trace = Arc::new(diagnostics::Trace::download(
             update.journal.clone(),
             &update.running_version(),
             &offer.candidate.version,
             offer.check_id,
             offer.download_id,
-        );
+        ));
         offer.download_id = Some(trace.id());
+        let progress = DownloadProgress::traced(Arc::clone(&trace));
         update.trace = Some(trace);
         let (sender, receiver) = mpsc::channel();
-        let progress = DownloadProgress::default();
         progress.set_total(Some(offer.candidate.bytes));
         let worker_progress = progress.clone();
         let candidate = Arc::clone(&offer.candidate);
@@ -966,7 +973,12 @@ impl Delegate {
         );
     }
 
-    fn confirm_update_install(&self, version: &str, failure: Option<&str>) -> bool {
+    fn confirm_update_install(
+        &self,
+        version: &str,
+        failure: Option<&str>,
+        ask: impl FnOnce(MainThreadMarker, &str, &str, &[&str]) -> NSModalResponse,
+    ) -> bool {
         let before = match self.update_install_snapshot() {
             Ok(snapshot) => snapshot,
             Err(reason) => {
@@ -1007,7 +1019,7 @@ impl Delegate {
         } else {
             (&["安装并重启", "稍后"], NSAlertFirstButtonReturn)
         };
-        let choice = alert(
+        let choice = ask(
             self.mtm(),
             &format!("安装 VoicePort v{version}？"),
             &detail,
@@ -1095,24 +1107,33 @@ impl Delegate {
             }
             return;
         }
+        self.install_staged_with(automatic, alert, || location().0);
+    }
+
+    fn install_staged_with(
+        &self,
+        automatic: bool,
+        ask: impl FnOnce(MainThreadMarker, &str, &str, &[&str]) -> NSModalResponse,
+        installed: impl FnOnce() -> PathBuf,
+    ) {
         let Some(mut prepared) = self.take_staged_for_install(automatic) else {
             return;
         };
         if !automatic {
             let mut update = self.ivars().update.borrow_mut();
-            update.trace = Some(diagnostics::Trace::install(
+            update.trace = Some(Arc::new(diagnostics::Trace::install(
                 update.journal.clone(),
                 &prepared.staged.version,
                 prepared.download_id,
-            ));
+            )));
         }
         self.refresh_update_views();
         if automatic
-            || self.confirm_update_install(&prepared.staged.version, prepared.refresh_error)
+            || self.confirm_update_install(&prepared.staged.version, prepared.refresh_error, ask)
         {
             let result = prepared
                 .staged
-                .handoff(&location().0, self.ivars().update.borrow().trace.as_ref());
+                .handoff(&installed(), self.ivars().update.borrow().trace.as_deref());
             match result {
                 Ok(commit) => {
                     *self.ivars().update_commit.borrow_mut() = Some(commit);
@@ -1132,7 +1153,7 @@ impl Delegate {
         }
         enum Completion {
             Check(bool, app_update::Result<Check>),
-            Stage(Result<Staged, (&'static str, UpdateFailure)>),
+            Stage(app_update::StageResult),
         }
         let mut update = self.ivars().update.borrow_mut();
         if !update.initialized {
@@ -1161,11 +1182,10 @@ impl Delegate {
             State::Downloading {
                 receiver,
                 next_refresh,
+                progress,
                 ..
             } => match receiver.try_recv() {
-                Ok(result) => Some(Completion::Stage(
-                    result.map_err(|reason| (reason, UpdateFailure::Preparation)),
-                )),
+                Ok(result) => Some(Completion::Stage(result)),
                 Err(TryRecvError::Disconnected) => Some(Completion::Stage(Err((
                     "下载更新已中断。",
                     UpdateFailure::Interrupted,
@@ -1173,6 +1193,7 @@ impl Delegate {
                 Err(TryRecvError::Empty) => {
                     let now = Instant::now();
                     if now >= *next_refresh {
+                        progress.sample(now);
                         *next_refresh = now + DOWNLOAD_REFRESH;
                         refresh_download = true;
                     }
@@ -1337,7 +1358,13 @@ mod tests {
     #[test]
     fn failed_refresh_keeps_the_candidates_check_and_retry_ids() {
         let mut ui = UpdateUi::default();
-        let start = || diagnostics::Trace::start(None, Origin::ManualCheck, "0.3.13");
+        let start = || {
+            Arc::new(diagnostics::Trace::start(
+                None,
+                Origin::ManualCheck,
+                "0.3.13",
+            ))
+        };
         let first = start();
         let check = first.id();
         ui.trace = Some(first);

@@ -85,6 +85,8 @@ fn samples_are_bounded_and_cannot_hide_terminal_evidence() {
     let trace = Trace::download(Some(journal.clone()), private, private, None, None);
     let transfer = |stage| Event::Transfer {
         stage,
+        route: DownloadRoute::GithubCli,
+        outcome: (stage == AttemptFinished).then_some(TransferOutcome::Received),
         attempt: 1,
         received: u64::MAX,
         total: Some(u64::MAX),
@@ -105,7 +107,7 @@ fn samples_are_bounded_and_cannot_hide_terminal_evidence() {
     }
     trace.record(transfer(BodyComplete));
     trace.record(transfer(CliExited));
-    trace.record(transfer(Received));
+    trace.record(transfer(AttemptFinished));
     trace.record(Event::VerificationStarted);
     trace.record(Event::Failed {
         reason: Failure::Verification,
@@ -123,8 +125,8 @@ fn samples_are_bounded_and_cannot_hide_terminal_evidence() {
     assert!(raw.lines().all(|line| line.len() < 1024));
     assert!(raw.lines().map(str::len).max().unwrap() * 150 < 64 * 1024);
     assert!(!trace.write_failed());
-    // Exhausted transitions are intentionally dropped, even on a writable journal.
-    trace.record(Event::WaitingForInstall);
+    // Filtering excess samples is not a write failure.
+    trace.record(transfer(Resumed));
     assert!(!trace.write_failed());
     assert_eq!(journal.query(trace.id()).unwrap().events.len(), rows.len());
 }
@@ -198,4 +200,96 @@ fn rotated_or_incomplete_handoffs_never_create_a_new_origin() {
     assert!(journal.resume_install(id, "1.2.3").is_none());
     rotate();
     assert_eq!(journal.query(id).unwrap_err().exit_code(), 6);
+}
+
+#[test]
+fn first_install_wait_after_stall_recovery_budget() {
+    let (_dir, journal) = instance();
+    let trace = Trace::download(Some(journal.clone()), "1.0.0", "1.1.0", None, None);
+    for _ in 0..8 {
+        for stage in [TransferStage::Stalled, TransferStage::Resumed] {
+            trace.enqueue(Event::Transfer {
+                attempt: 1,
+                route: DownloadRoute::Release,
+                stage,
+                outcome: None,
+                received: 1,
+                total: Some(8),
+                last_progress_ms: Some(1),
+                idle_ms: Some(2000),
+            });
+        }
+    }
+    trace.record(Event::Ready);
+    for _ in 0..1000 {
+        trace.enqueue(Event::WaitingForInstall);
+    }
+    trace.record(Event::Handoff);
+    let rows = journal.query(trace.id()).unwrap().events;
+    assert_eq!(rows.len(), 20);
+    assert!(matches!(rows[17].event, Event::Ready));
+    assert!(matches!(rows[18].event, Event::WaitingForInstall));
+    assert!(matches!(rows[19].event, Event::Handoff));
+    assert!(!trace.write_failed());
+}
+
+#[test]
+fn worker_enqueues_while_the_ui_writer_is_occupied() {
+    let (_dir, journal) = instance();
+    let trace = Trace::download(Some(journal.clone()), "1.0.0", "1.1.0", None, None);
+    let writer = trace.writer.lock().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::scope(|scope| {
+        let operation = &trace;
+        scope.spawn(move || {
+            operation.enqueue(Event::VerificationStarted);
+            operation.enqueue(Event::DigestVerified);
+            tx.send(()).unwrap();
+        });
+        let result = rx.recv_timeout(std::time::Duration::from_secs(2));
+        drop(writer);
+        assert_eq!(result, Ok(()));
+    });
+    assert_eq!(journal.query(trace.id()).unwrap().events.len(), 1);
+    trace.record(Event::Ready);
+    let rows = journal.query(trace.id()).unwrap().events;
+    assert_eq!(rows.len(), 4);
+    assert!(matches!(rows[1].event, Event::VerificationStarted));
+    assert!(matches!(rows[2].event, Event::DigestVerified));
+    assert!(matches!(rows[3].event, Event::Ready));
+    assert!(!trace.write_failed());
+}
+
+#[test]
+fn only_explicit_retained_install_links_survive_rotation_or_missing_rows() {
+    let (_dir, journal) = instance();
+    let (_other_dir, other) = instance();
+    let download = Trace::download(Some(journal.clone()), "1.0.0", "1.1.0", None, None);
+    let id = download.id();
+    let lock = fs::File::open(journal.0.current_path().with_extension("lock")).unwrap();
+    lock.try_lock().unwrap();
+    let missing = Trace::install(Some(journal.clone()), "1.1.0", Some(id));
+    drop(lock);
+    missing.record(Event::InstallDeferred);
+    assert!(missing.write_failed());
+    assert!(!journal.query(missing.id()).unwrap().start_retained);
+    assert!(journal.query(id).unwrap().install_ids.is_empty());
+    let other_attempt = Trace::install(Some(other.clone()), "1.1.0", Some(id));
+    assert!(journal.query(id).unwrap().install_ids.is_empty());
+    assert_eq!(other.query(id).unwrap().install_ids, [other_attempt.id()]);
+    let install = Trace::install(Some(journal.clone()), "1.1.0", Some(id));
+    install.record(Event::Handoff);
+    let report = journal.query(id).unwrap();
+    assert_eq!(report.install_ids, [install.id()]);
+    assert_eq!(report.events.len(), 1);
+    let path = journal.0.current_path();
+    let raw = fs::read_to_string(path).unwrap();
+    let retained = raw.lines().skip(1).collect::<Vec<_>>().join("\n");
+    fs::write(path, format!("{retained}\n{{")).unwrap();
+    let partial = journal.query(id).unwrap();
+    assert!(!partial.start_retained && partial.events.is_empty());
+    assert_eq!(partial.install_ids, [install.id()]);
+    assert!(journal.resume_install(id, "1.1.0").is_none());
+    assert!(journal.resume_install(install.id(), "1.1.0").is_none());
+    assert_eq!(other.query(install.id()).unwrap_err().exit_code(), 6);
 }

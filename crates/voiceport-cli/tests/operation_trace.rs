@@ -170,6 +170,38 @@ fn check_update_trace(socket: &Path) {
     assert_eq!(after["data"]["start_retained"], true);
     assert_eq!(after["data"]["events"][6]["event"], "restart_unconfirmed");
     assert!(!after.to_string().contains("PRIVATE"));
+    let manual_source = Trace::download(Some(journal.clone()), "1.1.1", "1.2.3", None, None);
+    let saved = manual_source.id();
+    manual_source.record(Event::AutoInstallCancelled { refresh: false });
+    manual_source.record(Event::Ready);
+    let start = || Trace::install(Some(journal.clone()), "1.2.3", Some(saved));
+    let deferred = start();
+    deferred.record(Event::InstallDeferred);
+    let lost = start();
+    lost.record(Event::Handoff);
+    lost.record(Event::HelperStarted);
+    let interrupted = journal.resume_install(lost.id(), "1.2.3").unwrap();
+    interrupted.record(Event::Shutdown { acknowledged: true });
+    interrupted.record(Event::LaunchRequested);
+    let report = read(&saved.to_string(), 0);
+    let data = &report["data"];
+    assert_eq!(
+        data["install_ids"],
+        serde_json::json!([deferred.id(), lost.id()])
+    );
+    assert!(
+        data["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|row| row["trace_id"] == saved.to_string())
+    );
+    assert_eq!(data["events"][2]["event"], "ready");
+    let key = data["install_ids"][1].as_str().unwrap();
+    let incomplete = read(key, 0);
+    assert_eq!(incomplete["data"]["events"][4]["event"], "launch_requested");
+    assert!(!incomplete.to_string().contains("restart_confirmed"));
+    assert_eq!(read(&saved.to_string(), 0), report);
     assert_eq!(read(&id, 0), reply);
     assert!(!socket.exists());
 }

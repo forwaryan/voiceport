@@ -224,6 +224,7 @@ pub(super) fn verify(fixture: &Fixture<'_>, folder: &Path) -> [Value; 6] {
     fixture.owner.verify_update_release_link(true);
     begin().send(Ok(release(newer, true))).unwrap();
     let candidate = wait_for(fixture, "update_available");
+    assert_eq!(candidate["trace"]["operation"], "check");
     drop(host);
     let [first_id, retry_id] = fixture.owner.verify_update_progress_views(newer, || {
         fs::rename(&installed, &moved).unwrap();
@@ -256,6 +257,24 @@ pub(super) fn verify(fixture: &Fixture<'_>, folder: &Path) -> [Value; 6] {
         assert!(!report.to_string().contains("合成夹具"));
         report
     });
+    let stages: Vec<_> = first["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|row| row["stage"].as_str())
+        .collect();
+    assert_eq!(
+        stages,
+        [
+            "attempt_started",
+            "first_body",
+            "progress",
+            "stalled",
+            "resumed",
+            "body_complete",
+            "attempt_finished"
+        ]
+    );
     assert_eq!(first["events"][0]["retry_of"], Value::Null);
     assert_eq!(
         first["events"].as_array().unwrap().last().unwrap()["event"],
@@ -268,5 +287,38 @@ pub(super) fn verify(fixture: &Fixture<'_>, folder: &Path) -> [Value; 6] {
     println!(
         "PASS update operation IDs link the candidate, failure, manual retry and cancelled auto-install"
     );
+    assert!(rows.iter().all(|row| row["trace_id"] == retry_id));
+    assert_eq!(retry["install_ids"].as_array().unwrap().len(), 4);
+    assert!(first.get("install_ids").is_none());
     [failure, success, invalid, start_only, first, retry]
+}
+
+pub(super) fn verify_manual_installs(fixture: &Fixture<'_>, other: &Fixture<'_>, download: &Value) {
+    let source = &download["trace_id"];
+    let ids = download["install_ids"].as_array().unwrap();
+    assert_eq!(ids.len(), 4);
+    for (i, id) in ids.iter().enumerate() {
+        assert!(!ids[..i].contains(id));
+        let command = &["app", "update", "trace", id.as_str().unwrap()];
+        let install = fixture.call(command, 0)["data"].clone();
+        assert_eq!(other.call(command, 6)["error"]["code"], "not_found");
+        assert_eq!(&install["trace_id"], id);
+        let rows = install["events"].as_array().unwrap();
+        assert!(rows.iter().all(|row| &row["trace_id"] == id));
+        assert_eq!(rows[0]["event"], "install_started");
+        assert_eq!(&rows[0]["download_id"], source);
+        if i == 0 || i == 3 {
+            assert_eq!(rows.len(), 3);
+            assert_eq!(rows[1]["event"], "handoff");
+            assert_eq!(rows[2]["event"], "failed");
+            assert_eq!(rows[2]["reason"], "handoff");
+        } else {
+            assert_eq!(rows.len(), 2);
+            assert_eq!(rows[1]["event"], "install_deferred");
+        }
+        println!("offline {source} -> {id} {}", rows.last().unwrap()["event"]);
+    }
+    println!(
+        "PASS saved download ID locates direct confirmation, two deferrals and a later confirmation after socket removal"
+    );
 }

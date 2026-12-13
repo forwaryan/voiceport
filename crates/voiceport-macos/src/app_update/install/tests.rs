@@ -410,10 +410,13 @@ fn signed_update_stages_privately_and_replaces_only_the_current_bundle() {
     let mut next = Version::parse(current).unwrap().0;
     next[2] += 1;
     let next = format!("{}.{}.{}", next[0], next[1], next[2]);
-    assert_eq!(
-        stage(&target, current, &previous).err(),
-        Some("更新包的版本或构建号不匹配，或试图降级。")
-    );
+    assert!(matches!(
+        stage(&target, current, &previous),
+        Err((
+            "更新包的版本或构建号不匹配，或试图降级。",
+            Failure::PackagePreflight
+        ))
+    ));
     let staged = stage(&target, &next, &candidate).unwrap();
     assert_eq!(
         fs::metadata(staged.directory.path()).unwrap().mode() & 0o777,

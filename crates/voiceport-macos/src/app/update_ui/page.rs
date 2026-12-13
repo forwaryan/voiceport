@@ -43,7 +43,7 @@ pub(super) struct Page {
     pub(super) metrics: Retained<NSTextField>,
     pub(super) progress: Retained<NSProgressIndicator>,
     pub(super) detail: Retained<NSTextField>,
-    trace_label: Retained<NSTextField>,
+    pub(super) trace_label: Retained<NSTextField>,
     pub(super) trace: Retained<NSTextField>,
     pub(super) check: Retained<NSButton>,
     pub(super) download: Retained<NSButton>,
@@ -284,6 +284,13 @@ impl Page {
         if rendered.as_ref().map(|view| view.trace_id) != Some(snapshot.trace_id) {
             self.trace.abortEditing();
             self.trace_label.setHidden(snapshot.trace_id.is_none());
+            self.trace_label
+                .setStringValue(match snapshot.trace_operation {
+                    Some(diagnostics::Operation::Check) => ns_string!("检查 Trace ID"),
+                    Some(diagnostics::Operation::Download) => ns_string!("下载 Trace ID"),
+                    Some(diagnostics::Operation::Install) => ns_string!("安装 Trace ID"),
+                    None => ns_string!("更新 Trace ID"),
+                });
             self.trace.setHidden(snapshot.trace_id.is_none());
             let id = snapshot
                 .trace_id
@@ -309,6 +316,9 @@ impl Page {
             LocalNewer => "当前版本较新",
             Incompatible => "更新包不可用",
             CheckFailed => "无法检查更新",
+            Downloading if snapshot.transfer.is_some_and(|t| t.awaiting_confirmation()) => {
+                "已收齐，等待传输确认…"
+            }
             Connecting | Downloading if snapshot.transfer.is_some_and(|t| t.retrying) => {
                 "正在从头重新下载…"
             }

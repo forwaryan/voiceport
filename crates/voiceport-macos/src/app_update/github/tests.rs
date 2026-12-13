@@ -1,4 +1,6 @@
 use super::*;
+
+mod trace;
 use crate::app_update::{DownloadSnapshot, verify_download};
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
@@ -184,6 +186,23 @@ async fn fixture_with_resolver(
     deadline: Duration,
     resolver: Option<ResolverFailure>,
 ) -> DownloadResult {
+    fixture_with_progress(
+        direct,
+        asset,
+        deadline,
+        resolver,
+        DownloadProgress::default(),
+    )
+    .await
+}
+
+async fn fixture_with_progress(
+    direct: Option<Reply>,
+    asset: Reply,
+    deadline: Duration,
+    resolver: Option<ResolverFailure>,
+    progress: DownloadProgress,
+) -> DownloadResult {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     use tokio::net::{TcpListener, TcpSocket};
 
@@ -256,7 +275,6 @@ async fn fixture_with_resolver(
         None => (client, direct_url),
     };
     let client = client.build().unwrap();
-    let progress = DownloadProgress::default();
     progress.set_total(Some(8));
     let start = Instant::now();
     let result = download_public(
@@ -541,14 +559,17 @@ async fn public_invalid_asset_is_not_retried_or_promoted_to_verification() {
         assert_eq!(paths.len(), expected_requests);
         let bytes = result.unwrap();
         update.digest = [0; 32];
-        assert_eq!(
+        assert!(matches!(
             verify_download(&bytes, &update),
-            Err(crate::app_update::HASH_MISMATCH)
-        );
+            Err((
+                crate::app_update::HASH_MISMATCH,
+                crate::app_update::UpdateFailure::Verification
+            ))
+        ));
         update
             .digest
             .copy_from_slice(ring::digest::digest(&ring::digest::SHA256, b"12345678").as_ref());
-        assert_eq!(verify_download(&bytes, &update), Ok(()));
+        assert!(verify_download(&bytes, &update).is_ok());
     }
 }
 
@@ -621,9 +642,15 @@ fn fixture_cli(
 // Cumulative bytes, pipe read time and consumer time in ms. Reads with the
 // same consumer time must all complete before the single wakeup is taken.
 fn scheduled_cli(chunks: &[(u64, u64, u64)]) -> (Result<Vec<u8>>, DownloadProgress) {
+    scheduled_with_progress(chunks, DownloadProgress::default())
+}
+
+fn scheduled_with_progress(
+    chunks: &[(u64, u64, u64)],
+    progress: DownloadProgress,
+) -> (Result<Vec<u8>>, DownloadProgress) {
     use crate::app_update::{CommandOutput, receive_output};
     use std::sync::{Mutex, mpsc};
-    let progress = DownloadProgress::default();
     progress.set_total(Some(8));
     let current = std::cell::Cell::new(0);
     let result = cli_attempts(

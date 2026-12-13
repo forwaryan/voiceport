@@ -107,6 +107,9 @@ async fn get(
                 network_error(&error, PublicError::Response)
             }
         })?;
+    if let Some(progress) = progress {
+        progress.observe(voiceport_control::trace::update::TransferStage::ResponseReceived);
+    }
     match response.status() {
         StatusCode::OK => (),
         StatusCode::PARTIAL_CONTENT if progress.is_some() => return Err(PublicError::InvalidAsset),

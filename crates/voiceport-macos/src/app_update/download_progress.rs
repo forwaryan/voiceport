@@ -4,25 +4,8 @@ use std::time::{Duration, Instant};
 const SAMPLE_INTERVAL: Duration = Duration::from_millis(500);
 const STALE_AFTER: Duration = Duration::from_secs(2);
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum DownloadRoute {
-    Release,
-    AssetApi,
-    GithubCli,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum TransferOutcome {
-    Received,
-    TimedOut,
-    Connection,
-    Deadline,
-    Restricted,
-    RateLimited,
-    Response,
-    InvalidAsset,
-    CliFailure,
-}
+pub(crate) use voiceport_control::trace::update::{DownloadRoute, TransferOutcome};
+use voiceport_control::trace::update::{Event, Trace, TransferStage};
 
 /// One slot per user action. A restart keeps the first attempt's final observation.
 #[derive(Clone, Default)]
@@ -32,6 +15,8 @@ pub(crate) struct DownloadProgress(Arc<Mutex<Transfer>>);
 struct Transfer {
     current: DownloadSnapshot,
     previous: Option<DownloadSnapshot>,
+    trace: Option<Arc<Trace>>,
+    stalled: bool,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -41,6 +26,8 @@ pub(crate) struct DownloadSnapshot {
     pub(crate) outcome: Option<TransferOutcome>,
     pub(crate) last_progress: Option<Duration>,
     started: Option<Instant>,
+    // A single wakeup can cover several pipe reads. Keep the first read separately.
+    first: Option<(u64, Instant)>,
     pub(crate) received: u64,
     pub(crate) verifying: bool,
     pub(crate) total: Option<u64>,
@@ -49,12 +36,96 @@ pub(crate) struct DownloadSnapshot {
     rate: Option<f64>,
 }
 
+impl Transfer {
+    fn observe(&self, stage: TransferStage, now: Instant) {
+        let current = self.current;
+        let (Some(trace), Some(route)) = (&self.trace, current.route) else {
+            return;
+        };
+        let (received, last) = if stage == TransferStage::FirstBody {
+            let Some((bytes, at)) = current.first else {
+                return;
+            };
+            (bytes, Some(at))
+        } else {
+            (current.received, current.last_chunk)
+        };
+        let millis = |delta: Duration| delta.as_millis() as u64;
+        trace.enqueue(Event::Transfer {
+            attempt: current.attempt,
+            route,
+            stage,
+            outcome: current.outcome,
+            received,
+            total: current.total,
+            last_progress_ms: last
+                .zip(current.started)
+                .map(|(at, start)| millis(at.saturating_duration_since(start))),
+            idle_ms: last.map(|at| millis(now.saturating_duration_since(at))),
+        });
+    }
+
+    fn advanced(&mut self, before: u64, now: Instant) {
+        if self.trace.is_none() || self.current.received <= before || self.current.outcome.is_some()
+        {
+            return;
+        }
+        if before == 0 {
+            self.observe(TransferStage::FirstBody, now);
+        }
+        if std::mem::take(&mut self.stalled) {
+            self.observe(TransferStage::Resumed, now);
+        }
+        if self.current.total == Some(self.current.received) {
+            self.observe(TransferStage::BodyComplete, now);
+        } else if before > 0 {
+            self.observe(TransferStage::Progress, now);
+        }
+    }
+}
+
 impl DownloadProgress {
+    pub(crate) fn traced(trace: Arc<Trace>) -> Self {
+        Self(Arc::new(Mutex::new(Transfer {
+            trace: Some(trace),
+            ..Default::default()
+        })))
+    }
+
+    pub(super) fn observe(&self, stage: TransferStage) {
+        self.0.lock().unwrap().observe(stage, Instant::now());
+    }
+
+    pub(super) fn enqueue(&self, event: Event) {
+        if let Some(trace) = &self.0.lock().unwrap().trace {
+            trace.enqueue(event);
+        }
+    }
+
+    pub(crate) fn sample(&self, now: Instant) {
+        let mut slot = self.0.lock().unwrap();
+        let current = slot.current;
+        if !slot.stalled
+            && current.outcome.is_none()
+            && current.received > 0
+            && current.total.is_some_and(|total| current.received < total)
+            && current.stalled(now)
+        {
+            slot.stalled = true;
+            slot.observe(TransferStage::Stalled, now);
+        }
+        let trace = slot.trace.clone();
+        drop(slot);
+        if let Some(trace) = trace {
+            trace.flush();
+        }
+    }
+
     pub(crate) fn set_total(&self, total: Option<u64>) {
         self.0.lock().unwrap().current.total = total.filter(|&total| total > 0);
     }
 
-    pub(super) fn begin_attempt(&self, route: DownloadRoute) {
+    pub(crate) fn begin_attempt(&self, route: DownloadRoute) {
         let mut slot = self.0.lock().unwrap();
         let old = slot.current;
         slot.previous = old.outcome.map(|_| old);
@@ -65,13 +136,16 @@ impl DownloadProgress {
             total: old.total,
             ..Default::default()
         };
+        slot.stalled = false;
+        slot.observe(TransferStage::AttemptStarted, Instant::now());
     }
 
     /// Only a confirmed network failure before a complete body permits a restart.
-    pub(super) fn finish_attempt(&self, outcome: TransferOutcome) -> bool {
+    pub(crate) fn finish_attempt(&self, outcome: TransferOutcome) -> bool {
         let mut slot = self.0.lock().unwrap();
-        let current = &mut slot.current;
-        current.outcome = Some(outcome);
+        slot.current.outcome = Some(outcome);
+        slot.observe(TransferStage::AttemptFinished, Instant::now());
+        let current = &slot.current;
         current.attempt == 1
             && current.total.is_some_and(|size| current.received < size)
             && matches!(
@@ -100,19 +174,29 @@ impl DownloadProgress {
         self.received_at(bytes, Instant::now());
     }
 
-    fn received_at(&self, bytes: u64, now: Instant) {
-        self.0.lock().unwrap().current.received_at(bytes, now);
+    pub(super) fn received_at(&self, bytes: u64, now: Instant) {
+        let mut slot = self.0.lock().unwrap();
+        let before = slot.current.received;
+        slot.current.received_at(bytes, now);
+        slot.advanced(before, now);
     }
 
     pub(super) fn publish(&self, snapshot: DownloadSnapshot) {
-        let current = &mut self.0.lock().unwrap().current;
-        if current.attempt == snapshot.attempt && snapshot.received > current.received {
-            *current = snapshot;
+        let mut slot = self.0.lock().unwrap();
+        let current = slot.current;
+        if current.outcome.is_none()
+            && !current.verifying
+            && current.attempt == snapshot.attempt
+            && snapshot.received > current.received
+        {
+            slot.current = snapshot;
+            slot.advanced(current.received, Instant::now());
         }
     }
 
     pub(crate) fn verifying(&self) {
         self.0.lock().unwrap().current.verifying = true;
+        self.enqueue(Event::VerificationStarted);
     }
 
     pub(crate) fn snapshot(&self) -> DownloadSnapshot {
@@ -138,6 +222,7 @@ impl DownloadSnapshot {
                 self.sample = Some((now, bytes));
             }
         }
+        self.first.get_or_insert((bytes, now));
         self.received = bytes;
         self.last_chunk = Some(now);
         self.last_progress = self.started.map(|start| now.duration_since(start));
