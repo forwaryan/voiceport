@@ -11,6 +11,9 @@ use std::process::{Command, ExitStatus, Stdio};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
+use voiceport_control::trace::update::{
+    Event as UpdateEvent, Failure as UpdateFailure, TransferStage,
+};
 
 pub(super) use download_progress::{DownloadProgress, DownloadSnapshot};
 pub(super) use install::{QUIT_ACK, Staged, apply, checkable_installation};
@@ -256,6 +259,16 @@ fn receive_output(
     }
 }
 
+fn observe_exit(progress: Option<&DownloadProgress>, status: ExitStatus) {
+    if let Some(progress) = progress {
+        progress.observe(if status.success() {
+            TransferStage::CliExited
+        } else {
+            TransferStage::CliExitFailed
+        });
+    }
+}
+
 fn bounded_output_with_progress(
     command: &mut Command,
     limit: u64,
@@ -272,6 +285,9 @@ fn bounded_output_with_progress(
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()?;
+    if let Some((progress, _)) = progress {
+        progress.observe(TransferStage::CliStarted);
+    }
     let mut output = child.stdout.take().expect("piped stdout").take(limit + 1);
     let (tx, rx) = mpsc::sync_channel(1);
     let state = Arc::new(Mutex::new(CommandOutput {
@@ -319,6 +335,7 @@ fn bounded_output_with_progress(
         let (bytes, until) = match receive_output(&state, wait, deadline, progress, Instant::now) {
             Err(error) if error.kind() == io::ErrorKind::TimedOut && Instant::now() < deadline => {
                 if let Some(status) = child.try_wait()? {
+                    observe_exit(progress, status);
                     return Err(io::Error::other(CommandFailed(status)));
                 }
                 return Err(error);
@@ -326,6 +343,9 @@ fn bounded_output_with_progress(
             result => result?,
         };
         if bytes.len() as u64 > limit {
+            if let Some(progress) = progress {
+                progress.reject_length();
+            }
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "command output limit",
@@ -336,6 +356,7 @@ fn bounded_output_with_progress(
                 return Err(io::ErrorKind::TimedOut.into());
             }
             if let Some(status) = child.try_wait()? {
+                observe_exit(progress, status);
                 return if status.success() {
                     Ok(bytes)
                 } else {
@@ -359,27 +380,55 @@ fn bounded_output_with_progress(
     result
 }
 
-fn verify_download(bytes: &[u8], update: &Update) -> Result<()> {
+fn verify_download(bytes: &[u8], update: &Update) -> StageResult<()> {
     if bytes.len() as u64 != update.bytes {
-        return Err(INVALID_DOWNLOAD);
+        return Err((INVALID_DOWNLOAD, UpdateFailure::Length));
     }
     if digest::digest(&digest::SHA256, bytes).as_ref() != update.digest {
-        return Err(HASH_MISMATCH);
+        return Err((HASH_MISMATCH, UpdateFailure::Verification));
     }
     Ok(())
 }
+
+pub(super) type StageResult<T = Staged> = std::result::Result<T, (&'static str, UpdateFailure)>;
 
 pub(super) fn stage(
     home: &Path,
     destination: &Path,
     update: &Update,
     progress: &DownloadProgress,
-) -> Result<Staged> {
-    let target = install::PersonalInstall::current(destination)?;
-    let bytes = github::download(home, update, progress)?;
+) -> StageResult {
+    let target = install::PersonalInstall::current(destination)
+        .map_err(|error| (error, UpdateFailure::Preparation))?;
+    let download = github::download(home, update, progress);
+    verify_and_stage(update, progress, download, |bytes| {
+        install::stage(&target, &update.version, bytes)
+    })
+}
+
+fn verify_and_stage(
+    update: &Update,
+    progress: &DownloadProgress,
+    download: Result<Vec<u8>>,
+    stage: impl FnOnce(&[u8]) -> StageResult,
+) -> StageResult {
+    let bytes = download.map_err(|error| {
+        let attempt = progress.snapshot();
+        let failure = if attempt.outcome == Some(download_progress::TransferOutcome::InvalidAsset)
+            && attempt.length_mismatch
+        {
+            UpdateFailure::Length
+        } else if attempt.route.is_some() {
+            UpdateFailure::Transfer
+        } else {
+            UpdateFailure::Preparation
+        };
+        (error, failure)
+    })?;
     progress.verifying();
     verify_download(&bytes, update)?;
-    install::stage(&target, &update.version, &bytes)
+    progress.enqueue(UpdateEvent::DigestVerified);
+    stage(&bytes)
 }
 
 #[cfg(test)]

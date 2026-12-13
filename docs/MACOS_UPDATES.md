@@ -196,23 +196,30 @@ python3 -I scripts/macos_artifacts.py verify /absolute/attachments \
 
 页面和菜单使用同一次检查与下载。切换页面或关闭工作台后再打开，会读到仍在运行的更新进度。
 
-连接时，页面显示发行信息中的包大小。下载时显示已收字节数和可用速度，例如「下载中 42% · 1.8 MB/s」。总量可信时同时显示百分比和进度条。两秒没有收到新数据时显示等待提示并隐藏旧速度。已收到全部预期字节且传输成功后，页面可以显示 `100%` 和「正在校验并暂存」。
+连接时，页面显示发行信息中的包大小。下载时显示已收字节数和可用速度，例如「下载中 42% · 1.8 MB/s」。总量可信时同时显示百分比和进度条。两秒没有收到新数据时显示等待提示并隐藏旧速度。收齐预期字节后，若仍在等传输确认，进度保持 `99%` 并显示「已收齐，等待传输确认…」。确认传输成功并开始验包后才显示 `100%` 和「正在校验并暂存」。
 
 自动重试时，页面显示「正在从头重新下载」，进度和速度从零重新计算。取消自动安装的选择对第二次尝试仍有效。下载或校验失败时，页面保留原因和最后一次收到数据时的字节数。后台检查会等到用户手动操作或重启应用后再恢复。若网络或代理暂时不可用，恢复后可选「重试并重启」，从零开始下载、校验并尝试安装同一候选。若校验失败，请「重新检查」获取新的发行信息，或打开发布页查看手动安装说明。
 
 ### 在命令行查询更新
 
-运行 `voiceport --json app capabilities` 检查当前 App 是否公布 `app_update`，然后用同一控制端点执行 `voiceport --json app update status`。这是进程内快照，只读当前版本、最近一次验证的发行版本及检查结果。新查询正在运行或失败时，如果仍有上次已知版本，`latest_version_stale` 为 `true`。启动后尚无成功查询时，`latest_version` 为 `null`。快照随 App 退出清除。
+运行 `voiceport --json app capabilities` 检查当前 App 是否公布 `app_update`，然后用同一控制端点执行 `voiceport --json app update status`。这是进程内快照，包含当前版本、最近一次验证的发行版本、检查结果和当前操作编号。新查询正在运行或失败时，如果仍有上次已知版本，`latest_version_stale` 为 `true`。启动后尚无成功查询时，`latest_version` 为 `null`。快照随 App 退出清除。
 
 需要重新查询时，明确执行一次 `voiceport --json app update check`，随后用 `app update status` 查看结果。退出码 0 表示请求已接收或快照已读取，上次查询结论见 `last_check_state`。下载或验包失败时，`state` 为 `download_failed`，`reason` 给出本次失败原因，`last_check_state` 仍单独反映版本查询结果。忙碌时检查请求返回退出码 4，并带有当前快照。两条命令与 App 的软件更新页共用状态。`app capabilities` 的 `app_open_workbench` 含 `updates` 时，可用 `voiceport app open updates` 直达。该命令只打开页面。用户在页面内确认下载和安装，重启前 App 会检查任务与待保留结果。完整字段见 [CLI 命令参考](../skills/voiceport/references/cli.md#app-commands-macos)。
 
-### 用 Trace ID 复查一次版本检查
+### 用 Trace ID 复查一次更新操作
 
-在「软件更新」页选中「检查 Trace ID」旁的编号，按 `⌘C` 复制。`app update check` 和 `app update status` 在 `data.trace.trace_id` 返回同一编号。检查开始前 `trace` 为空，旧版可能没有该字段。每次手动、自动或命令行检查都有新编号。忙碌时拒绝的重复请求保留当前编号。
+在「软件更新」页选中「检查 Trace ID」「下载 Trace ID」或「安装 Trace ID」旁的编号，按 `⌘C` 复制。也可以从 `voiceport --json app update status` 读取 `data.trace.trace_id` 和 `data.trace.operation`（`check`、`download`、`install`）。开始前 `trace` 为空，旧版可能没有该字段或只记录检查。忙碌时拒绝的重复请求保留当前编号。
 
-用 `voiceport --json app update trace TRACE_ID` 查询，指定实例时在 `app` 前加上原来的 `--socket ABSOLUTE_PATH`。查询直接读取本机记录，在检查中和 App 退出后都可用。`data.events` 按写入顺序列出入口、当前版本、相对耗时 `elapsed_ms` 和检查结果。`started` 表示开始检查，`checked` 给出本次结果。查询失败时保留的旧版本不会被当作本次发行版本。只有开始记录时，检查结果未知。这个编号仅追踪版本检查，下载或验包失败请另看上述状态和原因。
+**下载后准备手动安装时，先保存下载编号。** 退出后仍可执行 `voiceport --json app update trace TRACE_ID`。指定实例时，在 `app` 前加上原来的 `--socket ABSOLUTE_PATH`。如果 `data.install_ids` 有值，对其中每个编号再执行一次同样的命令。列表按保留的手动安装起点排序，可能包含多次「稍后」、交接失败或中断。每份 `data.events` 只属于所查编号，列表次序无法证明哪一次安装成功。
 
-每个实例在私有控制目录单独保留 `<socket>.update.jsonl` 和上一批，各最多 64 KiB。记录仅含随机编号、数字版本、时间和固定分类，不含地址、路径、凭据或错误正文。写入失败时检查继续，`data.trace.write_failed` 提示可能缺项。轮转、中断或临时目录清理会丢失记录，`start_retained` 表示是否仍有起点。[离线排查指南](../skills/voiceport/references/operation-trace.md)
+- `started` 和 `checked` 记录版本检查。`download_started.check_id` 指向产生候选的检查，刷新失败时保留旧候选的来源。手动重试另取编号，`retry_of` 指向前一次下载。自动重试和自动安装沿用本次下载编号。
+- 按 `transfer.attempt` 分开看每次尝试的 `route`、`received` 和 `total`。`attempt_started` 才表示本轮已经发起。`release` 转到 `asset_api` 或 `github_cli` 重取时，字节从零计，页面回显的上轮字节不计入本轮。`response_received` 或 `cli_started` 之后，`first_body` 标记首次读到有效数据。`last_progress_ms` 从本轮开始计到实际读取，`idle_ms` 表示观测时距该次进展的时长，缺少读数时为空。
+- 已知总量且已收到部分数据时，页面刷新观察到两秒没有增长才记 `stalled`，再次增长记 `resumed`。这与传输超时分别计时。`body_complete` 只说明字节收齐，CLI 还要看 `cli_exited` 或 `cli_exit_failed`。以 `attempt_finished.outcome` 判断本轮结果。`received` 后看 `verification_started`、`digest_verified` 和 `ready`，依次表示开始验包、摘要相符和验包暂存完成。`failed.reason` 区分准备、传输、长度、摘要、暂存、解包、包预检和安装身份复核失败。
+- 若 `attempt_finished.outcome` 为 `invalid_asset`，再看 `failed.reason`。完整归档响应声明的长度不符、读取时超出预期、HTTP 正常结束仍不足，或 CLI 成功退出后输出不足，均记为 `length`，传输即告失败，未进入验包。响应类型或范围不符、读取中断、超时和 CLI 非零退出仍记为 `transfer`，不能仅凭进度判断长度。等长但 SHA-256 不符时，先有 `received` 和 `verification_started`，再记 `verification`。
+- `waiting_for_install` 表示等待安全退出。`auto_install_cancelled` 只撤销自动安装，`refresh` 表示是否由刷新触发。手动安装的 `install_started.download_id` 指回下载。`install_deferred` 表示选择稍后或先查看结果，`install_blocked` 表示未通过重启检查。`handoff`、`helper_started`、`shutdown.acknowledged`、`old_process_exited` 和 `replaced` 分别记录交接尝试、助手创建、正常退出确认、旧进程退出和应用包替换。
+- `launch_requested` 和 `launch_uncertain` 记录启动请求的回执。只有 `restart_confirmed` 表示同一控制实例、安装路径、目标版本、新进程和替换包身份都已核对。兼容旧回复时，若端点信息缺失、不同或进程号无效，助手在 `update-result.txt` 中也只写未能确认，沿用原来的回退判断。`restart_unconfirmed` 或记录中断时，新版是否运行仍未知。`rollback_restored` 仅说明旧包已恢复。助手的 `helper_elapsed_ms` 从接续时起算，`elapsed_ms` 从交接前的末值继续，未计入进程间空档。
+
+每个实例在私有控制目录单独保留 `<socket>.update.jsonl` 和上一批，各最多 64 KiB。每次下载的常规 `progress` 每六秒至多一次，最多 100 条。停滞、恢复和后续等待合计最多 16 条，首次等待安装和尝试终态单独保留。记录只含随机编号、规范版本、时间、计数和固定分类。写入失败时更新继续，`data.trace.write_failed` 提示可能缺项。轮转、中断或清理会丢失记录。若只剩手动安装的反向关联，`start_retained` 为 `false`，`events` 可为空。缺少关联时不能据此排除安装尝试。[离线排查指南](../skills/voiceport/references/operation-trace.md)
 
 ## 安装到同一个位置
 

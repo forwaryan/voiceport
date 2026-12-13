@@ -4,11 +4,17 @@ use crate::Response;
 use serde::{Deserialize, Serialize};
 use std::{
     path::Path,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Instant,
 };
 
 const SCHEMA: u8 = 1;
+
+#[cfg(test)]
+mod tests;
 
 /// Keep version fields safe even when reading damaged or foreign journal rows.
 #[derive(Debug, Serialize, Deserialize)]
@@ -57,6 +63,62 @@ pub enum CheckResult {
     LookupFailed,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DownloadRoute {
+    Release,
+    AssetApi,
+    GithubCli,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TransferOutcome {
+    Received,
+    TimedOut,
+    Connection,
+    Deadline,
+    Restricted,
+    RateLimited,
+    Response,
+    InvalidAsset,
+    CliFailure,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TransferStage {
+    AttemptStarted,
+    ResponseReceived,
+    CliStarted,
+    FirstBody,
+    Progress,
+    Stalled,
+    Resumed,
+    BodyComplete,
+    CliExited,
+    CliExitFailed,
+    AttemptFinished,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Failure {
+    WorkerUnavailable,
+    Interrupted,
+    Preparation,
+    Transfer,
+    Length,
+    Verification,
+    Staging,
+    Extraction,
+    PackagePreflight,
+    InstallationIdentity,
+    Handoff,
+    Installation,
+    ManualRecovery,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum Event {
@@ -68,6 +130,51 @@ pub enum Event {
         outcome: CheckResult,
         latest_version: Option<Version>,
     },
+    DownloadStarted {
+        current_version: Option<Version>,
+        target_version: Option<Version>,
+        check_id: Option<TraceId>,
+        retry_of: Option<TraceId>,
+    },
+    InstallStarted {
+        target_version: Option<Version>,
+        download_id: Option<TraceId>,
+    },
+    Transfer {
+        attempt: u8,
+        route: DownloadRoute,
+        stage: TransferStage,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        outcome: Option<TransferOutcome>,
+        received: u64,
+        total: Option<u64>,
+        last_progress_ms: Option<u64>,
+        idle_ms: Option<u64>,
+    },
+    VerificationStarted,
+    DigestVerified,
+    Ready,
+    WaitingForInstall,
+    AutoInstallCancelled {
+        refresh: bool,
+    },
+    InstallDeferred,
+    InstallBlocked,
+    Handoff,
+    HelperStarted,
+    Shutdown {
+        acknowledged: bool,
+    },
+    OldProcessExited,
+    Replaced,
+    LaunchRequested,
+    LaunchUncertain,
+    RestartConfirmed,
+    RestartUnconfirmed,
+    RollbackRestored,
+    Failed {
+        reason: Failure,
+    },
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -75,6 +182,9 @@ pub struct Record {
     schema: u8,
     pub trace_id: TraceId,
     pub elapsed_ms: u64,
+    /// The helper continues the last elapsed value. The handoff gap is unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub helper_elapsed_ms: Option<u64>,
     #[serde(flatten)]
     pub event: Event,
 }
@@ -84,6 +194,9 @@ pub struct Report {
     pub trace_id: TraceId,
     pub start_retained: bool,
     pub events: Vec<Record>,
+    /// Retained manual installations in journal order. Query each ID separately.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub install_ids: Vec<TraceId>,
 }
 
 #[derive(Clone)]
@@ -95,40 +208,214 @@ impl Journal {
     }
 
     pub fn query(&self, id: TraceId) -> Result<Report, Response> {
-        let events = self
-            .0
-            .rows(|r: &Record| r.schema == SCHEMA && r.trace_id == id)?;
+        // One locked scan of the two batches. The download can rotate out
+        // while a later manual installation still has its explicit link.
+        let mut events = self.0.rows(|r: &Record| {
+            r.schema == SCHEMA
+                && (r.trace_id == id
+                    || matches!(r.event,
+                Event::InstallStarted { download_id: Some(source), .. } if source == id))
+        })?;
+        let mut install_ids = Vec::new();
+        events.retain(|row| {
+            if row.trace_id == id {
+                return true;
+            }
+            if !install_ids.contains(&row.trace_id) {
+                install_ids.push(row.trace_id);
+            }
+            false
+        });
         Ok(Report {
             trace_id: id,
-            start_retained: events
-                .iter()
-                .any(|r| matches!(r.event, Event::Started { .. })),
+            install_ids,
+            start_retained: events.iter().any(|r| {
+                matches!(
+                    r.event,
+                    Event::Started { .. }
+                        | Event::DownloadStarted { .. }
+                        | Event::InstallStarted { .. }
+                )
+            }),
             events,
         })
     }
+
+    /// Continue a retained handoff in this instance only. Never infer the ID from
+    /// the most recent check or use diagnostic data to authorize installation.
+    pub fn resume_install(&self, id: TraceId, version: &str) -> Option<Trace> {
+        let rows = self.query(id).ok()?.events;
+        let (operation, target) = match &rows.first()?.event {
+            Event::DownloadStarted { target_version, .. } => {
+                (Operation::Download, target_version.as_ref()?)
+            }
+            Event::InstallStarted { target_version, .. } => {
+                (Operation::Install, target_version.as_ref()?)
+            }
+            _ => return None,
+        };
+        let [before @ .., handoff, last] = rows.as_slice() else {
+            return None;
+        };
+        if target.0 != version
+            || !matches!(last.event, Event::HelperStarted)
+            || !matches!(handoff.event, Event::Handoff)
+            || before.iter().skip(1).any(|row| {
+                !matches!(
+                    row.event,
+                    Event::Transfer { .. }
+                        | Event::VerificationStarted
+                        | Event::DigestVerified
+                        | Event::Ready
+                        | Event::WaitingForInstall
+                )
+            })
+            || rows.iter().any(|row| row.helper_elapsed_ms.is_some())
+        {
+            return None;
+        }
+        Some(Trace::new(
+            Some(self.clone()),
+            operation,
+            id,
+            Some(last.elapsed_ms),
+        ))
+    }
+}
+
+// Reserve room for transitions even when the same transfer or install gate is polled for hours.
+#[derive(Default)]
+struct Samples {
+    next_ms: u64,
+    periodic: u8,
+    transitions: u8,
+    waited_for_install: bool,
+    // At most two attempts. Repeated notifications must not consume terminal capacity.
+    milestones: [u16; 2],
+    pending: Vec<Record>,
+}
+
+impl Samples {
+    fn admit(&mut self, event: &Event, elapsed: u64) -> bool {
+        match event {
+            Event::Transfer {
+                stage: TransferStage::Progress,
+                ..
+            } => {
+                if elapsed < self.next_ms || self.periodic >= 100 {
+                    return false;
+                }
+                self.periodic += 1;
+                self.next_ms = elapsed.saturating_add(6000);
+            }
+            // Waiting for installation is a new phase even if every transfer
+            // transition was used up by a slow, intermittent download.
+            Event::WaitingForInstall if !self.waited_for_install => self.waited_for_install = true,
+            Event::WaitingForInstall
+            | Event::Transfer {
+                stage: TransferStage::Stalled | TransferStage::Resumed,
+                ..
+            } => {
+                if self.transitions >= 16 {
+                    return false;
+                }
+                self.transitions += 1;
+            }
+            Event::Transfer { attempt, stage, .. } => {
+                let Some(bits) = attempt
+                    .checked_sub(1)
+                    .and_then(|n| self.milestones.get_mut(usize::from(n)))
+                else {
+                    return false;
+                };
+                let bit = 1u16 << (*stage as u8);
+                if *bits & bit != 0 {
+                    return false;
+                }
+                *bits |= bit;
+            }
+            _ => {}
+        }
+        true
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Operation {
+    Check,
+    Download,
+    Install,
 }
 
 /// Bind to the operation before dispatch. A missing journal must never disable updates.
 pub struct Trace {
     id: TraceId,
+    operation: Operation,
     started: Instant,
     journal: Option<Journal>,
     write_failed: AtomicBool,
+    helper_base: Option<u64>,
+    samples: Mutex<Samples>,
+    writer: Mutex<()>,
 }
 
 impl Trace {
-    pub fn start(journal: Option<Journal>, origin: Origin, current_version: &str) -> Self {
-        let trace = Self {
-            id: TraceId::new_v4(),
+    fn new(
+        journal: Option<Journal>,
+        operation: Operation,
+        id: TraceId,
+        helper_base: Option<u64>,
+    ) -> Self {
+        Self {
+            id,
+            operation,
             started: Instant::now(),
             journal,
             write_failed: AtomicBool::new(false),
-        };
+            helper_base,
+            samples: Mutex::default(),
+            writer: Mutex::default(),
+        }
+    }
+
+    pub fn start(journal: Option<Journal>, origin: Origin, current_version: &str) -> Self {
+        let trace = Self::new(journal, Operation::Check, TraceId::new_v4(), None);
         trace.record(Event::Started {
             origin,
             current_version: Version::try_from(current_version.to_owned()).ok(),
         });
         trace
+    }
+
+    pub fn download(
+        journal: Option<Journal>,
+        current: &str,
+        target: &str,
+        check_id: Option<TraceId>,
+        retry_of: Option<TraceId>,
+    ) -> Self {
+        let trace = Self::new(journal, Operation::Download, TraceId::new_v4(), None);
+        trace.record(Event::DownloadStarted {
+            current_version: current.to_owned().try_into().ok(),
+            target_version: target.to_owned().try_into().ok(),
+            check_id,
+            retry_of,
+        });
+        trace
+    }
+
+    pub fn install(journal: Option<Journal>, target: &str, download_id: Option<TraceId>) -> Self {
+        let trace = Self::new(journal, Operation::Install, TraceId::new_v4(), None);
+        trace.record(Event::InstallStarted {
+            target_version: target.to_owned().try_into().ok(),
+            download_id,
+        });
+        trace
+    }
+
+    pub fn operation(&self) -> Operation {
+        self.operation
     }
 
     pub fn id(&self) -> TraceId {
@@ -140,18 +427,56 @@ impl Trace {
     }
 
     pub fn record(&self, event: Event) {
+        self.enqueue(event);
+        self.flush();
+    }
+
+    /// Capture on the worker, without journal I/O or waiting on its writer.
+    pub fn enqueue(&self, event: Event) {
+        let Ok(mut samples) = self.samples.lock() else {
+            self.write_failed.store(true, Ordering::Relaxed);
+            return;
+        };
+        let elapsed = self.started.elapsed().as_millis() as u64;
+        if !samples.admit(&event, elapsed) {
+            return;
+        }
         let record = Record {
             schema: SCHEMA,
             trace_id: self.id,
-            elapsed_ms: self.started.elapsed().as_millis() as u64,
+            elapsed_ms: self.helper_base.unwrap_or_default().saturating_add(elapsed),
+            helper_elapsed_ms: self.helper_base.map(|_| elapsed),
             event,
         };
-        if self
-            .journal
-            .as_ref()
-            .is_none_or(|j| j.0.append(record).is_err())
-        {
+        // Count the one-off records as well, even if a caller repeats a transition.
+        if samples.pending.len() < 150 {
+            samples.pending.push(record);
+        } else {
             self.write_failed.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// Drain from the App timer or an operation transition. Release the sampling
+    /// lock before writing, so network and pipe clocks do not wait on disk.
+    pub fn flush(&self) {
+        let Ok(_writer) = self.writer.lock() else {
+            self.write_failed.store(true, Ordering::Relaxed);
+            return;
+        };
+        let Ok(mut samples) = self.samples.lock() else {
+            self.write_failed.store(true, Ordering::Relaxed);
+            return;
+        };
+        let records = std::mem::take(&mut samples.pending);
+        drop(samples);
+        for record in records {
+            if self
+                .journal
+                .as_ref()
+                .is_none_or(|j| j.0.append(record).is_err())
+            {
+                self.write_failed.store(true, Ordering::Relaxed);
+            }
         }
     }
 }

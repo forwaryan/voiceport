@@ -125,7 +125,10 @@ fn checks_exact_bytes_and_rejects_overlong_command_output() {
     };
     assert!(verify_download(bytes, &update).is_ok());
     assert!(verify_download(b"Test artifact", &update).is_err());
-    assert!(verify_download(b"test", &update).is_err());
+    assert!(matches!(
+        verify_download(b"test", &update),
+        Err((INVALID_DOWNLOAD, UpdateFailure::Length))
+    ));
     assert!(
         bounded_output(
             Command::new("/usr/bin/printf").arg("1234"),
@@ -134,4 +137,84 @@ fn checks_exact_bytes_and_rejects_overlong_command_output() {
         )
         .is_err()
     );
+}
+
+#[test]
+fn metadata_deadline() {
+    let start = Instant::now();
+    let at = |n| start + Duration::from_millis(n);
+    let end = at(1000);
+    for seen in [999, 1000, 1001] {
+        let state = Mutex::new(CommandOutput {
+            snapshot: Default::default(),
+            until: end,
+            result: Some(Ok(b"ok".to_vec())),
+        });
+        let got = receive_output(
+            &state,
+            |_| Err(mpsc::RecvTimeoutError::Disconnected),
+            end,
+            None,
+            || at(seen),
+        );
+        if seen < 1000 {
+            assert_eq!(got.unwrap(), (b"ok".to_vec(), end));
+        } else {
+            assert_eq!(got.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        }
+    }
+}
+#[test]
+fn metadata_process() {
+    assert_eq!(
+        bounded_output(
+            Command::new("/usr/bin/printf").arg("abcd"),
+            4,
+            Duration::from_secs(2)
+        )
+        .unwrap(),
+        b"abcd"
+    );
+    assert_eq!(
+        bounded_output(
+            Command::new("/usr/bin/printf").arg("abcde"),
+            4,
+            Duration::from_secs(2)
+        )
+        .unwrap_err()
+        .kind(),
+        io::ErrorKind::InvalidData
+    );
+    let bad = bounded_output(
+        Command::new("/bin/sh")
+            .env_clear()
+            .args(["-c", "printf ok; exit 4"]),
+        4,
+        Duration::from_secs(2),
+    )
+    .unwrap_err();
+    assert_eq!(
+        bad.get_ref()
+            .unwrap()
+            .downcast_ref::<CommandFailed>()
+            .unwrap()
+            .0
+            .code(),
+        Some(4)
+    );
+    for cmd in [
+        "printf ok; exec /bin/sleep 3",
+        "printf ok; exec 1>&-; exec /bin/sleep 3",
+    ] {
+        assert_eq!(
+            bounded_output(
+                Command::new("/bin/sh").env_clear().args(["-c", cmd]),
+                4,
+                Duration::from_millis(250)
+            )
+            .unwrap_err()
+            .kind(),
+            io::ErrorKind::TimedOut
+        );
+    }
 }

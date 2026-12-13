@@ -177,10 +177,13 @@ impl Delegate {
         &self,
     ) -> (mpsc::Sender<app_update::Result<Staged>>, DownloadProgress) {
         let (started, start) = mpsc::channel();
-        let (done, finish) = mpsc::channel();
+        let (done, finish) = mpsc::channel::<app_update::Result<Staged>>();
         assert!(self.begin_update_download(move |_, progress| {
             started.send(progress.clone()).unwrap();
-            finish.recv_timeout(Duration::from_secs(8)).unwrap()
+            finish
+                .recv_timeout(Duration::from_secs(8))
+                .unwrap()
+                .map_err(|error| (error, UpdateFailure::Verification))
         }));
         assert!(!self.begin_update_download(|_, _| panic!("duplicate download")));
         (done, start.recv_timeout(Duration::from_secs(2)).unwrap())
@@ -200,6 +203,14 @@ impl Delegate {
         let update = self.ivars().update.borrow();
         let page = update.page.as_ref().unwrap();
         let field = &page.trace;
+        if let Some(trace) = &update.trace {
+            let expected = match trace.operation() {
+                diagnostics::Operation::Check => "检查 Trace ID",
+                diagnostics::Operation::Download => "下载 Trace ID",
+                diagnostics::Operation::Install => "安装 Trace ID",
+            };
+            assert_eq!(page.trace_label.stringValue().to_string(), expected);
+        }
         assert_eq!(field.isHidden(), id.is_none());
         assert_eq!(field.stringValue().to_string(), id.unwrap_or_default());
         assert!(field.isSelectable() && !field.isEditable());
@@ -225,7 +236,9 @@ impl Delegate {
         assert!(page.check.isEnabled());
         assert!(page.download.isHidden() && !page.download.isEnabled());
         drop(update);
-        assert!(!self.begin_update_download(|_, _| Err("不应发起下载")));
+        assert!(
+            !self.begin_update_download(|_, _| Err(("不应发起下载", UpdateFailure::Preparation)))
+        );
     }
 
     pub(in crate::app) fn verify_update_release_link(&self, visible: bool) {
@@ -246,7 +259,7 @@ impl Delegate {
         &self,
         version: &str,
         reject_refresh: impl FnOnce(),
-    ) {
+    ) -> [String; 2] {
         let mtm = self.mtm();
         let menu = NSMenu::new(mtm);
         menu.setAutoenablesItems(false);
@@ -307,6 +320,7 @@ impl Delegate {
         let (done, progress) = begin();
         let busy = self.update_snapshot();
         assert_eq!(busy["state"], "downloading");
+        assert_eq!(busy["trace"]["operation"], "download");
         assert_eq!(busy["busy"], true);
         assert_eq!(busy.as_object().unwrap().len(), 8);
         assert_eq!(
@@ -315,6 +329,7 @@ impl Delegate {
         );
 
         progress.set_total(Some(5_000_000));
+        progress.begin_attempt(diagnostics::DownloadRoute::Release);
         progress.received(2_100_000);
         self.update_tick();
         let started = item.title().to_string();
@@ -366,6 +381,18 @@ impl Delegate {
             assert!(!page.install.isEnabled());
         });
         progress.received(5_000_000);
+        std::thread::sleep(DOWNLOAD_REFRESH);
+        self.update_tick();
+        assert_eq!(item.title().to_string(), "已收齐，等待传输确认…");
+        read(&|page| {
+            assert_eq!(page.progress.doubleValue(), 99.);
+            assert_eq!(
+                page.status.stringValue().to_string(),
+                "已收齐，等待传输确认…"
+            );
+            assert!(!page.install.isEnabled());
+        });
+        assert!(!progress.finish_attempt(diagnostics::TransferOutcome::Received));
         progress.verifying();
         std::thread::sleep(DOWNLOAD_REFRESH);
         self.update_tick();
@@ -392,6 +419,8 @@ impl Delegate {
         assert_eq!(failed["busy"], false);
         assert_eq!(failed["state"], "download_failed");
         assert_eq!(failed["reason"], "合成夹具校验失败。");
+        assert_eq!(failed["trace"], busy["trace"]);
+        self.verify_update_trace_field(failed["trace"]["trace_id"].as_str());
         read(&|page| {
             assert!(
                 page.detail
@@ -408,7 +437,13 @@ impl Delegate {
         assert!(self.take_staged_for_install(false).is_none());
 
         let (done, retry) = begin();
+        let retry_status = self.update_snapshot();
+        assert_ne!(retry_status["trace"]["trace_id"], busy["trace"]["trace_id"]);
+        self.verify_update_trace_field(retry_status["trace"]["trace_id"].as_str());
+        let mut expected_retry = busy.clone();
+        expected_retry["trace"]["trace_id"] = retry_status["trace"]["trace_id"].clone();
         retry.set_total(None);
+        retry.begin_attempt(diagnostics::DownloadRoute::Release);
         retry.received(500);
         std::thread::sleep(Duration::from_millis(550));
         retry.received(1_500);
@@ -427,8 +462,9 @@ impl Delegate {
             assert!(page.progress.isHidden());
             assert!(!page.install.isEnabled());
         });
-        assert_eq!(self.update_snapshot(), busy);
+        assert_eq!(self.update_snapshot(), expected_retry);
         assert!(item.isEnabled());
+        assert!(!retry.finish_attempt(diagnostics::TransferOutcome::Received));
         retry.verifying();
         std::thread::sleep(DOWNLOAD_REFRESH);
         self.update_tick();
@@ -466,18 +502,50 @@ impl Delegate {
             assert!(page.install.isEnabled());
             assert!(!page.download.isEnabled());
         });
+        assert_eq!(self.update_snapshot()["trace"], retry_status["trace"]);
+        // Keep only the download ID before choosing the first button. Use the
+        // production confirmation checks but no modal, installed app or helper.
+        self.verify_update_trace_field(retry_status["trace"]["trace_id"].as_str());
+        assert!(self.automatic_install_allowed().is_ok());
+        for choice in [
+            NSAlertFirstButtonReturn,
+            NSAlertSecondButtonReturn,
+            NSAlertSecondButtonReturn,
+            NSAlertFirstButtonReturn,
+        ] {
+            self.install_staged_with(
+                false,
+                |_, _, _, buttons| {
+                    assert_eq!(buttons, ["安装并重启", "稍后"]);
+                    choice
+                },
+                || {
+                    assert_eq!(choice, NSAlertFirstButtonReturn);
+                    PathBuf::new() // Force a rejected handoff, never an installed path.
+                },
+            );
+            let install = self.update_snapshot();
+            assert_eq!(install["state"], "ready_to_install");
+            assert_eq!(install["trace"]["operation"], "install");
+            assert_ne!(
+                install["trace"]["trace_id"],
+                retry_status["trace"]["trace_id"]
+            );
+            self.verify_update_trace_field(install["trace"]["trace_id"].as_str());
+        }
         reject_refresh();
         assert!(self.take_staged_for_install(true).is_none());
         let prepared = self
             .take_staged_for_install(false)
             .expect("staged installation gate");
         assert_eq!(prepared.staged.version, version);
-        assert_eq!(prepared.install_error, None);
+        assert!(prepared.install_error.is_some());
         assert!(self.take_staged_for_install(false).is_none());
         assert!(self.ivars().update_commit.borrow().is_none());
         self.ivars().context_menu_visible.set(false);
         println!(
             "PASS detached AppKit update views: versions, bytes, speed, stall, reopen, unknown total, verifying, failure/retry, and staged-only installation gate"
         );
+        [busy, retry_status].map(|value| value["trace"]["trace_id"].as_str().unwrap().to_owned())
     }
 }

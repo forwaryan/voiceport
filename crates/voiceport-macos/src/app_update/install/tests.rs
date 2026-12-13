@@ -3,6 +3,8 @@ use std::io::Write;
 use std::os::unix::fs::DirBuilderExt;
 use zip::write::SimpleFileOptions;
 
+mod update_trace;
+
 fn make_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
     let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
     for (path, bytes) in entries {
@@ -110,7 +112,7 @@ fn a_rejected_handoff_keeps_the_staged_package_available_for_retry() {
     fs::write(&path, b"staged candidate").unwrap();
     for _ in 0..2 {
         assert_eq!(
-            staged.handoff(Path::new("not-an-installation")).err(),
+            staged.handoff(Path::new("not-an-installation"), None).err(),
             Some(MANUAL_ONLY)
         );
         assert_eq!(staged.version, "99.0.0");
@@ -172,7 +174,7 @@ fn rejects_shared_wrong_owner_test_socket_and_linked_install() {
     assert!(PersonalInstall::new(shared, temp.path(), target.uid, &default).is_err());
     assert!(PersonalInstall::new(shared, Path::new("/"), target.uid, &default).is_err());
     assert_eq!(
-        Staged::fixture("0.3.15").handoff(shared).err(),
+        Staged::fixture("0.3.15").handoff(shared, None).err(),
         Some(MANUAL_ONLY)
     );
     let args = ["2", shared.to_str().unwrap(), "/unused", "0.3.15", "0", "0"].map(str::to_owned);
@@ -408,10 +410,13 @@ fn signed_update_stages_privately_and_replaces_only_the_current_bundle() {
     let mut next = Version::parse(current).unwrap().0;
     next[2] += 1;
     let next = format!("{}.{}.{}", next[0], next[1], next[2]);
-    assert_eq!(
-        stage(&target, current, &previous).err(),
-        Some("更新包的版本或构建号不匹配，或试图降级。")
-    );
+    assert!(matches!(
+        stage(&target, current, &previous),
+        Err((
+            "更新包的版本或构建号不匹配，或试图降级。",
+            Failure::PackagePreflight
+        ))
+    ));
     let staged = stage(&target, &next, &candidate).unwrap();
     assert_eq!(
         fs::metadata(staged.directory.path()).unwrap().mode() & 0o777,

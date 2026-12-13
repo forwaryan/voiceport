@@ -2,9 +2,9 @@
 
 This guide is available offline with `voiceport skills get trace` or in the installed Skill's `references/operation-trace.md`.
 
-## Inspect a release check on macOS
+## Inspect an update on macOS
 
-On 软件更新 select the UUID beside 检查 Trace ID and press ⌘C, or read `data.trace.trace_id` from `app update status`. This ID covers the release lookup only. Download and installation results are outside its scope. Save it before requesting another check. A busy rejection keeps the current ID. Older builds can omit `trace`.
+On 软件更新 select the UUID beside 检查 Trace ID, 下载 Trace ID or 安装 Trace ID and press ⌘C. The same ID appears in `app update status` under `data.trace.trace_id`, with `data.trace.operation` set to `check`, `download` or `install`. Save the download ID before confirming a manual installation. A busy rejection keeps the current ID. Older builds may omit `trace` or only record release checks.
 
 ```sh
 voiceport --json app update status
@@ -13,9 +13,18 @@ voiceport --json app update trace TRACE_ID
 
 Use the same `--socket ABSOLUTE_PATH` before `app` in both commands for a custom instance. The second command reads local records without contacting the App or GitHub. It works after exit. Read `data.events` in order and compare `elapsed_ms` within this ID. The `started` event records `origin` (`manual_check`, `automatic_check` or `cli_check`) and `current_version`. The `checked` event records `outcome` and the verified `latest_version`. `unsupported_installation`, `worker_unavailable` and `interrupted` identify local failures. `lookup_failed` leaves the exact cause unknown. A failed lookup has no new `latest_version` even if the live snapshot retains a stale one.
 
-Missing events leave the outcome unknown. Check `data.start_retained` and the live `data.trace.write_failed` flag. The private journal keeps two batches of up to 64 KiB each, separate from dictation. `not_found` (6) means no matching retained rows, `busy` (4) allows a later read, and `trace_unavailable` means the journal could not be read safely. Do not run a new check just to read an old trace.
+`download_started.check_id` identifies the check that supplied the candidate. Automatic retries and automatic installation keep the download ID. A manual retry gets a new ID with `retry_of` pointing back. Cancelling automatic installation leaves the download running.
 
-From a macOS source checkout with cached dependencies, run the synthetic check scenarios with the real CLI and an isolated control endpoint. `--updates` belongs only to the debug fixture. It is unavailable on the installed App and CLI.
+**To find a manual installation after exit**, query the saved download ID. Run `voiceport --json app update trace INSTALL_ID` once for each UUID in `data.install_ids`, using the same socket. Each `install_started.download_id` links back to the download. The optional list follows the order of retained starts. Each `events` array contains only the requested ID. Check each attempt separately, including `install_deferred`, `install_blocked` and `failed`. A later attempt can be incomplete.
+
+- Group `transfer` rows by `attempt` and `route`. A new `attempt_started` resets `received` to zero. `response_received` and `cli_started` precede the first observed bytes (`first_body`). `last_progress_ms` is relative to that attempt and `idle_ms` measures the gap at observation. Regular `progress` samples are at least six seconds apart. An observed two-second gap in a partial transfer of known size can produce `stalled`, followed by `resumed` on growth.
+- At `body_complete` the UI may still show 99% while waiting for confirmation. Check `cli_exited` or `cli_exit_failed` for an observed process exit. Check `attempt_finished.outcome` for the actual transfer result. `verification_started` can show 100%. `digest_verified` records the hash check. Only `ready` indicates a staged package.
+- For `invalid_asset`, check `failed.reason`. A confirmed size mismatch gives `length` before verification. Other response rejections give `transfer`. Partial progress, a timeout or a nonzero CLI exit alone cannot establish a size mismatch. An equal-size package with the wrong SHA-256 gives `received`, then `verification_started`, then `failed` with reason `verification`.
+- `waiting_for_install` can persist until it is safe to quit. Check `handoff`, `helper_started`, `shutdown.acknowledged`, `old_process_exited` and `replaced` in order. `launch_requested` or `launch_uncertain` alone leaves the outcome open. Only `restart_confirmed` verifies the new process, version, installation, control instance and replacement identity. `rollback_restored` covers the old bundle only. `helper_elapsed_ms` measures the helper segment. `elapsed_ms` continues from the last recorded value and excludes the unknown handoff gap.
+
+Check `data.start_retained` and the live `data.trace.write_failed` flag. The private journal keeps two batches of up to 64 KiB each, separate from dictation. A retained install link can outlast every download event. Missing links or events leave outcomes unknown. `not_found` (6) means no matching retained rows, `busy` (4) allows a later read, and `trace_unavailable` means the journal could not be read safely. Do not run a new check just to read an old trace.
+
+From a macOS source checkout with cached dependencies, run the synthetic update scenarios with the real CLI and an isolated control endpoint. `--updates` belongs only to the debug fixture. It is unavailable on the installed App and CLI.
 
 ```sh
 cargo build --offline --locked -p voiceport-cli --bin voiceport

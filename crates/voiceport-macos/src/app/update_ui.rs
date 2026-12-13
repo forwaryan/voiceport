@@ -7,7 +7,10 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 use voiceport_control::{
     Response,
-    trace::update::{self as diagnostics, Origin},
+    trace::{
+        TraceId,
+        update::{self as diagnostics, Event as UpdateEvent, Failure as UpdateFailure, Origin},
+    },
 };
 
 #[cfg(debug_assertions)]
@@ -33,7 +36,7 @@ pub(super) struct UpdateUi {
     state: State,
     last_check: CheckSummary,
     pub(super) journal: Option<diagnostics::Journal>,
-    trace: Option<diagnostics::Trace>,
+    trace: Option<Arc<diagnostics::Trace>>,
     page: Option<page::Page>,
     page_was_visible: bool,
     #[cfg(debug_assertions)]
@@ -50,10 +53,19 @@ impl UpdateUi {
         previous: Option<Cached>,
     ) -> State {
         let event = self.last_check.record(&result);
+        self.record(event);
+        let fresh = matches!(result, Ok(Check::Available(_)));
+        let mut state = State::checked(manual, result, previous);
+        if fresh && let State::Offered(offer) = &mut state {
+            offer.check_id = self.trace.as_deref().map(diagnostics::Trace::id);
+        }
+        state
+    }
+
+    fn record(&self, event: diagnostics::Event) {
         if let Some(trace) = &self.trace {
             trace.record(event);
         }
-        State::checked(manual, result, previous)
     }
 
     pub(super) fn running_version(&self) -> String {
@@ -145,7 +157,7 @@ enum State {
     },
     Offered(Offer),
     Downloading {
-        receiver: Receiver<app_update::Result<Staged>>,
+        receiver: Receiver<app_update::StageResult>,
         offer: Offer,
         progress: DownloadProgress,
         next_refresh: Instant,
@@ -228,6 +240,8 @@ const UNSAVED_FILE_RESULT: &str = "退出会清除尚未导出的文件转写结
 
 struct Offer {
     candidate: Arc<Update>,
+    check_id: Option<TraceId>,
+    download_id: Option<TraceId>,
     refresh_error: Option<&'static str>,
     download_error: Option<FailedDownload>,
 }
@@ -236,6 +250,8 @@ impl Offer {
     fn new(candidate: Update) -> Self {
         Self {
             candidate: Arc::new(candidate),
+            check_id: None,
+            download_id: None,
             refresh_error: None,
             download_error: None,
         }
@@ -249,6 +265,7 @@ struct FailedDownload {
 
 struct PreparedUpdate {
     staged: Staged,
+    download_id: Option<TraceId>,
     refresh_error: Option<&'static str>,
     install_error: Option<&'static str>,
     progress: DownloadSnapshot,
@@ -411,6 +428,9 @@ fn download_title(transfer: presentation::UpdateTransfer, verifying: bool) -> St
             Some(percent) => format!("下载完成 {percent}% · 正在校验并暂存…"),
             None => "下载完成 · 正在校验并暂存…".into(),
         };
+    }
+    if transfer.awaiting_confirmation() {
+        return "已收齐，等待传输确认…".into();
     }
     if transfer.received_bytes == 0 {
         return match transfer.total_bytes {
@@ -690,6 +710,7 @@ impl UpdateUi {
             "reason": reason,
             "trace": self.trace.as_ref().map(|trace| serde_json::json!({
                 "trace_id": trace.id(),
+                "operation": trace.operation(),
                 "write_failed": trace.write_failed(),
             })),
         })
@@ -717,11 +738,14 @@ impl Delegate {
         // Only one check can be active. Busy requests retain the active ID.
         let running = update.running_version();
         let manual = !matches!(origin, Origin::AutomaticCheck);
-        update.trace = Some(diagnostics::Trace::start(
+        if matches!(&update.state, State::Ready(prepared) if prepared.auto_install) {
+            update.record(UpdateEvent::AutoInstallCancelled { refresh: true });
+        }
+        update.trace = Some(Arc::new(diagnostics::Trace::start(
             update.journal.clone(),
             origin,
             &running,
-        ));
+        )));
         update.next = Some(Instant::now() + CHECK_INTERVAL);
         #[cfg(debug_assertions)]
         let fixture = update.fixture.clone();
@@ -811,10 +835,13 @@ impl Delegate {
             if let Some(requests) = fixture {
                 self.begin_update_download(move |_, _| {
                     let (done, finish) = mpsc::channel();
-                    requests.send(done).map_err(|_| "合成下载已经关闭。")?;
+                    requests
+                        .send(done)
+                        .map_err(|_| ("合成下载已经关闭。", UpdateFailure::Interrupted))?;
                     finish
                         .recv_timeout(Duration::from_secs(8))
-                        .map_err(|_| "合成下载未完成。")?
+                        .map_err(|_| ("合成下载未完成。", UpdateFailure::Interrupted))?
+                        .map_err(|error| (error, UpdateFailure::Preparation))
                 });
                 return;
             }
@@ -827,7 +854,7 @@ impl Delegate {
 
     fn begin_update_download(
         &self,
-        stage: impl FnOnce(&Update, &DownloadProgress) -> app_update::Result<Staged> + Send + 'static,
+        stage: impl FnOnce(&Update, &DownloadProgress) -> app_update::StageResult + Send + 'static,
     ) -> bool {
         if self.ivars().quitting.get() {
             return false;
@@ -840,8 +867,17 @@ impl Delegate {
                 return false;
             }
         };
+        let trace = Arc::new(diagnostics::Trace::download(
+            update.journal.clone(),
+            &update.running_version(),
+            &offer.candidate.version,
+            offer.check_id,
+            offer.download_id,
+        ));
+        offer.download_id = Some(trace.id());
+        let progress = DownloadProgress::traced(Arc::clone(&trace));
+        update.trace = Some(trace);
         let (sender, receiver) = mpsc::channel();
-        let progress = DownloadProgress::default();
         progress.set_total(Some(offer.candidate.bytes));
         let worker_progress = progress.clone();
         let candidate = Arc::clone(&offer.candidate);
@@ -861,6 +897,9 @@ impl Delegate {
                 auto_install: true,
             }
         } else {
+            update.record(UpdateEvent::Failed {
+                reason: UpdateFailure::WorkerUnavailable,
+            });
             offer.download_error = Some(FailedDownload {
                 reason: "无法启动后台下载，请稍后重试。",
                 progress: progress.snapshot(),
@@ -875,10 +914,11 @@ impl Delegate {
     fn cancel_auto_install(&self) {
         let mut update = self.ivars().update.borrow_mut();
         match &mut update.state {
-            State::Downloading { auto_install, .. } => *auto_install = false,
-            State::Ready(prepared) => prepared.cancel_auto_install(),
+            State::Downloading { auto_install, .. } if *auto_install => *auto_install = false,
+            State::Ready(prepared) if prepared.auto_install => prepared.cancel_auto_install(),
             _ => return,
         }
+        update.record(UpdateEvent::AutoInstallCancelled { refresh: false });
         drop(update);
         self.refresh_update_views();
     }
@@ -922,6 +962,10 @@ impl Delegate {
     }
 
     fn update_install_blocked(&self, reason: &str) {
+        self.ivars()
+            .update
+            .borrow()
+            .record(UpdateEvent::InstallBlocked);
         self.update_message(
             "目前不能重启",
             &format!("{reason}\n\n更新包仍已准备好。请处理后再次选择安装。"),
@@ -929,7 +973,12 @@ impl Delegate {
         );
     }
 
-    fn confirm_update_install(&self, version: &str, failure: Option<&str>) -> bool {
+    fn confirm_update_install(
+        &self,
+        version: &str,
+        failure: Option<&str>,
+        ask: impl FnOnce(MainThreadMarker, &str, &str, &[&str]) -> NSModalResponse,
+    ) -> bool {
         let before = match self.update_install_snapshot() {
             Ok(snapshot) => snapshot,
             Err(reason) => {
@@ -970,7 +1019,7 @@ impl Delegate {
         } else {
             (&["安装并重启", "稍后"], NSAlertFirstButtonReturn)
         };
-        let choice = alert(
+        let choice = ask(
             self.mtm(),
             &format!("安装 VoicePort v{version}？"),
             &detail,
@@ -982,6 +1031,10 @@ impl Delegate {
             self.show_workbench_page(page);
         }
         if choice != confirm {
+            self.ivars()
+                .update
+                .borrow()
+                .record(UpdateEvent::InstallDeferred);
             return false;
         }
         // A native modal loop can run a hotkey, CLI or settings action.
@@ -1048,19 +1101,40 @@ impl Delegate {
                 // A blocked restart has not attempted handoff. Keep this
                 // package's authorization until the restart gate allows it.
                 prepared.install_error = Some(reason);
+                update.record(UpdateEvent::WaitingForInstall);
                 drop(update);
                 self.refresh_update_views();
             }
             return;
         }
+        self.install_staged_with(automatic, alert, || location().0);
+    }
+
+    fn install_staged_with(
+        &self,
+        automatic: bool,
+        ask: impl FnOnce(MainThreadMarker, &str, &str, &[&str]) -> NSModalResponse,
+        installed: impl FnOnce() -> PathBuf,
+    ) {
         let Some(mut prepared) = self.take_staged_for_install(automatic) else {
             return;
         };
+        if !automatic {
+            let mut update = self.ivars().update.borrow_mut();
+            update.trace = Some(Arc::new(diagnostics::Trace::install(
+                update.journal.clone(),
+                &prepared.staged.version,
+                prepared.download_id,
+            )));
+        }
         self.refresh_update_views();
         if automatic
-            || self.confirm_update_install(&prepared.staged.version, prepared.refresh_error)
+            || self.confirm_update_install(&prepared.staged.version, prepared.refresh_error, ask)
         {
-            match prepared.staged.handoff(&location().0) {
+            let result = prepared
+                .staged
+                .handoff(&installed(), self.ivars().update.borrow().trace.as_deref());
+            match result {
                 Ok(commit) => {
                     *self.ivars().update_commit.borrow_mut() = Some(commit);
                     NSApplication::sharedApplication(self.mtm()).terminate(None);
@@ -1079,7 +1153,7 @@ impl Delegate {
         }
         enum Completion {
             Check(bool, app_update::Result<Check>),
-            Stage(app_update::Result<Staged>),
+            Stage(app_update::StageResult),
         }
         let mut update = self.ivars().update.borrow_mut();
         if !update.initialized {
@@ -1108,13 +1182,18 @@ impl Delegate {
             State::Downloading {
                 receiver,
                 next_refresh,
+                progress,
                 ..
             } => match receiver.try_recv() {
                 Ok(result) => Some(Completion::Stage(result)),
-                Err(TryRecvError::Disconnected) => Some(Completion::Stage(Err("下载更新已中断。"))),
+                Err(TryRecvError::Disconnected) => Some(Completion::Stage(Err((
+                    "下载更新已中断。",
+                    UpdateFailure::Interrupted,
+                )))),
                 Err(TryRecvError::Empty) => {
                     let now = Instant::now();
                     if now >= *next_refresh {
+                        progress.sample(now);
                         *next_refresh = now + DOWNLOAD_REFRESH;
                         refresh_download = true;
                     }
@@ -1165,15 +1244,18 @@ impl Delegate {
                 match result {
                     Ok(staged) => {
                         install_now = auto_install;
+                        update.record(UpdateEvent::Ready);
                         State::Ready(PreparedUpdate {
                             staged,
+                            download_id: offer.download_id,
                             refresh_error: offer.refresh_error,
                             install_error: None,
                             progress,
                             auto_install,
                         })
                     }
-                    Err(reason) => {
+                    Err((reason, failure)) => {
+                        update.record(UpdateEvent::Failed { reason: failure });
                         offer.download_error = Some(FailedDownload { reason, progress });
                         State::Offered(offer)
                     }
@@ -1245,6 +1327,7 @@ mod tests {
     fn ready_download_remains_refreshable_but_is_not_latest_after_failure() {
         let ready = State::Ready(PreparedUpdate {
             staged: Staged::fixture("0.3.14"),
+            download_id: None,
             refresh_error: None,
             install_error: Some("启动更新助手失败"),
             progress: DownloadSnapshot::default(),
@@ -1268,6 +1351,54 @@ mod tests {
         assert_eq!(
             state.menu_title("0.3.13"),
             "已校验 · 刷新失败… · 当前 0.3.13 · 上次已知 0.3.14"
+        );
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn failed_refresh_keeps_the_candidates_check_and_retry_ids() {
+        let mut ui = UpdateUi::default();
+        let start = || {
+            Arc::new(diagnostics::Trace::start(
+                None,
+                Origin::ManualCheck,
+                "0.3.13",
+            ))
+        };
+        let first = start();
+        let check = first.id();
+        ui.trace = Some(first);
+        let State::Offered(mut offer) =
+            ui.finish_check(true, app_update::fixture_release_check("0.3.13"), None)
+        else {
+            panic!()
+        };
+        assert_eq!(offer.check_id, Some(check));
+        let attempt = TraceId::new_v4();
+        offer.download_id = Some(attempt);
+        ui.trace = Some(start());
+        let State::Offered(cached) =
+            ui.finish_check(true, Err("PRIVATE"), Some(Cached::Offer(offer)))
+        else {
+            panic!()
+        };
+        assert_eq!(
+            (cached.check_id, cached.download_id),
+            (Some(check), Some(attempt))
+        );
+        let next = start();
+        let next_id = next.id();
+        ui.trace = Some(next);
+        let State::Offered(replacement) = ui.finish_check(
+            true,
+            app_update::fixture_release_check("0.3.13"),
+            Some(Cached::Offer(cached)),
+        ) else {
+            panic!()
+        };
+        assert_eq!(
+            (replacement.check_id, replacement.download_id),
+            (Some(next_id), None)
         );
     }
 

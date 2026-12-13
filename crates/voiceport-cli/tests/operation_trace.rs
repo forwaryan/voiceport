@@ -142,6 +142,68 @@ fn check_update_trace(socket: &Path) {
     assert_eq!(query(socket, &id, 6)["error"]["code"], "not_found");
     assert_eq!(read("../invalid", 2)["error"]["code"], "invalid_arguments");
     assert!(!socket.exists());
+
+    let journal = Journal::for_socket(socket);
+    let download = Trace::download(
+        Some(journal.clone()),
+        private,
+        "1.2.3",
+        id.parse().ok(),
+        None,
+    );
+    let operation = download.id();
+    let key = operation.to_string();
+    download.record(Event::Ready);
+    download.record(Event::Handoff);
+    download.record(Event::HelperStarted);
+    drop(download);
+    let before = read(&key, 0);
+    assert_eq!(before["data"]["events"][0]["check_id"], id);
+    assert_eq!(before["data"]["events"][3]["event"], "helper_started");
+    let helper = journal.resume_install(operation, "1.2.3").unwrap();
+    helper.record(Event::Shutdown { acknowledged: true });
+    helper.record(Event::LaunchRequested);
+    helper.record(Event::RestartUnconfirmed);
+    drop(helper);
+    let after = read(&key, 0);
+    assert_eq!(after["data"]["trace_id"], key);
+    assert_eq!(after["data"]["start_retained"], true);
+    assert_eq!(after["data"]["events"][6]["event"], "restart_unconfirmed");
+    assert!(!after.to_string().contains("PRIVATE"));
+    let manual_source = Trace::download(Some(journal.clone()), "1.1.1", "1.2.3", None, None);
+    let saved = manual_source.id();
+    manual_source.record(Event::AutoInstallCancelled { refresh: false });
+    manual_source.record(Event::Ready);
+    let start = || Trace::install(Some(journal.clone()), "1.2.3", Some(saved));
+    let deferred = start();
+    deferred.record(Event::InstallDeferred);
+    let lost = start();
+    lost.record(Event::Handoff);
+    lost.record(Event::HelperStarted);
+    let interrupted = journal.resume_install(lost.id(), "1.2.3").unwrap();
+    interrupted.record(Event::Shutdown { acknowledged: true });
+    interrupted.record(Event::LaunchRequested);
+    let report = read(&saved.to_string(), 0);
+    let data = &report["data"];
+    assert_eq!(
+        data["install_ids"],
+        serde_json::json!([deferred.id(), lost.id()])
+    );
+    assert!(
+        data["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|row| row["trace_id"] == saved.to_string())
+    );
+    assert_eq!(data["events"][2]["event"], "ready");
+    let key = data["install_ids"][1].as_str().unwrap();
+    let incomplete = read(key, 0);
+    assert_eq!(incomplete["data"]["events"][4]["event"], "launch_requested");
+    assert!(!incomplete.to_string().contains("restart_confirmed"));
+    assert_eq!(read(&saved.to_string(), 0), report);
+    assert_eq!(read(&id, 0), reply);
+    assert!(!socket.exists());
 }
 
 fn check_legacy_and_unverified_rows(socket: &Path) {
