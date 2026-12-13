@@ -29,6 +29,7 @@ pub(super) struct UpdateUi {
     next: Option<Instant>,
     state: State,
     last_check: CheckSummary,
+    trace: Option<Arc<voiceport_control::trace::update::Trace>>,
     page: Option<page::Page>,
     page_was_visible: bool,
     #[cfg(debug_assertions)]

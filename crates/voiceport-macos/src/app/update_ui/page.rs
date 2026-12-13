@@ -11,6 +11,8 @@ pub(super) struct Page {
     pub(super) metrics: Retained<NSTextField>,
     pub(super) progress: Retained<NSProgressIndicator>,
     pub(super) detail: Retained<NSTextField>,
+    trace_label: Retained<NSTextField>,
+    pub(super) trace: Retained<NSTextField>,
     pub(super) check: Retained<NSButton>,
     pub(super) download: Retained<NSButton>,
     pub(super) install: Retained<NSButton>,
@@ -109,6 +111,16 @@ impl Page {
         root.addSubview(&progress);
         let detail = label("voiceport.update.detail", 308., 92., 13.);
         detail.setTextColor(Some(&NSColor::secondaryLabelColor()));
+        let trace_label = owner.label(&root, "检查 Trace ID", rect(16., top - 340., 94., 22.), 13.);
+        trace_label.setAutoresizingMask(anchor);
+        trace_label.setTextColor(Some(&NSColor::secondaryLabelColor()));
+        let trace = owner.label(&root, "", rect(110., top - 340., width - 94., 22.), 13.);
+        trace.setAutoresizingMask(stretch);
+        trace.setEditable(false);
+        trace.setSelectable(true);
+        trace.setAccessibilityIdentifier(Some(ns_string!("voiceport.update.trace-id")));
+        trace.setAccessibilityLabel(Some(ns_string!("软件更新 Trace ID")));
+        trace.setToolTip(Some(ns_string!("选中编号后按 ⌘C 复制")));
         let button = |id: &str, title: &str, action, slot: u32| {
             let button = unsafe {
                 NSButton::buttonWithTitle_target_action(
@@ -152,6 +164,8 @@ impl Page {
             metrics,
             progress,
             detail,
+            trace_label,
+            trace,
             check,
             download,
             install,
@@ -226,6 +240,17 @@ impl Page {
         let mut rendered = self.rendered.borrow_mut();
         if rendered.as_ref() == Some(snapshot) {
             return;
+        }
+        // Refreshing progress must not interrupt selection of the same ID.
+        if rendered.as_ref().map(|view| view.trace_id) != Some(snapshot.trace_id) {
+            self.trace.abortEditing();
+            self.trace_label.setHidden(snapshot.trace_id.is_none());
+            self.trace.setHidden(snapshot.trace_id.is_none());
+            let id = snapshot
+                .trace_id
+                .map(|id| id.to_string())
+                .unwrap_or_default();
+            self.trace.setStringValue(&NSString::from_str(&id));
         }
         let phase = snapshot.phase;
         let version_text = match snapshot.latest_version.as_deref() {

@@ -52,6 +52,7 @@ status | app status/capabilities/show/open/quit
 app open files (aliases: app open file, file open)
 app open history | app open updates
 app update check/status
+app update trace TRACE_ID (offline macOS diagnostics)
 sources list/show/destination/add/update/remove/select/secret/test
 sources probe ID|--all [--language CODE|auto] [--accept-upload]
 sources probe-result/probe-cancel OPERATION
@@ -219,8 +220,15 @@ async fn execute(mut args: Vec<String>) -> Result<Response, Response> {
             _ => Err(invalid()),
         };
     }
-    if args[0] == "dictation" && args.get(1).is_some_and(|command| command == "trace") {
-        let [_, _, id] = args.as_slice() else {
+    let trace = match args.as_slice() {
+        [group, verb, rest @ ..] if group == "dictation" && verb == "trace" => Some((false, rest)),
+        [app, group, verb, rest @ ..] if app == "app" && group == "update" && verb == "trace" => {
+            Some((true, rest))
+        }
+        _ => None,
+    };
+    if let Some((update, rest)) = trace {
+        let [id] = rest else {
             return Err(invalid());
         };
         let id = id
@@ -229,15 +237,24 @@ async fn execute(mut args: Vec<String>) -> Result<Response, Response> {
         #[cfg(target_os = "macos")]
         {
             let path = control_path(socket)?;
-            let report = voiceport_control::trace::Journal::for_socket(&path).query(id)?;
-            return Ok(Response::ok(json!(report)));
+            use voiceport_control::trace;
+            let report = if update {
+                json!(trace::update::Journal::for_socket(&path).query(id)?)
+            } else {
+                json!(trace::Journal::for_socket(&path).query(id)?)
+            };
+            return Ok(Response::ok(report));
         }
         #[cfg(not(target_os = "macos"))]
         {
             let _ = id;
             return Err(Response::error(
                 "unsupported",
-                "Dictation traces are available on macOS.",
+                if update {
+                    "Update traces are available on macOS."
+                } else {
+                    "Dictation traces are available on macOS."
+                },
             ));
         }
     }
@@ -431,7 +448,11 @@ fn contextual_help(args: &[String]) -> Option<String> {
             &["status", "show", "quit", "open", "capabilities"],
             "App commands (macOS)",
         ),
-        "app update" => ("app update", &["check", "status"], "App commands (macOS)"),
+        "app update" => (
+            "app update",
+            &["check", "status", "trace"],
+            "App commands (macOS)",
+        ),
         "sources" => (
             "sources",
             &[

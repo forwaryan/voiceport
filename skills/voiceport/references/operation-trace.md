@@ -1,6 +1,19 @@
-# Dictation Trace ID
+# Software update and dictation Trace IDs
 
 This guide is available offline with `voiceport skills get trace` or in the installed Skill's `references/operation-trace.md`.
+
+## Inspect a software update on macOS
+
+Select the UUID on 软件更新 and press ⌘C, or read `data.trace.trace_id` from `app update status`. Save the ID before requesting another check. A busy rejection keeps the current ID. Older builds can omit `trace`.
+
+```sh
+voiceport --json app update status
+voiceport --json app update trace TRACE_ID
+```
+
+Use the same `--socket ABSOLUTE_PATH` before `app` in both commands for a custom instance. The second command reads local records without contacting the App or GitHub. It works after exit. Read `data.events` in order and compare `elapsed_ms` within this ID. `started.origin` identifies a manual, automatic or CLI check. `checked.outcome` gives the lookup result. A failed lookup has no new `latest_version` even if the live snapshot retains a stale one.
+
+Missing events leave the outcome unknown. Check `data.start_retained` and the live `data.trace.write_failed` flag. The private journal keeps two batches of up to 64 KiB each, separate from dictation. `not_found` (6) means no matching retained rows, `busy` (4) allows a later read, and `trace_unavailable` means the journal could not be read safely. Do not run a new check just to read an old trace.
 
 ## Find and read the matching attempt
 

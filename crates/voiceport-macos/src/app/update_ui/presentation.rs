@@ -4,6 +4,7 @@ use super::*;
 #[derive(Clone, Debug, PartialEq)]
 pub(in crate::app) struct UpdateViewSnapshot {
     pub phase: UpdateViewPhase,
+    pub trace_id: Option<voiceport_control::trace::TraceId>,
     pub current_version: String,
     pub latest_version: Option<String>,
     pub latest_version_stale: bool,
@@ -94,6 +95,7 @@ impl UpdateUi {
         use UpdateViewPhase::*;
         let mut snapshot = UpdateViewSnapshot {
             phase: Idle,
+            trace_id: self.trace.as_ref().map(|trace| trace.id()),
             current_version: self.running_version(),
             latest_version: self.last_check.latest.clone(),
             latest_version_stale: self.latest_version_stale(),
