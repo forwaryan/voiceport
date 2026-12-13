@@ -187,16 +187,55 @@ fn bounded_output(command: &mut Command, limit: u64, timeout: Duration) -> io::R
     bounded_output_with_progress(command, limit, Instant::now() + timeout, None)
 }
 
+enum CommandOutput {
+    Received(u64, Instant),
+    Done(io::Result<Vec<u8>>),
+}
+
+fn receive_output(
+    rx: &mpsc::Receiver<CommandOutput>,
+    limit: u64,
+    deadline: Instant,
+    progress: Option<(&DownloadProgress, Duration)>,
+    now: impl Fn() -> Instant,
+) -> io::Result<(Vec<u8>, Instant)> {
+    let cutoff = |count, at| match progress {
+        Some((_, idle)) if count < limit => deadline.min(at + idle),
+        _ => deadline,
+    };
+    let mut until = cutoff(0, now());
+    loop {
+        // A delayed receiver can still have timely progress queued. A zero wait
+        // checks the queue once without granting the sender any extra time.
+        let event = rx.recv_timeout(until.saturating_duration_since(now()));
+        if now() >= deadline {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        match event {
+            Ok(CommandOutput::Received(count, at)) if at < until => {
+                if let Some((progress, _)) = progress {
+                    progress.received_at(count, at);
+                    until = cutoff(count, at);
+                }
+            }
+            // EOF isn't progress. Keep the same cutoff while waiting for exit.
+            Ok(CommandOutput::Done(result)) => return Ok((result?, until)),
+            Ok(CommandOutput::Received(..)) | Err(mpsc::RecvTimeoutError::Timeout) => {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                return Err(io::Error::other("command output interrupted"));
+            }
+        }
+    }
+}
+
 fn bounded_output_with_progress(
     command: &mut Command,
     limit: u64,
     deadline: Instant,
     progress: Option<(&DownloadProgress, Duration)>,
 ) -> io::Result<Vec<u8>> {
-    enum Output {
-        Received(u64),
-        Done(io::Result<Vec<u8>>),
-    }
     if Instant::now() >= deadline {
         return Err(io::ErrorKind::TimedOut.into());
     }
@@ -216,9 +255,10 @@ fn bounded_output_with_progress(
                 match output.read(&mut chunk) {
                     Ok(0) => break Ok(bytes),
                     Ok(n) => {
+                        let at = Instant::now();
                         bytes.extend_from_slice(&chunk[..n]);
                         let count = bytes.len() as u64;
-                        if count <= limit && tx.send(Output::Received(count)).is_err() {
+                        if count <= limit && tx.send(CommandOutput::Received(count, at)).is_err() {
                             return;
                         }
                     }
@@ -230,41 +270,18 @@ fn bounded_output_with_progress(
             let mut bytes = Vec::new();
             output.read_to_end(&mut bytes).map(|_| bytes)
         };
-        let _ = tx.send(Output::Done(result));
+        let _ = tx.send(CommandOutput::Done(result));
     });
     let result = (|| {
         read_thread?;
-        // EOF isn't progress. Keep the same cutoff while waiting for exit, and
-        // require only the overall deadline once all expected bytes have arrived.
-        let cutoff = |received| match progress {
-            Some((_, idle)) if received < limit => deadline.min(Instant::now() + idle),
-            _ => deadline,
-        };
-        let mut until = cutoff(0);
-        let bytes = loop {
-            let wait = until.saturating_duration_since(Instant::now());
-            if wait.is_zero() {
-                return Err(io::ErrorKind::TimedOut.into());
+        let (bytes, until) = match receive_output(&rx, limit, deadline, progress, Instant::now) {
+            Err(error) if error.kind() == io::ErrorKind::TimedOut && Instant::now() < deadline => {
+                if let Some(status) = child.try_wait()? {
+                    return Err(io::Error::other(CommandFailed(status)));
+                }
+                return Err(error);
             }
-            match rx.recv_timeout(wait) {
-                Ok(Output::Received(count)) => {
-                    // Only this receiver can update the current attempt.
-                    if let Some((progress, _)) = progress {
-                        progress.received(count);
-                        until = cutoff(count);
-                    }
-                }
-                Ok(Output::Done(result)) => break result?,
-                Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    return Err(io::Error::other("command output interrupted"));
-                }
-                Err(mpsc::RecvTimeoutError::Timeout) => {
-                    if let Some(status) = child.try_wait()? {
-                        return Err(io::Error::other(CommandFailed(status)));
-                    }
-                    return Err(io::ErrorKind::TimedOut.into());
-                }
-            }
+            result => result?,
         };
         if bytes.len() as u64 > limit {
             return Err(io::Error::new(

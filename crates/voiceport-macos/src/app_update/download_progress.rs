@@ -100,7 +100,7 @@ impl DownloadProgress {
         self.received_at(bytes, Instant::now());
     }
 
-    fn received_at(&self, bytes: u64, now: Instant) {
+    pub(super) fn received_at(&self, bytes: u64, now: Instant) {
         let slot = &mut self.0.lock().unwrap().current;
         if bytes <= slot.received {
             return;

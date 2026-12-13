@@ -618,6 +618,83 @@ fn fixture_cli(
     (result, progress)
 }
 
+// Each chunk specifies cumulative bytes, pipe read time and consumer time in ms.
+// Preload the events so scheduling an external sleep cannot change the input.
+fn scheduled_cli(chunks: &[(u64, u64, u64)]) -> (Result<Vec<u8>>, DownloadProgress) {
+    use crate::app_update::{CommandOutput, receive_output};
+    let progress = DownloadProgress::default();
+    progress.set_total(Some(8));
+    let start = Instant::now();
+    let at = |ms| start + Duration::from_millis(ms);
+    let deadline = at(900);
+    let now = || {
+        let received = progress.snapshot().received;
+        let next = chunks.iter().find(|&&(count, _, _)| count > received);
+        at(next.unwrap_or_else(|| chunks.last().unwrap()).2)
+    };
+    let result = cli_attempts(
+        8,
+        &progress,
+        || now() >= deadline,
+        || {
+            if progress.snapshot().attempt == 2 {
+                progress.received(8);
+                return Ok(b"12345678".to_vec());
+            }
+            let (tx, rx) = std::sync::mpsc::sync_channel(chunks.len() + 1);
+            for &(count, read, consumed) in chunks {
+                assert!(read <= consumed);
+                tx.send(CommandOutput::Received(count, at(read))).unwrap();
+            }
+            tx.send(CommandOutput::Done(Ok(b"12345678".to_vec())))
+                .unwrap();
+            receive_output(
+                &rx,
+                8,
+                deadline,
+                Some((&progress, Duration::from_millis(200))),
+                now,
+            )
+            .map(|(bytes, _)| bytes)
+        },
+    );
+    (result, progress)
+}
+
+#[test]
+fn recovery_cli_uses_pipe_read_times_even_when_the_consumer_is_late() {
+    // 12, 34, 5678 at 120 ms intervals cross the first 200 ms cutoff.
+    // In the second case the last six bytes are already queued at 24 ms.
+    for chunks in [
+        &[(2, 0, 0), (4, 120, 120), (8, 240, 240)][..],
+        &[(2, 6, 6), (8, 24, 285)],
+    ] {
+        let (result, progress) = scheduled_cli(chunks);
+        assert_eq!(result.unwrap(), b"12345678");
+        let last = progress.snapshot();
+        assert_eq!(last.attempt, 1);
+        assert_eq!(last.outcome, Some(TransferOutcome::Received));
+        assert_eq!(last.received, 8);
+        assert!(!last.verifying);
+    }
+}
+
+#[test]
+fn recovery_cli_delayed_consumption_cannot_extend_idle_or_total_time() {
+    // A 260 ms gap is a stall even if the receiver processes both events late.
+    let (result, progress) = scheduled_cli(&[(2, 0, 0), (4, 120, 280), (8, 380, 400)]);
+    assert_eq!(result.unwrap(), b"12345678");
+    let first = progress.previous_attempt().unwrap();
+    assert_eq!(first.received, 4);
+    assert_eq!(first.outcome, Some(TransferOutcome::TimedOut));
+    assert_eq!(progress.snapshot().attempt, 2);
+
+    let (result, progress) = scheduled_cli(&[(2, 6, 6), (8, 24, 901)]);
+    assert!(result.is_err());
+    assert_eq!(progress.snapshot().attempt, 1);
+    assert_eq!(progress.snapshot().outcome, Some(TransferOutcome::Deadline));
+}
+
 #[test]
 fn recovery_cli_idle_follows_progress_across_stdout_eof() {
     use TransferOutcome::{CliFailure, InvalidAsset, Received};
@@ -626,11 +703,7 @@ fn recovery_cli_idle_follows_progress_across_stdout_eof() {
         ("printf xx; exec /bin/sleep 3", 2, Received),
         ("printf xx; exec 1>&-; exec /bin/sleep 3", 2, Received),
         ("exec 1>&-; exec /bin/sleep 3", 2, Received),
-        (
-            "printf 12; /bin/sleep .12; printf 34; /bin/sleep .12; printf 5678",
-            1,
-            Received,
-        ),
+        ("printf 12345678", 1, Received),
         ("printf xx; exit 1", 1, CliFailure),
         ("printf xx", 1, InvalidAsset),
         ("printf 12345678; exec /bin/sleep .36", 1, Received),
