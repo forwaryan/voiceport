@@ -81,7 +81,7 @@ pub use app::run;
 pub use app::{
     isolated_audio_start_regression, isolated_control_regression,
     isolated_dictionary_exchange_regression, isolated_file_transcription_regression,
-    isolated_history_restart_regression, isolated_performance_baseline,
+    isolated_history_restart_regression, isolated_performance_baseline, isolated_update_regression,
 };
 #[cfg(target_os = "macos")]
 pub mod audio;

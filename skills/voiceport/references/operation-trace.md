@@ -2,9 +2,9 @@
 
 This guide is available offline with `voiceport skills get trace` or in the installed Skill's `references/operation-trace.md`.
 
-## Inspect a software update on macOS
+## Inspect a release check on macOS
 
-Select the UUID on 软件更新 and press ⌘C, or read `data.trace.trace_id` from `app update status`. Save the ID before requesting another check. A busy rejection keeps the current ID. Older builds can omit `trace`.
+On 软件更新 select the UUID beside 检查 Trace ID and press ⌘C, or read `data.trace.trace_id` from `app update status`. This ID covers the release lookup only. Download and installation results are outside its scope. Save it before requesting another check. A busy rejection keeps the current ID. Older builds can omit `trace`.
 
 ```sh
 voiceport --json app update status
@@ -14,6 +14,13 @@ voiceport --json app update trace TRACE_ID
 Use the same `--socket ABSOLUTE_PATH` before `app` in both commands for a custom instance. The second command reads local records without contacting the App or GitHub. It works after exit. Read `data.events` in order and compare `elapsed_ms` within this ID. `started.origin` identifies a manual, automatic or CLI check. `checked.outcome` gives the lookup result. A failed lookup has no new `latest_version` even if the live snapshot retains a stale one.
 
 Missing events leave the outcome unknown. Check `data.start_retained` and the live `data.trace.write_failed` flag. The private journal keeps two batches of up to 64 KiB each, separate from dictation. `not_found` (6) means no matching retained rows, `busy` (4) allows a later read, and `trace_unavailable` means the journal could not be read safely. Do not run a new check just to read an old trace.
+
+From a macOS source checkout with cached dependencies, run the synthetic check scenarios with the real CLI and an isolated control endpoint. `--updates` belongs only to the debug fixture. It is unavailable on the installed App and CLI.
+
+```sh
+cargo build --offline --locked -p voiceport-cli --bin voiceport
+cargo run --offline --locked -p voiceport-macos --example control_product_fixture -- "$PWD/target/debug/voiceport" --updates
+```
 
 ## Find and read the matching attempt
 

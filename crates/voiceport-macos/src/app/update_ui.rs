@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, Instant};
-use voiceport_control::Response;
+use voiceport_control::{Response, trace::update as diagnostics};
 
 #[cfg(debug_assertions)]
 mod fixture;
@@ -29,7 +29,8 @@ pub(super) struct UpdateUi {
     next: Option<Instant>,
     state: State,
     last_check: CheckSummary,
-    trace: Option<Arc<voiceport_control::trace::update::Trace>>,
+    pub(super) journal: Option<diagnostics::Journal>,
+    trace: Option<diagnostics::Trace>,
     page: Option<page::Page>,
     page_was_visible: bool,
     #[cfg(debug_assertions)]
@@ -39,6 +40,34 @@ pub(super) struct UpdateUi {
 }
 
 impl UpdateUi {
+    fn finish_check(
+        &mut self,
+        result: &app_update::Result<Check>,
+        failure: diagnostics::CheckResult,
+    ) {
+        use diagnostics::CheckResult::*;
+        self.last_check.record(result);
+        let Some(trace) = &self.trace else { return };
+        // A failed refresh keeps the cached offer in the UI. Only record a
+        // version actually returned and verified by this lookup.
+        let (outcome, latest) = match result {
+            Ok(Check::Available(update)) => (UpdateAvailable, Some(&update.version)),
+            Ok(Check::Current {
+                latest,
+                local_newer,
+            }) => (
+                if *local_newer { LocalNewer } else { UpToDate },
+                Some(latest),
+            ),
+            Ok(Check::Incompatible { latest, .. }) => (Incompatible, Some(latest)),
+            Err(_) => (failure, None),
+        };
+        trace.record(diagnostics::Event::Checked {
+            outcome,
+            latest_version: latest.and_then(|v| v.clone().try_into().ok()),
+        });
+    }
+
     pub(super) fn running_version(&self) -> String {
         #[cfg(debug_assertions)]
         if self.fixture.is_some() {
