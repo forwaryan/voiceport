@@ -309,6 +309,13 @@ impl State {
         }
     }
 
+    fn download_failure(&self) -> Option<&FailedDownload> {
+        match self {
+            Self::Offered(offer) => offer.download_error.as_ref(),
+            _ => None,
+        }
+    }
+
     fn can_refresh(&self) -> bool {
         matches!(self, Self::Offered(..) | Self::Ready(..))
     }
@@ -603,32 +610,49 @@ impl Delegate {
     }
 
     pub(super) fn update_snapshot(&self) -> serde_json::Value {
-        let update = self.ivars().update.borrow();
-        let quitting = self.ivars().quitting.get();
-        let active = update.state.busy().map(|(state, _)| state);
-        let last = &update.last_check;
-        let state = if quitting {
-            "quitting"
+        self.ivars()
+            .update
+            .borrow()
+            .status_snapshot(self.ivars().quitting.get())
+    }
+}
+
+impl UpdateUi {
+    fn status_snapshot(&self, quitting: bool) -> serde_json::Value {
+        let active = self.state.busy().map(|(state, _)| state);
+        let last = &self.last_check;
+        let (state, reason) = if quitting {
+            ("quitting", last.reason)
         } else if test_build::active() {
-            "disabled"
+            ("disabled", Some(app_update::TEST_BUILD_UPDATES_DISABLED))
         } else if let Some(active) = active {
-            active
-        } else if matches!(update.state, State::Ready(..)) {
-            "ready_to_install"
+            (active, last.reason)
+        } else if let Some(failure) = self.state.download_failure() {
+            ("download_failed", Some(failure.reason))
+        } else if matches!(self.state, State::Ready(..)) {
+            ("ready_to_install", last.reason)
         } else {
-            last.state.unwrap_or("idle")
+            (last.state.unwrap_or("idle"), last.reason)
         };
         serde_json::json!({
             "state": state,
             "busy": quitting || active.is_some(),
-            "current_version": update.running_version(),
+            "current_version": self.running_version(),
             "latest_version": last.latest,
-            "latest_version_stale": update.latest_version_stale(),
+            "latest_version_stale": self.latest_version_stale(),
             "last_check_state": last.state,
-            "reason": if test_build::active() { Some(app_update::TEST_BUILD_UPDATES_DISABLED) } else { last.reason },
+            "reason": reason,
         })
     }
 
+    fn automatic_check_due(&self, now: Instant) -> bool {
+        self.automatic
+            && self.next.is_some_and(|next| next <= now)
+            && self.state.download_failure().is_none()
+    }
+}
+
+impl Delegate {
     fn request_update_check(&self, manual: bool) -> Result<(), (&'static str, &'static str)> {
         if test_build::active() {
             return Err(("unsupported", app_update::TEST_BUILD_UPDATES_DISABLED));
@@ -1014,8 +1038,7 @@ impl Delegate {
             self.refresh_update_views();
             return;
         }
-        let automatic_due =
-            update.automatic && update.next.is_some_and(|next| next <= Instant::now());
+        let automatic_due = update.automatic_check_due(Instant::now());
         let mut refresh_download = false;
         let finished = match &mut update.state {
             State::Checking {
@@ -1080,7 +1103,11 @@ impl Delegate {
                     ..
                 },
             ) => {
-                let progress = progress.snapshot();
+                let progress = if result.is_err() {
+                    progress.failure_progress()
+                } else {
+                    progress.snapshot()
+                };
                 match result {
                     Ok(staged) => {
                         install_now = auto_install;
@@ -1188,6 +1215,45 @@ mod tests {
             state.menu_title("0.3.13"),
             "已校验 · 刷新失败… · 当前 0.3.13 · 上次已知 0.3.14"
         );
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn failed_download_survives_due_automatic_check_and_keeps_lookup_separate() {
+        let now = Instant::now();
+        let mut ui = UpdateUi {
+            automatic: true,
+            next: Some(now),
+            ..Default::default()
+        };
+        ui.version.set("0.3.13".into()).unwrap();
+        let release = app_update::fixture_release_check("0.3.13");
+        ui.last_check.record(&release);
+        let State::Offered(mut offer) = State::checked(true, release, None) else {
+            panic!()
+        };
+        let progress = DownloadProgress::default();
+        progress.set_total(Some(8));
+        progress.received(2);
+        offer.download_error = Some(FailedDownload {
+            reason: "合成下载中断，请重试。",
+            progress: progress.snapshot(),
+        });
+        ui.state = State::Offered(offer);
+        let status = ui.status_snapshot(false);
+        assert_eq!(status["state"], "download_failed");
+        assert_eq!(status["last_check_state"], "update_available");
+        assert_eq!(status["reason"], "合成下载中断，请重试。");
+        assert_eq!(status["busy"], false);
+        let view = ui.view_snapshot(false, now);
+        assert_eq!(view.phase, UpdateViewPhase::DownloadFailed);
+        assert_eq!(view.transfer.unwrap().percent, Some(25));
+        assert!(!ui.automatic_check_due(now));
+        assert!(ui.state.can_refresh());
+        ui.state = State::checked(true, app_update::fixture_release_check("0.3.13"), None);
+        assert_eq!(ui.status_snapshot(false)["state"], "update_available");
+        assert!(ui.status_snapshot(false)["reason"].is_null());
+        assert!(ui.automatic_check_due(now));
     }
 
     #[cfg(target_arch = "aarch64")]
