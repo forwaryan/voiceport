@@ -813,11 +813,16 @@ impl KeyboardTarget {
     }
 
     fn snapshot(&self) -> Result<Snapshot, Failure> {
-        let snapshot = self.inner.snapshot()?;
-        Ok(match self.placeholder.as_deref() {
+        self.inner
+            .snapshot()
+            .map(|snapshot| self.normalize(snapshot))
+    }
+
+    fn normalize(&self, snapshot: Snapshot) -> Snapshot {
+        match self.placeholder.as_deref() {
             Some(placeholder) => normalize_composer_placeholder(snapshot, placeholder),
             None => snapshot,
-        })
+        }
     }
 }
 
@@ -859,7 +864,7 @@ impl Target for KeyboardTarget {
             binding.needs_empty = false;
         }
         self.pending = Some(PendingWrite {
-            step: WriteStep::Text {
+            step: WriteStep::Keyboard {
                 before: expected.clone(),
             },
             next,
@@ -875,16 +880,16 @@ impl Target for KeyboardTarget {
         if &pending.next != expected {
             return Err(Failure::Ownership);
         }
-        let current = self.read()?;
+        // AXValue and AXSelectedTextRange are separate reads. The new caret
+        // can be ahead of the observed text until both reflect the posted key.
+        let current = self.normalize(self.inner.snapshot_attributes()?);
         match pending.observe(&current, Instant::now())? {
             ConfirmationAction::Done => Ok(true),
-            ConfirmationAction::Wait | ConfirmationAction::SetCaret => {
-                // Normal typing owns caret movement too. Observe it; never
-                // repair a rich editor with an AX selection write.
+            ConfirmationAction::Wait => {
                 self.pending = Some(pending);
                 Ok(false)
             }
-            ConfirmationAction::SubmitText => Err(Failure::Write),
+            ConfirmationAction::SetCaret | ConfirmationAction::SubmitText => Err(Failure::Write),
         }
     }
 
@@ -914,6 +919,9 @@ enum WriteStep {
         text: String,
     },
     Text {
+        before: Snapshot,
+    },
+    Keyboard {
         before: Snapshot,
     },
     Caret {
@@ -952,6 +960,18 @@ impl PendingWrite {
                 if current.text == self.next.text && current.selection == before.selection =>
             {
                 ConfirmationAction::SetCaret
+            }
+            WriteStep::Keyboard { before }
+                if (current.text == before.text || current.text == self.next.text)
+                    && (current.selection == before.selection
+                        || current.selection == self.next.selection) =>
+            {
+                ConfirmationAction::Wait
+            }
+            WriteStep::Keyboard { .. }
+                if model::byte_range(&current.text, current.selection).is_none() =>
+            {
+                return Err(Failure::Selection);
             }
             _ => return Err(Failure::Ownership),
         };
@@ -1078,6 +1098,12 @@ fn selection_range(value: &OwnedCf) -> Result<TextRange, Failure> {
 
 impl NativeTarget {
     fn snapshot(&self) -> Result<Snapshot, Failure> {
+        let snapshot = self.snapshot_attributes()?;
+        model::byte_range(&snapshot.text, snapshot.selection).ok_or(Failure::Selection)?;
+        Ok(snapshot)
+    }
+
+    fn snapshot_attributes(&self) -> Result<Snapshot, Failure> {
         self.validate()?;
         let require_empty = self
             .acceptance
@@ -1096,7 +1122,6 @@ impl NativeTarget {
         if require_empty && (!text.is_empty() || selection.location != 0 || selection.length != 0) {
             return Err(Failure::AcceptanceEmpty);
         }
-        model::byte_range(&text, selection).ok_or(Failure::Selection)?;
         Ok(Snapshot { text, selection })
     }
 }
@@ -1686,6 +1711,35 @@ mod tests {
             Err(Failure::Ownership)
         );
         assert_eq!(pending.observe(&next, now), Ok(ConfirmationAction::Done));
+    }
+
+    #[test]
+    fn keyboard_readback_waits_for_a_known_split_snapshot_within_its_deadline() {
+        let now = Instant::now();
+        let before = snapshot("左|右", 1, 1);
+        let next = snapshot("左新右", 2, 0);
+        let pending = PendingWrite {
+            step: WriteStep::Keyboard {
+                before: before.clone(),
+            },
+            next: next.clone(),
+            deadline: now + READBACK_TIMEOUT,
+        };
+        for current in [before, snapshot("左|右", 2, 0), snapshot("左新右", 1, 1)] {
+            assert_eq!(pending.observe(&current, now), Ok(ConfirmationAction::Wait));
+            assert_eq!(
+                pending.observe(&current, pending.deadline),
+                Err(Failure::ReadbackTimeout)
+            );
+        }
+        assert_eq!(pending.observe(&next, now), Ok(ConfirmationAction::Done));
+        for current in [snapshot("左外右", 2, 0), snapshot("左新右", 0, 0)] {
+            assert_eq!(pending.observe(&current, now), Err(Failure::Ownership));
+        }
+        assert_eq!(
+            pending.observe(&snapshot("左新右", 4, 0), now),
+            Err(Failure::Selection)
+        );
     }
 
     #[test]

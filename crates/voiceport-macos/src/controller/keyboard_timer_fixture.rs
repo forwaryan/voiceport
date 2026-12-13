@@ -27,10 +27,7 @@ objc2::define_class!(
 );
 
 fn keyboard_timer_input_activity(mtm: MainThreadMarker) {
-    use crate::{
-        delivery::AcceptanceFixture,
-        local_models::{Model, ModelKind, WHISPER, local_entry},
-    };
+    use crate::delivery::AcceptanceFixture;
     use objc2::{DefinedClass, msg_send};
     use objc2_foundation::{NSDate, NSRunLoop, NSTimer};
     use voiceport_control::DeliveryState;
@@ -40,32 +37,17 @@ fn keyboard_timer_input_activity(mtm: MainThreadMarker) {
         pid: prefs.orca_pid,
         bundle: crate::acceptance::ORCA.into(),
     };
-    for (case, expected, state, text) in [
-        ("normal", (2, 2), DeliveryState::Confirmed, "A中"),
-        ("pending-input", (0, 0), DeliveryState::NotSent, ""),
-        ("before-readback", (1, 0), DeliveryState::Uncertain, "A"),
+    const SENTENCE: &str = "启程时看见河岸，最后停在紫色灯塔。";
+    for (case, state, text) in [
+        ("normal", DeliveryState::Confirmed, "A中"),
+        ("split-readback", DeliveryState::Confirmed, SENTENCE),
+        ("pending-input", DeliveryState::NotSent, ""),
+        ("before-readback", DeliveryState::Uncertain, "A"),
     ] {
         let composer = AcceptanceFixture::new(prefs);
         let (_, _, clipboard) = composer.readback();
         let mut fixture = Fixture::with_start(Input::Valid, |c| {
-            c.acceptance = Some(prefs);
-            c.source_id = WHISPER.into();
-            c.catalog = Catalog {
-                entries: vec![local_entry(
-                    WHISPER,
-                    Model {
-                        managed: false,
-                        kind: ModelKind::Whisper,
-                        directory: "/synthetic/model".into(),
-                        runtime: "/synthetic/runtime".into(),
-                        encoder: "/synthetic/model".into(),
-                        decoder: "/synthetic/model".into(),
-                        tokens: "/synthetic/model".into(),
-                        joiner: None,
-                    },
-                )],
-            };
-            c.language = "en".into();
+            c.language = "zh".into();
             c.set_stop_shortcut(Some(AcceptanceFixture::STOP));
             c.prepare_start_with(StartProfile::gui(Some(&target)), true, |delivery| {
                 delivery.begin_in_application_reporting(Some(&target), None, Some(prefs))
@@ -75,19 +57,59 @@ fn keyboard_timer_input_activity(mtm: MainThreadMarker) {
         });
         let c = &mut fixture.controller;
         c.use_keyboard_delivery_timer();
+        assert_eq!(c.recorded_source, SessionSource::ChatGpt);
         let generation = c.state.generation();
+        let split = case == "split-readback";
+        let final_text = if split { SENTENCE } else { "A中" };
+        if split {
+            c.events_tx
+                .send((generation, AudioEvent::Partial("启程".into())))
+                .unwrap();
+            c.poll();
+            assert_eq!(c.transcript, "启程");
+            stop_failure_fixture::append_tail_marker(&c.recorder);
+        }
         let worker = controlled_worker(c, 1);
         c.stop();
         assert_eq!(
             worker.started.recv_timeout(Duration::from_secs(5)).unwrap(),
             generation
         );
-        worker.reply.send(Ok("A中".into())).unwrap();
+        if split {
+            let path = c.recording.as_ref().unwrap().path();
+            let mut pcm = Vec::new();
+            crate::audio::read_pcm(path, |packet| {
+                assert_eq!((packet.rate, packet.channels), (24_000.0, 1));
+                pcm.extend(packet.samples);
+                Ok(())
+            })
+            .unwrap();
+            assert!((8608..=8864).contains(&pcm.len()), "frames={}", pcm.len());
+            let peak = |samples: &[f32]| {
+                samples.iter().copied().map(f32::abs).fold(0., f32::max)
+            };
+            assert!((0.04..0.18).contains(&peak(&pcm[1200..4800])));
+            assert!(peak(&pcm[pcm.len() - 940..pcm.len() - 100]) > 0.25);
+            println!(
+                "keyboard-timer-input-activity: finalized ChatGPT input decoded {} frames with both markers",
+                pcm.len()
+            );
+            c.events_tx
+                .send((generation, AudioEvent::Partial("启程".into())))
+                .unwrap();
+        }
+        worker.reply.send(Ok(final_text.into())).unwrap();
         worker
             .published
             .recv_timeout(Duration::from_secs(5))
             .unwrap();
         c.poll();
+        assert_eq!(c.transcript, final_text, "{case}");
+        assert_eq!(
+            c.gui_dictation_receipt().unwrap().transcription,
+            TranscriptionState::Completed,
+            "{case}"
+        );
         assert!(c.keyboard_delivery_pending(), "{case}");
         assert_eq!(
             composer.readback(),
@@ -102,6 +124,10 @@ fn keyboard_timer_input_activity(mtm: MainThreadMarker) {
             "{case}"
         );
         match case {
+            "split-readback" => {
+                // AXValue can still be empty when AXSelectedTextRange has advanced.
+                composer.after_first_post(AcceptanceFixture::report_stale_empty_text_once);
+            }
             "pending-input" => AcceptanceFixture::observe_unmatched_key(),
             "before-readback" => {
                 composer.after_first_post(AcceptanceFixture::observe_unmatched_key)
@@ -147,36 +173,50 @@ fn keyboard_timer_input_activity(mtm: MainThreadMarker) {
         let c = &mut fixture.controller;
         *c = receiver.ivars().controller.borrow_mut().take().unwrap();
         let receipt = c.gui_dictation_receipt().unwrap();
+        let blocked = state != DeliveryState::Confirmed;
+        println!(
+            "keyboard-timer-input-activity: {case} stage={:?} state={:?} submitted={} confirmed={}",
+            receipt.failure_stage,
+            receipt.delivery.state,
+            receipt.delivery.submitted_operations,
+            receipt.delivery.confirmed_operations,
+        );
+        if split {
+            let received = composer.readback().0;
+            println!(
+                "keyboard-timer-input-activity: app final={} characters, target={} characters, target_is_prefix={}, target_has_tail={}",
+                c.transcript.chars().count(),
+                received.chars().count(),
+                !received.is_empty() && final_text.starts_with(&received),
+                received.ends_with("紫色灯塔。"),
+            );
+        }
         assert_eq!(receipt.delivery.state, state, "{case}");
-        assert_eq!(receipt.delivery.stopped, case != "normal", "{case}");
+        assert_eq!(receipt.delivery.stopped, blocked, "{case}");
         assert_eq!(
             receipt.failure_stage.as_deref(),
-            (case != "normal").then_some("userInput"),
+            blocked.then_some("userInput"),
             "{case}"
         );
+        let posts = text.chars().count();
+        let confirmations = if blocked { 0 } else { posts };
+        assert_eq!(receipt.delivery.submitted_operations, posts, "{case}");
         assert_eq!(
-            (
-                receipt.delivery.submitted_operations,
-                receipt.delivery.confirmed_operations
-            ),
-            expected,
+            receipt.delivery.confirmed_operations,
+            confirmations,
             "{case}"
         );
-        assert_eq!(composer.input_block_reported(), case != "normal", "{case}");
+        assert_eq!(composer.input_block_reported(), blocked, "{case}");
         c.delivery.deliver("duplicate final", true);
         c.delivery.preview("late preview");
         c.poll();
         assert_eq!(c.gui_dictation_receipt().unwrap(), receipt, "{case}");
         assert_eq!(
             composer.readback(),
-            (text.into(), expected.0, clipboard),
+            (text.into(), posts, clipboard),
             "{case}"
         );
         worker.thread.join().unwrap();
         assert!(fixture.released("keyboard-timer-input-activity", case));
-        println!(
-            "keyboard-timer-input-activity: {case} submitted={} confirmed={}",
-            expected.0, expected.1
-        );
     }
 }

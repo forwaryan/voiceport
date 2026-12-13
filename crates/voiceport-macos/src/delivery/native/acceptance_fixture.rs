@@ -22,6 +22,7 @@ struct State {
     selection: TextRange,
     character_count: Option<i64>,
     body_reads: usize,
+    stale_text_on_next_read: bool,
     move_window_after_read: Option<usize>,
     posts: usize,
     after_first_post: Option<fn()>,
@@ -57,6 +58,7 @@ impl Fixture {
                 },
                 character_count: Some(0),
                 body_reads: 0,
+                stale_text_on_next_read: false,
                 move_window_after_read: None,
                 posts: 0,
                 after_first_post: None,
@@ -121,6 +123,15 @@ impl Fixture {
             let state = slot.as_mut().unwrap();
             assert_eq!(state.posts, 0);
             state.after_first_post = Some(action);
+        });
+    }
+
+    pub(crate) fn report_stale_empty_text_once() {
+        STATE.with_borrow_mut(|slot| {
+            let state = slot.as_mut().unwrap();
+            assert_eq!(state.posts, 1);
+            assert!(!state.text.is_empty());
+            state.stale_text_on_next_read = true;
         });
     }
 
@@ -264,7 +275,11 @@ pub(super) fn attribute(element: CFTypeRef, name: &str) -> Option<Result<OwnedCf
             }
             (COMPOSER | OTHER_COMPOSER, "AXValue") => {
                 state.body_reads += 1;
-                string(&state.text)
+                if std::mem::take(&mut state.stale_text_on_next_read) {
+                    string("")
+                } else {
+                    string(&state.text)
+                }
             }
             (COMPOSER | OTHER_COMPOSER, "AXSelectedTextRange") => {
                 if state.move_window_after_read == Some(state.body_reads) {
