@@ -86,7 +86,7 @@ voiceport --json sources probe-cancel OPERATION
 
 ## 听写 Trace ID
 
-在工作台展开「投递详情」，或从 `status.data.input.trace.trace_id` 取得最近一次 GUI Trace ID。执行 `voiceport --json --socket ABSOLUTE_SOCKET dictation trace TRACE_ID` 导出本机保留的结构化事件，App 可以处于退出状态。`not_found` 表示这个实例的留存范围内无匹配记录。`dictation result` 仍用于显式取回 CLI 听写正文。[留存、阶段解释和复现流程](OPERATION_TRACE.md)
+在工作台展开「投递详情」，或从 `status.data.input.trace.trace_id` 取得最近一次 GUI Trace ID。执行 `voiceport --json --socket ABSOLUTE_SOCKET dictation trace TRACE_ID` 导出本机保留的结构化事件，App 可以处于退出状态。`not_found` 表示这个实例的留存范围内无匹配记录。`dictation result` 仍用于显式取回 CLI 听写正文。按同一 `generation` 找最后一条已结算的 `delivery`，从 `route` 看选路依据，从 `progress` 看分段投递的 UTF-16 单元数。缺项保留未知，终端提交后仍须核对接收效果。[留存、阶段解释和复现流程](OPERATION_TRACE.md)
 
 ## 已识别但未输入
 

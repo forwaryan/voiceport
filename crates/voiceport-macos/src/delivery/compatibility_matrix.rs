@@ -198,6 +198,81 @@ impl Surface {
 }
 
 #[test]
+fn trace_counts_sanitized_utf16_without_guessing_from_chunks_or_selection() {
+    use voiceport_control::trace::SnapshotComparison;
+    let raw = format!("{}🙂e\u{301}\r\n尾", "甲".repeat(19));
+    for surface in [Surface::WebRichText, Surface::Terminal] {
+        let terminal = matches!(surface, Surface::Terminal);
+        let (capture, field) = surface.capture("A🙂B", 2);
+        let mut delivery = Delivery::new();
+        delivery.accept_capture(capture).unwrap();
+        let progress = |d: &Delivery| d.trace_observation().progress.unwrap();
+        assert_eq!(progress(&delivery).expected_utf16, None);
+        delivery.deliver_inner(&raw, true);
+        if terminal {
+            delivery.poll_captured();
+        }
+        assert_eq!(progress(&delivery).expected_utf16, Some(25));
+        assert_eq!(progress(&delivery).submitted_utf16, 19);
+        assert_eq!(
+            progress(&delivery).confirmed_utf16,
+            (!terminal).then_some(0)
+        );
+        assert_eq!(progress(&delivery).comparison, None);
+        settle(&mut delivery);
+        assert_eq!(field.borrow().writes.len(), 2);
+        assert_eq!(
+            field.borrow().snapshot.text,
+            format!("A{}🙂e\u{301} 尾B", "甲".repeat(19))
+        );
+        assert_eq!(progress(&delivery).submitted_utf16, 25);
+        assert_eq!(
+            progress(&delivery).confirmed_utf16,
+            (!terminal).then_some(25)
+        );
+        assert_eq!(
+            progress(&delivery).comparison,
+            (!terminal).then_some(SnapshotComparison::Matched)
+        );
+        let settled = delivery.trace_observation();
+        send_duplicates(&mut delivery);
+        assert_eq!(delivery.trace_observation(), settled);
+        assert_eq!(field.borrow().writes.len(), 2);
+    }
+}
+
+#[test]
+fn terminal_progress_counts_stable_preview_once_and_preserves_unknown_final() {
+    let (mut delivery, field) = Surface::Terminal.start();
+    delivery.preview_inner("🙂旧");
+    delivery.preview_inner("🙂新");
+    delivery.poll_captured();
+    let progress = delivery.trace_observation().progress.unwrap();
+    assert_eq!(progress.expected_utf16, None);
+    assert_eq!(progress.submitted_utf16, 2);
+    assert_eq!(progress.confirmed_utf16, None);
+    delivery.deliver_inner("🙂新", true);
+    settle(&mut delivery);
+    let progress = delivery.trace_observation().progress.unwrap();
+    assert_eq!(progress.expected_utf16, Some(3));
+    assert_eq!(progress.submitted_utf16, 3);
+    assert_eq!(field.borrow().writes, ["🙂", "新"]);
+}
+
+#[test]
+fn idle_terminal_observation_keeps_the_menu_restore_guard() {
+    let (mut delivery, field) = Surface::Terminal.start();
+    delivery.block_menu_delivery(Failure::MenuRestoreExpired);
+    delivery.poll_captured();
+    assert!(delivery.original_focus_unavailable());
+    assert_eq!(
+        delivery.trace_observation().check,
+        Some(DeliveryCheck::MenuFocusRestore)
+    );
+    assert!(field.borrow().writes.is_empty());
+}
+
+#[test]
 fn trace_distinguishes_keyboard_readback_stops_with_the_same_counts() {
     use voiceport_control::trace::{DeliveryGuard, DeliveryMethod};
     for (failure, guard) in [
@@ -338,6 +413,18 @@ fn compatibility_matrix_unknown_write_stops_every_transport_without_retry() {
         let receipt = delivery.receipt();
         assert_eq!(receipt.state, DeliveryState::Uncertain, "{surface:?}");
         assert!(receipt.stopped, "{surface:?}");
+        let observed = delivery.trace_observation();
+        if matches!(surface, Surface::Terminal) {
+            assert_eq!(observed.check, Some(DeliveryCheck::Submission));
+            assert_eq!(observed.progress.unwrap().submitted_utf16, 0);
+            assert_eq!(observed.progress.unwrap().confirmed_utf16, None);
+        } else if matches!(surface, Surface::OrcaComposer | Surface::WebRichText) {
+            assert_eq!(observed.check, Some(DeliveryCheck::Readback));
+            assert_eq!(observed.progress.unwrap().comparison, None);
+            assert_eq!(observed.progress.unwrap().confirmed_utf16, Some(0));
+        } else {
+            assert!(observed.progress.is_none());
+        }
         let expected = if matches!(surface, Surface::OrcaComposer) {
             "A中B"
         } else {

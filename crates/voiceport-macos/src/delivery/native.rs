@@ -32,6 +32,7 @@ use std::{
     rc::Rc,
     time::{Duration, Instant},
 };
+use voiceport_control::trace::{DeliveryRoute, DeliveryTarget, RouteBasis, SnapshotComparison};
 
 #[link(name = "Foundation", kind = "framework")]
 unsafe extern "C" {
@@ -787,14 +788,40 @@ fn captured_target(
         // and selected text keep the normal final-only web keyboard readback.
         if matches!(target.field, OrcaField::Unmarked(_)) && !initial.text.is_empty() {
             return Ok(Captured::Keyboard(
-                Box::new(KeyboardTarget::new(target, None)),
+                Box::new(KeyboardTarget::new(
+                    target,
+                    Some(DeliveryRoute {
+                        target: DeliveryTarget::WebEditor,
+                        basis: RouteBasis::UnmarkedNonempty,
+                    }),
+                    None,
+                )),
                 KeyboardPacing::Chunked,
             ));
         }
     }
     if target.field != OrcaField::Editor {
+        // Record the branch already taken. Revalidations must neither change
+        // the capture evidence nor perform an extra AX query for diagnostics.
+        let route = if matches!(target.field, OrcaField::Unmarked(_)) {
+            DeliveryRoute {
+                target: DeliveryTarget::AmbiguousWebField,
+                basis: RouteBasis::UnmarkedEmptyFinalOnly,
+            }
+        } else {
+            DeliveryRoute {
+                target: DeliveryTarget::Terminal,
+                basis: if description.as_deref() == Some("Terminal input") {
+                    RouteBasis::TerminalLabel
+                } else {
+                    RouteBasis::TerminalLabelWebFieldClass
+                },
+            }
+        };
         let mut terminal = OrcaTerminal {
             target,
+            route,
+            comparison: None,
             sent: String::new(),
             echoed: false,
         };
@@ -805,19 +832,32 @@ fn captured_target(
             .ok()
             .and_then(|v| v.string(100))
             .ok_or(Failure::Role)?;
-        let pacing = match keyboard_pacing(&target.bundle, &role, false, false) {
-            Some(pacing) => Some(pacing),
-            None => keyboard_pacing(
-                &target.bundle,
-                &role,
-                false,
-                focus::web_content(&target.element)?,
+        let (pacing, route) = match keyboard_pacing(&target.bundle, &role, false, false) {
+            Some(pacing) => (
+                Some(pacing),
+                DeliveryRoute {
+                    target: DeliveryTarget::AppEditor,
+                    basis: RouteBasis::AppRule,
+                },
+            ),
+            None => (
+                keyboard_pacing(
+                    &target.bundle,
+                    &role,
+                    false,
+                    focus::web_content(&target.element)?,
+                ),
+                DeliveryRoute {
+                    target: DeliveryTarget::WebEditor,
+                    basis: RouteBasis::WebAncestor,
+                },
             ),
         };
         match pacing {
             Some(pacing) => Ok(Captured::Keyboard(
                 Box::new(KeyboardTarget::new(
                     target,
+                    Some(route),
                     if pacing == KeyboardPacing::Scalar {
                         description
                     } else {
@@ -833,15 +873,19 @@ fn captured_target(
 
 struct KeyboardTarget {
     inner: NativeTarget,
+    route: Option<DeliveryRoute>,
+    comparison: Option<SnapshotComparison>,
     pending: Option<PendingWrite>,
     modifiers: modifiers::ReleaseWait,
     placeholder: Option<String>,
 }
 
 impl KeyboardTarget {
-    fn new(inner: NativeTarget, placeholder: Option<String>) -> Self {
+    fn new(inner: NativeTarget, route: Option<DeliveryRoute>, placeholder: Option<String>) -> Self {
         Self {
             inner,
+            route,
+            comparison: None,
             pending: None,
             modifiers: modifiers::ReleaseWait::default(),
             placeholder,
@@ -856,7 +900,7 @@ impl KeyboardTarget {
         modifiers::physical()
     }
 
-    fn post(&self, text: &str, expected: &Snapshot) -> Result<(), Failure> {
+    fn post(&mut self, text: &str, expected: &Snapshot) -> Result<(), Failure> {
         #[cfg(test)]
         if acceptance_fixture::active() {
             self.check_before_post(expected)?;
@@ -871,10 +915,17 @@ impl KeyboardTarget {
         Ok(())
     }
 
-    fn check_before_post(&self, expected: &Snapshot) -> Result<(), Failure> {
-        if self.snapshot()? != *expected {
+    fn check_snapshot(&mut self, expected: &Snapshot) -> Result<(), Failure> {
+        let current = self.snapshot()?;
+        if current != *expected {
+            self.comparison = Some(current.compared_with(expected));
             return Err(Failure::Ownership);
         }
+        Ok(())
+    }
+
+    fn check_before_post(&mut self, expected: &Snapshot) -> Result<(), Failure> {
+        self.check_snapshot(expected)?;
         if modifiers::held(Self::physical_modifiers()) {
             return Err(Failure::ModifiersHeld);
         }
@@ -896,6 +947,14 @@ impl KeyboardTarget {
 }
 
 impl Target for KeyboardTarget {
+    fn route(&self) -> Option<DeliveryRoute> {
+        self.route
+    }
+
+    fn comparison(&self) -> Option<SnapshotComparison> {
+        self.comparison
+    }
+
     fn ready(&mut self) -> Result<bool, Failure> {
         self.inner.validate()?;
         self.modifiers
@@ -913,12 +972,11 @@ impl Target for KeyboardTarget {
         expected: &Snapshot,
     ) -> Result<(), ReplacementFailure> {
         use ReplacementFailure::BeforeWrite;
+        self.comparison = None;
         if self.pending.is_some() || range != expected.selection {
             return Err(BeforeWrite(Failure::Write));
         }
-        if self.read().map_err(BeforeWrite)? != *expected {
-            return Err(BeforeWrite(Failure::Ownership));
-        }
+        self.check_snapshot(expected).map_err(BeforeWrite)?;
         let bytes =
             model::byte_range(&expected.text, range).ok_or(BeforeWrite(Failure::Selection))?;
         let mut next = expected.clone();
@@ -943,6 +1001,7 @@ impl Target for KeyboardTarget {
     }
 
     fn confirm(&mut self, expected: &Snapshot) -> Result<bool, Failure> {
+        self.comparison = None;
         let Some(pending) = self.pending.take() else {
             return Err(Failure::Write);
         };
@@ -950,9 +1009,25 @@ impl Target for KeyboardTarget {
             return Err(Failure::Ownership);
         }
         let current = self.read()?;
-        match pending.observe(&current, Instant::now())? {
+        let action = pending.observe(&current, Instant::now()).inspect_err(|_| {
+            if let WriteStep::Text { before } = &pending.step {
+                self.comparison = Some(if current == *before {
+                    SnapshotComparison::Unchanged
+                } else if current.text == expected.text {
+                    SnapshotComparison::TextMatchedSelectionDiffers
+                } else {
+                    current.compared_with(before)
+                });
+            }
+        })?;
+        match action {
             ConfirmationAction::Done => Ok(true),
             ConfirmationAction::Wait | ConfirmationAction::SetCaret => {
+                self.comparison = Some(if action == ConfirmationAction::Wait {
+                    SnapshotComparison::Unchanged
+                } else {
+                    SnapshotComparison::TextMatchedSelectionDiffers
+                });
                 // Normal typing owns caret movement too. Observe it; never
                 // repair a rich editor with an AX selection write.
                 self.pending = Some(pending);
@@ -1319,11 +1394,21 @@ fn unicode_events(raw: &str) -> Result<(OwnedCf, OwnedCf, OwnedCf), Failure> {
 
 struct OrcaTerminal {
     target: NativeTarget,
+    route: DeliveryRoute,
+    comparison: Option<(SnapshotComparison, Option<usize>)>,
     sent: String,
     echoed: bool,
 }
 
 impl TerminalTarget for OrcaTerminal {
+    fn route(&self) -> Option<DeliveryRoute> {
+        Some(self.route)
+    }
+
+    fn failed_comparison(&self) -> Option<(SnapshotComparison, Option<usize>)> {
+        self.comparison
+    }
+
     fn allows_preview(&self) -> bool {
         self.target.field == OrcaField::Terminal
     }
@@ -1343,6 +1428,18 @@ impl TerminalTarget for OrcaTerminal {
                 || snapshot.selection.length != 0
                 || snapshot.selection.location != self.sent.encode_utf16().count()
             {
+                self.comparison = Some(if snapshot.text == self.sent {
+                    (SnapshotComparison::TextMatchedSelectionDiffers, None)
+                } else if snapshot.text.is_empty() {
+                    (SnapshotComparison::EchoLost, None)
+                } else if self.sent.starts_with(&snapshot.text) {
+                    (
+                        SnapshotComparison::ShorterPrefix,
+                        Some(snapshot.text.encode_utf16().count()),
+                    )
+                } else {
+                    (SnapshotComparison::PrefixMismatch, None)
+                });
                 return Err(Failure::Ownership);
             }
             self.echoed = true;

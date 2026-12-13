@@ -5,8 +5,8 @@ use std::{fs, os::unix::fs::PermissionsExt, path::Path, process::Command};
 use voiceport_control::{
     DeliveryReceipt, DeliveryState,
     trace::{
-        DeliveryCheck, DeliveryGuard, DeliveryMethod, DeliveryObservation, Event, Journal, Origin,
-        Trace,
+        DeliveryCheck, DeliveryGuard, DeliveryMethod, DeliveryObservation, DeliveryProgress,
+        DeliveryRoute, DeliveryTarget, Event, Journal, Origin, RouteBasis, Trace,
     },
 };
 
@@ -44,10 +44,29 @@ fn dictation_trace_exports_typed_records_without_a_running_app() {
             method: Some(DeliveryMethod::KeyboardFinal),
             guard: Some(DeliveryGuard::FocusReadCannotComplete),
             check: Some(DeliveryCheck::Readback),
+            route: Some(DeliveryRoute {
+                target: DeliveryTarget::WebEditor,
+                basis: RouteBasis::WebAncestor,
+            }),
+            progress: Some(DeliveryProgress {
+                expected_utf16: Some(100),
+                submitted_utf16: 40,
+                confirmed_utf16: Some(20),
+                comparison: None,
+                observed_prefix_utf16: None,
+            }),
         },
         settled: true,
         duration_ms: Some(41),
     });
+    assert!(!trace.write_failed());
+    let journal = Journal::for_socket(&socket);
+    let persisted = fs::read_to_string(journal.current_path()).unwrap();
+    assert_eq!(persisted.lines().count(), 2);
+    for line in persisted.lines() {
+        let _: voiceport_control::trace::Record = serde_json::from_str(line).unwrap();
+    }
+    assert_eq!(journal.query(trace.id()).unwrap().events.len(), 2);
     let id = trace.id().to_string();
     drop(trace);
 
@@ -62,6 +81,12 @@ fn dictation_trace_exports_typed_records_without_a_running_app() {
     assert_eq!(delivery["check"], "readback");
     assert_eq!(delivery["receipt"]["submittedOperations"], 2);
     assert_eq!(delivery["receipt"]["confirmedOperations"], 1);
+    assert_eq!(delivery["route"]["target"], "web_editor");
+    assert_eq!(delivery["route"]["basis"], "web_ancestor");
+    assert_eq!(delivery["progress"]["expected_utf16"], 100);
+    assert_eq!(delivery["progress"]["submitted_utf16"], 40);
+    assert_eq!(delivery["progress"]["confirmed_utf16"], 20);
+    assert!(delivery["progress"]["comparison"].is_null());
     assert_eq!(
         query(&socket.with_file_name("other.sock"), &id, 6)["error"]["code"],
         "not_found"
@@ -70,4 +95,66 @@ fn dictation_trace_exports_typed_records_without_a_running_app() {
         query(&socket, "../control.sock", 2)["error"]["code"],
         "invalid_arguments"
     );
+
+    // Keep process spawning separate from journal writes. A concurrent CLI
+    // launch can leave the nonblocking journal lock briefly busy on macOS.
+    check_legacy_and_unverified_rows(&scope.path().join("legacy.sock"));
+}
+
+fn check_legacy_and_unverified_rows(socket: &Path) {
+    let journal = Journal::for_socket(socket);
+    let id = Trace::new(1, Some(journal.clone())).id().to_string();
+    let old = serde_json::json!({
+        "schema":1, "attempt":id, "generation":1, "elapsed_ms":800,
+        "event":"delivery", "method":"keyboard_final", "settled":true,
+        "guard":"readback", "check":"readback", "duration_ms":800,
+        "receipt":{"state":"uncertain","stopped":true,"submittedOperations":1,"confirmedOperations":0}
+    });
+    let mut timeout = old.clone();
+    timeout["generation"] = 2.into();
+    timeout["route"] =
+        serde_json::json!({"target":"web_editor","basis":"web_ancestor","label":"PRIVATE_LABEL"});
+    timeout["progress"] = serde_json::json!({
+        "expected_utf16":100,"submitted_utf16":20,"confirmed_utf16":0,
+        "comparison":"unchanged","text":"PRIVATE_TEXT"
+    });
+    let terminal = serde_json::json!({
+        "schema":1, "attempt":id, "generation":3, "elapsed_ms":1400,
+        "event":"delivery", "method":"terminal", "settled":true,
+        "guard":null, "check":null, "duration_ms":400,
+        "receipt":{"state":"submitted","stopped":false,"submittedOperations":5,"confirmedOperations":0},
+        "route":{"target":"terminal","basis":"terminal_label_web_field_class"},
+        "progress":{"expected_utf16":100,"submitted_utf16":100,"confirmed_utf16":null,
+                    "comparison":null,"observed_prefix_utf16":null}
+    });
+    let mut no_echo = terminal.clone();
+    no_echo["generation"] = 4.into();
+    no_echo["route"] =
+        serde_json::json!({"target":"ambiguous_web_field","basis":"unmarked_empty_final_only"});
+    let mut lagging = no_echo.clone();
+    lagging["generation"] = 5.into();
+    lagging["check"] = "pre_write".into();
+    lagging["guard"] = "ownership".into();
+    lagging["receipt"] = serde_json::json!({"state":"partiallySent","stopped":true,
+                                            "submittedOperations":2,"confirmedOperations":0});
+    lagging["progress"]["submitted_utf16"] = 40.into();
+    lagging["progress"]["comparison"] = "shorter_prefix".into();
+    lagging["progress"]["observed_prefix_utf16"] = 20.into();
+    fs::write(
+        journal.current_path(),
+        format!("{old}\n{timeout}\n{terminal}\n{no_echo}\n{lagging}\n"),
+    )
+    .unwrap();
+    fs::set_permissions(journal.current_path(), fs::Permissions::from_mode(0o600)).unwrap();
+    let reply = query(socket, &id, 0);
+    let rows = reply["data"]["events"].as_array().unwrap();
+    assert_eq!(rows.len(), 5);
+    assert_eq!(rows[0]["receipt"], old["receipt"]);
+    assert!(rows[0]["route"].is_null() && rows[0]["progress"].is_null());
+    assert_eq!(rows[1]["progress"]["confirmed_utf16"], 0);
+    assert_eq!(rows[1]["progress"]["comparison"], "unchanged");
+    assert_eq!(rows[2], terminal);
+    assert_eq!(rows[3], no_echo);
+    assert_eq!(rows[4], lagging);
+    assert!(!reply.to_string().contains("PRIVATE_"));
 }

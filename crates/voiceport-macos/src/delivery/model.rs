@@ -1,7 +1,9 @@
 //! Pure delivery policy. Boundaries in tests never inspect or modify real applications.
 use std::ops::Range;
 use unicode_segmentation::UnicodeSegmentation;
-use voiceport_control::trace::DeliveryCheck;
+use voiceport_control::trace::{
+    DeliveryCheck, DeliveryProgress, DeliveryRoute, SnapshotComparison,
+};
 pub use voiceport_control::{DeliveryReceipt, DeliveryState};
 
 pub const MAX_TEXT: usize = 100_000;
@@ -153,6 +155,17 @@ pub struct Snapshot {
     pub selection: TextRange,
 }
 
+impl Snapshot {
+    pub(super) fn compared_with(&self, before: &Self) -> SnapshotComparison {
+        match (self.text == before.text, self.selection == before.selection) {
+            (true, true) => SnapshotComparison::Unchanged,
+            (true, false) => SnapshotComparison::SelectionChanged,
+            (false, true) => SnapshotComparison::TextChanged,
+            (false, false) => SnapshotComparison::TextAndSelectionChanged,
+        }
+    }
+}
+
 /// Application metadata bound at an explicit start action, never field contents.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ApplicationTarget {
@@ -234,6 +247,13 @@ pub enum ReplacementFailure {
 }
 
 pub trait Target {
+    /// Cached classification and snapshot comparison only. Never query the UI.
+    fn route(&self) -> Option<DeliveryRoute> {
+        None
+    }
+    fn comparison(&self) -> Option<SnapshotComparison> {
+        None
+    }
     fn read(&mut self) -> Result<Snapshot, Failure>;
     /// Before starting a keyboard chunk, observe bounded prerequisites without
     /// writing. False leaves that chunk queued for a later main-loop turn.
@@ -262,6 +282,12 @@ pub trait Target {
 }
 
 impl<T: Target + ?Sized> Target for Box<T> {
+    fn route(&self) -> Option<DeliveryRoute> {
+        (**self).route()
+    }
+    fn comparison(&self) -> Option<SnapshotComparison> {
+        (**self).comparison()
+    }
     fn read(&mut self) -> Result<Snapshot, Failure> {
         (**self).read()
     }
@@ -611,6 +637,7 @@ pub struct ChunkedInput<T: Target> {
     failure: Option<Failure>,
     last_check: DeliveryCheck,
     receipt: DeliveryReceipt,
+    pub(super) progress: DeliveryProgress,
     pacing: KeyboardPacing,
 }
 
@@ -635,6 +662,10 @@ impl<T: Target> ChunkedInput<T> {
             failure: None,
             last_check: DeliveryCheck::Unknown,
             receipt: DeliveryReceipt::default(),
+            progress: DeliveryProgress {
+                confirmed_utf16: Some(0),
+                ..Default::default()
+            },
             pacing,
         })
     }
@@ -651,7 +682,10 @@ impl<T: Target> ChunkedInput<T> {
             return Err(Failure::Ended);
         }
         self.last_check = DeliveryCheck::PreWrite;
-        if self.target.read()? != self.expected {
+        self.progress.comparison = None;
+        let current = self.target.read()?;
+        if current != self.expected {
+            self.progress.comparison = Some(current.compared_with(&self.expected));
             return Err(Failure::Ownership);
         }
         Ok(())
@@ -685,13 +719,15 @@ impl<T: Target> ChunkedInput<T> {
             self.verify()?;
             self.last_check = DeliveryCheck::Unknown;
             let text = automatic(raw);
+            let units = text.encode_utf16().count();
+            self.progress.expected_utf16 = Some(units);
             let total = self
                 .expected
                 .text
                 .encode_utf16()
                 .count()
                 .checked_sub(self.expected.selection.length)
-                .and_then(|n| n.checked_add(text.encode_utf16().count()))
+                .and_then(|n| n.checked_add(units))
                 .ok_or(Failure::Content)?;
             if total > MAX_FIELD {
                 return Err(Failure::Content);
@@ -726,11 +762,16 @@ impl<T: Target> ChunkedInput<T> {
         }
         if let Some(next) = &self.pending {
             self.last_check = DeliveryCheck::Readback;
-            if !self.target.confirm(next)? {
+            let result = self.target.confirm(next);
+            self.progress.comparison = self.target.comparison();
+            if !result? {
                 return Ok(false);
             }
             self.expected = self.pending.take().expect("confirmed chunk");
             self.receipt.confirmed();
+            // The next chunk cannot start until every prior one matched.
+            self.progress.confirmed_utf16 = Some(self.progress.submitted_utf16);
+            self.progress.comparison = Some(SnapshotComparison::Matched);
         }
         if self.queue.is_empty() {
             self.receipt.finish();
@@ -750,8 +791,9 @@ impl<T: Target> ChunkedInput<T> {
         let bytes = byte_range(&self.expected.text, selection).ok_or(Failure::Selection)?;
         let mut next = self.expected.clone();
         next.text.replace_range(bytes, &chunk);
+        let units = chunk.encode_utf16().count();
         next.selection = TextRange {
-            location: selection.location + chunk.encode_utf16().count(),
+            location: selection.location + units,
             length: 0,
         };
         self.last_check = DeliveryCheck::Submission;
@@ -761,7 +803,9 @@ impl<T: Target> ChunkedInput<T> {
             selection,
             &chunk,
             &self.expected,
-        )?;
+        )
+        .inspect_err(|_| self.progress.comparison = self.target.comparison())?;
+        self.progress.submitted_utf16 += units;
         self.pending = Some(next);
         Ok(false)
     }
@@ -950,6 +994,13 @@ pub trait TerminalTarget {
     fn allows_preview(&self) -> bool {
         true
     }
+    /// Cached evidence only. Never query the UI for a trace.
+    fn route(&self) -> Option<DeliveryRoute> {
+        None
+    }
+    fn failed_comparison(&self) -> Option<(SnapshotComparison, Option<usize>)> {
+        None
+    }
     /// Includes exact app/element, permissions, monitor and user input checks.
     fn current(&mut self) -> Result<(), Failure>;
     /// Check an idle recording with no text queued for the terminal.
@@ -964,6 +1015,12 @@ pub trait TerminalTarget {
 impl<T: TerminalTarget + ?Sized> TerminalTarget for Box<T> {
     fn allows_preview(&self) -> bool {
         (**self).allows_preview()
+    }
+    fn route(&self) -> Option<DeliveryRoute> {
+        (**self).route()
+    }
+    fn failed_comparison(&self) -> Option<(SnapshotComparison, Option<usize>)> {
+        (**self).failed_comparison()
     }
     fn current(&mut self) -> Result<(), Failure> {
         (**self).current()
@@ -988,6 +1045,8 @@ pub struct Terminal<T: TerminalTarget> {
     ended: bool,
     failure: Option<Failure>,
     receipt: DeliveryReceipt,
+    pub(super) progress: DeliveryProgress,
+    pub(super) last_check: DeliveryCheck,
 }
 
 impl<T: TerminalTarget> Terminal<T> {
@@ -1002,6 +1061,8 @@ impl<T: TerminalTarget> Terminal<T> {
             ended: false,
             failure: None,
             receipt: DeliveryReceipt::default(),
+            progress: DeliveryProgress::default(),
+            last_check: DeliveryCheck::PreWrite,
         })
     }
 
@@ -1064,6 +1125,8 @@ impl<T: TerminalTarget> Terminal<T> {
             self.end();
         }
         if final_text && result.is_ok() {
+            // Include stable preview prefixes, even those already posted.
+            self.progress.expected_utf16 = Some(self.committed.encode_utf16().count());
             self.seal();
         }
         result
@@ -1107,15 +1170,18 @@ impl<T: TerminalTarget> Terminal<T> {
             return Ok(true);
         }
         let result = (|| {
+            self.last_check = DeliveryCheck::PreWrite;
             if !self.finalizing && self.pending.is_empty() {
                 self.target.idle()?;
                 return Ok(false);
             }
             self.check()?;
             if let Some(chunk) = self.pending.pop_front() {
+                self.last_check = DeliveryCheck::Submission;
                 self.receipt.attempting();
                 self.target.post(&chunk)?;
                 self.receipt.submitted(false);
+                self.progress.submitted_utf16 += chunk.encode_utf16().count();
                 if !self.pending.is_empty() {
                     self.receipt.state = DeliveryState::PartiallySent;
                 }
@@ -1137,6 +1203,12 @@ impl<T: TerminalTarget> Terminal<T> {
     /// Cancellation discards unsent text; already posted terminal input stays.
     pub fn end(&mut self) {
         self.receipt.stop();
+        if self.failure.is_some()
+            && let Some((comparison, prefix)) = self.target.failed_comparison()
+        {
+            self.progress.comparison = Some(comparison);
+            self.progress.observed_prefix_utf16 = prefix;
+        }
         self.pending.clear();
         self.ended = true;
         self.target.end();

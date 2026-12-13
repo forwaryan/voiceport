@@ -21,6 +21,18 @@ With the normal instance, omit `--socket` in both commands. The second command r
 - Read the last settled `delivery` for that generation. Its `receipt` includes `state`, `stopped`, `submittedOperations` and `confirmedOperations`. `confirmed` records readback of submitted operations. `submitted` records submission. `partiallySent` or `uncertain` requires checking the target before any manual resend. `check:"readback"` with 2 submitted and 1 confirmed means the second submission lacks confirmation. `copied` records an explicit copy outcome for the same result generation, separately from target delivery.
 - `check:"menu_focus_restore"` locates a refusal before final target delivery. `guard:"menu_restore_expired"` means the menu return deadline elapsed. `focus_application_changed` requires a different observed application, `focus_element_changed` a different observed element, `focus_read_cannot_complete` the specific AX error, and `focus_unknown` insufficient evidence for a narrower reason. Each reason describes the observation. The initiating cause remains unknown unless independently observed.
 
+## Locate an interrupted write
+
+For the same ID and generation, inspect the last settled `delivery`. An earlier milestone establishes progress only up to that point. `method` is the selected transport. The GUI and `receipt` count operations. The optional `route` and `progress` below describe keyboard and terminal delivery. Treat absent or `null` values as unknown, including on older logs and other transports.
+
+- `route.target` is the classification at capture. `route.basis` records the matching branch. An identified `terminal` uses `terminal_label` or `terminal_label_web_field_class`. When a localized web field lacks class information, an empty `ambiguous_web_field` uses `unmarked_empty_final_only` with `method:"terminal"` and no preview writes. A nonempty `web_editor` uses `unmarked_nonempty` with `keyboard_final` and readback. Other keyboard routes include `web_editor` with `web_ancestor` and `app_editor` with `app_rule`.
+- `progress.expected_utf16`, `submitted_utf16` and `confirmed_utf16` count sanitized payload units, excluding surrounding text and the original selection. An emoji such as 🙂 uses two UTF-16 units. The final total may be unknown during preview. Count a stable terminal prefix once. Terminal submissions have no content acknowledgement, so `confirmed_utf16` is `null` even when `confirmedOperations` is 0.
+- `check` locates the stop. `pre_write` checks the target and `submission` includes the write boundary. `check:"readback"` locates a confirmation check. `guard:"readback"` indicates timeout. `progress.comparison` can show `unchanged` or `text_matched_selection_differs` at that deadline. `matched` records exact confirmation. `selection_changed`, `text_changed` and `text_and_selection_changed` describe differences from the prior snapshot. These differences cannot establish a received prefix. A failed focus check can leave comparison unknown. Use the final outcome if a transient mismatch resolves.
+
+An ambiguous field may allow all five submissions without any echo. If the guard instead sees a shorter, nonempty prefix before the third write, expect `pre_write`, `ownership`, `shorter_prefix` and `partiallySent`. For example, with `100 / 40 / null` and `progress.observed_prefix_utf16:20`, 40 units were submitted and 20 were visible in that snapshot. The guard stopped the remaining 60. The visible prefix gives no acknowledgement. `prefix_mismatch` indicates other divergent text and `echo_lost` means a previously observed echo became empty. A `null` comparison alone cannot establish the absence of echo.
+
+For a synthetic 100-unit web input, 1 submission and 0 confirmations with progress `100 / 20 / 0` and `unchanged` establish that the remaining 80 units were never submitted. Even identical observations can accompany different receiver contents. A terminal with 5 submissions, 0 confirmations and `100 / 100 / null` has submitted all units. Reception remains unverified. Check the target before any manual resend.
+
 ## Reproduce and compare
 
 With authorization, use the original shortcut or quick-panel action and the same synthetic input in an isolated target. Save separate stable and failing IDs and their exports. Repeat the same conditions after the fix. Compare the first failed stage, check and guard, the final submitted/confirmed counts, and the explicit same-generation copy outcome. For a 2/1 readback stop, check for zero further writes after the target focus returns and after a late completion. For cancellation, check live idle and audio slot state and read the previous ID again to confirm its evidence still belongs to the earlier result.
@@ -31,7 +43,8 @@ The following are source-checkout commands for macOS, using already cached Cargo
 cargo test --offline --locked -p voiceport-control --lib trace::journal
 cargo test --offline --locked -p voiceport-cli --test operation_trace
 cargo test --offline --locked -p voiceport-macos --test dictation_page_native
-cargo test --offline --locked -p voiceport-macos --lib trace_distinguishes_keyboard_readback_stops_with_the_same_counts
+cargo test --offline --locked -p voiceport-macos --lib -- delivery::compatibility_matrix controller::operation_trace
+cargo test --offline --locked -p voiceport-macos --test stop_failure -- --case orca-input-routes
 cargo test --offline --locked -p voiceport-macos --test stop_failure -- --case gui-delivery
 cargo build --offline --locked -p voiceport-cli --bin voiceport
 cargo run --offline --locked -p voiceport-macos --example control_product_fixture -- "$PWD/target/debug/voiceport" --audio-start

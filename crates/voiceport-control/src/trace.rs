@@ -161,12 +161,72 @@ pub enum DeliveryCheck {
     Unknown,
 }
 
+/// Classification at capture time. Never store a label, bundle, role or DOM value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeliveryTarget {
+    Terminal,
+    AmbiguousWebField,
+    WebEditor,
+    AppEditor,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RouteBasis {
+    TerminalLabel,
+    TerminalLabelWebFieldClass,
+    UnmarkedEmptyFinalOnly,
+    UnmarkedNonempty,
+    WebAncestor,
+    AppRule,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeliveryRoute {
+    pub target: DeliveryTarget,
+    pub basis: RouteBasis,
+}
+
+/// Comparison made by an existing guard. A divergent snapshot does not
+/// establish how much the receiver accepted or what caused the change.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SnapshotComparison {
+    Matched,
+    Unchanged,
+    SelectionChanged,
+    TextMatchedSelectionDiffers,
+    TextChanged,
+    TextAndSelectionChanged,
+    ShorterPrefix,
+    PrefixMismatch,
+    EchoLost,
+}
+
+/// Cumulative payload sizes for append-only or final keyboard delivery.
+/// Confirmation counts only exact full-chunk readbacks. A terminal has none.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeliveryProgress {
+    pub expected_utf16: Option<usize>,
+    pub submitted_utf16: usize,
+    pub confirmed_utf16: Option<usize>,
+    pub comparison: Option<SnapshotComparison>,
+    /// Only for a nonempty strict prefix seen by the ownership guard.
+    /// This is neither an acknowledgement nor a count of received units.
+    pub observed_prefix_utf16: Option<usize>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeliveryObservation {
     pub receipt: DeliveryReceipt,
     pub method: Option<DeliveryMethod>,
     pub guard: Option<DeliveryGuard>,
     pub check: Option<DeliveryCheck>,
+    #[serde(default)]
+    pub route: Option<DeliveryRoute>,
+    #[serde(default)]
+    pub progress: Option<DeliveryProgress>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

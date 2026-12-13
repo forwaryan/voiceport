@@ -2,6 +2,9 @@
 //! receiver records each event independently of what its AX transport echoes.
 use super::*;
 use crate::delivery::{Delivery, model::DeliveryState};
+use voiceport_control::trace::{DeliveryCheck, DeliveryGuard, DeliveryProgress};
+
+mod observations;
 
 impl Fixture {
     fn field(label: &str, role: &'static str, web: bool, echo: bool) -> Self {
@@ -56,6 +59,18 @@ impl Fixture {
                     state.selection = selection;
                 });
                 let before = fixture.readback();
+                let route = if ambiguous && text.is_empty() {
+                    observations::AMBIGUOUS
+                } else {
+                    DeliveryRoute {
+                        target: DeliveryTarget::WebEditor,
+                        basis: if ambiguous {
+                            RouteBasis::UnmarkedNonempty
+                        } else {
+                            RouteBasis::WebAncestor
+                        },
+                    }
+                };
                 let mut delivery = fixture.begin();
                 delivery.preview("共同前缀甲");
                 delivery.preview("共同前缀乙");
@@ -68,6 +83,11 @@ impl Fixture {
                     after.1, after.0
                 );
                 assert_eq!((after, caret), (before, selection));
+                let cancelled = delivery.trace_observation();
+                assert_eq!(cancelled.route, Some(route));
+                assert!(cancelled.receipt.stopped && cancelled.guard.is_none());
+                assert_eq!(cancelled.progress.unwrap().expected_utf16, None);
+                assert_eq!(cancelled.progress.unwrap().submitted_utf16, 0);
 
                 // A separate session can replace only the original selection,
                 // and only with the final result, even if Stop flushes a preview.
@@ -98,6 +118,7 @@ impl Fixture {
                     (confirmed, state)
                 );
                 assert!(!receipt.stopped && !delivery.has_pending());
+                observations::check_final(&delivery, route, long, confirmed == 5);
                 println!("{label:?} {method} submitted={posts} confirmed={confirmed} exact=true");
             }
         }
@@ -107,6 +128,7 @@ impl Fixture {
         // Distinct characters catch dropped, duplicated and reordered chunks.
         let long: String = ('一'..).take(100).collect();
         Self::verify_orca_previews(&long);
+        observations::verify_keyboard_trace(&long);
         let mixed = format!(
             "{}🙂e\u{301}中文\r\n后段\t\u{1b}\u{2028}结尾",
             "甲".repeat(19)
@@ -172,6 +194,23 @@ impl Fixture {
                 );
                 assert_eq!(receipt.state, state);
                 assert_eq!(delivery.method(), Some(method));
+                let (target, basis) = match (terminal, label, role) {
+                    (true, "Terminal input", _) => {
+                        (DeliveryTarget::Terminal, RouteBasis::TerminalLabel)
+                    }
+                    (true, _, _) => (
+                        DeliveryTarget::AmbiguousWebField,
+                        RouteBasis::UnmarkedEmptyFinalOnly,
+                    ),
+                    (_, _, "AXTextArea") => (DeliveryTarget::AppEditor, RouteBasis::AppRule),
+                    _ => (DeliveryTarget::WebEditor, RouteBasis::WebAncestor),
+                };
+                observations::check_final(
+                    &delivery,
+                    DeliveryRoute { target, basis },
+                    expected,
+                    !terminal,
+                );
                 assert!(!receipt.stopped && !delivery.has_pending());
                 delivery.deliver(raw, true);
                 delivery.poll();
@@ -238,6 +277,7 @@ impl Fixture {
             assert_eq!(fixture.readback().1, 0);
         }
         for label in ["终端输入", "終端機輸入"] {
+            observations::verify_localized_terminal(label, &long);
             let fixture = Self::field(label, "AXTextField", true, false);
             STATE
                 .with_borrow_mut(|s| s.as_mut().unwrap().dom_class = Some("xterm-helper-textarea"));
@@ -248,6 +288,16 @@ impl Fixture {
             assert_eq!(fixture.readback().0, "共同前缀");
             delivery.clear();
             assert_eq!(fixture.readback().1, 1);
+            let cancelled = delivery.trace_observation();
+            assert_eq!(cancelled.route, Some(observations::MARKED));
+            assert!(cancelled.receipt.stopped && cancelled.guard.is_none());
+            assert_eq!(
+                cancelled.progress,
+                Some(DeliveryProgress {
+                    submitted_utf16: 4,
+                    ..Default::default()
+                })
+            );
         }
         for (marked, stop) in [
             (true, "focus"),
@@ -306,6 +356,7 @@ impl Fixture {
                 }
             );
             assert!(delivery.receipt().stopped && !delivery.has_pending());
+            observations::check_stop(&delivery, marked, stop);
             delivery.deliver(&long, true);
             delivery.poll();
             assert_eq!(fixture.readback(), before_stop);

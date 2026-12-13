@@ -112,7 +112,7 @@ pub(super) fn capture(
     // ChunkedInput captures the single baseline via the same guarded read used
     // for submit and readback. No normalization of apparent placeholder text.
     Ok(Captured::Keyboard(
-        Box::new(KeyboardTarget::new(inner, None)),
+        Box::new(KeyboardTarget::new(inner, None, None)),
         pacing,
     ))
 }

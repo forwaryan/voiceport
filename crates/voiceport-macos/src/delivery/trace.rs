@@ -5,6 +5,8 @@ impl Delivery {
     pub(crate) fn trace_observation(&self) -> DeliveryObservation {
         DeliveryObservation {
             receipt: self.receipt(),
+            route: self.route,
+            progress: self.progress,
             method: self.method().map(|method| match method {
                 "accessibility" => DeliveryMethod::Accessibility,
                 "keyboard_final" => DeliveryMethod::KeyboardFinal,
