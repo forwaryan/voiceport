@@ -116,6 +116,18 @@
 
 原始归档 ID 为 `15513249765`、`15515171877`、`15517301801`。复核时使用 GitHub API 的 `repos/forwaryan/voiceport/actions/runs/{run}/attempts/{attempt}`，其 `/jobs` 与 `/logs` 子路径，以及 `repos/forwaryan/voiceport/actions/artifacts/{id}/zip`。从该次 checkout 日志提取 merge SHA，再查询 `repos/forwaryan/voiceport/git/commits/{sha}` 核对 tree 与父提交。归档保留 `report.json`、两组打包报告、每组完整标准输出与错误输出。
 
+## 复核 macOS 离线检查的关键路径
+
+作业 [151135372595](https://github.com/forwaryan/voiceport/actions/runs/49131490561/job/151135372595)、[151137554993](https://github.com/forwaryan/voiceport/actions/runs/49132163278/job/151137554993)、[151139677409](https://github.com/forwaryan/voiceport/actions/runs/49132819595/job/151139677409) 和 [151143825389](https://github.com/forwaryan/voiceport/actions/runs/49134121002/job/151143825389) 命中相同依赖缓存，原 Rust 组仍耗时 113.95–213.88 秒。Cargo 的 `test` 行对应测试编译，`dev` 行对应严格 Clippy，签名与打包读取独立的 release 构建。三者各执行一次。不能拿其中一个 profile 的产物代替另一个，也不能把跨提交作业的耗时差算作本次提速。
+
+- [完整检查](../scripts/ci_checks.py) 继续最多运行三组。`rust` 顺序执行全目标测试和 Clippy，`fmt-streaming` 在有空位时执行格式和离线 Streaming 检查。两组都要成功并确认清理。直接运行 `bash scripts/test_rust.sh` 仍按 test、fmt、Clippy、Streaming 的原顺序全部执行。
+- [许可证检查](../scripts/license_materials.py) 每次重新读取当前锁定依赖。递归定位子目录与筛选普通文件共用一次目录枚举，不跟随目录链接，读取前重查文件类型，枚举失败即失败。材料清单仍按路径排序，并保留原有内容、摘要和字节数检查。
+- 复测时固定产品源码、工具链、目标、features 和编译设置，用独立 target 交替运行。将空 target、只保留依赖的 target 和保留工作区产物的 target 分列。先核对完整测试目标与名称、原有 ignored、失败退出、清理和归档，再比较从 release 构建开始到所有离线组结束的墙钟时间。并行组耗时不能相加。另列失败和中断样本。
+
+在 macOS arm64、Python 3.12.13 上交替运行四对，枚举同一批 7,883 个源文件的中位耗时从 0.493 秒降至 0.146 秒。无插桩的完整清单生成从 1.251 秒（1.238–1.270）降至 1.201 秒（1.078–1.218）。另做三对调用计数，每次 `scandir` 从 2,746 次降至 1,376 次，`open` 均为 8,054 次。162 个包、971 份材料生成的清单与仓库文件逐字节一致。以上是本机子项，托管作业使用 Python 3.15，需按实际归档另计。
+
+[Cargo 的结论作业](https://github.com/rust-lang/cargo/blob/c1be0eb0fd471d2d96a8fec8afa5c32d85005aff/.github/workflows/main.yml#L21-L58) 逐项检查依赖结果，VoicePort 在本机调度器汇总所有已登记组。参考 [Tokio 按配置运行测试](https://github.com/tokio-rs/tokio/blob/c0187b1b035d88c25f42d1fc3e60011791ad8196/.github/workflows/ci.yml#L59-L123) 时，保留原 Cargo 入口和依赖缓存。这里没有引入新的测试执行器。
+
 ## 后续是否仍可能变慢
 
 仍有可能。工具链/依赖变化会正常触发冷缓存；GitHub runner 的 CPU、磁盘和排队存在波动；测试和打包资源增长也会增加执行时间。缓存下载、解压、保存的成本如果超过省下的编译时间，缓存方案本身就需要重新评估。

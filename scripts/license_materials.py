@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Collect pinned Cargo source materials; check without regenerating product inputs."""
-import argparse,hashlib,json,pathlib,platform,re,stat,subprocess,shutil,tomllib
+import argparse,hashlib,json,os,pathlib,platform,re,stat,subprocess,shutil,tomllib
 ROOT=pathlib.Path(__file__).resolve().parents[1]
 DEST=ROOT/'resources/third-party'
 LICENSE_SOURCES=ROOT/'resources/license-sources'
@@ -64,6 +64,16 @@ def supplemental_materials(package,source,relative,write):
 def metadata():
  host=subprocess.check_output(['rustc','-vV'],text=True).split('host: ')[1].splitlines()[0]
  return host,json.loads(subprocess.check_output(['cargo','metadata','--offline','--locked','--filter-platform',host,'--format-version','1'],cwd=ROOT))
+
+def source_files(directory):
+ # Enumerate each directory once. Propagate scan errors and never descend through links.
+ with os.scandir(directory) as entries:
+  for entry in entries:
+   if entry.is_dir(follow_symlinks=False):
+    yield from source_files(entry.path)
+   elif entry.is_file(follow_symlinks=False):
+    yield entry
+
 def generate(write=True):
  host,m=metadata();assert host=='aarch64-apple-darwin','Only this development target is reviewed'
  packages={p['id']:p for p in m['packages']};nodes={n['id']:n for n in m['resolve']['nodes']};scopes={};queue=[(i,'runtime') for i in m['workspace_members']]
@@ -82,9 +92,11 @@ def generate(write=True):
  for id,p in sorted(packages.items(),key=lambda kv:(kv[1]['name'],kv[1]['version'])):
   if p['source'] is None:continue
   source=pathlib.Path(p['manifest_path']).parent;relative=pathlib.Path('crates')/(p['name']+'-'+p['version']);files=[]
-  for file in sorted(source.rglob('*')):
-   if not file.is_file() or file.is_symlink():continue
-   name=file.name.lower();data=file.read_bytes()
+  for entry in source_files(source):
+   # Recheck the current type at read time, independent of cached DirEntry metadata.
+   if not stat.S_ISREG(os.lstat(entry.path).st_mode):continue
+   name=entry.name.lower()
+   with open(entry.path,'rb') as stream:data=stream.read()
    notice=p['license']=='MPL-2.0' or any(x in name for x in ['license','copying','notice','copyright','authors'])
    # Include complete attribution-bearing source files too: ring explicitly
    # assigns some embedded components' terms in individual source headers.
@@ -92,6 +104,7 @@ def generate(write=True):
     lowered=data.lower()
     notice=any(token in lowered for token in [b'copyright',b'spdx-license-identifier',b'permission is hereby granted',b'redistribution and use'])
    if not notice:continue
+   file=pathlib.Path(entry.path)
    out=DEST/relative/file.relative_to(source)
    if write:out.parent.mkdir(parents=True,exist_ok=True);out.write_bytes(data)
    files.append({'path':str(out.relative_to(DEST)),'source_relative':str(file.relative_to(source)),'sha256':hashlib.sha256(data).hexdigest(),'bytes':len(data)})

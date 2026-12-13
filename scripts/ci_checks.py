@@ -229,7 +229,8 @@ def check_commands(root, evidence):
     return [
         ('packaging-bundle', python + [runner, '--packaging-shard', 'bundle', '--packaging-report', str(evidence / 'packaging-bundle.json')]),
         ('packaging-boundaries', python + [runner, '--packaging-shard', 'boundaries', '--packaging-report', str(evidence / 'packaging-boundaries.json')]),
-        ('rust', ['bash', 'scripts/test_rust.sh']),
+        ('rust', ['bash', 'scripts/test_rust.sh', '--test-and-clippy']),
+        ('fmt-streaming', ['bash', 'scripts/test_rust.sh', '--fmt-and-streaming']),
         ('loop', python + ['-m', 'unittest', 'discover', '-s', 'Tests/LoopTests', '-v']),
         ('hooks', python + ['-m', 'unittest', 'discover', '-s', '.claude/hooks', '-p', 'test_*.py', '-v']),
         ('qq-node', ['node', '--test', *map(str, node_tests)]),
