@@ -204,6 +204,14 @@ python3 -I scripts/macos_artifacts.py verify /absolute/attachments \
 
 需要重新查询时，明确执行一次 `voiceport --json app update check`，随后用 `app update status` 查看结果。退出码 0 表示请求已接收或快照已读取，上次查询结论见 `last_check_state`。下载或验包失败时，`state` 为 `download_failed`，`reason` 给出本次失败原因，`last_check_state` 仍单独反映版本查询结果。忙碌时检查请求返回退出码 4，并带有当前快照。两条命令与 App 的软件更新页共用状态。`app capabilities` 的 `app_open_workbench` 含 `updates` 时，可用 `voiceport app open updates` 直达。该命令只打开页面。用户在页面内确认下载和安装，重启前 App 会检查任务与待保留结果。完整字段见 [CLI 命令参考](../skills/voiceport/references/cli.md#app-commands-macos)。
 
+### 用 Trace ID 复查一次版本检查
+
+在「软件更新」页选中「检查 Trace ID」旁的编号，按 `⌘C` 复制。`app update check` 和 `app update status` 在 `data.trace.trace_id` 返回同一编号。检查开始前 `trace` 为空，旧版可能没有该字段。每次手动、自动或命令行检查都有新编号。忙碌时拒绝的重复请求保留当前编号。
+
+用 `voiceport --json app update trace TRACE_ID` 查询，指定实例时在 `app` 前加上原来的 `--socket ABSOLUTE_PATH`。查询直接读取本机记录，在检查中和 App 退出后都可用。`data.events` 按写入顺序列出入口、当前版本、相对耗时 `elapsed_ms` 和检查结果。`started` 表示开始检查，`checked` 给出本次结果。查询失败时保留的旧版本不会被当作本次发行版本。只有开始记录时，检查结果未知。这个编号仅追踪版本检查，下载或验包失败请另看上述状态和原因。
+
+每个实例在私有控制目录单独保留 `<socket>.update.jsonl` 和上一批，各最多 64 KiB。记录仅含随机编号、数字版本、时间和固定分类，不含地址、路径、凭据或错误正文。写入失败时检查继续，`data.trace.write_failed` 提示可能缺项。轮转、中断或临时目录清理会丢失记录，`start_retained` 表示是否仍有起点。[离线排查指南](../skills/voiceport/references/operation-trace.md)
+
 ## 安装到同一个位置
 
 ```sh

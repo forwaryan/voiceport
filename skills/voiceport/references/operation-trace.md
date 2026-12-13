@@ -11,7 +11,7 @@ voiceport --json app update status
 voiceport --json app update trace TRACE_ID
 ```
 
-Use the same `--socket ABSOLUTE_PATH` before `app` in both commands for a custom instance. The second command reads local records without contacting the App or GitHub. It works after exit. Read `data.events` in order and compare `elapsed_ms` within this ID. `started.origin` identifies a manual, automatic or CLI check. `checked.outcome` gives the lookup result. A failed lookup has no new `latest_version` even if the live snapshot retains a stale one.
+Use the same `--socket ABSOLUTE_PATH` before `app` in both commands for a custom instance. The second command reads local records without contacting the App or GitHub. It works after exit. Read `data.events` in order and compare `elapsed_ms` within this ID. The `started` event records `origin` (`manual_check`, `automatic_check` or `cli_check`) and `current_version`. The `checked` event records `outcome` and the verified `latest_version`. `unsupported_installation`, `worker_unavailable` and `interrupted` identify local failures. `lookup_failed` leaves the exact cause unknown. A failed lookup has no new `latest_version` even if the live snapshot retains a stale one.
 
 Missing events leave the outcome unknown. Check `data.start_retained` and the live `data.trace.write_failed` flag. The private journal keeps two batches of up to 64 KiB each, separate from dictation. `not_found` (6) means no matching retained rows, `busy` (4) allows a later read, and `trace_unavailable` means the journal could not be read safely. Do not run a new check just to read an old trace.
 

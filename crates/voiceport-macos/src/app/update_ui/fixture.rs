@@ -194,6 +194,20 @@ impl Delegate {
         }
     }
 
+    pub(in crate::app) fn verify_update_trace_field(&self, id: Option<&str>) {
+        // Observe the mounted field without forcing another render.
+        let update = self.ivars().update.borrow();
+        let page = update.page.as_ref().unwrap();
+        let field = &page.trace;
+        assert_eq!(field.isHidden(), id.is_none());
+        assert_eq!(field.stringValue().to_string(), id.unwrap_or_default());
+        assert!(field.isSelectable() && !field.isEditable());
+        let frame = field.frame();
+        assert!(frame.origin.y >= 0.);
+        assert!(frame.origin.y + frame.size.height <= page.detail.frame().origin.y);
+        assert!(field.cell().unwrap().cellSizeForBounds(frame).height <= frame.size.height);
+    }
+
     pub(in crate::app) fn verify_update_release_link(&self, visible: bool) {
         let (_, key_views) = self.build_update_page(rect(0., 0., 480., 360.));
         let update = self.ivars().update.borrow();
@@ -270,7 +284,11 @@ impl Delegate {
         let busy = self.update_snapshot();
         assert_eq!(busy["state"], "downloading");
         assert_eq!(busy["busy"], true);
-        assert_eq!(busy.as_object().unwrap().len(), 7);
+        assert_eq!(busy.as_object().unwrap().len(), 8);
+        assert_eq!(
+            busy["trace"]["trace_id"],
+            self.update_view_snapshot().trace_id.unwrap().to_string()
+        );
 
         progress.set_total(Some(5_000_000));
         progress.received(2_100_000);

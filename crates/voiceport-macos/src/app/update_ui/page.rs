@@ -32,7 +32,7 @@ define_class!(
         #[unsafe(method(check:))]
         fn check(&self, _sender: &NSButton) {
             if let Some(owner) = self.ivars().load() {
-                let _ = owner.request_update_check(true);
+                let _ = owner.request_update_check(Origin::ManualCheck);
             }
         }
 

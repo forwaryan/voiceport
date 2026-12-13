@@ -27,7 +27,7 @@ fn wait_for(fixture: &Fixture<'_>, expected: &str) -> Value {
     }
 }
 
-pub(super) fn verify(fixture: &Fixture<'_>, folder: &Path) {
+pub(super) fn verify(fixture: &Fixture<'_>, folder: &Path) -> [Value; 2] {
     let installed = folder.join("Applications/VoicePort.app");
     let (requests, received) = mpsc::channel();
     fixture
@@ -50,8 +50,13 @@ pub(super) fn verify(fixture: &Fixture<'_>, folder: &Path) {
     assert_eq!(cli_version["schema_version"], 1);
 
     let read_only = || assert!(matches!(received.try_recv(), Err(TryRecvError::Empty)));
+    let host = NSView::initWithFrame(NSView::alloc(fixture.owner.mtm()), rect(0., 0., 480., 360.));
+    let (page, actions) = fixture.owner.build_update_page(host.bounds());
+    host.addSubview(&page);
+    fixture.owner.verify_update_trace_field(None);
     let initial = status(fixture);
     assert_eq!(initial["state"], "idle");
+    assert_eq!(initial["trace"], Value::Null);
     assert_eq!(initial["current_version"], version);
     assert_eq!(initial["latest_version"], Value::Null);
     assert_eq!(initial["latest_version_stale"], false);
@@ -60,6 +65,7 @@ pub(super) fn verify(fixture: &Fixture<'_>, folder: &Path) {
     let unsupported = fixture.call(CHECK, 7);
     assert_eq!(unsupported["error"]["code"], "unsupported");
     assert_eq!(unsupported["data"]["state"], "failed");
+    fixture.verify_check_trace(&unsupported["data"], Some("unsupported_installation"), None);
     read_only();
     fs::create_dir_all(&installed).unwrap();
     let marker = installed.join("synthetic-install-marker");
@@ -70,23 +76,35 @@ pub(super) fn verify(fixture: &Fixture<'_>, folder: &Path) {
         assert_eq!(started["schema_version"], 1);
         assert_eq!(started["data"]["state"], "checking");
         assert_eq!(started["data"]["busy"], true);
+        assert_eq!(started["data"], status(fixture));
         received.recv_timeout(LIMIT).unwrap()
     };
     let first = begin();
+    let active = status(fixture);
+    fixture.verify_check_trace(&active, None, None);
     let duplicate = fixture.call(CHECK, 4);
     assert_eq!(duplicate["error"]["code"], "busy");
     assert_eq!(duplicate["data"]["state"], "checking");
     assert_eq!(duplicate["data"], status(fixture));
+    assert_eq!(duplicate["data"], active);
     first.send(Err(QUERY_FAILURE)).unwrap();
     let failed = wait_for(fixture, "failed");
+    assert_eq!(failed["trace"], active["trace"]);
+    let failure = fixture.verify_check_trace(&failed, Some("lookup_failed"), None);
+    assert!(!failure.to_string().contains(QUERY_FAILURE));
     assert_eq!(failed["reason"], QUERY_FAILURE);
     assert_eq!(failed["latest_version"], Value::Null);
     fixture.owner.verify_update_release_link(true);
     read_only();
 
     let newer = "9000.1.0";
-    begin().send(Ok(release(newer, true))).unwrap();
+    let next = begin();
+    let second = status(fixture);
+    assert_ne!(active["trace"], second["trace"]);
+    next.send(Ok(release(newer, true))).unwrap();
     let available = wait_for(fixture, "update_available");
+    assert_eq!(available["trace"], second["trace"]);
+    let success = fixture.verify_check_trace(&available, Some("update_available"), Some(newer));
     assert_eq!(available["latest_version"], newer);
     assert_eq!(available["latest_version_stale"], false);
     assert_eq!(available["reason"], Value::Null);
@@ -103,25 +121,63 @@ pub(super) fn verify(fixture: &Fixture<'_>, folder: &Path) {
     assert_eq!(stale["latest_version"], newer);
     assert_eq!(stale["latest_version_stale"], true);
     assert_eq!(stale["reason"], QUERY_FAILURE);
+    fixture.verify_check_trace(&stale, Some("lookup_failed"), None);
     assert_eq!(stale, status(fixture));
     read_only();
 
-    begin().send(Ok(release(version, true))).unwrap();
+    drop(begin());
+    let interrupted = wait_for(fixture, "failed");
+    fixture.verify_check_trace(&interrupted, Some("interrupted"), None);
+
+    // Losing the start to a busy journal must not prevent a successful check.
+    let lock = fs::File::open(fixture.socket.with_added_extension("update.lock")).unwrap();
+    lock.try_lock().unwrap();
+    let pending = begin();
+    let partial = status(fixture);
+    assert_eq!(partial["trace"]["write_failed"], true);
+    drop(lock);
+    pending.send(Ok(release(version, true))).unwrap();
     let current = wait_for(fixture, "up_to_date");
+    assert_eq!(current["trace"], partial["trace"]);
+    let id = current["trace"]["trace_id"].as_str().unwrap();
+    fixture.owner.verify_update_trace_field(Some(id));
+    let report = fixture.call(&["app", "update", "trace", id], 0);
+    assert_eq!(report["data"]["start_retained"], false);
+    assert_eq!(report["data"]["events"][0]["outcome"], "up_to_date");
     assert_eq!(current["latest_version"], version);
     assert_eq!(current["latest_version_stale"], false);
     assert_eq!(current["reason"], Value::Null);
     fixture.owner.verify_update_release_link(false);
 
-    begin().send(Ok(release("0.0.1", true))).unwrap();
-    assert_eq!(wait_for(fixture, "local_newer")["latest_version"], "0.0.1");
+    for origin in ["manual_check", "automatic_check"] {
+        if origin == "manual_check" {
+            let check = actions[0].downcast_ref::<NSButton>().unwrap();
+            unsafe { check.performClick(None) };
+        } else {
+            fixture.owner.start_update_check(false);
+        }
+        received
+            .recv_timeout(LIMIT)
+            .unwrap()
+            .send(Ok(release("0.0.1", true)))
+            .unwrap();
+        let local = wait_for(fixture, "local_newer");
+        assert_eq!(local["latest_version"], "0.0.1");
+        let id = local["trace"]["trace_id"].as_str().unwrap();
+        fixture.owner.verify_update_trace_field(Some(id));
+        let reply = fixture.call(&["app", "update", "trace", id], 0);
+        assert_eq!(reply["data"]["events"][0]["origin"], origin);
+        assert_eq!(reply["data"]["events"][1]["outcome"], "local_newer");
+    }
     begin().send(Ok(release(newer, false))).unwrap();
     let incompatible = wait_for(fixture, "incompatible");
     assert_eq!(incompatible["latest_version"], newer);
+    fixture.verify_check_trace(&incompatible, Some("incompatible"), Some(newer));
     assert_eq!(incompatible["reason"], "此版本缺少 macOS arm64 更新包。");
     fixture.owner.verify_update_release_link(true);
     begin().send(Ok(release(newer, true))).unwrap();
     wait_for(fixture, "update_available");
+    drop(host);
     fixture.owner.verify_update_progress_views(newer);
     read_only();
     assert_eq!(fs::read(&marker).unwrap(), b"old fixture bundle");
@@ -135,4 +191,5 @@ pub(super) fn verify(fixture: &Fixture<'_>, folder: &Path) {
     println!(
         "PASS production update IPC: versions, explicit lookup, duplicate busy, cached stale after refresh failure, no update, local newer, incompatible release, read-only status and untouched fixture bundle"
     );
+    [failure, success]
 }

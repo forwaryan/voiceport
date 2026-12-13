@@ -65,31 +65,21 @@ impl Fixture<'_> {
     ) -> Value {
         let id = snapshot["trace"]["trace_id"].as_str().unwrap();
         assert_eq!(snapshot["trace"]["write_failed"], false);
-        let (page, _) = self.owner.build_update_page(rect(0., 0., 480., 360.));
-        let field = page
-            .subviews()
-            .iter()
-            .filter_map(|view| view.downcast::<NSTextField>().ok())
-            .find(|field| field.stringValue().to_string() == id)
-            .expect("status ID on software update page");
-        assert!(field.isSelectable() && !field.isEditable() && !field.isHidden());
-        assert!(
-            field
-                .cell()
-                .unwrap()
-                .cellSizeForBounds(field.bounds())
-                .height
-                <= field.bounds().size.height
-        );
+        self.owner.verify_update_trace_field(Some(id));
         let reply = self.call(&["app", "update", "trace", id], 0);
         let report = &reply["data"];
         assert_eq!(report["trace_id"], id);
         assert_eq!(report["start_retained"], true);
         let rows = report["events"].as_array().unwrap();
+        assert!(rows.iter().all(|row| row["trace_id"] == id));
+        assert_eq!(rows[0]["event"], "started");
         assert_eq!(rows[0]["origin"], "cli_check");
         assert_eq!(rows[0]["current_version"], env!("CARGO_PKG_VERSION"));
         assert_eq!(rows.len(), if outcome.is_some() { 2 } else { 1 });
         if let Some(expected) = outcome {
+            assert!(
+                rows[1]["elapsed_ms"].as_u64().unwrap() >= rows[0]["elapsed_ms"].as_u64().unwrap()
+            );
             assert_eq!(rows[1]["event"], "checked");
             assert_eq!(rows[1]["outcome"], expected);
             assert_eq!(rows[1]["latest_version"], json!(latest));
@@ -372,7 +362,15 @@ fn run_control(mtm: MainThreadMarker, cli: &Path, updates_only: bool) {
     owner.bind_control(&socket).unwrap();
     let fixture = Fixture { cli, socket, owner };
     if updates_only {
-        update::verify(&fixture, &folder);
+        let reports = update::verify(&fixture, &folder);
+        fixture.owner.ivars().control.borrow_mut().server.take();
+        assert!(!fixture.socket.exists());
+        for report in reports {
+            let id = report["trace_id"].as_str().unwrap();
+            let offline = fixture.call(&["app", "update", "trace", id], 0);
+            assert_eq!(offline["data"], report);
+        }
+        println!("PASS update check traces from the page and CLI before and after socket removal");
         return;
     }
     let call = |words: &[&str], exit| fixture.call(words, exit);
