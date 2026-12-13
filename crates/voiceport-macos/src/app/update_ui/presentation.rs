@@ -119,6 +119,8 @@ impl UpdateUi {
                         snapshot.reason = Some(error.reason);
                         snapshot.transfer = Some(UpdateTransfer::read(error.progress, false, now));
                         DownloadFailed
+                    } else if offer.refresh_error == Some(UNSUPPORTED_LOCATION) {
+                        CheckFailed
                     } else {
                         Available
                     }

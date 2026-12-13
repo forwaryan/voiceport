@@ -27,7 +27,7 @@ fn wait_for(fixture: &Fixture<'_>, expected: &str) -> Value {
     }
 }
 
-pub(super) fn verify(fixture: &Fixture<'_>, folder: &Path) -> [Value; 2] {
+pub(super) fn verify(fixture: &Fixture<'_>, folder: &Path) -> [Value; 4] {
     let installed = folder.join("Applications/VoicePort.app");
     let (requests, received) = mpsc::channel();
     fixture
@@ -111,6 +111,48 @@ pub(super) fn verify(fixture: &Fixture<'_>, folder: &Path) -> [Value; 2] {
     assert_eq!(available, status(fixture));
     read_only();
 
+    let moved = folder.join("Applications/Moved-private-fixture.app");
+    fs::rename(&installed, &moved).unwrap();
+    let refusal = fixture.call(CHECK, 7);
+    let rejected = wait_for(fixture, "failed");
+    assert_eq!(refusal["error"]["code"], "unsupported");
+    assert_eq!(refusal["data"], rejected);
+    assert_ne!(
+        rejected["trace"]["trace_id"],
+        available["trace"]["trace_id"]
+    );
+    assert_eq!(rejected["reason"], "请使用应用程序目录中的 VoicePort.app。");
+    assert_eq!(rejected["latest_version"], newer);
+    assert_eq!(rejected["latest_version_stale"], true);
+    let invalid = fixture.verify_check_trace(&rejected, Some("unsupported_installation"), None);
+    fixture.owner.verify_invalid_update_location(&host);
+    read_only();
+    fs::rename(&moved, &installed).unwrap();
+
+    // A missing final row must not prevent recovery of the live offer.
+    let pending_end = begin();
+    let recovering = status(fixture);
+    let recovery_id = recovering["trace"]["trace_id"].as_str().unwrap();
+    let start_only = fixture.verify_check_trace(&recovering, None, None);
+    let held = fs::File::open(fixture.socket.with_added_extension("update.lock")).unwrap();
+    held.try_lock().unwrap();
+    pending_end.send(Ok(release(newer, true))).unwrap();
+    let recovered = wait_for(fixture, "update_available");
+    assert_eq!(recovered["trace"]["trace_id"], recovery_id);
+    assert_eq!(recovered["trace"]["write_failed"], true);
+    assert_eq!(recovered["latest_version_stale"], false);
+    assert_eq!(recovered["reason"], Value::Null);
+    fixture.owner.verify_update_trace_field(Some(recovery_id));
+    let download = actions[1].downcast_ref::<NSButton>().unwrap();
+    assert!(download.isEnabled() && !download.isHidden());
+    let trace = &["app", "update", "trace", recovery_id];
+    assert_eq!(fixture.call(trace, 4)["error"]["code"], "busy");
+    drop(held);
+    assert_eq!(fixture.call(trace, 0)["data"], start_only);
+    println!(
+        "PASS invalid location, rejected stale download, recovered offer and missing final trace row"
+    );
+
     let refresh = begin();
     let checking = status(fixture);
     assert_eq!(checking["latest_version"], newer);
@@ -122,6 +164,11 @@ pub(super) fn verify(fixture: &Fixture<'_>, folder: &Path) -> [Value; 2] {
     assert_eq!(stale["latest_version_stale"], true);
     assert_eq!(stale["reason"], QUERY_FAILURE);
     fixture.verify_check_trace(&stale, Some("lookup_failed"), None);
+    assert!(download.isEnabled() && !download.isHidden());
+    assert_eq!(
+        fixture.owner.quick_update_badge_title(),
+        Some(ns_string!("检查失败"))
+    );
     assert_eq!(stale, status(fixture));
     read_only();
 
@@ -178,7 +225,14 @@ pub(super) fn verify(fixture: &Fixture<'_>, folder: &Path) -> [Value; 2] {
     begin().send(Ok(release(newer, true))).unwrap();
     wait_for(fixture, "update_available");
     drop(host);
-    fixture.owner.verify_update_progress_views(newer);
+    fixture.owner.verify_update_progress_views(newer, || {
+        fs::rename(&installed, &moved).unwrap();
+        let ready = fixture.call(CHECK, 7);
+        assert_eq!(ready["data"]["state"], "ready_to_install");
+        assert_eq!(ready["data"]["last_check_state"], "failed");
+        fixture.verify_check_trace(&ready["data"], Some("unsupported_installation"), None);
+        fs::rename(&moved, &installed).unwrap();
+    });
     read_only();
     assert_eq!(fs::read(&marker).unwrap(), b"old fixture bundle");
     assert_eq!(fs::read_dir(&installed).unwrap().count(), 1);
@@ -191,5 +245,5 @@ pub(super) fn verify(fixture: &Fixture<'_>, folder: &Path) -> [Value; 2] {
     println!(
         "PASS production update IPC: versions, explicit lookup, duplicate busy, cached stale after refresh failure, no update, local newer, incompatible release, read-only status and untouched fixture bundle"
     );
-    [failure, success]
+    [failure, success, invalid, start_only]
 }

@@ -365,10 +365,16 @@ fn run_control(mtm: MainThreadMarker, cli: &Path, updates_only: bool) {
         let reports = update::verify(&fixture, &folder);
         fixture.owner.ivars().control.borrow_mut().server.take();
         assert!(!fixture.socket.exists());
+        let other = Fixture {
+            cli,
+            socket: fixture.socket.with_file_name("second.sock"),
+            owner: fixture.owner.clone(),
+        };
         for report in reports {
             let id = report["trace_id"].as_str().unwrap();
-            let offline = fixture.call(&["app", "update", "trace", id], 0);
-            assert_eq!(offline["data"], report);
+            let command = &["app", "update", "trace", id];
+            assert_eq!(fixture.call(command, 0)["data"], report);
+            assert_eq!(other.call(command, 6)["error"]["code"], "not_found");
         }
         println!("PASS update check traces from the page and CLI before and after socket removal");
         return;

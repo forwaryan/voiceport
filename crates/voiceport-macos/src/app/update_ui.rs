@@ -43,11 +43,17 @@ pub(super) struct UpdateUi {
 }
 
 impl UpdateUi {
-    fn finish_check(&mut self, result: &app_update::Result<Check>) {
-        let event = self.last_check.record(result);
+    fn finish_check(
+        &mut self,
+        manual: bool,
+        result: app_update::Result<Check>,
+        previous: Option<Cached>,
+    ) -> State {
+        let event = self.last_check.record(&result);
         if let Some(trace) = &self.trace {
             trace.record(event);
         }
+        State::checked(manual, result, previous)
     }
 
     pub(super) fn running_version(&self) -> String {
@@ -543,6 +549,7 @@ impl Delegate {
         let snapshot = self.update_view_snapshot();
         Some(match snapshot.phase {
             Checking => ns_string!("检查中"),
+            Available if snapshot.refresh_error.is_some() => ns_string!("检查失败"),
             Available => ns_string!("有新版"),
             Connecting | Downloading => ns_string!("下载中"),
             Verifying => ns_string!("校验中"),
@@ -724,8 +731,17 @@ impl Delegate {
         });
         #[cfg(not(debug_assertions))]
         let (installed, home) = location();
+        // Even a synchronous refusal is a new check against the cached result.
+        let previous = match std::mem::take(&mut update.state) {
+            State::Offered(offer) => Some(Cached::Offer(offer)),
+            State::Ready(mut prepared) => {
+                prepared.cancel_auto_install();
+                Some(Cached::Download(prepared))
+            }
+            _ => None,
+        };
         if !app_update::checkable_installation(&installed, &home) {
-            update.finish_check(&Err(UNSUPPORTED_LOCATION));
+            update.state = update.finish_check(manual, Err(UNSUPPORTED_LOCATION), previous);
             drop(update);
             self.refresh_update_views();
             return Err(("unsupported", UNSUPPORTED_LOCATION));
@@ -750,14 +766,6 @@ impl Delegate {
                 }
                 let _ = sender.send(app_update::check(&home, &running));
             });
-        let previous = match std::mem::take(&mut update.state) {
-            State::Offered(offer) => Some(Cached::Offer(offer)),
-            State::Ready(mut prepared) => {
-                prepared.cancel_auto_install();
-                Some(Cached::Download(prepared))
-            }
-            _ => None,
-        };
         let result = if worker.is_ok() {
             update.state = State::Checking {
                 manual,
@@ -766,8 +774,7 @@ impl Delegate {
             };
             Ok(())
         } else {
-            update.finish_check(&Err(CHECK_UNAVAILABLE));
-            update.state = State::checked(manual, Err(CHECK_UNAVAILABLE), previous);
+            update.state = update.finish_check(manual, Err(CHECK_UNAVAILABLE), previous);
             Err(("update_check_failed", CHECK_UNAVAILABLE))
         };
         drop(update);
@@ -827,7 +834,7 @@ impl Delegate {
         }
         let mut update = self.ivars().update.borrow_mut();
         let mut offer = match std::mem::take(&mut update.state) {
-            State::Offered(offer) => offer,
+            State::Offered(offer) if offer.refresh_error != Some(UNSUPPORTED_LOCATION) => offer,
             state => {
                 update.state = state;
                 return false;
@@ -1139,8 +1146,7 @@ impl Delegate {
         let previous = std::mem::take(&mut update.state);
         update.state = match (finished, previous) {
             (Completion::Check(manual, result), State::Checking { previous, .. }) => {
-                update.finish_check(&result);
-                State::checked(manual, result, previous)
+                update.finish_check(manual, result, previous)
             }
             (
                 Completion::Stage(result),
@@ -1298,7 +1304,18 @@ mod tests {
         assert_eq!(view.transfer.unwrap().percent, Some(25));
         assert!(!ui.automatic_check_due(now));
         assert!(ui.state.can_refresh());
-        ui.state = State::checked(true, app_update::fixture_release_check("0.3.13"), None);
+        let State::Offered(offer) = std::mem::take(&mut ui.state) else {
+            panic!()
+        };
+        ui.state = ui.finish_check(true, Err(UNSUPPORTED_LOCATION), Some(Cached::Offer(offer)));
+        let status = ui.status_snapshot(false);
+        assert_eq!(status["state"], "download_failed");
+        assert_eq!(status["last_check_state"], "failed");
+        assert_eq!(status["reason"], "合成下载中断，请重试。");
+        let view = ui.view_snapshot(false, now);
+        assert_eq!(view.refresh_error, Some(UNSUPPORTED_LOCATION));
+        assert_eq!(view.transfer.unwrap().percent, Some(25));
+        ui.state = ui.finish_check(true, app_update::fixture_release_check("0.3.13"), None);
         assert_eq!(ui.status_snapshot(false)["state"], "update_available");
         assert!(ui.status_snapshot(false)["reason"].is_null());
         assert!(ui.automatic_check_due(now));
