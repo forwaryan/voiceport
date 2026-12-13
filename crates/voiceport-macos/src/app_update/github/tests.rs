@@ -151,15 +151,39 @@ const PARTIAL_STALL: Reply = &[(0, ARCHIVE_HEADER), (0, "xx"), (2_000, "345678")
 const IDLE: Duration = Duration::from_millis(400);
 const TOTAL: Duration = Duration::from_secs(4);
 
+struct ResolverFailure(i32);
+
+impl reqwest::dns::Resolve for ResolverFailure {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        assert_eq!(name.as_str(), "direct.invalid");
+        let error = match self.0 {
+            0 => io::Error::other("temporary name resolution failure"),
+            code => io::Error::from_raw_os_error(code),
+        };
+        Box::pin(async move { Err(error.into()) })
+    }
+}
+
+type DownloadResult = (
+    std::result::Result<Vec<u8>, PublicError>,
+    Vec<String>,
+    DownloadSnapshot,
+);
+
 async fn fixture_download(
     direct: Option<Reply>,
     asset: Reply,
     deadline: Duration,
-) -> (
-    std::result::Result<Vec<u8>, PublicError>,
-    Vec<String>,
-    DownloadSnapshot,
-) {
+) -> DownloadResult {
+    fixture_with_resolver(direct, asset, deadline, None).await
+}
+
+async fn fixture_with_resolver(
+    direct: Option<Reply>,
+    asset: Reply,
+    deadline: Duration,
+    resolver: Option<ResolverFailure>,
+) -> DownloadResult {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     use tokio::net::{TcpListener, TcpSocket};
 
@@ -223,9 +247,15 @@ async fn fixture_download(
         .no_proxy()
         .redirect(Policy::none())
         .retry(reqwest::retry::never())
-        .read_timeout(IDLE)
-        .build()
-        .unwrap();
+        .read_timeout(IDLE);
+    let (client, direct_url) = match resolver {
+        Some(error) => (
+            client.dns_resolver(std::sync::Arc::new(error)),
+            "http://direct.invalid/download".into(),
+        ),
+        None => (client, direct_url),
+    };
+    let client = client.build().unwrap();
     let progress = DownloadProgress::default();
     progress.set_total(Some(8));
     let start = Instant::now();
@@ -259,6 +289,58 @@ async fn fixture_download(
         result.as_ref().map(Vec::len)
     );
     (result, paths, progress.snapshot())
+}
+
+#[tokio::test]
+async fn recovery_resolver_only_falls_back_for_connection_failures() {
+    let mut failed = Vec::new();
+    for code in [
+        libc::ECONNREFUSED,
+        0,
+        libc::ENETDOWN,
+        libc::EACCES,
+        libc::EINVAL,
+    ] {
+        let (result, paths, progress) =
+            fixture_with_resolver(Some(VALID), VALID, TOTAL, Some(ResolverFailure(code))).await;
+        eprintln!("resolver code={code}, API requests={}", paths.len());
+        if matches!(code, libc::EACCES | libc::EINVAL) {
+            assert_eq!(result, Err(PublicError::Response));
+            assert!(paths.is_empty());
+            assert_eq!(progress.attempt, 1);
+        } else if result.as_deref() != Ok(b"12345678".as_slice())
+            || paths != ["/repos/forwaryan/voiceport/releases/assets/23"]
+            || progress.received != 8
+            || progress.attempt != 2
+        {
+            failed.push(code);
+        }
+    }
+    assert!(failed.is_empty(), "missing fallback for {failed:?}");
+}
+
+#[tokio::test]
+async fn recovery_does_not_retry_a_rejected_tls_handshake() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("https://{}/download", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        assert!(stream.read(&mut [0; 8192]).await.unwrap() > 0);
+        // TLS fatal handshake_failure alert.
+        stream.write_all(&[21, 3, 3, 0, 2, 2, 40]).await.unwrap();
+    });
+    let progress = DownloadProgress::default();
+    progress.set_total(Some(8));
+    let client = public_client()
+        .no_proxy()
+        .retry(reqwest::retry::never())
+        .build()
+        .unwrap();
+    let result = download_public(&client, &url, &url, 8, &progress, TOTAL).await;
+    server.await.unwrap();
+    assert_eq!(result, Err(PublicError::Response));
+    assert_eq!(progress.snapshot().attempt, 1);
 }
 
 #[tokio::test]
@@ -495,17 +577,20 @@ fn asset_redirects_allow_only_the_official_https_hosts_and_bounded_hops() {
     }
 }
 
-#[test]
-fn cli_stall_reaps_the_child_and_restarts_only_once() {
-    for second in ["printf 12345678", "exec /bin/sleep 4", "printf 12; exit 1"] {
-        let temp = tempfile::tempdir().unwrap();
-        let mut command = Command::new("/bin/sh");
-        command
-            .env_clear()
-            .current_dir(temp.path())
-            .arg("-c")
-            .arg(format!(
-                r#"
+fn fixture_cli(
+    first: &str,
+    second: &str,
+    idle: Duration,
+    total: Duration,
+) -> (Result<Vec<u8>>, DownloadProgress) {
+    let temp = tempfile::tempdir().unwrap();
+    let mut command = Command::new("/bin/sh");
+    command
+        .env_clear()
+        .current_dir(temp.path())
+        .arg("-c")
+        .arg(format!(
+            r#"
             if test -f first; then
                 read -r pid < first
                 kill -0 "$pid" 2>/dev/null && exit 7
@@ -513,28 +598,78 @@ fn cli_stall_reaps_the_child_and_restarts_only_once() {
                 {second}
             else
                 printf '%s\n' $$ > first
-                printf xx
-                exec /bin/sleep 4
+                {first}
             fi"#
-            ));
-        let progress = DownloadProgress::default();
-        progress.set_total(Some(8));
-        let start = Instant::now();
-        let result = cli_archive(&mut command, 8, &progress, IDLE, TOTAL);
+        ));
+    let progress = DownloadProgress::default();
+    progress.set_total(Some(8));
+    let start = Instant::now();
+    let result = cli_archive(&mut command, 8, &progress, idle, total);
+    let last = progress.snapshot();
+    let retries = fs::read(temp.path().join("retry")).unwrap_or_default();
+    assert_eq!(retries.len() + 1, usize::from(last.attempt));
+    eprintln!(
+        "cli {first:?} elapsed={:?} tries={} received={}/8 outcome={:?} idle={idle:?} total={total:?}",
+        start.elapsed(),
+        last.attempt,
+        last.received,
+        last.outcome
+    );
+    (result, progress)
+}
+
+#[test]
+fn recovery_cli_idle_follows_progress_across_stdout_eof() {
+    use TransferOutcome::{CliFailure, InvalidAsset, Received};
+    let mut failed = Vec::new();
+    for (first, attempts, outcome) in [
+        ("printf xx; exec /bin/sleep 3", 2, Received),
+        ("printf xx; exec 1>&-; exec /bin/sleep 3", 2, Received),
+        ("exec 1>&-; exec /bin/sleep 3", 2, Received),
+        (
+            "printf 12; /bin/sleep .12; printf 34; /bin/sleep .12; printf 5678",
+            1,
+            Received,
+        ),
+        ("printf xx; exit 1", 1, CliFailure),
+        ("printf xx", 1, InvalidAsset),
+        ("printf 12345678; exec /bin/sleep .36", 1, Received),
+        (
+            "printf 12345678; exec 1>&-; exec /bin/sleep .36",
+            1,
+            Received,
+        ),
+        ("printf 12345678; exec 1>&-; exit 1", 1, CliFailure),
+    ] {
+        let (result, progress) = fixture_cli(
+            first,
+            "printf 12345678",
+            Duration::from_millis(200),
+            Duration::from_millis(900),
+        );
+        let last = progress.snapshot();
+        assert!(!last.verifying);
+        if last.attempt != attempts
+            || last.outcome != Some(outcome)
+            || (outcome == Received) != (result.as_deref() == Ok(b"12345678".as_slice()))
+        {
+            failed.push(first);
+        }
+    }
+    assert!(failed.is_empty(), "unexpected CLI result for {failed:?}");
+}
+
+#[test]
+fn cli_stall_reaps_the_child_and_restarts_only_once() {
+    for second in ["printf 12345678", "exec /bin/sleep 4", "printf 12; exit 1"] {
+        let (result, progress) = fixture_cli("printf xx; exec /bin/sleep 4", second, IDLE, TOTAL);
         let first = progress.previous_attempt().unwrap();
         let last = progress.snapshot();
         assert_eq!(first.route, Some(DownloadRoute::GithubCli));
         assert_eq!(first.outcome, Some(TransferOutcome::TimedOut));
         assert_eq!(first.received, 2);
         assert!(first.last_progress.is_some());
-        assert_eq!(fs::read(temp.path().join("retry")).unwrap(), b"x");
         assert_eq!(last.attempt, 2);
-        eprintln!(
-            "cli 2/8 -> {}/8 {:?} actual={:?} idle={IDLE:?} total={TOTAL:?}",
-            last.received,
-            last.outcome,
-            start.elapsed()
-        );
         match second {
             "printf 12345678" => assert_eq!(result.unwrap(), b"12345678"),
             "exec /bin/sleep 4" => assert!(result.unwrap_err().contains("下载中断")),

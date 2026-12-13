@@ -43,16 +43,21 @@ fn network_error(error: &reqwest::Error, otherwise: PublicError) -> PublicError 
     if error.is_timeout() {
         return PublicError::TimedOut;
     }
-    let mut cause = error.source();
-    while let Some(err) = cause {
-        if let Some(io) = err.downcast_ref::<io::Error>() {
+    let mut parent: &dyn Error = error;
+    while let Some(cause) = parent.source() {
+        if let Some(io) = cause.downcast_ref::<io::Error>() {
             return match io.kind() {
                 ConnectionReset | ConnectionAborted | ConnectionRefused | BrokenPipe
-                | HostUnreachable | NetworkUnreachable => PublicError::Connection,
+                | HostUnreachable | NetworkUnreachable | NetworkDown => PublicError::Connection,
+                // The system resolver can report lookup failures as Other. hyper-util's
+                // private ConnectError exposes only this fixed label for the DNS stage.
+                Other if error.is_connect() && parent.to_string() == "dns error" => {
+                    PublicError::Connection
+                }
                 _ => otherwise,
             };
         }
-        cause = err.source();
+        parent = cause;
     }
     otherwise
 }

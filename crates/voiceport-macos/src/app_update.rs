@@ -234,17 +234,24 @@ fn bounded_output_with_progress(
     });
     let result = (|| {
         read_thread?;
-        // The receiver owns progress. A late pipe read cannot touch a later attempt.
+        // EOF isn't progress. Keep the same cutoff while waiting for exit, and
+        // require only the overall deadline once all expected bytes have arrived.
+        let cutoff = |received| match progress {
+            Some((_, idle)) if received < limit => deadline.min(Instant::now() + idle),
+            _ => deadline,
+        };
+        let mut until = cutoff(0);
         let bytes = loop {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            let wait = progress.map_or(remaining, |(_, idle)| idle.min(remaining));
+            let wait = until.saturating_duration_since(Instant::now());
             if wait.is_zero() {
                 return Err(io::ErrorKind::TimedOut.into());
             }
             match rx.recv_timeout(wait) {
                 Ok(Output::Received(count)) => {
+                    // Only this receiver can update the current attempt.
                     if let Some((progress, _)) = progress {
                         progress.received(count);
+                        until = cutoff(count);
                     }
                 }
                 Ok(Output::Done(result)) => break result?,
@@ -273,13 +280,14 @@ fn bounded_output_with_progress(
                     Err(io::Error::other(CommandFailed(status)))
                 };
             }
-            if Instant::now() >= deadline {
+            let remaining = until.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
                 return Err(io::Error::new(
                     io::ErrorKind::TimedOut,
                     "command exit deadline",
                 ));
             }
-            thread::sleep(Duration::from_millis(20));
+            thread::sleep(remaining.min(Duration::from_millis(20)));
         }
     })();
     if result.is_err() {
