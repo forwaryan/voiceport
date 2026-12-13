@@ -136,7 +136,7 @@ async fn read_body(
     progress: Option<&DownloadProgress>,
 ) -> std::result::Result<Vec<u8>, PublicError> {
     let length = response.content_length();
-    let invalid_body = if progress.is_some() {
+    let invalid_body = if let Some(progress) = progress {
         let headers = response.headers();
         let non_archive = headers.get_all(header::CONTENT_TYPE).iter().any(|value| {
             let Ok(value) = value.to_str() else {
@@ -155,8 +155,11 @@ async fn read_body(
             || headers.contains_key(header::CONTENT_ENCODING)
             || (headers.contains_key(header::CONTENT_LENGTH)
                 && headers.contains_key(header::TRANSFER_ENCODING))
-            || length.is_some_and(|size| size != limit)
         {
+            return Err(PublicError::InvalidAsset);
+        }
+        if length.is_some_and(|size| size != limit) {
+            progress.reject_length();
             return Err(PublicError::InvalidAsset);
         }
         PublicError::InvalidAsset
@@ -173,6 +176,9 @@ async fn read_body(
         .map_err(|error| network_error(&error, invalid_body))?
     {
         if bytes.len() as u64 + chunk.len() as u64 > limit {
+            if let Some(progress) = progress {
+                progress.reject_length();
+            }
             return Err(invalid_body);
         }
         bytes.extend_from_slice(&chunk);
@@ -180,7 +186,10 @@ async fn read_body(
             progress.received(bytes.len() as u64);
         }
     }
-    if progress.is_some() && bytes.len() as u64 != limit {
+    if let Some(progress) = progress
+        && bytes.len() as u64 != limit
+    {
+        progress.reject_length();
         return Err(PublicError::InvalidAsset);
     }
     Ok(bytes)
@@ -420,6 +429,10 @@ fn cli_attempts(
         let result = download();
         let (outcome, result) = match result {
             Ok(bytes) if bytes.len() as u64 == size => (TransferOutcome::Received, Ok(bytes)),
+            Ok(_) => {
+                progress.reject_length();
+                (TransferOutcome::InvalidAsset, Err(INVALID_DOWNLOAD))
+            }
             Err(err) if err.kind() == io::ErrorKind::TimedOut => {
                 if expired() {
                     (
@@ -434,7 +447,7 @@ fn cli_attempts(
                 TransferOutcome::CliFailure,
                 Err("GitHub CLI 下载失败，请检查 GitHub 登录状态、仓库权限和网络后重试。"),
             ),
-            _ => (TransferOutcome::InvalidAsset, Err(INVALID_DOWNLOAD)),
+            Err(_) => (TransferOutcome::InvalidAsset, Err(INVALID_DOWNLOAD)),
         };
         if !progress.finish_attempt(outcome) {
             return result;

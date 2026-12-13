@@ -150,6 +150,15 @@ async fn check_fallback(
             TransferOutcome::Received
         })
     );
+    if let Err(error) = result {
+        length::check_failure(
+            &run,
+            &eight_byte_update(Source::Public),
+            Err(public_download_message(error, &run.progress)),
+            "timed_out",
+            "transfer",
+        );
+    }
     first.outcome.unwrap()
 }
 
@@ -362,21 +371,27 @@ fn old_snapshots_and_nonempty_ui_fallback_never_replace_a_zero_byte_retry() {
     assert!(rows[5]["last_progress_ms"].is_null());
 }
 
-#[test]
-fn complete_stdout_requires_successful_exit_then_independent_verification() {
-    let bytes = b"12345678";
-    let update = Update {
+mod length;
+
+fn eight_byte_update(source: Source) -> Update {
+    Update {
         version: "1.0.1".into(),
         tag: "PRIVATE".into(),
         asset_name: "PRIVATE".into(),
-        id: 3,
-        digest: ring::digest::digest(&ring::digest::SHA256, bytes)
+        id: 23,
+        digest: ring::digest::digest(&ring::digest::SHA256, b"12345678")
             .as_ref()
             .try_into()
             .unwrap(),
         bytes: 8,
-        source: Source::Cli("/PRIVATE".into()),
-    };
+        source,
+    }
+}
+
+#[test]
+fn complete_stdout_requires_successful_exit_then_independent_verification() {
+    let bytes = b"12345678";
+    let update = eight_byte_update(Source::Cli("/PRIVATE".into()));
     for case in ["exit", "digest", "stage", "valid"] {
         let run = Run::new();
         let mut command = Command::new("/bin/sh");
@@ -411,7 +426,7 @@ fn complete_stdout_requires_successful_exit_then_independent_verification() {
         if case == "digest" {
             input[0] ^= 1;
         }
-        let staging = verify_and_stage(&update, &run.progress, &input, |body| {
+        let staging = verify_and_stage(&update, &run.progress, Ok(input), |body| {
             assert_eq!(body, bytes);
             if case == "stage" {
                 Err(("PRIVATE", Failure::Staging))

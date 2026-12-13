@@ -24,6 +24,8 @@ pub(crate) struct DownloadSnapshot {
     pub(crate) attempt: u8,
     pub(crate) route: Option<DownloadRoute>,
     pub(crate) outcome: Option<TransferOutcome>,
+    // Set only at a definitive size rejection. Partial progress alone proves nothing.
+    pub(super) length_mismatch: bool,
     pub(crate) last_progress: Option<Duration>,
     started: Option<Instant>,
     // A single wakeup can cover several pipe reads. Keep the first read separately.
@@ -138,6 +140,10 @@ impl DownloadProgress {
         };
         slot.stalled = false;
         slot.observe(TransferStage::AttemptStarted, Instant::now());
+    }
+
+    pub(super) fn reject_length(&self) {
+        self.0.lock().unwrap().current.length_mismatch = true;
     }
 
     /// Only a confirmed network failure before a complete body permits a restart.

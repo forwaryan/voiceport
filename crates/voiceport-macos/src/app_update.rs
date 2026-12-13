@@ -343,6 +343,9 @@ fn bounded_output_with_progress(
             result => result?,
         };
         if bytes.len() as u64 > limit {
+            if let Some(progress) = progress {
+                progress.reject_length();
+            }
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "command output limit",
@@ -397,15 +400,8 @@ pub(super) fn stage(
 ) -> StageResult {
     let target = install::PersonalInstall::current(destination)
         .map_err(|error| (error, UpdateFailure::Preparation))?;
-    let bytes = github::download(home, update, progress).map_err(|error| {
-        let failure = if progress.snapshot().route.is_some() {
-            UpdateFailure::Transfer
-        } else {
-            UpdateFailure::Preparation
-        };
-        (error, failure)
-    })?;
-    verify_and_stage(update, progress, &bytes, |bytes| {
+    let download = github::download(home, update, progress);
+    verify_and_stage(update, progress, download, |bytes| {
         install::stage(&target, &update.version, bytes)
     })
 }
@@ -413,13 +409,26 @@ pub(super) fn stage(
 fn verify_and_stage(
     update: &Update,
     progress: &DownloadProgress,
-    bytes: &[u8],
+    download: Result<Vec<u8>>,
     stage: impl FnOnce(&[u8]) -> StageResult,
 ) -> StageResult {
+    let bytes = download.map_err(|error| {
+        let attempt = progress.snapshot();
+        let failure = if attempt.outcome == Some(download_progress::TransferOutcome::InvalidAsset)
+            && attempt.length_mismatch
+        {
+            UpdateFailure::Length
+        } else if attempt.route.is_some() {
+            UpdateFailure::Transfer
+        } else {
+            UpdateFailure::Preparation
+        };
+        (error, failure)
+    })?;
     progress.verifying();
-    verify_download(bytes, update)?;
+    verify_download(&bytes, update)?;
     progress.enqueue(UpdateEvent::DigestVerified);
-    stage(bytes)
+    stage(&bytes)
 }
 
 #[cfg(test)]
