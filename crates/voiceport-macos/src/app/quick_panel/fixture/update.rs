@@ -189,7 +189,7 @@ pub(super) fn run(panel: &QuickPanel, d: &Delegate, window: &NSWindow, output: &
             d.update_view_snapshot()
                 .reason
                 .unwrap()
-                .contains("保留在 VoicePort")
+                .contains("「听写结果」复制")
         );
         assert!(d.ivars().update_commit.borrow().is_none());
     };

@@ -508,19 +508,22 @@ impl Delegate {
         self.verify_update_trace_field(retry_status["trace"]["trace_id"].as_str());
         assert!(self.automatic_install_allowed().is_ok());
         for choice in [
-            NSAlertFirstButtonReturn,
-            NSAlertSecondButtonReturn,
-            NSAlertSecondButtonReturn,
-            NSAlertFirstButtonReturn,
+            None,
+            Some(NSAlertSecondButtonReturn),
+            Some(NSAlertSecondButtonReturn),
+            Some(NSAlertThirdButtonReturn),
         ] {
+            if choice.is_some() {
+                self.with_controller(|c| c.transcript = "synthetic unsaved result".into());
+            }
             self.install_staged_with(
                 false,
                 |_, _, _, buttons| {
-                    assert_eq!(buttons, ["安装并重启", "稍后"]);
-                    choice
+                    assert_eq!(buttons, ["查看听写", "稍后", "放弃并安装"]);
+                    choice.expect("an idle install must not ask twice")
                 },
                 || {
-                    assert_eq!(choice, NSAlertFirstButtonReturn);
+                    assert_ne!(choice, Some(NSAlertSecondButtonReturn));
                     PathBuf::new() // Force a rejected handoff, never an installed path.
                 },
             );

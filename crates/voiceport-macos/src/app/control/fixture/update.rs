@@ -319,6 +319,6 @@ pub(super) fn verify_manual_installs(fixture: &Fixture<'_>, other: &Fixture<'_>,
         println!("offline {source} -> {id} {}", rows.last().unwrap()["event"]);
     }
     println!(
-        "PASS saved download ID locates direct confirmation, two deferrals and a later confirmation after socket removal"
+        "PASS saved download ID locates one-click install, two deferrals and explicit discard after socket removal"
     );
 }

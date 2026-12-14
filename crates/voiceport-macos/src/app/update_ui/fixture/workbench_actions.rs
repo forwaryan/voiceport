@@ -4,7 +4,6 @@ use objc2_foundation::NSPoint;
 
 pub(in crate::app::update_ui) struct WorkbenchActions {
     pub(in crate::app::update_ui) downloads: mpsc::Sender<mpsc::Sender<app_update::Result<Staged>>>,
-    pub(in crate::app::update_ui) manual_installs: Cell<u32>,
 }
 
 pub(super) fn verify(mtm: MainThreadMarker) {
@@ -30,10 +29,7 @@ fn verify_transitions(mtm: MainThreadMarker, narrow: bool, theme: &NSString) {
     let (checks, check_reply) = mpsc::channel();
     let (downloads, download_reply) = mpsc::channel();
     owner.configure_update_fixture(home.path().to_owned(), installed, checks);
-    owner.ivars().update.borrow_mut().workbench_fixture = Some(WorkbenchActions {
-        downloads,
-        manual_installs: Cell::new(0),
-    });
+    owner.ivars().update.borrow_mut().workbench_fixture = Some(WorkbenchActions { downloads });
 
     owner.build_context_menu();
     owner.prepare_context_menu();
@@ -90,17 +86,6 @@ fn verify_transitions(mtm: MainThreadMarker, narrow: bool, theme: &NSString) {
         assert!(window.makeFirstResponder(Some(responder)));
         assert_eq!(window.firstResponder().as_deref(), Some(responder));
     };
-    let count_installs = || {
-        owner
-            .ivars()
-            .update
-            .borrow()
-            .workbench_fixture
-            .as_ref()
-            .unwrap()
-            .manual_installs
-            .get()
-    };
     let assert_next = |button: &NSButton| {
         assert_eq!(window.firstResponder().as_deref(), Some(sidebar));
         if full_keyboard {
@@ -134,7 +119,10 @@ fn verify_transitions(mtm: MainThreadMarker, narrow: bool, theme: &NSString) {
             "a second press hit another action"
         );
         assert!(current().auto_install);
-        assert_eq!(count_installs(), 0);
+        assert_eq!(
+            current().trace_operation,
+            Some(diagnostics::Operation::Download)
+        );
         assert_next(&cancel);
         finish
     };
@@ -157,7 +145,10 @@ fn verify_transitions(mtm: MainThreadMarker, narrow: bool, theme: &NSString) {
         "a second press hit another action"
     );
     assert_eq!(current().phase, Ready);
-    assert_eq!(count_installs(), 0);
+    assert_eq!(
+        current().trace_operation,
+        Some(diagnostics::Operation::Download)
+    );
     assert_next(&check);
     if full_keyboard {
         window.selectNextKeyView(None);
@@ -165,7 +156,21 @@ fn verify_transitions(mtm: MainThreadMarker, narrow: bool, theme: &NSString) {
         assert_eq!(window.firstResponder().as_deref(), Some(responder));
     }
     assert_eq!(press(center(&install)).as_deref(), Some(&*install));
-    assert_eq!(count_installs(), 1);
+    // The controller isn't ready yet. A single explicit install must wait,
+    // ignore a duplicate callback, and remain cancellable.
+    let waiting = current();
+    assert_eq!(
+        waiting.trace_operation,
+        Some(diagnostics::Operation::Install)
+    );
+    assert!(waiting.auto_install && waiting.reason.is_some());
+    owner.install_staged_update(false);
+    owner.update_tick();
+    assert_eq!(current(), waiting);
+    assert_eq!(press(cancel_point).as_deref(), Some(&*cancel));
+    owner.update_tick();
+    assert!(!current().auto_install);
+    assert_eq!(current().trace_id, waiting.trace_id);
     assert!(owner.ivars().update_commit.borrow().is_none());
     window.close();
 }
