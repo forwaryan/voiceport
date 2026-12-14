@@ -6,31 +6,6 @@ use voiceport_control::trace::{DeliveryCheck, DeliveryGuard, DeliveryProgress};
 
 mod observations;
 
-// Use the real clipboard receiver for validation. Count the two effects
-// locally instead of calling NSPasteboard or posting a system key.
-struct Paste(Box<dyn PasteTarget>, Rc<Cell<(usize, usize)>>);
-impl PasteTarget for Paste {
-    fn check(&mut self) -> Result<(), Failure> {
-        self.0.check()
-    }
-    fn prepare(&mut self, _: &str) -> Result<(), Failure> {
-        self.check()?;
-        let (copies, posts) = self.1.get();
-        self.1.set((copies + 1, posts));
-        Ok(())
-    }
-    fn ready(&mut self) -> Result<bool, Failure> {
-        self.check().map(|_| true)
-    }
-    fn paste(&mut self) -> Result<(), Failure> {
-        self.check()?;
-        let (copies, posts) = self.1.get();
-        self.1.set((copies, posts + 1));
-        Ok(())
-    }
-    fn abandon(&mut self) {}
-}
-
 impl Fixture {
     pub(crate) fn shortcut_terminal() -> Self {
         let fixture = Self::field("Terminal input", "AXTextField", true, true);
@@ -55,6 +30,25 @@ impl Fixture {
         fixture
     }
 
+    pub(crate) fn read_only(height: f64) -> Self {
+        let fixture = Self::missing_field(false, false);
+        fixture.show_field(true);
+        fixture.resize_read_only(height);
+        fixture
+    }
+
+    pub(crate) fn resize_read_only(&self, height: f64) {
+        STATE.with_borrow_mut(|s| s.as_mut().unwrap().read_only_height = Some(height));
+    }
+
+    pub(crate) fn other_window(&self, changed: bool) {
+        STATE.with_borrow_mut(|slot| {
+            let state = slot.as_mut().unwrap();
+            state.window = if changed { OTHER_WINDOW } else { WINDOW };
+            state.owner = state.window;
+        });
+    }
+
     pub(crate) fn show_field(&self, visible: bool) {
         STATE.with_borrow_mut(|s| s.as_mut().unwrap().focus = if visible { COMPOSER } else { 0 });
     }
@@ -66,7 +60,8 @@ impl Fixture {
         counts: Rc<Cell<(usize, usize)>>,
     ) -> Result<(), String> {
         let pin = Rc::new(overlay_focus::ShortcutFocus::default());
-        if bundle() == ORCA {
+        if bundle() == ORCA || STATE.with_borrow(|s| s.as_ref().unwrap().read_only_height.is_some())
+        {
             pin.bind_window(&number(WINDOW)).unwrap();
         }
         original.shortcut = Some(pin.clone());
@@ -75,12 +70,8 @@ impl Fixture {
             let mut monitor = UserMonitor::start(None, None)?;
             pin.attach(pid, monitor.activity.clone())?;
             monitor.shortcut = Some(pin);
-            match capture_focus(pid, bundle().into(), monitor, None, None, None)? {
-                Captured::ClipboardPaste(target) => {
-                    Ok(Captured::ClipboardPaste(Box::new(Paste(target, counts))))
-                }
-                other => Ok(other),
-            }
+            STATE.with_borrow_mut(|s| s.as_mut().unwrap().paste_counts = Some(counts));
+            capture_focus(pid, bundle().into(), monitor, None, None, None)
         })
     }
 
@@ -206,7 +197,7 @@ impl Fixture {
         let mut monitor = UserMonitor::start(None, None)?;
         pin.attach(pid, monitor.activity.clone())?;
         monitor.shortcut = Some(pin.clone());
-        let field = focused(pid)?;
+        let field = focused(pid, Some(pin), None)?;
         pin.bind(&field)?;
         captured_target(pid, bundle().into(), field, monitor, false, None)
     }
@@ -247,10 +238,10 @@ impl Fixture {
                                 monitor,
                                 None,
                             )?;
-                            Captured::ClipboardPaste(Box::new(Paste(
-                                Box::new(target),
-                                counts.clone(),
-                            )))
+                            STATE.with_borrow_mut(|s| {
+                                s.as_mut().unwrap().paste_counts = Some(counts.clone())
+                            });
+                            Captured::ClipboardPaste(Box::new(target))
                         })
                     })
                     .unwrap();
@@ -296,7 +287,97 @@ impl Fixture {
         }
     }
 
+    fn verify_window_rechecks() {
+        // W1 from the route's precheck, then the two reads bracketing an
+        // empty tree scan. Mismatches on entry can stop before the scan.
+        for delayed in [true, false] {
+            for (reads, changed) in [
+                (vec![WINDOW, OTHER_WINDOW], true),
+                (vec![WINDOW, WINDOW, OTHER_WINDOW], true),
+                (vec![WINDOW, WINDOW, WINDOW], false),
+            ] {
+                let fixture = Self::missing_field(delayed, false);
+                let mut delivery = Delivery::new();
+                let counts = Rc::new(Cell::new((0, 0)));
+                fixture
+                    .begin_shortcut(&mut delivery, &mut Default::default(), counts.clone())
+                    .unwrap();
+                let scans = STATE.with_borrow(|s| s.as_ref().unwrap().empty_scans);
+                let full_scan = reads.len() == 3;
+                if delayed {
+                    STATE.with_borrow_mut(|s| s.as_mut().unwrap().window_script = reads.into());
+                    delivery.poll();
+                    // Even a return to W1 with a valid field cannot undo W2.
+                    fixture.show_field(true);
+                    delivery.poll();
+                    delivery.deliver("测", true);
+                } else {
+                    STATE.with_borrow_mut(|s| s.as_mut().unwrap().last_paste_reads = reads);
+                    delivery.deliver("测", true);
+                    assert_eq!(counts.get(), (1, 0));
+                    delivery.poll();
+                }
+                STATE.with_borrow(|s| {
+                    let state = s.as_ref().unwrap();
+                    assert!(state.window_script.is_empty() && state.last_paste_reads.is_empty());
+                    assert!(state.empty_scans >= scans + usize::from(full_scan));
+                });
+                assert_eq!(delivery.original_focus_unavailable(), changed);
+                assert_eq!(
+                    counts.get(),
+                    (usize::from(!delayed), usize::from(!delayed && !changed))
+                );
+                assert_eq!(
+                    delivery.receipt().submitted_operations,
+                    usize::from(!changed)
+                );
+                assert_eq!(fixture.readback().1, usize::from(delayed && !changed));
+                assert!(!delivery.has_pending());
+            }
+        }
+        {
+            let fixture = Self::missing_field(false, false);
+            let mut delivery = Delivery::new();
+            let counts = Rc::new(Cell::new((0, 0)));
+            fixture
+                .begin_shortcut(&mut delivery, &mut Default::default(), counts.clone())
+                .unwrap();
+            STATE.with_borrow_mut(|s| {
+                s.as_mut().unwrap().window_script = [WINDOW, OTHER_WINDOW].into()
+            });
+            delivery.deliver("测", true);
+            delivery.poll();
+            assert!(delivery.original_focus_unavailable());
+            assert_eq!(counts.get(), (0, 0));
+            assert_eq!(
+                (
+                    delivery.receipt().submitted_operations,
+                    fixture.readback().1
+                ),
+                (0, 0)
+            );
+        }
+        let fixture = Self::missing_field(true, false);
+        let mut delivery = Delivery::new();
+        let counts = Rc::new(Cell::new((0, 0)));
+        fixture
+            .begin_shortcut(&mut delivery, &mut Default::default(), counts.clone())
+            .unwrap();
+        STATE.with_borrow_mut(|s| s.as_mut().unwrap().window_script = [WINDOW, WINDOW, 0].into());
+        delivery.poll();
+        assert!(delivery.preparing_input() && !delivery.original_focus_unavailable());
+        fixture.show_field(true);
+        delivery.poll();
+        delivery.deliver("测", true);
+        assert_eq!(counts.get(), (0, 0));
+        assert_eq!(fixture.readback().1, 1);
+        println!(
+            "window rechecks: changed before copy 0/0, changed after copy 1/0, same window 1/1"
+        );
+    }
+
     pub(crate) fn verify_orca_routes() {
+        Self::verify_window_rechecks();
         for display in [false, true] {
             Self::verify_shortcut_windows(display);
         }

@@ -236,6 +236,21 @@ struct Bounds {
 }
 
 impl Bounds {
+    fn refresh_geometry(
+        &mut self,
+        geometry: crate::delivery::Geometry,
+        convert: impl Fn(core_graphics::geometry::CGRect) -> Option<NSRect>,
+    ) -> bool {
+        let fresh = self.update_input(
+            geometry.field.and_then(&convert),
+            geometry.caret.and_then(&convert),
+        );
+        if let Some(window) = geometry.window.and_then(convert) {
+            self.window = Some(window);
+        }
+        geometry.matched && fresh
+    }
+
     // After the marker expires or AX times out, the last known location
     // remains an exclusion only. Marking requires current geometry.
     fn update_input(&mut self, field: Option<NSRect>, caret: Option<NSRect>) -> bool {
@@ -338,9 +353,8 @@ impl Anchor {
                 };
             }
             Focus::External(focus) => {
-                let (field, window, caret) = if let Some(geometry) = binding {
-                    self.matched = geometry.matched;
-                    (geometry.field, geometry.window, geometry.caret)
+                let geometry = if let Some(geometry) = binding {
+                    geometry
                 } else if let Some(focus) = focus {
                     if self
                         .last_checked
@@ -352,19 +366,18 @@ impl Anchor {
                     let Some((field, window)) = focus.observe() else {
                         return false;
                     };
-                    (field, window, None)
+                    crate::delivery::Geometry {
+                        field,
+                        window,
+                        ..Default::default()
+                    }
                 } else {
                     self.matched = false;
                     return true;
                 };
-                let fresh = self.bounds.update_input(
-                    field.and_then(|r| screen_rect(mtm, r)),
-                    caret.and_then(|r| screen_rect(mtm, r)),
-                );
-                self.matched &= fresh;
-                if let Some(window) = window.and_then(|r| screen_rect(mtm, r)) {
-                    self.bounds.window = Some(window);
-                }
+                self.matched = self
+                    .bounds
+                    .refresh_geometry(geometry, |r| screen_rect(mtm, r));
             }
         }
         self.application.isActive()
@@ -374,12 +387,16 @@ impl Anchor {
 // AX uses the upper-left of the primary display, AppKit the lower-left.
 fn screen_rect(mtm: MainThreadMarker, r: core_graphics::geometry::CGRect) -> Option<NSRect> {
     let primary_top = top(NSScreen::screens(mtm).firstObject()?.frame());
-    Some(rect(
+    Some(convert_rect(primary_top, r))
+}
+
+fn convert_rect(primary_top: f64, r: core_graphics::geometry::CGRect) -> NSRect {
+    rect(
         r.origin.x,
         primary_top - r.origin.y - r.size.height,
         r.size.width,
         r.size.height,
-    ))
+    )
 }
 
 fn screens(mtm: MainThreadMarker) -> Vec<Screen> {

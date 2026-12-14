@@ -220,7 +220,15 @@ impl ClipboardFocus {
                 Ok(())
             }
             (_, Err(failure)) => Err(failure),
-            (None, Ok(_)) => Err(Failure::FocusElementChanged),
+            (None, Ok(current)) => {
+                if let Some(pin) = shortcut {
+                    // First evidence of a field prevents this window-only paste.
+                    // Only a different identity proves that the user switched.
+                    pin.bind(&current)?;
+                    return Err(Failure::Focus);
+                }
+                Err(Failure::FocusElementChanged)
+            }
         }
     }
 }
@@ -298,7 +306,11 @@ impl ClipboardTarget {
         }
         self.focus
             .validate(pid, &bundle, self.monitor.shortcut.as_deref(), || {
-                focused(pid)
+                focused(
+                    pid,
+                    self.monitor.shortcut.as_deref(),
+                    Some(&self.focus.window),
+                )
             })?;
         let expected = self.owned_clipboard.unwrap_or(self.initial_clipboard);
         if expected < 0 || clipboard_count() != expected {
@@ -314,15 +326,17 @@ impl PasteTarget for ClipboardTarget {
     }
 
     fn prepare(&mut self, text: &str) -> Result<(), Failure> {
-        #[cfg(test)]
-        assert!(
-            !acceptance_fixture::active(),
-            "synthetic capture cannot use the system clipboard"
-        );
         if self.owned_clipboard.is_some() || self.attempted {
             return Err(Failure::Ended);
         }
         self.validate()?;
+        #[cfg(test)]
+        if acceptance_fixture::active() {
+            acceptance_fixture::record_copy();
+            self.owned_clipboard = Some(clipboard_count());
+            self.prepared_at = Some(Instant::now());
+            return self.validate();
+        }
         let board = NSPasteboard::generalPasteboard();
         let count = board.clearContents();
         self.owned_clipboard = Some(count);
@@ -340,6 +354,10 @@ impl PasteTarget for ClipboardTarget {
     fn ready(&mut self) -> Result<bool, Failure> {
         self.validate()?;
         let elapsed = self.prepared_at.ok_or(Failure::PasteRequest)?.elapsed();
+        #[cfg(test)]
+        if acceptance_fixture::active() {
+            return Ok(true);
+        }
         paste_ready(elapsed, modifiers::physical())
     }
 
@@ -347,28 +365,38 @@ impl PasteTarget for ClipboardTarget {
         if self.attempted || !self.ready()? {
             return Err(Failure::PasteRequest);
         }
+        #[cfg(test)]
+        if acceptance_fixture::active() {
+            acceptance_fixture::before_paste();
+            return self.finish_paste(|_| acceptance_fixture::record_paste());
+        }
         // Allocate both events before either is sent. No Return, Delete or
         // synthetic mouse event; plain text was sanitized by the shared policy.
         let key = paste_key::current().ok_or(Failure::Event)?;
         let (_source, down, up) = paste_events(key)?;
-        // Recheck after event construction and target validation too. A newly
-        // held modifier stops this request; it must not trigger a second paste.
-        if !self.ready()? {
-            return Err(Failure::PasteRequest);
-        }
-        self.attempted = true;
-        self.prepared_at = None;
-        unsafe {
-            CGEventPostToPid(self.pid, down.0);
-            CGEventPostToPid(self.pid, up.0);
-        }
-        Ok(())
+        self.finish_paste(|pid| unsafe {
+            CGEventPostToPid(pid, down.0);
+            CGEventPostToPid(pid, up.0);
+        })
     }
 
     fn abandon(&mut self) {
         self.prepared_at = None;
         // Leave the final text for manual recovery. Never read the previous
         // clipboard, restore a stale value or overwrite a newer clipboard owner.
+    }
+}
+
+impl ClipboardTarget {
+    fn finish_paste(&mut self, post: impl FnOnce(libc::pid_t)) -> Result<(), Failure> {
+        // Recheck after constructing both events, immediately before posting.
+        if !self.ready()? {
+            return Err(Failure::PasteRequest);
+        }
+        self.attempted = true;
+        self.prepared_at = None;
+        post(self.pid);
+        Ok(())
     }
 }
 
@@ -380,7 +408,7 @@ mod tests {
     fn status_overlay_first_generic_range_survives_capability_checks_and_paste() {
         let prefs = Box::leak(Box::new(crate::acceptance::tests::preferences()));
         let _fixture = acceptance_fixture::Fixture::new(prefs);
-        let field = focused(prefs.orca_pid).unwrap();
+        let field = focused(prefs.orca_pid, None, None).unwrap();
         let pin = overlay_focus::ShortcutFocus::default();
         assert!(!needs_compatibility(&field, Some(&pin)).unwrap());
         assert_eq!(

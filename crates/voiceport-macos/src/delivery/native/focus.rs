@@ -163,6 +163,7 @@ pub(super) struct Resolved {
 pub(super) fn resolve(
     pid: libc::pid_t,
     shortcut: Option<&overlay_focus::ShortcutFocus>,
+    expected_window: Option<&OwnedCf>,
 ) -> Result<Resolved, Failure> {
     let tree = NativeTree {
         started: Instant::now(),
@@ -170,9 +171,13 @@ pub(super) fn resolve(
     #[cfg(test)]
     if let Some(direct) = acceptance_fixture::application_element(pid, "AXFocusedUIElement") {
         return match direct {
-            Err(Failure::FocusRead(status)) if missing_application_focus(status) => {
-                resolve_window(&tree, || application_window(pid), status, shortcut)
-            }
+            Err(Failure::FocusRead(status)) if missing_application_focus(status) => resolve_window(
+                &tree,
+                || application_window(pid),
+                status,
+                shortcut,
+                expected_window,
+            ),
             other => other.map(|element| Resolved {
                 element,
                 source: "application",
@@ -194,7 +199,13 @@ pub(super) fn resolve(
         Err(status) if missing_application_focus(status) => status,
         Err(status) => return Err(Failure::FocusRead(status)),
     };
-    resolve_window(&tree, || tree.window(&application), missing, shortcut)
+    resolve_window(
+        &tree,
+        || tree.window(&application),
+        missing,
+        shortcut,
+        expected_window,
+    )
 }
 
 fn resolve_window(
@@ -202,8 +213,14 @@ fn resolve_window(
     read_window: impl Fn() -> Result<OwnedCf, Failure>,
     missing: i32,
     shortcut: Option<&overlay_focus::ShortcutFocus>,
+    expected_window: Option<&OwnedCf>,
 ) -> Result<Resolved, Failure> {
     let original = read_window()?;
+    // Preparation and paste also have their own fixed window, including when
+    // no shortcut pin exists. Never turn its replacement into missing focus.
+    if expected_window.is_some_and(|expected| !tree.same(expected, &original)) {
+        return Err(Failure::FocusElementChanged);
+    }
     // A completed empty scan still fixes the window for preparation or paste.
     // Retain it even if the second window read is temporarily unavailable.
     if let Some(pin) = shortcut {

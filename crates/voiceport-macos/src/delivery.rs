@@ -375,10 +375,6 @@ impl Delivery {
         self.failure_check == Some(DeliveryCheck::TargetCapture)
     }
 
-    pub(crate) fn terminal_selection_refused(&self) -> bool {
-        self.method == Some("terminal") && self.failure == Some(Failure::Selection)
-    }
-
     pub(crate) fn original_focus_unavailable(&self) -> bool {
         self.failure_check == Some(DeliveryCheck::MenuFocusRestore)
             || matches!(
@@ -419,6 +415,12 @@ impl Delivery {
             Ok(()) => success.to_owned(),
             Err(failure) => {
                 self.failure = Some(failure);
+                // A failed paste verification already ended the target. Do
+                // not keep its monitor alive just to observe the HUD.
+                if let Some(Session::MenuPaste(paste)) = &self.session {
+                    self.receipt = paste.receipt();
+                    self.session = None;
+                }
                 failure.message()
             }
         }

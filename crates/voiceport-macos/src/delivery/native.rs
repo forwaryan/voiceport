@@ -260,12 +260,12 @@ fn set(element: CFTypeRef, name: &str, value: CFTypeRef) -> Result<(), Failure> 
     }
 }
 
-fn focused(pid: libc::pid_t) -> Result<OwnedCf, Failure> {
-    #[cfg(test)]
-    if let Some(element) = acceptance_fixture::application_element(pid, "AXFocusedUIElement") {
-        return element;
-    }
-    focus::resolve(pid, None).map(|resolved| resolved.element)
+fn focused(
+    pid: libc::pid_t,
+    shortcut: Option<&overlay_focus::ShortcutFocus>,
+    window: Option<&OwnedCf>,
+) -> Result<OwnedCf, Failure> {
+    focus::resolve(pid, shortcut, window).map(|resolved| resolved.element)
 }
 
 fn history_role_safe(element: &OwnedCf) -> bool {
@@ -308,7 +308,9 @@ pub(super) fn history_focus(
     let pid = app.processIdentifier();
     let bundle = bundle_identifier(&app);
     let safe = pid == unsafe { libc::getpid() }
-        || (pid > 0 && trusted() && focused(pid).is_ok_and(|element| history_role_safe(&element)));
+        || (pid > 0
+            && trusted()
+            && focused(pid, None, None).is_ok_and(|element| history_role_safe(&element)));
     history_observation(expected, pid, &bundle, safe)
 }
 
@@ -350,7 +352,7 @@ pub(super) fn diagnose_application(pid: libc::pid_t) -> serde_json::Value {
 }
 
 fn inspect_focus(pid: libc::pid_t, mut result: serde_json::Value) -> serde_json::Value {
-    let resolved = match focus::resolve(pid, None) {
+    let resolved = match focus::resolve(pid, None, None) {
         Ok(resolved) => resolved,
         Err(failure) => {
             if let Failure::FocusRead(status) = failure {
@@ -406,7 +408,7 @@ pub(super) fn self_test_fixture_focused() -> bool {
     if bundle != "io.github.forwaryan.voiceport.input-fixture" {
         return false;
     }
-    let Ok(element) = focused(pid) else {
+    let Ok(element) = focused(pid, None, None) else {
         return false;
     };
     attribute(element.0, "AXIdentifier")
@@ -538,18 +540,13 @@ fn waiting_for_focus(failure: Failure, elapsed: Duration) -> bool {
 impl Preparation for FocusPreparation {
     fn poll(&mut self) -> Result<Option<Captured>, Failure> {
         self.check()?;
-        let element = match focused(self.pid) {
+        let shortcut = self.monitor.as_ref().and_then(|m| m.shortcut.as_deref());
+        let element = match focused(self.pid, shortcut, Some(&self.window)) {
             Ok(element) => element,
             Err(failure) if waiting_for_focus(failure, self.started.elapsed()) => {
                 return Ok(None);
             }
-            Err(failure)
-                if self
-                    .monitor
-                    .as_ref()
-                    .and_then(|m| m.shortcut.as_ref())
-                    .is_some_and(|pin| pin.pinned()) =>
-            {
+            Err(failure) if shortcut.is_some_and(|pin| pin.pinned()) => {
                 return Err(failure);
             }
             Err(failure)
@@ -686,8 +683,7 @@ fn capture_focus(
     original_application: Option<&mut super::OriginalApplication>,
     menu_focus: Option<&overlay_focus::MenuFocus>,
 ) -> Result<Captured, Failure> {
-    let resolved = focus::resolve(pid, monitor.shortcut.as_deref());
-    let element = match resolved.map(|focus| focus.element) {
+    let element = match focused(pid, monitor.shortcut.as_deref(), None) {
         Ok(element) if menu_focus.is_none_or(|focus| focus.matches(&element)) => element,
         Ok(_) => return Err(Failure::FocusElementChanged),
         Err(failure)
@@ -742,7 +738,7 @@ pub(super) fn capture_repaste(expected: &model::ApplicationTarget) -> Result<Cap
         return Err(Failure::FocusApplicationChanged);
     }
     let monitor = UserMonitor::start(None, None)?;
-    let element = focused(pid)?;
+    let element = focused(pid, None, None)?;
     captured_target(pid, bundle, element, monitor, true, None)
 }
 
@@ -1219,7 +1215,7 @@ impl NativeTarget {
             if pid != self.pid || bundle != self.bundle {
                 return Err(Failure::FocusApplicationChanged);
             }
-            let current = focused(pid)?;
+            let current = focused(pid, self.shortcut(), None)?;
             if unsafe { CFEqual(current.0, self.element.0) } == 0 {
                 return Err(Failure::FocusElementChanged);
             }

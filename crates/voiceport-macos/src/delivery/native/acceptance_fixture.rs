@@ -23,6 +23,11 @@ struct State {
     focus: i64,
     missing_focus: i32,
     switch_after_window_reads: Option<usize>,
+    window_script: std::collections::VecDeque<i64>,
+    last_paste_reads: Vec<i64>,
+    empty_scans: usize,
+    read_only_height: Option<f64>,
+    paste_counts: Option<Rc<Cell<(usize, usize)>>>,
     owner: i64,
     launch: f64,
     text: String,
@@ -66,6 +71,11 @@ impl Fixture {
                 focus: COMPOSER,
                 missing_focus: AX_NO_VALUE,
                 switch_after_window_reads: None,
+                window_script: Default::default(),
+                last_paste_reads: Vec::new(),
+                empty_scans: 0,
+                read_only_height: None,
+                paste_counts: None,
                 owner: WINDOW,
                 launch: 1.0,
                 text: String::new(),
@@ -194,6 +204,40 @@ pub(super) fn web_content(element: CFTypeRef) -> Option<bool> {
     })
 }
 
+pub(super) fn record_copy() {
+    STATE.with_borrow(|s| {
+        let counts = s
+            .as_ref()
+            .unwrap()
+            .paste_counts
+            .as_ref()
+            .expect("unexpected synthetic clipboard write");
+        let (copies, posts) = counts.get();
+        counts.set((copies + 1, posts));
+    });
+}
+
+pub(super) fn before_paste() {
+    STATE.with_borrow_mut(|s| {
+        let state = s.as_mut().unwrap();
+        assert!(state.window_script.is_empty());
+        state.window_script = std::mem::take(&mut state.last_paste_reads).into();
+    });
+}
+
+pub(super) fn record_paste() {
+    STATE.with_borrow(|s| {
+        let counts = s
+            .as_ref()
+            .unwrap()
+            .paste_counts
+            .as_ref()
+            .expect("unexpected synthetic paste request");
+        let (copies, posts) = counts.get();
+        counts.set((copies, posts + 1));
+    });
+}
+
 pub(super) fn active() -> bool {
     STATE.with_borrow(Option::is_some)
 }
@@ -271,6 +315,13 @@ pub(super) fn application_element(pid: i32, key: &str) -> Option<Result<OwnedCf,
         slot.as_mut().map(|state| {
             assert_eq!(pid, state.prefs.orca_pid);
             let handle = match key {
+                "AXFocusedWindow" if !state.window_script.is_empty() => {
+                    let value = state.window_script.pop_front().unwrap();
+                    if value == 0 {
+                        return Err(Failure::FocusRead(AX_NO_VALUE));
+                    }
+                    value
+                }
                 "AXFocusedWindow" if state.window == 0 => {
                     return Err(Failure::FocusRead(AX_NO_VALUE));
                 }
@@ -305,6 +356,26 @@ pub(super) fn attribute(element: CFTypeRef, name: &str) -> Option<Result<OwnedCf
             return Some(Err(AX_NO_VALUE));
         }
         let value = match (handle(element), name) {
+            (COMPOSER, "AXEditable") if state.read_only_height.is_some() => {
+                owned(core_foundation::boolean::CFBoolean::false_value())
+            }
+            (COMPOSER, "AXPosition") if state.read_only_height.is_some() => {
+                let point = core_graphics::geometry::CGPoint::new(
+                    0.,
+                    900. - state.read_only_height.unwrap(),
+                );
+                OwnedCf::new(unsafe { AXValueCreate(1, std::ptr::from_ref(&point).cast()) })
+                    .unwrap()
+            }
+            (COMPOSER, "AXSize") if state.read_only_height.is_some() => {
+                let size =
+                    core_graphics::geometry::CGSize::new(1440., state.read_only_height.unwrap());
+                OwnedCf::new(unsafe { AXValueCreate(2, std::ptr::from_ref(&size).cast()) }).unwrap()
+            }
+            (WINDOW | OTHER_WINDOW, "AXChildren") => {
+                state.empty_scans += 1;
+                return Some(Err(AX_UNSUPPORTED));
+            }
             (WINDOW | OTHER_WINDOW, "AXTitle") => string(&state.prefs.orca_window_title),
             (WINDOW, "AXIdentifier") => string(&format!(
                 "voiceport-acceptance-{}-window",

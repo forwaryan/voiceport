@@ -6,7 +6,7 @@
 
 - **规则**　从首次解析窗口开始，分别在空搜索结束后、准备期间和投递已拒绝后改变目标。在没有预览、没有额外测试引用时，分别核对提示、复制、请求、接收和结果保留。
 - **原因**　从准备函数开始测试会漏掉此前读到的窗口。已固定的无控件粘贴与仍在等控件的准备阶段对晚到输入框处理不同。测试持有原绑定还会掩盖终端停止监听后旧提示无法撤下的问题。
-- **证据**　[PR #184 首版](https://github.com/forwaryan/voiceport/pull/184/commits/9faed409d76bc425e47a533aa2565dafbc2da62a) 静态复核发现，空搜索丢失原窗口、无控件粘贴已不可用却仍提示未确认，终端空队列拒写后原绑定释放。修订在解析时保留窗口，按实际粘贴条件告警，拒写后仅观察身份。对应合成用例见 [gui-delivery](../crates/voiceport-macos/src/controller.rs)，不代表真实应用接收。
+- **证据**　[PR #184 首版](https://github.com/forwaryan/voiceport/pull/184/commits/9faed409d76bc425e47a533aa2565dafbc2da62a) 静态复核发现，空搜索丢失原窗口、无控件粘贴已不可用却仍提示未确认，终端空队列拒写后原绑定释放。修订在解析时保留窗口，按实际粘贴条件告警，拒写后仅观察身份。[后续版本](https://github.com/forwaryan/voiceport/pull/184/commits/bea2b221b8a698db6ac55552cb1a5ac5edeefa4c) 的空队列回归通过后，静态复核又发现预览和停录会先释放监听，准备重试和粘贴终检也会再次搜索。补修将身份观察前移到启动阶段，并在每次搜索复核窗口。对应合成用例见 [gui-delivery](../crates/voiceport-macos/src/controller.rs) 和 [orca-input-routes](../crates/voiceport-macos/src/delivery/native/acceptance_fixture/orca_routes.rs)，不代表真实应用接收。
 
 ## 更新包长度诊断要从传输入口复查（2026-12-14）
 

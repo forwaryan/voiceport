@@ -21,18 +21,15 @@ pub(crate) struct Geometry {
     pub matched: bool,
 }
 
-/// The monitor for one shortcut owns these identities. Polling uses fresh AX
-/// receivers so its shorter timeout never changes a delivery handle.
+/// Only the monitor owns delivery state. The GUI shares a passive view of the
+/// original identities, never the input listener or permission to write.
 #[derive(Default)]
 pub struct ShortcutFocus {
-    field: OnceCell<OwnedCf>,
-    window: OnceCell<OwnedCf>,
+    watch: Rc<DismissalWatch>,
     selection: Cell<Option<TextRange>>,
     writing: Cell<bool>,
     window_only_paste: Cell<bool>,
     failure: Cell<Option<Failure>>,
-    pid: Cell<i32>,
-    last_checked: Cell<Option<Instant>>,
     activity: OnceCell<Rc<InputActivity>>,
     geometry: Cell<Geometry>,
     positioned: Cell<Option<Instant>>,
@@ -57,10 +54,10 @@ impl ShortcutFocus {
             ..Self::default()
         };
         if let Some(window) = window {
-            let _ = focus.window.set(window);
+            let _ = focus.watch.window.set(window);
         }
         if let Some(field) = field {
-            let _ = focus.field.set(field);
+            let _ = focus.watch.field.set(field);
         }
         Some(Rc::new(focus))
     }
@@ -69,8 +66,8 @@ impl ShortcutFocus {
         self.activity
             .set(activity)
             .map_err(|_| Failure::FocusElementChanged)?;
-        self.pid.set(pid);
-        if self.window.get().is_some() {
+        self.watch.pid.set(pid);
+        if self.watch.window.get().is_some() {
             #[cfg(test)]
             if acceptance_fixture::active() {
                 return self.bind_window(&application_window(pid)?);
@@ -89,17 +86,17 @@ impl ShortcutFocus {
     }
 
     pub(super) fn pinned(&self) -> bool {
-        self.field.get().is_some()
+        self.watch.field.get().is_some()
     }
 
     pub(super) fn bind(&self, field: &OwnedCf) -> Result<(), Failure> {
-        Self::bind_identity(&self.field, field)
+        Self::bind_identity(&self.watch.field, field)
     }
 
     // Carbon, delayed preparation, clipboard capture and observation share
     // the first known window, even when no field is exposed yet.
     pub(super) fn bind_window(&self, window: &OwnedCf) -> Result<(), Failure> {
-        Self::bind_identity(&self.window, window)
+        Self::bind_identity(&self.watch.window, window)
     }
 
     fn bind_identity(slot: &OnceCell<OwnedCf>, current: &OwnedCf) -> Result<(), Failure> {
@@ -173,32 +170,26 @@ impl ShortcutFocus {
     }
 
     pub(crate) fn observe(&self, now: Instant, display: bool, mark: bool) {
-        if self.lost_focus()
-            || self.last_checked.get().is_some_and(|last| {
-                now.saturating_duration_since(last) < Duration::from_millis(300)
-            })
-        {
+        if !self.watch.due(now) {
             return;
         }
-        self.last_checked.set(Some(now));
         self.geometry.set(Geometry::default());
         let deadline = read_deadline();
-        match current_focus(self.pid.get(), deadline) {
+        match current_focus(self.watch.pid.get(), deadline) {
             Ok((field, window)) => self.compare(field, window, deadline, display, mark),
-            Err(failure) => self.failure.set(Some(failure)),
+            Err(failure) => self.lose_focus(failure),
         }
     }
 
-    pub(crate) fn dismissal_watch(&self) -> DismissalWatch {
-        let retain =
-            |element: &OwnedCf| OwnedCf(unsafe { core_foundation::base::CFRetain(element.0) });
-        DismissalWatch {
-            pid: self.pid.get(),
-            field: self.field.get().map(retain),
-            window: self.window.get().map(retain),
-            last_checked: Cell::new(self.last_checked.get()),
-            lost: Cell::new(self.lost_focus()),
-        }
+    pub(crate) fn dismissal_watch(&self, rejected: bool) -> Option<Rc<DismissalWatch>> {
+        // A first-frame refusal without a known field still gets its warning,
+        // but must not adopt the next field as its identity.
+        (self.watch.pid.get() > 0 && (!rejected || self.pinned())).then(|| self.watch.clone())
+    }
+
+    fn lose_focus(&self, failure: Failure) {
+        self.watch.lost.set(true);
+        self.failure.set(Some(failure));
     }
 
     fn compare(
@@ -212,7 +203,7 @@ impl ShortcutFocus {
         if let Some(current) = &window
             && self.bind_window(current).is_err()
         {
-            self.failure.set(Some(Failure::FocusElementChanged));
+            self.lose_focus(Failure::FocusElementChanged);
             return;
         }
         // Preparation can be paused while releasing the microphone. Preserve
@@ -220,7 +211,7 @@ impl ShortcutFocus {
         if let Some(field) = &field
             && let Err(failure) = self.bind(field)
         {
-            self.failure.set(Some(failure));
+            self.lose_focus(failure);
             return;
         }
         // Keep watching identity after selection refusal. Never authorize
@@ -248,7 +239,7 @@ impl ShortcutFocus {
         }
         let matched = current.is_some()
             && !self.invalidated()
-            && (self.window.get().is_none() || window.is_some());
+            && (self.watch.window.get().is_none() || window.is_some());
         let bounds = |owner: &OwnedCf| focus::bounds_rect(|key| read(owner, key, deadline));
         let field_bounds = field.as_ref().and_then(bounds);
         let mut geometry = Geometry {
@@ -281,14 +272,16 @@ impl ShortcutFocus {
     }
 }
 
-// After a terminal refusal the session and its input monitors are gone. Keep
-// only the original identities needed to dismiss the still-recording HUD.
+// The GUI holds this until transcription ends. After capture refuses a field
+// or a monitor drops, it can compare identities and read exclusion bounds only.
+#[derive(Default)]
 pub(crate) struct DismissalWatch {
-    pid: i32,
-    field: Option<OwnedCf>,
-    window: Option<OwnedCf>,
+    pid: Cell<i32>,
+    field: OnceCell<OwnedCf>,
+    window: OnceCell<OwnedCf>,
     last_checked: Cell<Option<Instant>>,
     lost: Cell<bool>,
+    exclusion: Cell<Option<CGRect>>,
 }
 
 impl DismissalWatch {
@@ -296,26 +289,49 @@ impl DismissalWatch {
         self.lost.get()
     }
 
-    pub(crate) fn observe(&self, now: Instant) {
+    fn due(&self, now: Instant) -> bool {
         if self.lost_focus()
             || self.last_checked.get().is_some_and(|last| {
                 now.saturating_duration_since(last) < Duration::from_millis(300)
             })
         {
-            return;
+            return false;
         }
         self.last_checked.set(Some(now));
-        let changed = |original: &Option<OwnedCf>, current: Option<OwnedCf>| {
+        true
+    }
+
+    pub(crate) fn geometry(&self) -> Geometry {
+        Geometry {
+            field: self.exclusion.get(),
+            ..Geometry::default()
+        }
+    }
+
+    pub(crate) fn observe(&self, now: Instant, display: bool) {
+        if !self.due(now) {
+            return;
+        }
+        let deadline = read_deadline();
+        let Ok((field, window)) = current_focus(self.pid.get(), deadline) else {
+            self.lost.set(true);
+            return;
+        };
+        let changed = |original: &OnceCell<OwnedCf>, current: &Option<OwnedCf>| {
             original
-                .as_ref()
-                .zip(current)
+                .get()
+                .zip(current.as_ref())
                 .is_some_and(|(a, b)| unsafe { CFEqual(a.0, b.0) == 0 })
         };
-        self.lost
-            .set(match current_focus(self.pid, read_deadline()) {
-                Ok((field, window)) => changed(&self.field, field) || changed(&self.window, window),
-                Err(failure) => failure == Failure::FocusApplicationChanged,
-            });
+        if changed(&self.field, &field) || changed(&self.window, &window) {
+            self.lost.set(true);
+        } else if display
+            && self.field.get().is_some()
+            && let Some(field) = field
+            && let Some(rect) = focus::bounds_rect(|key| read(&field, key, deadline))
+        {
+            self.exclusion.set(Some(rect));
+        }
     }
 }
 
@@ -325,7 +341,10 @@ fn current_focus(
 ) -> Result<(Option<OwnedCf>, Option<OwnedCf>), Failure> {
     #[cfg(test)]
     if acceptance_fixture::active() {
-        return Ok((focused(pid).ok(), application_window(pid).ok()));
+        return Ok((
+            application_element(pid, "AXFocusedUIElement").ok(),
+            application_window(pid).ok(),
+        ));
     }
     let Some(front) = NSWorkspace::sharedWorkspace().frontmostApplication() else {
         return Ok((None, None));

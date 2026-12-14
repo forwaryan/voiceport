@@ -159,6 +159,9 @@ fn main() {
     for case in cases {
         objc2::rc::autoreleasepool(|_| {
             controller::stop_failure_regression::run(case, main_thread);
+            if case == "gui-delivery" {
+                status_overlay_panel::fixture::verify_read_only_refresh();
+            }
         });
     }
     println!("stop_failure: all selected cases passed; 0 failed");

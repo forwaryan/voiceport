@@ -433,7 +433,7 @@ pub struct Controller {
     gui_owns_delivery: bool,
     overlay_origin_pid: Option<i32>,
     shortcut_focus: std::rc::Weak<crate::delivery::ShortcutFocus>,
-    shortcut_watch: Option<crate::delivery::DismissalWatch>,
+    shortcut_watch: Option<std::rc::Rc<crate::delivery::DismissalWatch>>,
     shortcut_start: Option<(u64, ShortcutStart)>,
     gui_diagnostics: GuiDiagnostics,
     stop_failure: Option<String>,
@@ -767,12 +767,12 @@ impl Controller {
     }
 
     fn observe_shortcut_at(&self, now: Instant, display: impl FnOnce() -> bool) {
-        if let Some(watch) = &self.shortcut_watch {
-            watch.observe(now);
-        } else if let Some(pin) = self.shortcut_focus.upgrade() {
+        if let Some(pin) = self.shortcut_focus.upgrade() {
             let mark = matches!(self.state.phase, Phase::Permissions | Phase::Recording)
                 && self.delivery.target_hint() == crate::status_overlay::TargetHint::Field;
             pin.observe(now, display(), mark);
+        } else if let Some(watch) = &self.shortcut_watch {
+            watch.observe(now, display());
         }
     }
 
@@ -787,15 +787,16 @@ impl Controller {
             .shortcut_focus
             .upgrade()
             .filter(|_| matches!(start, Some(ShortcutStart::Accepted)) && self.gui_owns_delivery);
+        let watch = self
+            .shortcut_watch
+            .as_ref()
+            .filter(|_| start.is_some() && self.gui_owns_delivery);
         let attempt = self.gui_receipt.as_ref().filter(|_| {
-            rejected
-                || !self.gui_owns_delivery
-                || (!self.delivery.original_focus_unavailable()
-                    && !pin.as_ref().is_some_and(|pin| pin.lost_focus())
-                    && !self
-                        .shortcut_watch
-                        .as_ref()
-                        .is_some_and(|watch| watch.lost_focus()))
+            !watch.is_some_and(|watch| watch.lost_focus())
+                && (rejected
+                    || !self.gui_owns_delivery
+                    || (!self.delivery.original_focus_unavailable()
+                        && !pin.as_ref().is_some_and(|pin| pin.lost_focus())))
         });
         let mut snapshot = crate::status_overlay::Snapshot::project(
             &self.state,
@@ -825,7 +826,10 @@ impl Controller {
         } else if start.is_some() && snapshot.stage.is_some() {
             // Copy only coordinates and match state. No controller borrow or AX
             // handle escapes with a snapshot retained by a delayed callback.
-            snapshot.focus = pin.as_ref().map(|pin| pin.geometry());
+            snapshot.focus = pin
+                .as_ref()
+                .map(|pin| pin.geometry())
+                .or_else(|| watch.map(|watch| watch.geometry()));
             if matches!(self.state.phase, Phase::Permissions | Phase::Recording) {
                 snapshot.hint = Some(if !self.gui_owns_delivery {
                     TargetHint::PanelOnly
@@ -1784,6 +1788,14 @@ impl Controller {
             use crate::status_overlay::TargetHint;
             let rejected = self.gui_owns_delivery && self.delivery.capture_failed();
             if prepared.is_some() {
+                // Preserve identities before any preview, stop flush or idle
+                // check can synchronously release the delivery monitor.
+                if self.gui_owns_delivery && !self.delivery.original_focus_unavailable() {
+                    self.shortcut_watch = original
+                        .shortcut
+                        .as_ref()
+                        .and_then(|pin| pin.dismissal_watch(rejected));
+                }
                 let start = if rejected {
                     ShortcutStart::WithoutInput
                 } else {
@@ -3334,10 +3346,11 @@ impl Controller {
     fn update_paste_warning(&mut self) {
         if self.state.phase == Phase::Recording
             && self.message == crate::delivery::PASTE_RECORDING
-            && self
-                .shortcut_focus
-                .upgrade()
-                .is_some_and(|pin| pin.paste_unavailable())
+            && (self.delivery.target_hint() == crate::status_overlay::TargetHint::Unavailable
+                || self
+                    .shortcut_focus
+                    .upgrade()
+                    .is_some_and(|pin| pin.paste_unavailable()))
         {
             self.message = "正在录音，无法自动写入，结束后可从面板复制。".into();
             self.delivery_status = self.message.clone();
@@ -3345,8 +3358,6 @@ impl Controller {
     }
 
     fn poll_delivery(&mut self) {
-        // An idle terminal poll can release the last monitor before returning.
-        let pin = self.shortcut_focus.upgrade();
         let status = if self.capture_suspends_preview() && !self.opening_microphone() {
             None
         } else {
@@ -3360,14 +3371,6 @@ impl Controller {
                 .gui_receipt
                 .as_ref()
                 .is_some_and(|receipt| receipt.transcription != TranscriptionState::Pending);
-        if !settled
-            && self.gui_owns_delivery
-            && self.delivery.terminal_selection_refused()
-            && self.shortcut_watch.is_none()
-            && let Some(pin) = pin
-        {
-            self.shortcut_watch = Some(pin.dismissal_watch());
-        }
         self.observe_gui_delivery(settled);
         if let Some(status) = status {
             self.delivery_status = status;
@@ -3910,6 +3913,52 @@ pub(crate) mod stop_failure_regression {
         assert_eq!(c.language, "en");
         worker.thread.join().unwrap();
     }
+    // Called on the OS main thread by stop_failure. Feed the live controller
+    // snapshots to the normal display policy without opening a native window.
+    pub(crate) fn read_only_refresh(mut refresh: impl FnMut(crate::status_overlay::Snapshot)) {
+        use crate::delivery::AcceptanceFixture;
+        use crate::status_overlay::TargetHint;
+        use std::rc::Rc;
+        let mut c = Controller::new();
+        c.automatic = true;
+        let app = ApplicationTarget {
+            pid: 42,
+            bundle: "test.editor".into(),
+        };
+        let fixture = AcceptanceFixture::read_only(900.);
+        let counts = Rc::new(std::cell::Cell::new((0, 0)));
+        let (generation, _) = c
+            .prepare_gui_start(
+                GuiStartOrigin::Shortcut(Some(&app)),
+                None,
+                |delivery, _, original| fixture.begin_shortcut(delivery, original, counts.clone()),
+                |_| None,
+            )
+            .unwrap();
+        assert!(c.delivery.capture_failed() && c.shortcut_focus.upgrade().is_none());
+        let watch = Rc::downgrade(c.shortcut_watch.as_ref().unwrap());
+        c.capture_started(generation, false, None, None);
+        let now = Instant::now();
+        for tick in 0..4 {
+            match tick {
+                1 => fixture.resize_read_only(860.),
+                2 => fixture.change_focus(),
+                3 => fixture.show_field(true),
+                _ => {}
+            }
+            c.poll();
+            c.observe_shortcut_at(now + Duration::from_secs(tick * 3), || true);
+            let snapshot = c.overlay_snapshot();
+            assert_eq!(snapshot.hint, (tick < 2).then_some(TargetHint::Unavailable));
+            refresh(snapshot);
+        }
+        c.delivery.deliver("测", true);
+        assert_eq!(c.delivery.receipt().submitted_operations, 0);
+        assert_eq!((counts.get(), fixture.readback().1), ((0, 0), 0));
+        c.cancel();
+        assert!(watch.upgrade().is_none() && c.overlay_snapshot().stage.is_none());
+    }
+
     fn gui_delivery_without_devices() {
         use crate::delivery::model::{
             Failure as InputFailure, ReplacementFailure, Snapshot, Target, TextRange, byte_range,
@@ -4012,7 +4061,7 @@ pub(crate) mod stop_failure_regression {
             let mut c = Controller::new();
             c.language = "zh".into();
             let (outgoing, results) = mpsc::channel();
-            let (jobs, _incoming) = mpsc::sync_channel(1);
+            let (jobs, incoming) = mpsc::sync_channel(1);
             c.worker = Some(Worker { jobs, results });
             let app = ApplicationTarget {
                 pid: 42,
@@ -4101,68 +4150,189 @@ pub(crate) mod stop_failure_regression {
                     assert!(c.overlay_snapshot().stage.is_none());
                 }
             }
-            // No preview and no external strong pin. The real idle poll refuses
-            // a programmatic selection change and drops the terminal monitor.
-            for switch in [
-                None,
-                Some(Stage::Capture(CaptureStage::Recording)),
-                Some(Stage::Transcribing),
-            ] {
-                let fixture = crate::delivery::AcceptanceFixture::shortcut_terminal();
-                let counts = Rc::new(std::cell::Cell::new((0, 0)));
-                let (generation, _) = c
-                    .prepare_gui_start(
-                        GuiStartOrigin::Shortcut(Some(&app)),
-                        None,
-                        |delivery, _, original| {
-                            fixture.begin_shortcut(delivery, original, counts.clone())
-                        },
-                        |_| None,
-                    )
-                    .unwrap();
-                c.capture_started(generation, false, None, None);
-                assert_eq!(c.delivery.method(), Some("terminal"));
-                let weak = c.shortcut_focus.clone();
-                assert_eq!(weak.strong_count(), 1);
-                crate::delivery::AcceptanceFixture::select_first_character();
-                c.poll_delivery();
-                assert_eq!(c.delivery.failure_stage(), Some("selection"));
-                assert!(weak.upgrade().is_none() && !c.delivery.has_pending());
-                assert!(c.shortcut_watch.is_some());
-                assert_eq!(c.overlay_snapshot().hint, Some(TargetHint::Unavailable));
-                let mut lost = false;
-                let mut now = Instant::now();
-                for stage in [Stage::Capture(CaptureStage::Recording), Stage::Transcribing] {
-                    if stage == Stage::Transcribing {
-                        assert!(c.state.transcribe());
-                    }
-                    if switch == Some(stage) {
-                        fixture.change_focus();
-                        lost = true;
-                    } else {
-                        fixture.show_field(false);
-                    }
-                    c.observe_shortcut_at(now, || true);
-                    assert_eq!(c.overlay_snapshot().stage, (!lost).then_some(stage));
-                    fixture.show_field(true);
-                    now += Duration::from_millis(300);
-                    c.observe_shortcut_at(now, || true);
-                    assert_eq!(c.overlay_snapshot().stage, (!lost).then_some(stage));
-                    now += Duration::from_millis(300);
-                }
-                c.active = Some(ActiveJob {
-                    generation,
-                    cancel: CancellationToken::new(),
-                    custody: Custody::default(),
-                    _recording: None,
-                });
-                finish(&mut c, &outgoing, generation, "保留终端结果");
-                assert_eq!(c.transcript, "保留终端结果");
-                assert!(c.shortcut_watch.is_none() && c.overlay_snapshot().stage.is_none());
-                assert_eq!(c.delivery.receipt().submitted_operations, 0);
-                let (text, posts, _) = fixture.readback();
-                assert_eq!((text.as_str(), posts, counts.get()), ("甲乙丙", 0, (0, 0)));
+            // The delivery monitor is the only long-lived owner of the pin.
+            // Test each first failure before the next HUD refresh, including
+            // Partial and the synchronous stop flush that run before idle().
+            #[derive(Clone, Copy, PartialEq)]
+            enum Exit {
+                Idle,
+                Partial,
+                Stop,
             }
+            #[derive(Clone, Copy, PartialEq)]
+            enum Move {
+                Stay,
+                Field,
+                Window,
+                DuringTranscription,
+            }
+            let temp = tempfile::tempdir().unwrap();
+            let store = Storage::at(temp.path().canonicalize().unwrap().join(NAMESPACE));
+            for (terminal, exit) in [
+                (true, Exit::Idle),
+                (true, Exit::Partial),
+                (true, Exit::Stop),
+                (false, Exit::Partial),
+                (false, Exit::Stop),
+            ] {
+                for movement in [
+                    Move::Stay,
+                    Move::Field,
+                    Move::Window,
+                    Move::DuringTranscription,
+                ] {
+                    let fixture = if terminal {
+                        crate::delivery::AcceptanceFixture::shortcut_terminal()
+                    } else {
+                        crate::delivery::AcceptanceFixture::missing_field(false, false)
+                    };
+                    let counts = Rc::new(std::cell::Cell::new((0, 0)));
+                    let (generation, _) = c
+                        .prepare_gui_start(
+                            GuiStartOrigin::Shortcut(Some(&app)),
+                            None,
+                            |delivery, _, original| {
+                                fixture.begin_shortcut(delivery, original, counts.clone())
+                            },
+                            |_| None,
+                        )
+                        .unwrap();
+                    c.capture_started(generation, false, None, None);
+                    assert!(c.recorded_output.is_identity() && c.recorded_menu.is_none());
+                    assert_eq!(
+                        c.delivery.method(),
+                        Some(if terminal {
+                            "terminal"
+                        } else {
+                            "clipboard_final"
+                        })
+                    );
+                    let weak = c.shortcut_focus.clone();
+                    let watch = Rc::downgrade(c.shortcut_watch.as_ref().unwrap());
+                    assert_eq!(weak.strong_count(), 1);
+                    let mut visibility = crate::status_overlay::Visibility::default();
+                    let recording = Stage::Capture(CaptureStage::Recording);
+                    let initial = c.overlay_snapshot();
+                    assert_eq!(visibility.observe(initial, true), Some(recording));
+                    let mut now = Instant::now();
+                    if terminal {
+                        crate::delivery::AcceptanceFixture::select_first_character();
+                    } else {
+                        fixture.show_field(true);
+                    }
+                    // poll_dictation observes first. One Partial also arrives
+                    // during the 300 ms gap and discovers A in verify() itself.
+                    if !(exit == Exit::Partial && movement == Move::Stay) {
+                        c.observe_shortcut_at(now, || true);
+                        assert_eq!(c.overlay_snapshot().hint, Some(TargetHint::Unavailable));
+                    }
+                    match exit {
+                        Exit::Idle => c.poll_delivery(),
+                        Exit::Partial => {
+                            c.events_tx
+                                .send((generation, AudioEvent::Partial("预览".into())))
+                                .unwrap();
+                            c.poll();
+                            assert_eq!(c.transcript, "预览");
+                        }
+                        Exit::Stop => {
+                            let (recorder, _, _) = stop_failure_fixture::recorder(
+                                &store,
+                                generation,
+                                c.events_tx.clone(),
+                                Input::Valid,
+                            );
+                            c.recorder = recorder;
+                            c.stop();
+                            assert_eq!(c.state.phase, Phase::Transcribing);
+                            assert_eq!(incoming.try_recv().unwrap().generation, generation);
+                        }
+                    }
+                    assert_eq!(
+                        c.delivery.failure_stage(),
+                        Some(if terminal { "selection" } else { "focus" })
+                    );
+                    assert!(!c.delivery.original_focus_unavailable());
+                    assert!(weak.upgrade().is_none() && !c.delivery.has_pending());
+                    assert!(watch.upgrade().is_some());
+                    c.observe_shortcut_at(now, || true);
+                    let refused = c.overlay_snapshot();
+                    let current = if exit == Exit::Stop {
+                        Stage::Transcribing
+                    } else {
+                        recording
+                    };
+                    assert_eq!(visibility.observe(refused, true), Some(current));
+                    assert_eq!(
+                        refused.hint,
+                        (exit != Exit::Stop).then_some(TargetHint::Unavailable)
+                    );
+                    assert!(refused.focus.is_some_and(|geometry| !geometry.matched));
+                    let mut lost = false;
+                    for stage in [recording, Stage::Transcribing] {
+                        if exit == Exit::Stop && stage == recording {
+                            continue;
+                        }
+                        if stage == Stage::Transcribing && exit != Exit::Stop {
+                            assert!(c.state.transcribe());
+                        }
+                        let switch = match movement {
+                            Move::Stay => false,
+                            Move::DuringTranscription => stage == Stage::Transcribing,
+                            Move::Field | Move::Window => stage == current,
+                        };
+                        if switch {
+                            if movement == Move::Window {
+                                fixture.other_window(true);
+                            } else {
+                                fixture.change_focus();
+                            }
+                            lost = true;
+                        } else {
+                            fixture.show_field(false);
+                        }
+                        for restore in [false, true] {
+                            if restore {
+                                fixture.other_window(false);
+                                fixture.show_field(true);
+                            }
+                            now += Duration::from_millis(300);
+                            c.observe_shortcut_at(now, || true);
+                            c.poll();
+                            c.observe_shortcut_at(now, || true);
+                            let snapshot = c.overlay_snapshot();
+                            assert_eq!(snapshot.stage, (!lost).then_some(stage));
+                            assert_eq!(
+                                visibility.observe(snapshot, true),
+                                (!lost).then_some(stage)
+                            );
+                            if lost {
+                                assert!(visibility.observe(initial, true).is_none());
+                            }
+                        }
+                    }
+                    if exit != Exit::Stop {
+                        c.active = Some(ActiveJob {
+                            generation,
+                            cancel: CancellationToken::new(),
+                            custody: Custody::default(),
+                            _recording: None,
+                        });
+                    }
+                    finish(&mut c, &outgoing, generation, "保留结果");
+                    assert_eq!(c.transcript, "保留结果");
+                    assert!(watch.upgrade().is_none() && c.overlay_snapshot().stage.is_none());
+                    assert_eq!(c.delivery.receipt().submitted_operations, 0);
+                    let (text, posts, _) = fixture.readback();
+                    assert_eq!(
+                        (text.as_str(), posts, counts.get()),
+                        (if terminal { "甲乙丙" } else { "" }, 0, (0, 0))
+                    );
+                }
+            }
+            println!(
+                "gui-delivery: idle, Partial and stop flush released delivery before refresh, no retarget or revival"
+            );
             // No field at key-down or in the bounded descendant scan. Switch
             // immediately after W1, or reveal A before/after recording starts.
             #[derive(Clone, Copy, PartialEq)]

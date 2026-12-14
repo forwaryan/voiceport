@@ -20,6 +20,55 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub(crate) fn verify_read_only_refresh() {
+    let visible = rect(0., 0., 1440., 900.);
+    let screens = [Screen {
+        frame: visible,
+        visible,
+    }];
+    let mut visibility = Visibility::default();
+    let mut bounds = Bounds::default();
+    let mut edge = EdgeWarning::default();
+    let mut tick = 0;
+    let now = Instant::now();
+    crate::controller::stop_failure_regression::read_only_refresh(|snapshot| {
+        let stage = visibility.observe(snapshot, true);
+        if tick < 2 {
+            let geometry = snapshot.focus.expect("passive field identity");
+            assert!(!bounds.refresh_geometry(geometry, |r| Some(convert_rect(900., r))));
+            assert!(bounds.caret.is_none() && bounds.marker.is_none());
+            let field = bounds.field.unwrap();
+            assert_eq!(
+                field,
+                rect(0., 0., 1440., if tick == 0 { 900. } else { 860. })
+            );
+            let frame = edge
+                .frame(
+                    &screens,
+                    bounds,
+                    NSPoint::ZERO,
+                    stage.unwrap(),
+                    snapshot.hint,
+                    now + Duration::from_secs(tick * 3),
+                )
+                .unwrap();
+            assert_eq!(frame, rect(553., 872., 334., 24.));
+            assert_eq!(
+                panel_frame(&screens, bounds, NSPoint::ZERO, snapshot.hint).is_some(),
+                tick == 1
+            );
+        } else {
+            assert!(stage.is_none() && snapshot.focus.is_none());
+            edge.end();
+        }
+        tick += 1;
+    });
+    assert_eq!(tick, 4);
+    println!(
+        "gui-delivery: read-only edge, normal layout after resize, focus dismissal and release passed"
+    );
+}
+
 #[test]
 fn status_overlay_compact_warning_clears_large_read_only_fields() {
     let visible = rect(0., 0., 1440., 900.);
