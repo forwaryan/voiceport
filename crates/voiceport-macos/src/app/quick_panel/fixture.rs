@@ -49,6 +49,7 @@ pub(in crate::app) fn run(
     output: &Path,
     cli: Option<&Path>,
     quick_panel_only: bool,
+    history_only: bool,
 ) {
     let app = NSApplication::sharedApplication(mtm);
     let target = NSApplicationActivationPolicy::Prohibited;
@@ -99,6 +100,14 @@ pub(in crate::app) fn run(
     check_viewport(&panel, &panel.disclosure);
     check_viewport(&panel, &panel.status);
     check_viewport(&panel, &panel.manage);
+    if history_only {
+        history::fixture::run(&panel, &d, &window, output);
+        window.close();
+        crate::app::recent_dictations::workbench::run_fixture(mtm, output);
+        crate::app::recent_dictations::workbench::capture_pages(mtm, output);
+        assert!(!app.isActive() && app.keyWindow().is_none());
+        return;
+    }
     let rendered_at = capture(&panel, &window, output, "light-short.png");
     println!(
         "native-ui-timing: first_offscreen_frame_us {}",

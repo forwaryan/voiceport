@@ -777,7 +777,10 @@ pub(super) fn verify_manual_scene_history_and_repaste(on_main: bool) {
     use super::recent_dictations::ApplicationFilter::Any;
     let entries = c.search_recent_dictations(5, "voiceport", Some(HistoryDelivery::NotSent), Any);
     assert_eq!(entries.len(), 1);
-    assert_eq!(c.read_recent_dictation(&entries[0].id), Some(FINAL));
+    assert_eq!(
+        c.read_recent_dictation(&entries[0].id).as_deref(),
+        Some(FINAL)
+    );
     assert!(c.search_recent_dictations(5, "vp", None, Any).is_empty());
     assert!(
         c.search_recent_dictations(5, "voiceport", Some(HistoryDelivery::Confirmed), Any)

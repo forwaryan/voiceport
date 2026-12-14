@@ -1,9 +1,8 @@
 //! Independent offscreen AppKit processes sharing only a private history profile.
 use super::*;
 use crate::{
-    app::recent_dictations::workbench::verify_restored_history,
+    app::recent_dictations::workbench::{verify_restored_history, verify_search_recovery},
     audio::devices::fixture::Backend,
-    controller::recent_dictations::MAX_ENTRY_BYTES,
     delivery::model::Failure,
     local_models::{CHATGPT, Catalog},
     storage::Storage,
@@ -12,8 +11,12 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
 const BUNDLE: &str = "com.example.VoicePortFixture";
 const CONFIRMED: &str = "Restart fixture confirmed 聽寫 🙂";
-const OVERSIZE: &str = "Restart fixture oversized body";
-const HISTORY_FILE: &str = "recent-dictations-v1.json";
+const OLD_APP: &str = "com.example.Old";
+fn long_body() -> String {
+    "长篇听写，逐字核对🙂\n".repeat(10_000) + "末尾检索标记"
+}
+const HISTORY_FILE: &str = "recent-dictations-v2.sqlite3";
+const LEGACY_FILE: &str = "recent-dictations-v1.json";
 const POST_CLEAR: &str = "New dictation after independent clear";
 const CONTESTED: &str = "Synthetic dictation settled while the profile was locked";
 const RESUMED: &str = "Synthetic dictation settled after the lock was released";
@@ -40,6 +43,8 @@ fn run_phase(cli: &Path, profile: &Path, phase: &str) {
 fn profile_dir(phase: &str) -> &str {
     if phase.starts_with("first-profile-") {
         "fresh-profile"
+    } else if phase.starts_with("downgrade-") {
+        "rollback-profile"
     } else {
         "profile"
     }
@@ -50,7 +55,14 @@ pub fn isolated_history_restart_regression(mtm: MainThreadMarker, cli: &Path, ph
         "write",
         "restore-and-clear",
         "empty",
+        "saved-conflict",
         "fault",
+        "migration-retry",
+        "migration-diverged",
+        "migration-fenced",
+        "downgrade-write",
+        "downgrade-restore",
+        "chunk-clear",
         "legacy-migration",
         "legacy-damaged-clear",
         "damaged-clear",
@@ -73,13 +85,22 @@ pub fn isolated_history_restart_regression(mtm: MainThreadMarker, cli: &Path, ph
             .tempdir_in("/tmp")
             .unwrap();
         let suite = suite.path().canonicalize().unwrap();
-        for name in ["profile", "fresh-profile"] {
+        for name in ["profile", "fresh-profile", "rollback-profile"] {
             let path = suite.join(name);
             fs::create_dir(&path).unwrap();
             fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
         }
         for phase in PHASES {
-            run_phase(cli, &suite.join(profile_dir(phase)), phase);
+            let profile = suite.join(profile_dir(phase));
+            if *phase == "downgrade-restore" {
+                // After v2 exits, model the independent v1 snapshot that the old
+                // writer creates when its file is absent in this same profile.
+                let legacy = profile.join(LEGACY_FILE);
+                assert!(profile.join(HISTORY_FILE).is_file() && !legacy.exists());
+                fs::copy(suite.join("migration-source.json"), &legacy).unwrap();
+                fs::set_permissions(&legacy, fs::Permissions::from_mode(0o600)).unwrap();
+            }
+            run_phase(cli, &profile, phase);
         }
         return;
     };
@@ -121,9 +142,35 @@ pub fn isolated_history_restart_regression(mtm: MainThreadMarker, cli: &Path, ph
         .store
         .setBool_forKey(false, ns_string!("keepRecentDictations"));
     let history_file = root.join(HISTORY_FILE);
-    if phase == "fault" {
-        fs::write(&history_file, b"{bad synthetic JSON").unwrap();
-        fs::set_permissions(&history_file, fs::Permissions::from_mode(0o600)).unwrap();
+    let legacy = root.join(LEGACY_FILE);
+    let mut startup_lock = None;
+    if phase.starts_with("migration-") {
+        let seed = suite.join("migration-source.json");
+        if phase == "migration-retry" {
+            assert_empty_snapshot(&history_file);
+            fs::remove_file(&history_file).unwrap();
+            let entries: Value =
+                serde_json::from_slice(&fs::read(suite.join("pre-clear-fixture.json")).unwrap())
+                    .unwrap();
+            let snapshot =
+                json!({"clearId":uuid::Uuid::new_v4().to_string(), "entries":[entries[0]]});
+            fs::write(&seed, serde_json::to_vec(&snapshot).unwrap()).unwrap();
+            let lock = fs::File::open(root).unwrap();
+            lock.try_lock().unwrap();
+            startup_lock = Some(lock);
+        }
+        let mut snapshot: Value = serde_json::from_slice(&fs::read(seed).unwrap()).unwrap();
+        if phase == "migration-diverged" {
+            snapshot["clearId"] = json!(uuid::Uuid::new_v4().to_string());
+            snapshot["entries"][0]["metadata"]["id"] = json!(uuid::Uuid::new_v4().to_string());
+        }
+        fs::write(&legacy, serde_json::to_vec(&snapshot).unwrap()).unwrap();
+        fs::set_permissions(&legacy, fs::Permissions::from_mode(0o600)).unwrap();
+    } else if phase == "fault" {
+        assert_empty_snapshot(&history_file);
+        fs::remove_file(&history_file).unwrap();
+        fs::write(&legacy, b"{bad synthetic JSON").unwrap();
+        fs::set_permissions(&legacy, fs::Permissions::from_mode(0o600)).unwrap();
     } else if matches!(
         phase,
         "legacy-migration"
@@ -133,6 +180,7 @@ pub fn isolated_history_restart_regression(mtm: MainThreadMarker, cli: &Path, ph
             | "missing-clear"
     ) {
         assert_empty_snapshot(&history_file);
+        fs::remove_file(&history_file).unwrap();
         let entries: Value =
             serde_json::from_slice(&fs::read(suite.join("pre-clear-fixture.json")).unwrap())
                 .unwrap();
@@ -141,7 +189,8 @@ pub fn isolated_history_restart_regression(mtm: MainThreadMarker, cli: &Path, ph
         } else {
             json!({"clearId": null, "entries": entries})
         };
-        fs::write(&history_file, serde_json::to_vec(&seed).unwrap()).unwrap();
+        fs::write(&legacy, serde_json::to_vec(&seed).unwrap()).unwrap();
+        fs::set_permissions(&legacy, fs::Permissions::from_mode(0o600)).unwrap();
     }
     let mut controller = Delegate::load_controller_preferences(&defaults.store);
     controller.set_audio_capture_socket(&socket);
@@ -160,14 +209,21 @@ pub fn isolated_history_restart_regression(mtm: MainThreadMarker, cli: &Path, ph
         "write" => {
             assert!(!history_file.exists());
             assert_eq!(list(), json!([]));
-            let n = |i| format!("Restart fixture {i}");
-            for i in 0..5 {
-                fixture.finish_gui(&mut rig, &n(i));
+            with_rig(&fixture, &mut rig, |rig| {
+                rig.set_completion_time(Duration::from_millis(PEER_TIME_MS))
+            });
+            for i in 0..11 {
+                let bundle = if i < 6 { OLD_APP } else { BUNDLE };
+                fixture.finish_gui_in_application(
+                    &mut rig,
+                    bundle,
+                    &format!("Restart fixture {i}"),
+                );
             }
-            fixture.finish_gui(
-                &mut rig,
-                &OVERSIZE.repeat(MAX_ENTRY_BYTES / OVERSIZE.len() + 1),
-            );
+            with_rig(&fixture, &mut rig, |rig| {
+                let (g, _) = rig.begin_in_application(OLD_APP, false);
+                rig.finish(g, &long_body());
+            });
             with_rig(&fixture, &mut rig, |rig| {
                 rig.set_focus_safe(false);
                 let (unsafe_focus, _) = rig.begin(true, false);
@@ -184,8 +240,7 @@ pub fn isolated_history_restart_regression(mtm: MainThreadMarker, cli: &Path, ph
                 target.borrow_mut().confirm = false;
                 rig.finish(sensitive, "excluded late sensitivity");
                 assert!(
-                    !fs::read_to_string(&history_file)
-                        .unwrap()
+                    !String::from_utf8_lossy(&fs::read(&history_file).unwrap())
                         .contains("excluded")
                 );
                 {
@@ -208,59 +263,84 @@ pub fn isolated_history_restart_regression(mtm: MainThreadMarker, cli: &Path, ph
                 target.borrow_mut().confirm = false;
                 rig.finish(confirmed, CONFIRMED);
                 assert!(
-                    !fs::read_to_string(&history_file)
-                        .unwrap()
-                        .contains(CONFIRMED)
+                    !String::from_utf8_lossy(&fs::read(&history_file).unwrap()).contains(CONFIRMED)
                 );
                 target.borrow_mut().confirm = true;
                 rig.poll();
             });
             let entries = list();
             let entries = entries.as_array().unwrap();
-            assert_eq!(entries.len(), 5);
+            assert_eq!(entries.len(), 13);
+            assert!(entries.iter().all(|e| e["createdAtUnixMs"] == PEER_TIME_MS));
             assert_eq!(entries[0]["delivery"]["state"], "confirmed");
             assert_eq!(entries[0]["applicationBundleId"], BUNDLE);
             assert!(entries[0]["source"].as_str().is_some());
-            assert_eq!(entries[1]["textAvailable"], false);
+            assert_eq!(entries[1]["textAvailable"], true);
             assert_eq!(
                 fs::metadata(&history_file).unwrap().permissions().mode() & 0o777,
                 0o600
             );
-            let bytes = fs::read_to_string(&history_file).unwrap();
-            assert!(bytes.contains(CONFIRMED));
-            for marker in ["excluded", OVERSIZE, "Restart fixture 1", "generation"] {
-                assert!(!bytes.contains(marker));
-            }
+            let bytes = fs::read(&history_file).unwrap();
+            assert!(!String::from_utf8_lossy(&bytes).contains("excluded"));
             fs::write(snapshot, serde_json::to_vec(entries).unwrap()).unwrap();
-            let mut durable: Value = serde_json::from_str(&bytes).unwrap();
-            let mut seed = durable["entries"].as_array().unwrap()[..2].to_vec();
-            for row in &mut seed {
-                row.as_object_mut().unwrap().remove("completionOrder");
-                row["metadata"]["createdAtUnixMs"] = json!(1_000);
-            }
+            let mut seed: Vec<_> = entries[..2]
+                .iter()
+                .map(|entry| {
+                    json!({
+                        "metadata":entry, "text":null, "possibleDuplicate":false, "repasted":false
+                    })
+                })
+                .collect();
+            seed[0]["text"] = json!(CONFIRMED);
+            seed[0]["repasted"] = json!(true);
+            seed[1]["metadata"]["textAvailable"] = json!(false);
+            seed[1]["possibleDuplicate"] = json!(true);
             fs::write(
                 suite.join("pre-clear-fixture.json"),
                 serde_json::to_vec(&seed).unwrap(),
             )
             .unwrap();
-
-            // Ordinary restore infers availability from the body. An automatic
-            // exit also needs the saved declaration to agree with this result.
-            let slot = fixture.owner.ivars().controller.borrow();
-            let controller = slot.as_ref().unwrap();
-            assert!(!controller.has_unretrieved_dictation_text());
-            let row = &mut durable["entries"][0];
-            assert_eq!(row["metadata"], entries[0]);
-            assert_eq!(row["metadata"]["textAvailable"], true);
-            assert_eq!(row["text"], CONFIRMED);
-            row["metadata"]["textAvailable"] = json!(false);
-            let conflict = serde_json::to_vec(&durable).unwrap();
-            fs::write(&history_file, &conflict).unwrap();
+        }
+        "saved-conflict" => {
+            use crate::controller::recent_dictations::fixture::set_saved_availability;
+            assert_eq!(list(), json!([]));
+            for _ in 0..2 {
+                assert_eq!(fixture.finish_gui(&mut rig, CONFIRMED), 1);
+                with_rig(&fixture, &mut rig, |rig| rig.poll());
+            }
+            let entries = list();
+            assert_eq!(entries.as_array().unwrap().len(), 2);
+            assert_ne!(entries[0]["id"], entries[1]["id"]);
+            assert_eq!(entries[0]["delivery"]["state"], "confirmed");
+            let id = entries[0]["id"].as_str().unwrap();
+            fs::write(snapshot, serde_json::to_vec(&entries).unwrap()).unwrap();
+            let protected = || {
+                let slot = fixture.owner.ivars().controller.borrow();
+                let c = slot.as_ref().unwrap();
+                assert_eq!(c.transcript, CONFIRMED);
+                c.has_unretrieved_dictation_text()
+            };
+            assert!(!protected());
+            let displaced = root.join("saved-conflict.sqlite3");
+            fs::rename(&history_file, &displaced).unwrap();
+            assert!(protected());
+            assert!(!history_file.exists());
+            fs::rename(displaced, &history_file).unwrap();
+            assert!(!protected());
+            set_saved_availability(&sources, id, false);
+            let conflict = fs::read(&history_file).unwrap();
             run_phase(cli, root, "peer-availability");
-            assert_eq!(fs::read(&history_file).unwrap(), conflict);
-            assert!(controller.has_unretrieved_dictation_text());
-            fs::write(&history_file, bytes).unwrap();
-            assert!(!controller.has_unretrieved_dictation_text());
+            assert!(protected());
+            fixture.owner.verify_saved_conflict(|| {
+                assert_eq!(fs::read(&history_file).unwrap(), conflict);
+                set_saved_availability(&sources, id, true);
+            });
+            assert!(!protected());
+            run_phase(cli, root, "peer-clear");
+            assert!(protected());
+            println!(
+                "PASS saved-conflict: peer read intact, protected while unavailable, one isolated handoff after restore, protected after peer clear"
+            );
         }
         "peer-availability" => {
             let expected: Value = serde_json::from_slice(&fs::read(snapshot).unwrap()).unwrap();
@@ -276,6 +356,7 @@ pub fn isolated_history_restart_regression(mtm: MainThreadMarker, cli: &Path, ph
                 serde_json::from_slice::<Value>(&fs::read(snapshot).unwrap()).unwrap()
             );
             let id = entries[0]["id"].as_str().unwrap();
+            verify_pages(&fixture, &entries);
             let shown = fixture.call(&["history", "show", id], 0);
             assert_eq!(shown["data"]["text"], CONFIRMED);
             assert_eq!(
@@ -299,7 +380,7 @@ pub fn isolated_history_restart_regression(mtm: MainThreadMarker, cli: &Path, ph
             with_rig(&fixture, &mut rig, |rig| {
                 assert_eq!(
                     rig.controller.recent_dictation_for_copy(id),
-                    Some((None, CONFIRMED))
+                    Some((None, CONFIRMED.to_owned()))
                 );
                 let copied = rig.controller.copy_latest_with(|text| text == CONFIRMED);
                 assert_eq!(
@@ -326,7 +407,7 @@ pub fn isolated_history_restart_regression(mtm: MainThreadMarker, cli: &Path, ph
             );
             assert_eq!(pending[1]["id"], id);
             let cleared = fixture.call(&["history", "clear", "--confirm"], 0);
-            assert_eq!(cleared["data"]["removed"], 5);
+            assert_eq!(cleared["data"]["removed"], 14);
             assert_empty_snapshot(&history_file);
             target.borrow_mut().confirm = true;
             with_rig(&fixture, &mut rig, |rig| {
@@ -356,7 +437,13 @@ pub fn isolated_history_restart_regression(mtm: MainThreadMarker, cli: &Path, ph
         }
         "fault" => {
             assert_eq!(list(), json!([]));
-            assert_eq!(fs::read(&history_file).unwrap(), b"{bad synthetic JSON");
+            assert_eq!(fs::read(&legacy).unwrap(), b"{bad synthetic JSON");
+            assert_eq!(
+                fixture.call(&["history", "list"], 0)["data"]["storageError"],
+                true
+            );
+            fixture.call(&["history", "clear", "--confirm"], 0);
+            assert!(!legacy.exists());
             assert_eq!(
                 fixture.finish_gui(&mut rig, "rewrote malformed synthetic history"),
                 1
@@ -392,8 +479,132 @@ pub fn isolated_history_restart_regression(mtm: MainThreadMarker, cli: &Path, ph
             );
             assert_empty_snapshot(&history_file);
         }
+        "migration-retry" => {
+            let before = fixture.call(&["history", "list"], 0);
+            assert_eq!(before["data"]["total"], 0);
+            assert_eq!(before["data"]["storageError"], true);
+            assert!(legacy.exists() && !history_file.exists());
+            drop(startup_lock);
+            assert_eq!(
+                fixture.finish_gui(&mut rig, "Fixture added after contention"),
+                1
+            );
+            let after = fixture.call(&["history", "list"], 0);
+            let entries = &after["data"]["entries"];
+            assert_eq!(after["data"]["total"], 2);
+            assert!(after["data"].get("storageError").is_none());
+            assert!(!legacy.exists());
+            let original: Value =
+                serde_json::from_slice(&fs::read(suite.join("migration-source.json")).unwrap())
+                    .unwrap();
+            assert_eq!(entries[1], original["entries"][0]["metadata"]);
+            assert_ne!(entries[0]["id"], entries[1]["id"]);
+            assert_eq!(
+                &fixture.call(&["history", "list", "--query", "fixture"], 0)["data"]["entries"],
+                entries
+            );
+            fixture.call(&["app", "open", "history"], 0);
+            verify_search_recovery(&fixture.owner, entries, &history_file);
+            println!(
+                "PASS same-process migration retry: both IDs in CLI and workbench, search recovered"
+            );
+        }
+        "migration-diverged" | "migration-fenced" => {
+            let source = fs::read(&legacy).unwrap();
+            let expected = if phase == "migration-diverged" { 2 } else { 0 };
+            for n in 0..=1 {
+                let reply = fixture.call(&["history", "list"], 0);
+                assert_eq!(reply["data"]["total"], expected + n);
+                assert_eq!(reply["data"]["storageError"], true);
+                assert!(
+                    reply["data"]["storageMessage"]
+                        .as_str()
+                        .unwrap()
+                        .contains("旧版")
+                );
+                assert_eq!(fs::read(&legacy).unwrap(), source);
+                if n == 0 {
+                    assert_eq!(fixture.finish_gui(&mut rig, RESUMED), 1);
+                }
+            }
+            fixture.call(&["history", "clear", "--confirm"], 0);
+            assert_empty_snapshot(&history_file);
+        }
+        "downgrade-write" => {
+            assert!(!history_file.exists() && !legacy.exists());
+            assert_eq!(fixture.finish_gui(&mut rig, RESUMED), 1);
+            fs::write(snapshot, serde_json::to_vec(&list()[0]).unwrap()).unwrap();
+        }
+        "downgrade-restore" => {
+            let original: Value = serde_json::from_slice(&fs::read(snapshot).unwrap()).unwrap();
+            let legacy_source = suite.join("migration-source.json");
+            let source: Value = serde_json::from_slice(&fs::read(&legacy_source).unwrap()).unwrap();
+            let entries = list();
+            assert_eq!(entries, json!([original, source["entries"][0]["metadata"]]));
+            assert!(!legacy.exists());
+            for (index, text) in [RESUMED, CONFIRMED].into_iter().enumerate() {
+                let id = entries[index]["id"].as_str().unwrap();
+                assert_eq!(
+                    fixture.call(&["history", "show", id], 0)["data"]["text"],
+                    text
+                );
+            }
+            fs::copy(legacy_source, &legacy).unwrap();
+            fs::set_permissions(&legacy, fs::Permissions::from_mode(0o600)).unwrap();
+            assert_eq!(fixture.finish_gui(&mut rig, POST_CLEAR), 1);
+            let after = list();
+            assert_eq!(
+                &after.as_array().unwrap()[1..],
+                entries.as_array().unwrap().as_slice()
+            );
+            assert!(!legacy.exists());
+            println!(
+                "PASS CLI: v2 and simulated rollback v1 retained both IDs, receipts and bodies, replay did not duplicate"
+            );
+        }
+        "chunk-clear" => {
+            assert_eq!(fixture.finish_gui(&mut rig, CONFIRMED), 1);
+            with_rig(&fixture, &mut rig, |rig| {
+                let (g, _) = rig.begin_in_application(OLD_APP, false);
+                rig.finish(g, &long_body());
+            });
+            let cached = list();
+            let long = cached[0]["id"].as_str().unwrap();
+            let short = cached[1]["id"].as_str().unwrap();
+            assert_eq!(
+                fixture.call(&["history", "show", long], 0)["data"]["text"],
+                long_body()
+            );
+            let displaced = root.join("displaced-v2");
+            fs::rename(&history_file, &displaced).unwrap();
+            let unavailable = fixture.call(&["history", "show", short], 1);
+            fs::rename(&displaced, &history_file).unwrap();
+            assert_eq!(unavailable["error"]["code"], "storage_error");
+            verify_clear_during_show(&fixture, root, long);
+            for id in [short, long] {
+                assert_eq!(
+                    fixture.call(&["history", "show", id], 6)["error"]["code"],
+                    "not_found"
+                );
+            }
+            assert_empty_snapshot(&history_file);
+        }
         "legacy-migration" => {
             let old = list();
+            assert!(!legacy.exists());
+            assert_eq!(
+                fixture.call(&["history", "show", old[1]["id"].as_str().unwrap()], 1)["error"]["code"],
+                "text_unavailable"
+            );
+            with_rig(&fixture, &mut rig, |rig| {
+                let duplicate = rig
+                    .controller
+                    .repaste_latest_with(|_| panic!("legacy repaste reached input"));
+                assert_eq!(duplicate.error.unwrap().code, "possible_duplicate");
+            });
+            // Simulate interruption after v2 publication and before v1 removal.
+            fs::copy(suite.join("pre-clear-fixture.json"), &legacy).unwrap();
+            fs::set_permissions(&legacy, fs::Permissions::from_mode(0o600)).unwrap();
             assert_eq!(old.as_array().unwrap().len(), 2);
             assert_eq!(old[0]["createdAtUnixMs"], old[1]["createdAtUnixMs"]);
             assert_eq!(
@@ -405,7 +616,10 @@ pub fn isolated_history_restart_regression(mtm: MainThreadMarker, cli: &Path, ph
             let entries = fresh.list_recent_dictations(5);
             assert_eq!(entries.len(), 3);
             assert_eq!(serde_json::to_value(&entries[1..]).unwrap(), old);
-            assert_eq!(fresh.read_recent_dictation(&entries[1].id), Some(CONFIRMED));
+            assert_eq!(
+                fresh.read_recent_dictation(&entries[1].id).as_deref(),
+                Some(CONFIRMED)
+            );
             assert_eq!(
                 fixture.call(&["history", "clear", "--confirm"], 0)["data"]["removed"],
                 3
@@ -444,7 +658,10 @@ pub fn isolated_history_restart_regression(mtm: MainThreadMarker, cli: &Path, ph
             } else {
                 assert_eq!(fs::read(&history_file).unwrap(), DAMAGED);
             }
-            // A new dictation can repair the damaged store, but not revive the old epoch.
+            // Do not silently discard a damaged database. A user clear is required.
+            if !missing {
+                fixture.call(&["history", "clear", "--confirm"], 0);
+            }
             assert_eq!(
                 fixture.finish_gui(&mut rig, "New synthetic dictation after repair"),
                 1
@@ -454,12 +671,12 @@ pub fn isolated_history_restart_regression(mtm: MainThreadMarker, cli: &Path, ph
             let entries = fresh.list_recent_dictations(5);
             assert_eq!(entries.len(), 1);
             assert_eq!(
-                fresh.read_recent_dictation(&entries[0].id),
+                fresh.read_recent_dictation(&entries[0].id).as_deref(),
                 Some("New synthetic dictation after repair")
             );
             assert_eq!(
                 fixture.call(&["history", "clear", "--confirm"], 0)["data"]["removed"],
-                4
+                1
             );
         }
         "concurrent" => {
@@ -503,7 +720,7 @@ pub fn isolated_history_restart_regression(mtm: MainThreadMarker, cli: &Path, ph
             let entries = fresh.list_recent_dictations(5);
             assert_eq!(entries.len(), 1);
             assert_eq!(
-                fresh.read_recent_dictation(&entries[0].id),
+                fresh.read_recent_dictation(&entries[0].id).as_deref(),
                 Some(POST_CLEAR)
             );
         }
@@ -546,10 +763,14 @@ pub fn isolated_history_restart_regression(mtm: MainThreadMarker, cli: &Path, ph
             assert_eq!(fixture.finish_gui(&mut rig, RESUMED), 1);
             let lock = fs::File::open(root).unwrap();
             lock.try_lock().unwrap();
-            let before_quit = fs::read_to_string(&history_file).unwrap();
-            assert!(before_quit.contains(CONTESTED) && before_quit.contains(RESUMED));
+            let before_quit = fs::read(&history_file).unwrap();
+            assert!(
+                [CONTESTED, RESUMED]
+                    .iter()
+                    .all(|s| String::from_utf8_lossy(&before_quit).contains(s))
+            );
             assert_eq!(fixture.finish_gui(&mut rig, QUITTING), 1);
-            assert_eq!(fs::read_to_string(&history_file).unwrap(), before_quit);
+            assert_eq!(fs::read(&history_file).unwrap(), before_quit);
             held_lock = Some(lock);
         }
         "lock-readback" => {
@@ -590,16 +811,24 @@ pub fn isolated_history_restart_regression(mtm: MainThreadMarker, cli: &Path, ph
                 assert_empty_snapshot(&history_file);
                 drop(lock);
                 run_phase(cli, root, "peer-newer");
-                let peer_bytes = fs::read(&history_file).unwrap();
-                let peer: Value = serde_json::from_slice(&peer_bytes).unwrap();
-                let rows = peer["entries"].as_array().unwrap();
+                let mut peer = Controller::new();
+                peer.load_recent_dictations();
+                let rows = peer.list_recent_dictations(10);
                 assert_eq!(rows.len(), 5);
                 for (i, row) in rows.iter().rev().enumerate() {
-                    assert_eq!(row["metadata"]["createdAtUnixMs"], PEER_TIME_MS);
-                    assert_eq!(row["text"], format!("Newer independent result {i}"));
+                    assert_eq!(row.created_at_unix_ms, PEER_TIME_MS);
+                    assert_eq!(
+                        peer.read_recent_dictation(&row.id).unwrap(),
+                        format!("Newer independent result {i}")
+                    );
                 }
                 with_rig(&fixture, &mut rig, |rig| rig.poll());
-                assert_eq!(fs::read(&history_file).unwrap(), peer_bytes);
+                let mut fresh = Controller::new();
+                fresh.load_recent_dictations();
+                let merged = fresh.list_recent_dictations(10);
+                assert_eq!(merged.len(), 6);
+                assert_eq!(&merged[..5], rows.as_slice());
+                assert_eq!(merged[5].id, id);
             }
         }
         "peer-newer" => {
@@ -616,8 +845,12 @@ pub fn isolated_history_restart_regression(mtm: MainThreadMarker, cli: &Path, ph
         "queue-readback" => {
             let entries = list();
             let entries = entries.as_array().unwrap();
-            assert_eq!(entries.len(), 5);
-            for (i, entry) in entries.iter().rev().enumerate() {
+            assert_eq!(entries.len(), 6);
+            assert_eq!(
+                fixture.call(&["history", "show", entries[5]["id"].as_str().unwrap()], 0)["data"]["text"],
+                "Older synthetic queued result"
+            );
+            for (i, entry) in entries[..5].iter().rev().enumerate() {
                 let id = entry["id"].as_str().unwrap();
                 assert_eq!(
                     fixture.call(&["history", "show", id], 0)["data"]["text"],
@@ -682,6 +915,49 @@ pub fn isolated_history_restart_regression(mtm: MainThreadMarker, cli: &Path, ph
         "PASS history restart phase {phase} (pid {})",
         std::process::id()
     );
+}
+
+// Dispatch the actual CLI's three requests one by one so a peer can clear
+// deterministically after the CLI has received the first complete chunk.
+fn verify_clear_during_show(fixture: &Fixture<'_>, root: &Path, id: &str) {
+    use voiceport_control::HistoryRequest;
+    let mut child = fixture.spawn(&["history", "show", id]);
+    let deadline = Instant::now() + LIMIT;
+    let mut requests = 0;
+    while child.try_wait().unwrap().is_none() {
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("timed out reading history chunks");
+        }
+        let mut control = fixture.owner.ivars().control.borrow_mut();
+        let Some(pending) = control.server.as_ref().and_then(Server::next) else {
+            thread::sleep(Duration::from_millis(2));
+            continue;
+        };
+        let Action::History { request } = &pending.request.action else {
+            panic!("unexpected CLI request")
+        };
+        match (requests, request) {
+            (0, HistoryRequest::Show { id: got }) if got == id => (),
+            (1, HistoryRequest::ShowPart { id: got, offset: 0 }) if got == id => (),
+            (2, HistoryRequest::ShowPart { id: got, offset }) if got == id && *offset > 0 => {
+                run_phase(fixture.cli, root, "peer-clear");
+            }
+            _ => panic!("unexpected chunk sequence"),
+        }
+        requests += 1;
+        fixture.owner.dispatch_control(&mut control, pending);
+    }
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(requests, 3);
+    assert_eq!(output.status.code(), Some(6));
+    assert!(output.stderr.is_empty());
+    let response: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(response["error"]["code"], "not_found");
+    assert!(response["data"].is_null());
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("长篇听写"));
+    println!("PASS real CLI: peer clear between chunks returned not_found without partial output");
 }
 
 fn verify_history_during_audio_fault(
@@ -761,11 +1037,83 @@ fn verify_history_during_audio_fault(
     println!("PASS restored profile: status, repaste receipt, history and audio failure coexist");
 }
 
+fn verify_pages(fixture: &Fixture<'_>, all: &Value) {
+    let entries = all.as_array().unwrap();
+    for offset in [0, 5, 10, 13] {
+        let page = fixture.call(
+            &[
+                "history",
+                "list",
+                "--offset",
+                &offset.to_string(),
+                "--limit",
+                "5",
+            ],
+            0,
+        );
+        let data = &page["data"];
+        assert_eq!(data["offset"], offset);
+        assert_eq!(data["total"], entries.len());
+        assert_eq!(
+            data["entries"],
+            json!(&entries[offset..(offset + 5).min(entries.len())])
+        );
+        println!(
+            "PASS CLI history list --offset {offset} --limit 5 returned {} of {}",
+            data["entries"].as_array().unwrap().len(),
+            data["total"]
+        );
+    }
+    let filtered = fixture.call(
+        &[
+            "history",
+            "list",
+            "--offset",
+            "5",
+            "--limit",
+            "1",
+            "--query",
+            "  RESTART fixture  ",
+            "--application",
+            OLD_APP,
+            "--delivery",
+            "confirmed",
+        ],
+        0,
+    );
+    assert_eq!(filtered["data"]["total"], 6);
+    assert_eq!(filtered["data"]["entries"], json!([entries[12]]));
+    let oldest = entries[12]["id"].as_str().unwrap();
+    assert_eq!(
+        fixture.call(&["history", "show", oldest], 0)["data"]["text"],
+        "Restart fixture 0"
+    );
+    let long = fixture.call(
+        &[
+            "history",
+            "list",
+            "--query",
+            "末尾检索标记",
+            "--delivery",
+            "not-sent",
+        ],
+        0,
+    );
+    assert_eq!(long["data"]["entries"], json!([entries[1]]));
+    let body = fixture.call(&["history", "show", entries[1]["id"].as_str().unwrap()], 0);
+    assert!(body["data"]["text"] == long_body());
+    println!(
+        "PASS real CLI history show restored {} UTF-8 bytes verbatim, oldest and filtered pages retained",
+        long_body().len()
+    );
+}
+
 fn assert_empty_snapshot(path: &Path) {
-    let bytes = fs::read(path).unwrap();
-    let snapshot: Value = serde_json::from_slice(&bytes).unwrap();
-    assert_eq!(snapshot["entries"], json!([]));
-    assert!(uuid::Uuid::parse_str(snapshot["clearId"].as_str().unwrap()).is_ok());
+    let mut fresh = Controller::new();
+    fresh.load_recent_dictations();
+    assert!(!fresh.history_storage_error());
+    assert!(fresh.list_recent_dictations(1).is_empty());
+    assert!(!path.with_file_name(LEGACY_FILE).exists());
     assert_eq!(fs::metadata(path).unwrap().mode() & 0o777, 0o600);
 }
 

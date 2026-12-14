@@ -1,6 +1,6 @@
 //! Offscreen history validation. The clipboard sink and target are in memory.
 use super::*;
-use crate::controller::recent_dictations::{MAX_ENTRY_BYTES, fixture::SyntheticDictations};
+use crate::controller::recent_dictations::fixture::SyntheticDictations;
 use crate::delivery::model::{Failure, TextRange};
 use std::path::Path;
 
@@ -154,7 +154,10 @@ pub(in crate::app::quick_panel) fn run(
         });
     });
     assert_eq!(
-        source.controller.read_recent_dictation(&confirmed[0].id),
+        source
+            .controller
+            .read_recent_dictation(&confirmed[0].id)
+            .as_deref(),
         Some("第二段")
     );
     assert_eq!(source.controller.list_recent_dictations(5), confirmed);
@@ -188,7 +191,10 @@ pub(in crate::app::quick_panel) fn run(
     assert_eq!(missed.delivery.state, DeliveryState::NotSent);
     assert_eq!(missed.failure_stage.as_deref(), Some("ownership"));
     assert_eq!(
-        source.controller.read_recent_dictation(&missed.id),
+        source
+            .controller
+            .read_recent_dictation(&missed.id)
+            .as_deref(),
         Some("保留未投递文字")
     );
     assert_eq!(target.borrow().writes, 0);
@@ -257,20 +263,20 @@ pub(in crate::app::quick_panel) fn run(
     let newest_row = history.rows.borrow()[0].button.clone();
     history.select(d, &newest_row, &source.controller);
     let stale_copy = history.detail.borrow().as_ref().unwrap().copy.clone();
-    for index in 0..MAX_ENTRIES {
+    for index in 0..PREVIEW_ROWS {
         let (generation, _) = source.begin(true, false);
         source.finish(generation, &format!("新文字 {index}"));
     }
     assert_eq!(
         source.controller.list_recent_dictations(usize::MAX).len(),
-        MAX_ENTRIES
+        unchanged.len() + PREVIEW_ROWS
     );
     assert!(source.controller.list_recent_dictations(0).is_empty());
     assert!(
         source
             .controller
             .recent_dictation_metadata(&uncertain.id)
-            .is_none()
+            .is_some()
     );
     assert!(
         history
@@ -287,27 +293,31 @@ pub(in crate::app::quick_panel) fn run(
     assert!(history.detail.borrow().is_none());
     assert!(unsafe { newest_row.superview() }.is_none());
 
-    let full = "🙂".repeat(MAX_ENTRY_BYTES / 4);
+    let full = "🙂".repeat((16 * 1024) / 4);
     for _ in 0..4 {
         let (generation, _) = source.begin(true, false);
         source.finish(generation, &full);
     }
-    let within_budget = source.controller.list_recent_dictations(5);
-    assert_eq!(within_budget.len(), 3);
-    assert!(
-        within_budget
-            .iter()
-            .all(|entry| source.controller.read_recent_dictation(&entry.id) == Some(full.as_str()))
-    );
+    let long_entries = source.controller.list_recent_dictations(4);
+    assert_eq!(long_entries.len(), 4);
+    assert!(long_entries.iter().all(|entry| {
+        source
+            .controller
+            .read_recent_dictation(&entry.id)
+            .as_deref()
+            == Some(full.as_str())
+    }));
     let (oversize, _) = source.begin(true, false);
     source.finish(oversize, &format!("{full}字"));
     let oversize = source.controller.list_recent_dictations(1).remove(0);
-    assert!(!oversize.text_available);
-    assert!(
+    assert!(oversize.text_available);
+    let expected = format!("{full}字");
+    assert_eq!(
         source
             .controller
             .read_recent_dictation(&oversize.id)
-            .is_none()
+            .as_ref(),
+        Some(&expected)
     );
     refresh(panel, d, &source.controller);
     let oversize_button = history.rows.borrow()[0].button.clone();
@@ -317,16 +327,21 @@ pub(in crate::app::quick_panel) fn run(
         let detail = detail.as_ref().unwrap();
         (detail.copy.clone(), detail.text.clone())
     };
-    assert!(oversize_copy.isHidden());
-    assert!(oversized_body.string().to_string().contains("超过 16 KB"));
-    assert!(
+    assert!(!oversize_copy.isHidden());
+    assert_eq!(oversized_body.string().to_string(), expected);
+    assert_eq!(
         history
             .claim_copy(&oversize_copy, &source.controller)
-            .is_none()
+            .unwrap()
+            .1,
+        expected
     );
 
     let (in_flight, _) = source.begin(true, false);
-    assert_eq!(source.controller.clear_recent_dictations().unwrap(), 4);
+    assert_eq!(
+        source.controller.clear_recent_dictations().unwrap(),
+        unchanged.len() + PREVIEW_ROWS + 5
+    );
     source.finish(in_flight, "清空前开始");
     assert!(source.controller.list_recent_dictations(5).is_empty());
     refresh(panel, d, &source.controller);
@@ -368,6 +383,6 @@ pub(in crate::app::quick_panel) fn run(
     d.ivars().controller.borrow_mut().take();
     d.ivars().quitting.set(false);
     println!(
-        "recent-history: count 5, 16 KiB entry and 48 KiB text budget, whole or unavailable, stale control rejection, in-flight clear, continued retention and fresh instance"
+        "recent-history: five-row preview, full long text and copy beyond the old budgets, stale control rejection, in-flight clear, continued retention and fresh instance"
     );
 }

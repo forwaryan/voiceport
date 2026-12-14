@@ -43,6 +43,8 @@ pub(super) struct UpdateUi {
     fixture: Option<CheckFixture>,
     #[cfg(debug_assertions)]
     workbench_fixture: Option<fixture::WorkbenchActions>,
+    #[cfg(debug_assertions)]
+    fixture_handoffs: Option<usize>,
 }
 
 impl UpdateUi {
@@ -1106,7 +1108,14 @@ impl Delegate {
             }
             return;
         }
-        self.install_staged_with(automatic, alert, || location().0);
+        self.install_staged_with(automatic, alert, || {
+            #[cfg(debug_assertions)]
+            if let Some(count) = &mut self.ivars().update.borrow_mut().fixture_handoffs {
+                *count += 1;
+                return PathBuf::new(); // Reject before staging or spawning a helper.
+            }
+            location().0
+        });
     }
 
     fn install_staged_with(

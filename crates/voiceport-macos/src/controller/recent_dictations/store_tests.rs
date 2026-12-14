@@ -1,0 +1,422 @@
+use super::*;
+
+fn profile() -> (tempfile::TempDir, Store) {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::for_sources(&dir.path().join("sources.json")).unwrap();
+    (dir, store)
+}
+
+fn entry(epoch: &str, body: &str) -> Entry {
+    Entry {
+        generation: None,
+        awaiting_delivery: false,
+        clear_id: Some(epoch.to_owned()),
+        pending_save: Some(SaveEntry::Insert),
+        metadata: super::super::RecentDictationMetadata {
+            id: new_id(),
+            created_at_unix_ms: 1000,
+            text_available: true,
+            delivery: Default::default(),
+            method: None,
+            failure_stage: None,
+            application_bundle_id: None,
+            source: None,
+        },
+        completion_order: None,
+        text: Some(body.to_owned()),
+        possible_duplicate: false,
+        repasted: false,
+    }
+}
+
+#[test]
+fn exclusive_initialization_keeps_an_intervening_clear_marker() {
+    let (profile, store) = profile();
+    let directory = store.open_directory().unwrap();
+    assert!(store.load().unwrap().entries.is_empty());
+    let peer = Store::for_sources(&profile.path().join("sources.json")).unwrap();
+    peer.clear().unwrap();
+    let id = peer.begin_dictation().unwrap();
+    store.publish(&directory, false).unwrap();
+    assert_eq!(store.begin_dictation().unwrap(), id);
+    assert_eq!(fs::read_dir(profile.path()).unwrap().count(), 1);
+}
+
+#[test]
+fn metadata_index_omits_bodies_and_identical_times_are_stable() {
+    let (_profile, store) = profile();
+    let epoch = store.begin_dictation().unwrap();
+    let text = "汉字🙂\0换行\n".repeat(1800);
+    let entries: Vec<_> = (0..300).map(|_| entry(&epoch, &text)).collect();
+    store.flush(entries.iter(), &[]).unwrap();
+    let loaded = store.load().unwrap().entries;
+    assert_eq!(loaded.len(), entries.len());
+    for (saved, original) in loaded.iter().zip(entries.iter().rev()) {
+        assert_eq!(saved.metadata, original.metadata);
+        assert!(saved.text.is_none());
+    }
+    let id = &entries[0].metadata.id;
+    assert_eq!(store.text(id).unwrap(), text);
+    let mut restored = String::new();
+    while restored.len() < text.len() {
+        let (part, total) = store.text_chunk(id, restored.len(), 4097).unwrap().unwrap();
+        assert_eq!(total, text.len());
+        assert!(!part.is_empty());
+        restored.push_str(&part);
+    }
+    assert_eq!(restored, text);
+    assert!(store.text_chunk(id, 1, 64).is_err());
+    assert_eq!(store.clear().unwrap(), 300);
+    assert!(store.text(id).is_err());
+    assert!(store.load().unwrap().entries.is_empty());
+}
+
+#[test]
+fn update_checks_the_committed_epoch_raw_metadata_and_entire_body() {
+    let (_profile, store) = profile();
+    let clear_id = store.begin_dictation().unwrap();
+    let prefix = "听写🙂\0\n".repeat(30_000);
+    let text = format!("{prefix}尾 ");
+    let mut row = entry(&clear_id, &text);
+    row.metadata.delivery = voiceport_control::DeliveryReceipt {
+        state: voiceport_control::DeliveryState::Confirmed,
+        submitted_operations: 1,
+        confirmed_operations: 1,
+        stopped: false,
+    };
+    let check = || store.matches_for_update(&row, &text).unwrap();
+    store
+        .write(|db| {
+            save(db, &row, SaveEntry::Insert)?;
+            assert!(!check(), "another connection cannot see the pending insert");
+            Ok(())
+        })
+        .unwrap();
+    assert!(check());
+    assert!(
+        !store
+            .matches_for_update(&row, &format!("{prefix}尾"))
+            .unwrap()
+    );
+    let id = &row.metadata.id;
+    let set_info = |info: &str| {
+        store
+            .write(|db| {
+                assert_eq!(
+                    db.run(c"UPDATE entries SET info=? WHERE id=?", &[info, id])?,
+                    1
+                );
+                Ok(())
+            })
+            .unwrap();
+    };
+    let original = serde_json::to_value(&row).unwrap();
+    let mut changed = original.clone();
+    changed["metadata"]["textAvailable"] = false.into();
+    set_info(&changed.to_string());
+    assert!(store.load().unwrap().entries[0].metadata.text_available);
+    assert!(!check());
+    changed["metadata"]
+        .as_object_mut()
+        .unwrap()
+        .remove("textAvailable");
+    set_info(&changed.to_string());
+    assert!(store.matches_for_update(&row, &text).is_err());
+    let mut changed = row.clone();
+    changed.metadata.id = new_id();
+    set_info(&serde_json::to_string(&changed).unwrap());
+    assert!(!check());
+    changed.metadata.id.clone_from(id);
+    changed.metadata.delivery.confirmed_operations = 0;
+    set_info(&serde_json::to_string(&changed).unwrap());
+    assert!(!check());
+    set_info(&original.to_string());
+    assert!(check());
+    store
+        .write(|db| {
+            db.run(c"UPDATE state SET clear_id=?", &[&new_id()])?;
+            Ok(())
+        })
+        .unwrap();
+    assert!(!check());
+    store
+        .write(|db| {
+            db.run(c"UPDATE state SET clear_id=?", &[&clear_id])?;
+            db.run(c"DELETE FROM bodies WHERE id=?", &[id])?;
+            Ok(())
+        })
+        .unwrap();
+    assert!(!check());
+    fs::remove_file(store.parent.join(DATABASE)).unwrap();
+    assert!(store.matches_for_update(&row, &text).is_err());
+    assert!(!store.parent.join(DATABASE).exists());
+}
+
+#[test]
+fn rollback_late_receipt_and_peer_reservation() {
+    let (_profile, store) = profile();
+    let epoch = store.begin_dictation().unwrap();
+    let mut row = entry(&epoch, "完整文字");
+    let id = row.metadata.id.clone();
+    let failed: io::Result<()> = store.write(|db| {
+        save(db, &row, SaveEntry::Insert)?;
+        Err(io::ErrorKind::Interrupted.into())
+    });
+    assert!(failed.is_err());
+    assert!(store.load().unwrap().entries.is_empty());
+    assert!(store.text(&id).is_err());
+    store.flush([&row].into_iter(), &[]).unwrap();
+    let peer = store.clone();
+    assert!(peer.repaste(&id, true).unwrap());
+    row.pending_save = Some(SaveEntry::Update);
+    row.metadata.method = Some("synthetic".into());
+    store.flush([&row].into_iter(), &[]).unwrap();
+    assert!(!store.repaste(&id, true).unwrap());
+    assert!(store.load().unwrap().entries[0].repasted);
+    assert_eq!(peer.clear().unwrap(), 1);
+    store.flush([&row].into_iter(), &[]).unwrap();
+    row.pending_save = Some(SaveEntry::Insert);
+    store.flush([&row].into_iter(), &[]).unwrap();
+    assert!(peer.load().unwrap().entries.is_empty());
+    assert!(peer.text(&id).is_err());
+}
+
+#[test]
+fn refuse_unprotected_linked_or_replaced_storage() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let (profile, store) = profile();
+    store.begin_dictation().unwrap();
+    let path = profile.path().join(DATABASE);
+    let other = profile.path().join("other");
+    assert_eq!(fs::metadata(&path).unwrap().mode() & 0o777, 0o600);
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(store.load().is_err());
+    assert!(store.clear().is_err());
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::hard_link(&path, &other).unwrap();
+    assert!(store.begin_dictation().is_err());
+    fs::remove_file(&path).unwrap();
+    symlink(&other, &path).unwrap();
+    assert!(store.load().is_err());
+    assert!(store.clear().is_err());
+    fs::remove_file(&path).unwrap();
+    fs::rename(&other, &path).unwrap();
+    symlink(&path, profile.path().join(format!("{DATABASE}-journal"))).unwrap();
+    assert!(store.begin_dictation().is_err());
+}
+
+fn snapshot_file(store: &Store, marker: &str, entries: &[&Entry]) -> Vec<u8> {
+    use std::io::Write;
+    let rows: Vec<_> = entries
+        .iter()
+        .map(|entry| {
+            let mut row = serde_json::to_value(entry).unwrap();
+            row["text"] = serde_json::json!(entry.text);
+            row
+        })
+        .collect();
+    let bytes = serde_json::to_vec(&serde_json::json!({"clearId":marker, "entries":rows})).unwrap();
+    let mut temp = tempfile::NamedTempFile::new_in(&store.parent).unwrap();
+    temp.write_all(&bytes).unwrap();
+    temp.persist(store.parent.join(LEGACY)).unwrap();
+    bytes
+}
+
+#[test]
+fn downgrade_merge_is_idempotent_and_clear_fences_replayed_snapshots() {
+    let (_profile, store) = profile();
+    let epoch = store.begin_dictation().unwrap();
+    let a = entry(&epoch, "新版 A");
+    store.flush([&a].into_iter(), &[]).unwrap();
+    // bd1792f creates a fresh marker when v1 is absent, even with v2 present.
+    let marker = new_id();
+    let mut b = entry(&marker, "回退后 B");
+    b.metadata.method = Some("fixture".into());
+    b.repasted = true;
+    for _ in 0..2 {
+        snapshot_file(&store, &marker, &[&b]);
+        let index = store.load().unwrap();
+        assert!(!index.legacy_pending && !store.has_legacy());
+        assert_eq!(index.entries.len(), 2);
+        assert_eq!(index.entries[0].metadata, b.metadata);
+        assert_eq!(store.text(&a.metadata.id).unwrap(), "新版 A");
+        assert_eq!(store.text(&b.metadata.id).unwrap(), "回退后 B");
+        assert!(!store.repaste(&b.metadata.id, true).unwrap());
+        assert_eq!(store.begin_dictation().unwrap(), epoch);
+    }
+    let c = entry(&marker, "同代新增 C");
+    b.repasted = false;
+    snapshot_file(&store, &marker, &[&c, &b]);
+    assert_eq!(store.load().unwrap().entries.len(), 3);
+    assert!(!store.repaste(&b.metadata.id, true).unwrap());
+    let unknown = new_id();
+    let d = entry(&unknown, "无法判定 D");
+    let path = store.parent.join(LEGACY);
+    let bytes = snapshot_file(&store, &unknown, &[&d]);
+    for _ in 0..2 {
+        let index = store.load().unwrap();
+        assert!(index.legacy_pending);
+        assert_eq!(index.entries.len(), 3);
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        assert!(store.text(&d.metadata.id).is_err());
+    }
+    assert_eq!(store.clear().unwrap(), 3);
+    assert!(!path.exists());
+    for (id, row) in [(&marker, &b), (&unknown, &d)] {
+        let bytes = snapshot_file(&store, id, &[row]);
+        let index = store.load().unwrap();
+        assert!(index.legacy_pending && index.entries.is_empty());
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+    }
+    let fresh = entry(&store.begin_dictation().unwrap(), "清空后");
+    store.flush([&fresh].into_iter(), &[]).unwrap();
+    let index = store.load().unwrap();
+    assert!(index.legacy_pending);
+    assert_eq!(index.entries.len(), 1);
+    assert_eq!(index.entries[0].metadata, fresh.metadata);
+}
+
+#[test]
+fn conflicting_legacy_body_rolls_back_entire_merge_and_preserves_source() {
+    let (_profile, store) = profile();
+    let epoch = store.begin_dictation().unwrap();
+    let mut a = entry(&epoch, "original");
+    store.flush([&a].into_iter(), &[]).unwrap();
+    a.text = Some("conflict".into());
+    let b = entry(&epoch, "rolled back");
+    let bytes = snapshot_file(&store, &epoch, &[&a, &b]);
+    let index = store.load().unwrap();
+    assert!(index.legacy_pending);
+    assert_eq!(index.entries.len(), 1);
+    assert_eq!(fs::read(store.parent.join(LEGACY)).unwrap(), bytes);
+    assert_eq!(store.text(&a.metadata.id).unwrap(), "original");
+    assert!(store.text(&b.metadata.id).is_err());
+}
+
+#[test]
+fn empty_database_requires_explicit_clear_and_then_reopens() {
+    let (profile, store) = profile();
+    let path = profile.path().join(DATABASE);
+    OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .open(&path)
+        .unwrap();
+    assert!(matches!(store.load(), Err(e) if e.kind()==io::ErrorKind::InvalidData));
+    assert!(store.begin_dictation().is_err());
+    assert_eq!(fs::metadata(&path).unwrap().len(), 0);
+    let lock = store.open_directory().unwrap();
+    lock.try_lock().unwrap();
+    assert!(store.clear().is_err());
+    assert_eq!(fs::metadata(&path).unwrap().len(), 0);
+    drop(lock);
+    store.clear().unwrap();
+    let row = entry(&store.begin_dictation().unwrap(), "after repair");
+    store.flush([&row].into_iter(), &[]).unwrap();
+    let fresh = Store::for_sources(&profile.path().join("sources.json")).unwrap();
+    assert_eq!(fresh.load().unwrap().entries.len(), 1);
+    assert_eq!(fresh.text(&row.metadata.id).unwrap(), "after repair");
+}
+
+#[test]
+fn hot_journal_recovers_before_load_begin_or_clear() {
+    const CHILD: &str = "VOICEPORT_TEST_HISTORY_INTERRUPTED_PROFILE";
+    const ORIGINAL: &str = "committed fixture body";
+    const DIRTY: &str = "uncommitted change";
+    if let Some(root) = std::env::var_os(CHILD) {
+        let dir = PathBuf::from(root).join("interrupted");
+        DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        let store = Store::for_sources(&dir.join("sources.json")).unwrap();
+        let a = entry(&store.begin_dictation().unwrap(), ORIGINAL);
+        store.flush([&a].into_iter(), &[]).unwrap();
+        let lock = store.open_directory().unwrap();
+        lock.try_lock().unwrap();
+        let db = store.database(true).unwrap();
+        db.run(c"PRAGMA journal_mode=DELETE", &[]).unwrap();
+        db.run(c"PRAGMA synchronous=FULL", &[]).unwrap();
+        db.run(c"BEGIN IMMEDIATE", &[]).unwrap();
+        assert_eq!(db.run(c"DELETE FROM entries", &[]).unwrap(), 1);
+        assert_eq!(db.run(c"UPDATE bodies SET body=?", &[DIRTY]).unwrap(), 1);
+        // Cache pressure alone does not guarantee a spill. Force it before
+        // simulating abrupt process death without any SQLite cleanup.
+        db.flush_dirty_pages().unwrap();
+        unsafe { libc::_exit(86) }
+    }
+    for first in ["load", "begin", "clear"] {
+        let dir = tempfile::tempdir().unwrap();
+        let test = format!(
+            "{}::hot_journal_recovers_before_load_begin_or_clear",
+            module_path!().split_once("::").unwrap().1
+        );
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &test])
+            .env(CHILD, dir.path())
+            .status()
+            .unwrap();
+        assert_eq!(status.code(), Some(86));
+        let path = dir.path().join("interrupted/sources.json");
+        let store = Store::for_sources(&path).unwrap();
+        // Inspect the files only after the writer exits, before any writable open.
+        let journal = store.parent.join(format!("{DATABASE}-journal"));
+        let log = fs::read(&journal).unwrap();
+        assert!(log.starts_with(b"\xd9\xd5\x05\xf9\x20\xa1\x63\xd7"));
+        assert!(
+            log.windows(ORIGINAL.len())
+                .any(|w| w == ORIGINAL.as_bytes())
+        );
+        let disk = fs::read(store.parent.join(DATABASE)).unwrap();
+        assert!(disk.windows(DIRTY.len()).any(|w| w == DIRTY.as_bytes()));
+        let failure = store.database(false).and_then(|db| epoch(&db)).unwrap_err();
+        assert_eq!(failure.kind(), io::ErrorKind::ReadOnlyFilesystem);
+        assert!(journal.exists());
+        match first {
+            "load" => {
+                assert_eq!(store.load().unwrap().entries.len(), 1);
+            }
+            "begin" => {
+                store.begin_dictation().unwrap();
+            }
+            _ => {
+                assert_eq!(store.clear().unwrap(), 1);
+            }
+        }
+        // The first operation must finish recovery by itself. Check read-only
+        // before another load or append gets a chance to repair anything.
+        let recovered = store.database(false).and_then(|db| epoch(&db)).unwrap();
+        let rows = store.load().unwrap().entries;
+        if first == "clear" {
+            assert!(rows.is_empty());
+        } else {
+            assert_eq!(rows.len(), 1);
+            assert_eq!(store.text(&rows[0].metadata.id).unwrap(), ORIGINAL);
+        }
+        assert_eq!(store.begin_dictation().unwrap(), recovered);
+        let b = entry(&recovered, "恢复后追加");
+        store.flush([&b].into_iter(), &[]).unwrap();
+        let fresh = Store::for_sources(&path).unwrap();
+        assert_eq!(fresh.load().unwrap().entries.len(), rows.len() + 1);
+        assert_eq!(fresh.text(&b.metadata.id).unwrap(), "恢复后追加");
+    }
+}
+
+#[test]
+fn chunk_distinguishes_deleted_id_from_missing_body_and_file() {
+    let (dir, store) = profile();
+    let row = entry(&store.begin_dictation().unwrap(), "abcdef");
+    let id = &row.metadata.id;
+    store.flush([&row].into_iter(), &[]).unwrap();
+    assert_eq!(store.text_chunk(id, 0, 3).unwrap(), Some(("abc".into(), 6)));
+    store
+        .write(|db| db.run(c"DELETE FROM bodies", &[]))
+        .unwrap();
+    assert_eq!(
+        store.text_chunk(id, 3, 3).unwrap_err().kind(),
+        io::ErrorKind::InvalidData
+    );
+    store.clear().unwrap();
+    assert_eq!(store.text_chunk(id, 3, 3).unwrap(), None);
+    fs::remove_file(dir.path().join(DATABASE)).unwrap();
+    assert!(store.text_chunk(id, 3, 3).is_err());
+}

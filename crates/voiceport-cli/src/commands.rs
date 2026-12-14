@@ -267,7 +267,12 @@ async fn execute(mut args: Vec<String>) -> Result<Response, Response> {
     #[cfg(target_os = "macos")]
     {
         use voiceport_control::transport;
-        let response = control_path(socket).and_then(|path| transport::call(&path, action));
+        let response = control_path(socket).and_then(|path| match action {
+            Action::History {
+                request: voiceport_control::HistoryRequest::Show { id },
+            } => product::history_show(&path, id),
+            other => transport::call(&path, other),
+        });
         if let Some((bundle, pid)) = expectation {
             let attach = |mut response: Response| {
                 let readiness = voiceport_control::readiness::assess(&bundle, pid, &response);

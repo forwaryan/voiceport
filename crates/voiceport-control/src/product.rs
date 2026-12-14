@@ -198,11 +198,17 @@ pub enum HistoryRequest {
     List {
         limit: u16,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        offset: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         query: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         delivery: Option<HistoryDelivery>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         application: Option<String>,
+    },
+    ShowPart {
+        id: String,
+        offset: usize,
     },
     Show {
         id: String,

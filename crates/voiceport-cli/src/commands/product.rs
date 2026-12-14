@@ -407,11 +407,55 @@ fn app_rules(words: &[&str]) -> Result<AppRulesRequest, Response> {
     })
 }
 
+// Preserve the original show request and output on both sides of an upgrade.
+// Only an explicitly requested entry may be reassembled across IPC frames.
+#[cfg(target_os = "macos")]
+pub(super) fn history_show(path: &std::path::Path, id: String) -> Result<Response, Response> {
+    use voiceport_control::transport;
+    let call = |request| transport::call(path, Action::History { request });
+    let first = call(HistoryRequest::Show { id: id.clone() })?;
+    if first
+        .error
+        .as_ref()
+        .is_none_or(|e| e.code != "frame_too_large")
+    {
+        return Ok(first);
+    }
+    let malformed = || Response::error("protocol_error", "Incomplete history reply.");
+    let mut text = String::new();
+    let mut expected = None;
+    loop {
+        let part = call(HistoryRequest::ShowPart {
+            id: id.clone(),
+            offset: text.len(),
+        })?;
+        if part.error.is_some() {
+            return Ok(part);
+        }
+        let data = part.data;
+        let bytes = data["bytes"].as_u64().ok_or_else(malformed)?;
+        let chunk = data["text"].as_str().ok_or_else(malformed)?;
+        if data["id"] != id
+            || data["offset"] != text.len()
+            || chunk.is_empty()
+            || *expected.get_or_insert(bytes) != bytes
+            || text.len() + chunk.len() > bytes as usize
+        {
+            return Err(malformed());
+        }
+        text.push_str(chunk);
+        if text.len() == bytes as usize {
+            return Ok(Response::ok(serde_json::json!({"id":id,"text":text})));
+        }
+    }
+}
+
 fn history(words: &[&str]) -> Result<HistoryRequest, Response> {
     use HistoryRequest::*;
     Ok(match words {
         ["list", filters @ ..] => {
             let (mut limit, mut query, mut delivery, mut application) = (None, None, None, None);
+            let mut offset = None;
             for pair in filters.chunks(2) {
                 match pair {
                     ["--limit", value] if limit.is_none() => {
@@ -422,6 +466,9 @@ fn history(words: &[&str]) -> Result<HistoryRequest, Response> {
                                 .filter(|n| (1..=100).contains(n))
                                 .ok_or_else(invalid)?,
                         );
+                    }
+                    ["--offset", value] if offset.is_none() => {
+                        offset = Some(value.parse().map_err(|_| invalid())?);
                     }
                     ["--query", value] if query.is_none() => query = Some((*value).into()),
                     ["--application", value] if application.is_none() && positional(value) => {
@@ -442,6 +489,7 @@ fn history(words: &[&str]) -> Result<HistoryRequest, Response> {
             }
             List {
                 limit: limit.unwrap_or(20),
+                offset,
                 query,
                 delivery,
                 application,
