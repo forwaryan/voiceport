@@ -49,6 +49,7 @@ pub(super) struct Overlay {
     panel: Option<Panel>,
     marker: Option<Retained<PassivePanel>>,
     marked_at: Option<Instant>,
+    edge: EdgeWarning,
     notice_pointer: Option<NSPoint>,
 }
 
@@ -83,6 +84,7 @@ impl Overlay {
             self.hide();
             self.generation = Some(snapshot.generation);
             self.marked_at = None;
+            self.edge = EdgeWarning::default();
             self.notice_pointer = None;
         }
         let Some(stage) = self.visibility.observe(snapshot, enabled) else {
@@ -160,7 +162,14 @@ impl Overlay {
             marker,
             ..anchor.bounds
         };
-        let frame = panel_frame(&screens, bounds, anchor.mouse_at_start, hint);
+        let frame = self.edge.frame(
+            &screens,
+            bounds,
+            anchor.mouse_at_start,
+            stage,
+            hint,
+            Instant::now(),
+        );
         let level = (frame.is_some() && stage.shows_level() && !reduce_motion())
             .then(capture_level)
             .flatten();
@@ -194,6 +203,7 @@ impl Overlay {
     }
 
     fn hide(&mut self) {
+        self.edge.end();
         self.anchor = None;
         if let Some(marker) = &self.marker
             && marker.isVisible()
@@ -447,6 +457,81 @@ fn panel_frame(
     .find_map(|(width, height)| place_sized(screens, bounds, pointer, NSSize::new(width, height)))
 }
 
+// At most one continuous edge warning per generation. The ordinary layouts
+// always take priority, including after a geometry change or expiry.
+#[derive(Default)]
+enum EdgeWarning {
+    #[default]
+    Unused,
+    Visible(Instant),
+    Ended,
+}
+
+impl EdgeWarning {
+    fn end(&mut self) {
+        if matches!(self, Self::Visible(_)) {
+            *self = Self::Ended;
+        }
+    }
+
+    fn frame(
+        &mut self,
+        screens: &[Screen],
+        bounds: Bounds,
+        pointer: NSPoint,
+        stage: Stage,
+        hint: Option<TargetHint>,
+        now: Instant,
+    ) -> Option<NSRect> {
+        let normal = panel_frame(screens, bounds, pointer, hint);
+        if normal.is_some()
+            || bounds.field.is_none()
+            || !matches!(
+                hint,
+                Some(TargetHint::Unavailable | TargetHint::Unconfirmed)
+            )
+            || !matches!(
+                stage,
+                Stage::Preparing
+                    | Stage::Capture(
+                        CaptureStage::Opening
+                            | CaptureStage::Starting
+                            | CaptureStage::FirstFrame
+                            | CaptureStage::Recording
+                    )
+            )
+        {
+            self.end();
+            return normal;
+        }
+        match self {
+            Self::Ended => return None,
+            Self::Visible(start) if now.saturating_duration_since(*start) >= MARK_TIME => {
+                self.end();
+                return None;
+            }
+            _ => {}
+        }
+        // Select the same screen before relaxing only the field exclusion.
+        let edge = target_screen(screens, bounds, pointer).and_then(|screen| {
+            place_on_screen(
+                screen.visible,
+                Bounds {
+                    field: None,
+                    ..bounds
+                },
+                NSSize::new(HINT_WIDTH, SLIM_HEIGHT),
+            )
+        });
+        if edge.is_none() {
+            self.end();
+        } else if matches!(self, Self::Unused) {
+            *self = Self::Visible(now);
+        }
+        edge
+    }
+}
+
 fn padded(r: NSRect) -> NSRect {
     rect(
         r.origin.x - 8.,
@@ -462,11 +547,16 @@ fn place_sized(
     pointer: NSPoint,
     size: NSSize,
 ) -> Option<NSRect> {
+    let screen = target_screen(screens, bounds, pointer)?;
+    place_on_screen(screen.visible, bounds, size)
+}
+
+fn target_screen(screens: &[Screen], bounds: Bounds, pointer: NSPoint) -> Option<&Screen> {
     // AX may return a zero-width insertion range without exposing AXSize.
     let caret = bounds
         .caret
         .map(|r| rect(r.origin.x, r.origin.y, r.size.width.max(1.), r.size.height));
-    let screen = [bounds.field, caret, bounds.marker, bounds.window]
+    [bounds.field, caret, bounds.marker, bounds.window]
         .into_iter()
         .flatten()
         .find_map(|target| {
@@ -486,13 +576,15 @@ fn place_sized(
                     && (s.origin.y..top(s)).contains(&pointer.y)
             })
         })
-        .or_else(|| screens.first())?;
+        .or_else(|| screens.first())
+}
+
+fn place_on_screen(s: NSRect, bounds: Bounds, size: NSSize) -> Option<NSRect> {
     let margin = if size.height == SLIM_HEIGHT {
         4.
     } else {
         MARGIN
     };
-    let s = screen.visible;
     if s.size.width < size.width + 2. * margin || s.size.height < size.height + 2. * margin {
         return None;
     }
@@ -501,7 +593,7 @@ fn place_sized(
     let center = s.origin.x + (s.size.width - size.width) / 2.;
     let upper = top(s) - size.height - margin;
     let lower = s.origin.y + margin;
-    let avoid = [bounds.field, caret, bounds.marker].map(|area| area.map(padded));
+    let avoid = [bounds.field, bounds.caret, bounds.marker].map(|area| area.map(padded));
     [
         (center, upper),
         (right, upper),

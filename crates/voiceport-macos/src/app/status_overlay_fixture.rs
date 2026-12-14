@@ -51,6 +51,116 @@ fn status_overlay_compact_warning_clears_large_read_only_fields() {
 }
 
 #[test]
+fn status_overlay_edge_warning_is_short_lived_and_preserves_exclusions() {
+    let visible = rect(0., 0., 1440., 900.);
+    let other = rect(-1440., 0., 1440., 900.);
+    let screens = [
+        Screen {
+            frame: other,
+            visible: other,
+        },
+        Screen {
+            frame: visible,
+            visible,
+        },
+    ];
+    let pointer = NSPoint::new(-100., 400.);
+    let now = Instant::now();
+    let recording = Stage::Capture(CaptureStage::Recording);
+    for (height, warning, text) in [
+        (900., TargetHint::Unavailable, "无法自动写入，可复制结果"),
+        (869., TargetHint::Unconfirmed, "位置未确认，可能写不进"),
+    ] {
+        let hint = Some(warning);
+        assert_eq!(warning.compact(), text);
+        let bounds = Bounds {
+            field: Some(rect(0., 0., 1440., height)),
+            ..Bounds::default()
+        };
+        assert!(panel_frame(&screens, bounds, pointer, hint).is_none());
+        let mut edge = EdgeWarning::default();
+        let first = edge
+            .frame(&screens, bounds, pointer, Stage::Preparing, hint, now)
+            .unwrap();
+        assert_eq!(first, rect(553., 872., 334., 24.));
+        let caret = rect(720., 873., 0., 18.);
+        let marker = rect(1200., 878., 10., 10.);
+        let protected = Bounds {
+            caret: Some(caret),
+            marker: Some(marker),
+            ..bounds
+        };
+        let safe = edge
+            .frame(
+                &screens,
+                protected,
+                pointer,
+                recording,
+                hint,
+                now + Duration::from_secs(1),
+            )
+            .unwrap();
+        assert_eq!(safe, rect(4., 872., 334., 24.));
+        assert_eq!(
+            overlap(safe, padded(caret)) + overlap(safe, padded(marker)),
+            0.
+        );
+        assert!(
+            edge.frame(&screens, bounds, pointer, recording, hint, now + MARK_TIME)
+                .is_none()
+        );
+        assert!(
+            edge.frame(
+                &screens,
+                bounds,
+                pointer,
+                recording,
+                hint,
+                now + MARK_TIME + MARK_TIME
+            )
+            .is_none()
+        );
+        for field in [None, Some(rect(0., 0., 1440., 860.))] {
+            let clear = Bounds {
+                field,
+                window: Some(visible),
+                ..Bounds::default()
+            };
+            let normal = panel_frame(&screens, clear, pointer, hint).unwrap();
+            assert_eq!(
+                edge.frame(&screens, clear, pointer, recording, hint, now + MARK_TIME),
+                Some(normal)
+            );
+        }
+        let mut next = EdgeWarning::default();
+        assert!(
+            next.frame(&screens, bounds, pointer, recording, hint, now)
+                .is_some()
+        );
+        assert!(
+            next.frame(&screens, bounds, pointer, Stage::Transcribing, None, now)
+                .is_none()
+        );
+        assert!(
+            next.frame(&screens, bounds, pointer, recording, hint, now)
+                .is_none()
+        );
+        for other in [
+            None,
+            Some(TargetHint::Field),
+            Some(TargetHint::Protected),
+            Some(TargetHint::PanelOnly),
+        ] {
+            assert!(
+                EdgeWarning::default()
+                    .frame(&screens, bounds, pointer, recording, other, now)
+                    .is_none()
+            );
+        }
+    }
+}
+
+#[test]
 fn status_overlay_uses_narrow_sides_and_avoids_standalone_caret_and_dot() {
     let visible = rect(0., 0., 1440., 900.);
     let screens = [Screen {
@@ -549,6 +659,11 @@ impl Inspection {
                 (
                     Stage::Capture(CaptureStage::Recording),
                     TargetHint::Unavailable,
+                ),
+                (Stage::Preparing, TargetHint::Unavailable),
+                (
+                    Stage::Capture(CaptureStage::Recording),
+                    TargetHint::Unconfirmed,
                 ),
                 (Stage::StartRejected, TargetHint::NoTarget),
             ] {
