@@ -14,7 +14,9 @@ pub(crate) use native::acceptance_fixture::{
 pub mod model;
 mod native;
 mod trace;
-pub(crate) use native::overlay_focus::{MenuFocus, OverlayFocus};
+#[doc(hidden)]
+pub use native::overlay_focus::ShortcutFocus;
+pub(crate) use native::overlay_focus::{Geometry, MenuFocus, OverlayFocus};
 use voiceport_control::trace::{DeliveryCheck, DeliveryProgress, DeliveryRoute};
 
 /// The controls for one menu recording, shared with the input monitor.
@@ -54,6 +56,7 @@ pub(crate) const KEYBOARD_POLL_INTERVAL: std::time::Duration = std::time::Durati
 pub(crate) struct OriginalApplication {
     pub name: Option<String>,
     pub history_focus: Option<HistoryFocus>,
+    pub shortcut: Option<std::rc::Rc<ShortcutFocus>>,
 }
 
 /// A single observation of the original application and its non-sensitive focus.
@@ -353,6 +356,22 @@ impl Delivery {
             self.failure = Some(failure);
             self.failure_check = Some(DeliveryCheck::MenuFocusRestore);
         }
+    }
+
+    pub(crate) fn target_hint(&self) -> crate::status_overlay::TargetHint {
+        use crate::status_overlay::TargetHint::*;
+        match (&self.session, self.failure) {
+            (_, Some(Failure::Sensitive | Failure::SecureInput)) => Protected,
+            (_, Some(_)) => Unavailable,
+            (Some(Session::Ordinary(_) | Session::Keyboard(_)), None) => Field,
+            // A terminal transport, a compatibility paste and pending AX discovery
+            // do not prove the presence of a writable text field.
+            _ => Unconfirmed,
+        }
+    }
+
+    pub(crate) fn capture_failed(&self) -> bool {
+        self.failure_check == Some(DeliveryCheck::TargetCapture)
     }
 
     pub(crate) fn original_focus_unavailable(&self) -> bool {
@@ -1014,6 +1033,18 @@ mod preparation_tests {
             }))
         }
     }
+    impl Delivery {
+        pub(crate) fn begin_delayed_fixture(&mut self, failure: Failure) -> Result<(), String> {
+            self.begin_with_capture(|| {
+                Ok(native::Captured::Preparing(Box::new(Delayed {
+                    polls: Rc::new(Cell::new(0)),
+                    failure: Some(failure),
+                    keyboard: false,
+                })))
+            })
+        }
+    }
+
     fn pending(failure: Option<Failure>) -> (Delivery, Rc<Cell<usize>>) {
         pending_for_method(failure, false)
     }

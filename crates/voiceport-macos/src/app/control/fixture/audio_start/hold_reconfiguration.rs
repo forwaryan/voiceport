@@ -11,6 +11,7 @@ pub(super) fn regression(fixture: &Fixture<'_>, backend: &Backend, asr: &AudioFi
         owner.ivars().audio_fixture_stroke.set(Some(Some(stroke)));
         edges
             .send(HotKeyEvent::Press(KeyPress {
+                binding: None,
                 stroke,
                 at: Instant::now(),
                 application: None,

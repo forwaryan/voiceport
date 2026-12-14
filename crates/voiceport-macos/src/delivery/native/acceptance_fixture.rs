@@ -15,6 +15,9 @@ const OTHER_COMPOSER: i64 = 101;
 
 struct State {
     prefs: &'static Preferences,
+    bundle: &'static str,
+    range_error: Option<i32>,
+    move_after_range: Option<TextRange>,
     input: Option<Rc<InputActivity>>,
     window: i64,
     focus: i64,
@@ -53,6 +56,9 @@ impl Fixture {
             assert!(slot.is_none());
             *slot = Some(State {
                 prefs,
+                bundle: ORCA,
+                range_error: None,
+                move_after_range: None,
                 input: None,
                 window: WINDOW,
                 focus: COMPOSER,
@@ -167,6 +173,10 @@ impl Drop for Fixture {
     }
 }
 
+pub(super) fn bundle() -> &'static str {
+    STATE.with_borrow(|slot| slot.as_ref().unwrap().bundle)
+}
+
 pub(super) fn pid() -> Option<i32> {
     STATE.with_borrow(|slot| slot.as_ref().map(|s| s.prefs.orca_pid))
 }
@@ -257,7 +267,13 @@ pub(super) fn application_element(pid: i32, key: &str) -> Option<Result<OwnedCf,
         slot.as_ref().map(|state| {
             assert_eq!(pid, state.prefs.orca_pid);
             let handle = match key {
+                "AXFocusedWindow" if state.window == 0 => {
+                    return Err(Failure::FocusRead(AX_NO_VALUE));
+                }
                 "AXFocusedWindow" => state.window,
+                "AXFocusedUIElement" if state.focus == 0 => {
+                    return Err(Failure::FocusRead(AX_NO_VALUE));
+                }
                 "AXFocusedUIElement" => state.focus,
                 _ => panic!("unexpected application attribute {key}"),
             };
@@ -318,6 +334,9 @@ pub(super) fn attribute(element: CFTypeRef, name: &str) -> Option<Result<OwnedCf
                 .unwrap()
             }
             (COMPOSER | OTHER_COMPOSER, "AXSelectedTextRange") => {
+                if let Some(error) = state.range_error {
+                    return Some(Err(error));
+                }
                 if state.move_window_after_read == Some(state.body_reads) {
                     state.window = OTHER_WINDOW;
                     state.owner = OTHER_WINDOW;
@@ -326,12 +345,28 @@ pub(super) fn attribute(element: CFTypeRef, name: &str) -> Option<Result<OwnedCf
                     .delayed_echo
                     .as_ref()
                     .map_or(state.selection, |s| s.selection);
+                if let Some(next) = state.move_after_range.take() {
+                    state.selection = next;
+                }
                 NativeTarget::selection_value(selection).unwrap()
             }
             _ => return Some(Err(AX_UNSUPPORTED)),
         };
         Some(Ok(value))
     })
+}
+
+pub(super) fn set(element: CFTypeRef, name: &str, value: &OwnedCf) -> Result<(), Failure> {
+    assert_eq!(handle(element), COMPOSER);
+    match name {
+        "AXSelectedTextRange" => {
+            let selection = selection_range(value)?;
+            STATE.with_borrow_mut(|slot| slot.as_mut().unwrap().selection = selection);
+            Ok(())
+        }
+        "AXSelectedText" => post(pid().unwrap(), &value.string(100).unwrap()),
+        _ => panic!("unexpected synthetic setter"),
+    }
 }
 
 pub(super) fn post(pid: i32, text: &str) -> Result<(), Failure> {

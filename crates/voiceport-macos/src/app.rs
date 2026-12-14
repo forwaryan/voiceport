@@ -621,7 +621,7 @@ define_class!(
             if self.ivars().controller.try_borrow().is_err() {
                 return;
             }
-            self.poll_shortcut();
+            let toggle_handled = self.poll_shortcut();
             self.poll_quick_dictation();
             let permission_reply = self.ivars().permission_rx.borrow().as_ref().and_then(|rx| rx.try_recv().ok());
             if let Some((_, crate::audio::AudioEvent::Permissions { .. })) = permission_reply {
@@ -629,8 +629,6 @@ define_class!(
                 let (microphone, speech) = crate::audio::Recorder::permission_status();
                 self.with_controller(|c| c.message = format!("权限检查：麦克风{}；{}；辅助功能{}。未开始录音。", if microphone == "authorized" { "已允许" } else { "未允许" }, if !c.uses_system_speech() { "此来源无需系统语音识别权限" } else if speech == "authorized" { "系统语音识别已允许" } else { "系统语音识别未允许（无设备端预览）" }, if Delivery::trusted() { "已允许" } else { "未允许" }));
             }
-            let opening_at_entry = self.ivars().controller.borrow().as_ref().is_some_and(Controller::opening_microphone);
-            if opening_at_entry { self.poll_toggle_shortcut(); }
             self.with_controller(|c| {
                 if self.ivars().quitting.get() && !self.ivars().shutdown_started.get() {
                     c.discard_recent_dictation_candidate();
@@ -643,7 +641,7 @@ define_class!(
                     self.ensure_keyboard_delivery_timer(c.state.generation(), false);
                 }
             });
-            if !opening_at_entry { self.poll_toggle_shortcut(); }
+            if !toggle_handled { self.poll_toggle_shortcut(); }
             if crate::acceptance::current().is_some() {
                 self.poll_control();
                 self.finish_shutdown_if_ready();
@@ -1007,13 +1005,59 @@ impl Delegate {
         }
         let _ = self.ivars().timer.set(timer);
     }
+    fn dictation_hotkey(
+        &self,
+        tx: std::sync::mpsc::Sender<crate::hotkey::HotKeyEvent>,
+        capture: impl Fn(i32) -> Option<std::rc::Rc<crate::delivery::ShortcutFocus>> + 'static,
+    ) -> crate::hotkey::GlobalHotKey {
+        let owner = objc2::rc::Weak::new(self);
+        crate::hotkey::GlobalHotKey::on_event(move |mut event| {
+            // Pin focus on the Carbon edge, before the 100 ms AppKit poll or a handoff.
+            if let crate::hotkey::HotKeyEvent::Press(press) = &mut event {
+                let Some(owner) = owner.load() else {
+                    return;
+                };
+                let (generation, start, automatic) = {
+                    let Ok(mut slot) = owner.ivars().controller.try_borrow_mut() else {
+                        return;
+                    };
+                    let Some(c) = slot.as_mut() else {
+                        return;
+                    };
+                    let start = !c.busy();
+                    if start && c.audio_input_busy() {
+                        // A late device release cannot turn this edge into a start.
+                        c.message = crate::audio::worker::AUDIO_BUSY.into();
+                        return;
+                    }
+                    if !start && !c.shortcut_can_stop() {
+                        return;
+                    }
+                    (c.state.generation(), start, c.automatic)
+                };
+                let focus = press
+                    .target
+                    .as_ref()
+                    .filter(|_| start && automatic && crate::acceptance::current().is_none())
+                    .and_then(|target| capture(target.pid));
+                press.binding = Some(crate::hotkey::PressBinding {
+                    generation,
+                    start,
+                    automatic,
+                    focus,
+                });
+            }
+            let _ = tx.send(event);
+        })
+    }
+
     fn install_hotkey(&self, shortcut: crate::shortcut::Shortcut) -> Result<(), String> {
         if self.ivars().hotkey.borrow().is_some() && shortcut == self.ivars().shortcut_binding.get()
         {
             return Ok(());
         }
         let (tx, rx) = std::sync::mpsc::channel();
-        let mut hotkey = crate::hotkey::GlobalHotKey::new(tx);
+        let mut hotkey = self.dictation_hotkey(tx, crate::delivery::ShortcutFocus::capture);
         hotkey.register(shortcut).map_err(|error| {
             self.ivars()
                 .hotkey_registration_failure
@@ -1235,6 +1279,8 @@ impl Delegate {
             self.ivars().audio_fixture_stroke.get().is_none() && status_overlay::enabled();
         #[cfg(not(debug_assertions))]
         let overlay_enabled = status_overlay::enabled();
+        // This also samples newly accepted presses, before the first HUD frame.
+        c.observe_shortcut(|| overlay_enabled);
         if let Ok(mut overlay) = self.ivars().overlay.try_borrow_mut() {
             if self.ivars().quitting.get() {
                 overlay.close();

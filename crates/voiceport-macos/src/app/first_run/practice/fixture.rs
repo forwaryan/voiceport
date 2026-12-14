@@ -367,6 +367,7 @@ pub(in crate::app::first_run) fn run(
     let mut ordinary_press = || {
         sequence += 1;
         KeyPress {
+            binding: None,
             stroke: Stroke::fixture_stroke(sequence),
             at: Instant::now(),
             application: Some(NSRunningApplication::currentApplication()),

@@ -112,6 +112,10 @@ fn check_element(element: &OwnedCf) -> Result<Option<String>, Failure> {
 }
 
 fn write_capability(element: &OwnedCf, key: &str) -> Result<bool, Failure> {
+    #[cfg(test)]
+    if acceptance_fixture::active() {
+        return settable(element.0, key);
+    }
     let key = CFString::new(key);
     let mut value = 0;
     let status =
@@ -125,7 +129,10 @@ fn write_capability(element: &OwnedCf, key: &str) -> Result<bool, Failure> {
 
 /// Only known absent capabilities select this backend. Permission/transport
 /// errors, malformed content and errors after a write must never downgrade.
-pub(super) fn needs_compatibility(element: &OwnedCf) -> Result<bool, Failure> {
+pub(super) fn needs_compatibility(
+    element: &OwnedCf,
+    shortcut: Option<&overlay_focus::ShortcutFocus>,
+) -> Result<bool, Failure> {
     let role = check_element(element)?;
     if !matches!(
         role.as_deref(),
@@ -140,12 +147,31 @@ pub(super) fn needs_compatibility(element: &OwnedCf) -> Result<bool, Failure> {
     }
     for key in ["AXValue", "AXSelectedTextRange"] {
         match attribute(element.0, key) {
-            Ok(_) => {}
+            Ok(value) => {
+                if key == "AXSelectedTextRange"
+                    && let Some(pin) = shortcut
+                {
+                    pin.check_selection(selection_range(&value)?)?;
+                }
+            }
             Err(status) if missing(status) => return Ok(true),
             Err(_) => return Err(Failure::Focus),
         }
     }
     Ok(false)
+}
+
+fn shortcut_selection(
+    pin: &overlay_focus::ShortcutFocus,
+    value: Result<OwnedCf, i32>,
+) -> Result<Option<TextRange>, Failure> {
+    match value {
+        Ok(value) => pin.check_selection(selection_range(&value)?)?,
+        Err(status) if missing(status) && pin.selection().is_none() => {}
+        Err(status) if missing(status) => return Err(Failure::Selection),
+        Err(status) => return Err(Failure::FocusRead(status)),
+    }
+    Ok(pin.selection())
 }
 
 struct ClipboardFocus {
@@ -159,6 +185,7 @@ impl ClipboardFocus {
         &self,
         pid: libc::pid_t,
         bundle: &str,
+        shortcut: Option<&overlay_focus::ShortcutFocus>,
         current: impl FnOnce() -> Result<OwnedCf, Failure>,
     ) -> Result<(), Failure> {
         let window = application_window(pid)?;
@@ -174,7 +201,9 @@ impl ClipboardFocus {
                     return Err(Failure::FocusElementChanged);
                 }
                 check_element(&current)?;
-                if let Some(original) = self.selection {
+                if let Some(pin) = shortcut {
+                    shortcut_selection(pin, attribute(current.0, "AXSelectedTextRange"))?;
+                } else if let Some(original) = self.selection {
                     let range = attribute(current.0, "AXSelectedTextRange")
                         .map_err(|_| Failure::Selection)?;
                     if selection_range(&range)? != original {
@@ -183,7 +212,13 @@ impl ClipboardFocus {
                 }
                 Ok(())
             }
-            (None, Err(failure)) if self.selection.is_none() && missing_focus(failure) => Ok(()),
+            (None, Err(failure))
+                if self.selection.is_none()
+                    && !shortcut.is_some_and(|pin| pin.pinned())
+                    && missing_focus(failure) =>
+            {
+                Ok(())
+            }
             (_, Err(failure)) => Err(failure),
             (None, Ok(_)) => Err(Failure::FocusElementChanged),
         }
@@ -201,6 +236,14 @@ pub(super) struct ClipboardTarget {
     attempted: bool,
 }
 
+fn clipboard_count() -> isize {
+    #[cfg(test)]
+    if acceptance_fixture::active() {
+        return 0;
+    }
+    NSPasteboard::generalPasteboard().changeCount()
+}
+
 impl ClipboardTarget {
     pub(super) fn capture(
         pid: libc::pid_t,
@@ -213,9 +256,16 @@ impl ClipboardTarget {
             return Err(Failure::Role);
         }
         let window = application_window(pid)?;
-        let selection = menu_focus
-            .map(|focus| focus.selection_in(&window))
-            .transpose()?;
+        if let Some(pin) = &monitor.shortcut {
+            pin.bind_window(&window)?;
+        }
+        let selection = if let Some(menu) = menu_focus {
+            Some(menu.selection_in(&window)?)
+        } else if let (Some(pin), Some(field)) = (&monitor.shortcut, &element) {
+            shortcut_selection(pin, attribute(field.0, "AXSelectedTextRange"))?
+        } else {
+            None
+        };
         let target = Self {
             pid,
             bundle,
@@ -225,7 +275,7 @@ impl ClipboardTarget {
                 selection,
             },
             monitor,
-            initial_clipboard: NSPasteboard::generalPasteboard().changeCount(),
+            initial_clipboard: clipboard_count(),
             owned_clipboard: None,
             prepared_at: None,
             attempted: false,
@@ -235,23 +285,18 @@ impl ClipboardTarget {
     }
 
     fn validate(&self) -> Result<(), Failure> {
-        if !main_thread() {
-            return Err(Failure::MainThread);
-        }
-        if !trusted() {
-            return Err(Failure::Accessibility);
-        }
-        if secure_input() {
-            return Err(Failure::SecureInput);
-        }
+        check_input_access()?;
         self.monitor.check("clipboard")?;
         let (pid, bundle) = frontmost()?;
         if pid != self.pid || bundle != self.bundle {
             return Err(Failure::FocusApplicationChanged);
         }
-        self.focus.validate(pid, &bundle, || focused(pid))?;
+        self.focus
+            .validate(pid, &bundle, self.monitor.shortcut.as_deref(), || {
+                focused(pid)
+            })?;
         let expected = self.owned_clipboard.unwrap_or(self.initial_clipboard);
-        if expected < 0 || NSPasteboard::generalPasteboard().changeCount() != expected {
+        if expected < 0 || clipboard_count() != expected {
             return Err(Failure::ClipboardChanged);
         }
         Ok(())
@@ -264,6 +309,11 @@ impl PasteTarget for ClipboardTarget {
     }
 
     fn prepare(&mut self, text: &str) -> Result<(), Failure> {
+        #[cfg(test)]
+        assert!(
+            !acceptance_fixture::active(),
+            "synthetic capture cannot use the system clipboard"
+        );
         if self.owned_clipboard.is_some() || self.attempted {
             return Err(Failure::Ended);
         }
@@ -322,18 +372,66 @@ mod tests {
     use super::*;
 
     #[test]
+    fn status_overlay_first_generic_range_survives_capability_checks_and_paste() {
+        let prefs = Box::leak(Box::new(crate::acceptance::tests::preferences()));
+        let _fixture = acceptance_fixture::Fixture::new(prefs);
+        let field = focused(prefs.orca_pid).unwrap();
+        let pin = overlay_focus::ShortcutFocus::default();
+        assert!(!needs_compatibility(&field, Some(&pin)).unwrap());
+        assert_eq!(
+            pin.selection(),
+            Some(TextRange {
+                location: 0,
+                length: 0
+            })
+        );
+        acceptance_fixture::Fixture::select_first_character();
+        assert_eq!(
+            needs_compatibility(&field, Some(&pin)),
+            Err(Failure::Selection)
+        );
+
+        let pin = overlay_focus::ShortcutFocus::default();
+        assert_eq!(shortcut_selection(&pin, Err(AX_UNSUPPORTED)), Ok(None));
+        assert_eq!(
+            shortcut_selection(&pin, Err(-25204)),
+            Err(Failure::FocusRead(-25204))
+        );
+        assert!(pin.selection().is_none());
+        let read = || attribute(field.0, "AXSelectedTextRange");
+        let seen = shortcut_selection(&pin, read()).unwrap();
+        assert!(seen.is_some());
+        assert_eq!(
+            shortcut_selection(&pin, Err(AX_NO_VALUE)),
+            Err(Failure::Selection)
+        );
+        assert_eq!(shortcut_selection(&pin, read()), Ok(seen));
+    }
+
+    #[test]
     fn menu_paste_preserves_original_selection_until_post() {
+        preserve_selection(false);
+    }
+
+    #[test]
+    fn status_overlay_shortcut_paste_preserves_original_selection_until_post() {
+        preserve_selection(true);
+    }
+
+    fn preserve_selection(shortcut: bool) {
         struct Paste {
             focus: ClipboardFocus,
+            pin: Option<overlay_focus::ShortcutFocus>,
             pid: libc::pid_t,
             copies: Rc<Cell<usize>>,
             posts: Rc<Cell<usize>>,
         }
         impl PasteTarget for Paste {
             fn check(&mut self) -> Result<(), Failure> {
-                self.focus.validate(self.pid, "com.example.Editor", || {
-                    application_element(self.pid, "AXFocusedUIElement")
-                })
+                self.focus
+                    .validate(self.pid, "com.example.Editor", self.pin.as_ref(), || {
+                        application_element(self.pid, "AXFocusedUIElement")
+                    })
             }
             fn prepare(&mut self, _: &str) -> Result<(), Failure> {
                 self.copies.set(self.copies.get() + 1);
@@ -354,11 +452,18 @@ mod tests {
             let _fixture = acceptance_fixture::Fixture::new(prefs);
             let pid = prefs.orca_pid;
             let element = application_element(pid, "AXFocusedUIElement").unwrap();
-            let selection =
-                selection_range(&attribute(element.0, "AXSelectedTextRange").unwrap()).unwrap();
+            let pin = shortcut.then(overlay_focus::ShortcutFocus::default);
+            let selection = if let Some(pin) = &pin {
+                shortcut_selection(pin, attribute(element.0, "AXSelectedTextRange"))
+                    .unwrap()
+                    .unwrap()
+            } else {
+                selection_range(&attribute(element.0, "AXSelectedTextRange").unwrap()).unwrap()
+            };
             let copies = Rc::new(Cell::new(0));
             let posts = Rc::new(Cell::new(0));
             let mut paste = model::MenuPaste::capture(Paste {
+                pin,
                 focus: ClipboardFocus {
                     window: application_window(pid).unwrap(),
                     element: Some(element),

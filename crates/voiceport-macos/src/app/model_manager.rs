@@ -879,6 +879,7 @@ mod tests {
         let (sender, receiver) = std::sync::mpsc::channel();
         let event = || {
             crate::hotkey::HotKeyEvent::Press(crate::hotkey::KeyPress {
+                binding: None,
                 stroke: crate::hotkey::Stroke::fixture_stroke(1),
                 at: std::time::Instant::now(),
                 application: None,

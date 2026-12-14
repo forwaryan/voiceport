@@ -82,7 +82,7 @@ unsafe extern "C" {
 }
 
 enum Listener {
-    Events(Sender<HotKeyEvent>),
+    Events(Box<dyn Fn(HotKeyEvent)>),
     Press(Box<dyn Fn(KeyPress)>),
 }
 
@@ -168,6 +168,14 @@ pub(crate) struct KeyPress {
     pub at: Instant,
     pub application: Option<Retained<NSRunningApplication>>,
     pub target: Option<ApplicationTarget>,
+    pub binding: Option<PressBinding>,
+}
+
+pub(crate) struct PressBinding {
+    pub generation: u64,
+    pub start: bool,
+    pub automatic: bool,
+    pub focus: Option<Rc<crate::delivery::ShortcutFocus>>,
 }
 
 pub(crate) fn application_target(app: &NSRunningApplication) -> Option<ApplicationTarget> {
@@ -192,6 +200,7 @@ impl KeyPress {
             at,
             application,
             target,
+            binding: None,
         }
     }
 }
@@ -255,11 +264,33 @@ pub struct GlobalHotKey {
 
 impl GlobalHotKey {
     pub fn new(sender: Sender<HotKeyEvent>) -> Self {
-        Self::with_listener(Listener::Events(sender))
+        Self::on_event(move |event| {
+            let _ = sender.send(event);
+        })
+    }
+
+    pub(crate) fn on_event(action: impl Fn(HotKeyEvent) + 'static) -> Self {
+        Self::with_listener(Listener::Events(Box::new(action)))
     }
 
     pub(crate) fn on_press(action: impl Fn(KeyPress) + 'static) -> Self {
         Self::with_listener(Listener::Press(Box::new(action)))
+    }
+
+    #[cfg(debug_assertions)]
+    pub(crate) fn fixture_press(&self, press: KeyPress) {
+        let Listener::Events(dispatch) = &self.context.listener else {
+            unreachable!()
+        };
+        dispatch(HotKeyEvent::Press(press));
+    }
+
+    #[cfg(debug_assertions)]
+    pub(crate) fn fixture_release(&self, stroke: Stroke) {
+        let Listener::Events(dispatch) = &self.context.listener else {
+            unreachable!()
+        };
+        dispatch(HotKeyEvent::Release(stroke));
     }
 
     fn with_listener(listener: Listener) -> Self {
@@ -347,9 +378,9 @@ impl GlobalHotKey {
             let down = unsafe { CGEventSourceKeyState(1, shortcut.key_code() as u16) };
             let at = unsafe { GetCurrentEventTime() };
             if let Some(Edge::Release(stroke)) = edges.reconcile(self.context.id, down, at)
-                && let Listener::Events(sender) = &self.context.listener
+                && let Listener::Events(dispatch) = &self.context.listener
             {
-                let _ = sender.send(HotKeyEvent::Release(stroke));
+                dispatch(HotKeyEvent::Release(stroke));
             }
             self.context.edges.set(edges);
         }
@@ -396,8 +427,8 @@ unsafe extern "C" fn handle_edge(_: NativeRef, event: NativeRef, context: *mut c
         // Bind the application here, before the AppKit timer may process a
         // later activation. A release never recaptures the application.
         match (&context.listener, edge) {
-            (Listener::Events(sender), edge) => {
-                let _ = sender.send(match edge {
+            (Listener::Events(dispatch), edge) => {
+                dispatch(match edge {
                     Edge::Press(stroke) => HotKeyEvent::Press(KeyPress::capture(stroke, at)),
                     Edge::Release(stroke) => HotKeyEvent::Release(stroke),
                 });

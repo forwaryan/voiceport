@@ -44,6 +44,7 @@ pub(super) fn exercise(
     let press = || {
         edges
             .send(HotKeyEvent::Press(KeyPress {
+                binding: None,
                 stroke,
                 at: Instant::now(),
                 application: None,

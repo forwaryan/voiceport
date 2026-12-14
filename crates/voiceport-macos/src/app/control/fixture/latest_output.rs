@@ -200,6 +200,7 @@ pub(super) fn verify_persistent_menu(
         fixture
             .owner
             .handle_repaste_shortcut(crate::hotkey::KeyPress {
+                binding: None,
                 stroke: crate::hotkey::Stroke::fixture_stroke(1),
                 at: Instant::now(),
                 application: None,
@@ -420,6 +421,7 @@ pub(super) fn verify(fixture: &Fixture<'_>, rig: &mut SyntheticDictations) {
     fixture
         .owner
         .handle_repaste_shortcut(crate::hotkey::KeyPress {
+            binding: None,
             stroke: crate::hotkey::Stroke::fixture_stroke(1),
             at: Instant::now(),
             application: None,
