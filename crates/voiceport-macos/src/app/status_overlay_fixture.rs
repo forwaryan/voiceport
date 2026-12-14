@@ -13,9 +13,10 @@ use objc2_app_kit::NSApplicationActivationPolicy;
 use objc2_foundation::{NSBundle, NSObject, NSRange, NSTimer};
 use std::{
     cell::{Cell, RefCell},
-    os::unix::fs::MetadataExt,
+    ffi::CStr,
+    io::{self, Read},
+    os::unix::{fs::MetadataExt, net::UnixStream},
     panic::{AssertUnwindSafe, catch_unwind},
-    process::Command,
     ptr::NonNull,
     time::{Duration, Instant},
 };
@@ -450,10 +451,16 @@ struct ConsoleSession {
 
 impl ConsoleSession {
     fn authorize(boot_id: &str, session_id: &str) -> Result<Self, &'static str> {
-        if sysctl("kern.hv_vmm_present").as_deref() != Some("1") {
+        let mut vmm = [0; size_of::<libc::c_int>()];
+        if read_sysctl(c"kern.hv_vmm_present", &mut vmm) != Some(vmm.len())
+            || libc::c_int::from_ne_bytes(vmm) != 1
+        {
             return Err("macOS virtual guest was not detected");
         }
-        if boot_id.is_empty() || sysctl("kern.bootsessionuuid").as_deref() != Some(boot_id) {
+        let mut boot = [0; 128];
+        let uuid = read_sysctl(c"kern.bootsessionuuid", &mut boot)
+            .and_then(|len| CStr::from_bytes_with_nul(&boot[..len]).ok());
+        if boot_id.is_empty() || uuid.map(CStr::to_bytes) != Some(boot_id.as_bytes()) {
             return Err("guest boot UUID does not match the authorization");
         }
         let session_id = session_id.parse().map_err(|_| "invalid Aqua session ID")?;
@@ -494,7 +501,8 @@ impl ConsoleSession {
         if dictionary.is_null() {
             return false;
         }
-        // CGSession.h declares these keys as CFString and the return value is owned.
+        // CGSession.h uses CFString keys. kCGSessionOnConsoleKey expands to
+        // kCGSSessionOnConsoleKey. CGSessionCopyCurrentDictionary returns an owned value.
         let dictionary =
             unsafe { CFDictionary::<CFString, CFType>::wrap_under_create_rule(dictionary) };
         let session_uid = dictionary
@@ -507,37 +515,123 @@ impl ConsoleSession {
                 .and_then(|value| value.downcast::<CFBoolean>())
                 .is_some_and(bool::from)
         };
+        let unlocked = dictionary
+            .find(CFString::new("CGSSessionScreenIsLocked"))
+            .is_none_or(|value| {
+                value
+                    .downcast::<CFBoolean>()
+                    .is_some_and(|flag| !bool::from(flag))
+            });
         session_uid == Some(i64::from(self.uid))
-            && is_true("kCGSessionOnConsoleKey")
+            && is_true("kCGSSessionOnConsoleKey")
             && is_true("kCGSessionLoginDoneKey")
+            && unlocked
     }
 }
 
-fn sysctl(name: &str) -> Option<String> {
-    let result = Command::new("/usr/sbin/sysctl")
-        .args(["-n", name])
-        .output()
-        .ok()?;
-    if !result.status.success() {
-        return None;
+fn read_sysctl(name: &CStr, buffer: &mut [u8]) -> Option<usize> {
+    let mut len = buffer.len();
+    // The two read-only queries need no child processes outside the runner's group.
+    let status = unsafe {
+        libc::sysctlbyname(
+            name.as_ptr(),
+            buffer.as_mut_ptr().cast(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    (status == 0 && len <= buffer.len()).then_some(len)
+}
+
+fn refuse(reason: &str) -> ! {
+    eprintln!("status-overlay-focus: refused before AppKit ({reason})");
+    std::process::exit(UNAVAILABLE);
+}
+
+fn watch_launcher(path: &str) -> io::Result<()> {
+    // The app may belong to LaunchServices rather than the wrapper's process
+    // group. Give it a hard deadline and exit on loss of this run's socket.
+    unsafe {
+        libc::signal(libc::SIGALRM, libc::SIG_DFL);
+        libc::alarm(20);
     }
-    Some(std::str::from_utf8(&result.stdout).ok()?.trim().to_owned())
+    let mut stream = UnixStream::connect(path)?;
+    let mut byte = [0];
+    stream.read_exact(&mut byte)?;
+    if byte != [1] {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid launch acknowledgement",
+        ));
+    }
+    std::thread::Builder::new()
+        .spawn(move || {
+            let _ = stream.read_exact(&mut byte);
+            // Exit only this process, even if its AppKit main thread is blocked.
+            unsafe { libc::_exit(1) };
+        })
+        .map(drop)
 }
 
 /// The gate runs before NSApplication is created. Only the dedicated guest may activate.
-pub(crate) fn run(mtm: MainThreadMarker, boot_id: &str, session_id: &str) -> ! {
+pub(crate) fn run(mtm: MainThreadMarker, boot_id: &str, session_id: &str, launch: &[String]) -> ! {
+    let attest_only = match launch {
+        [] => false,
+        [mode] if mode == "--attest-aqua" => true,
+        [mode, path] if mode == "--launch-socket" => {
+            if watch_launcher(path).is_err() {
+                refuse("the private launch supervisor was unavailable");
+            }
+            false
+        }
+        _ => refuse("invalid fixture launch mode"),
+    };
     let console = match ConsoleSession::authorize(boot_id, session_id) {
         Ok(console) => console,
-        Err(reason) => {
-            eprintln!("status-overlay-focus: refused before AppKit ({reason})");
-            std::process::exit(UNAVAILABLE);
-        }
+        Err(reason) => refuse(reason),
     };
+    if attest_only {
+        let desktop = NSWorkspace::sharedWorkspace()
+            .frontmostApplication()
+            .is_some_and(|front| {
+                front.isActive()
+                    && front.activationPolicy() == NSApplicationActivationPolicy::Regular
+                    && front.bundleIdentifier().is_some_and(|id| {
+                        !matches!(
+                            id.to_string().as_str(),
+                            "" | "com.apple.loginwindow"
+                                | "com.apple.SecurityAgent"
+                                | "com.apple.ScreenSaver.Engine"
+                                | "com.apple.screensaver"
+                        )
+                    })
+            });
+        if !desktop {
+            refuse("the launcher has no active regular Aqua desktop application");
+        }
+        println!("status-overlay-focus: launcher Aqua session and fixture bundle verified");
+        std::process::exit(0);
+    }
     println!(
         "status-overlay-focus: isolated guest, active Aqua session and fixture bundle verified"
     );
     let app = NSApplication::sharedApplication(mtm);
-    if !app.setActivationPolicy(NSApplicationActivationPolicy::Regular) {
+    let initial = app.activationPolicy();
+    let regular = NSApplicationActivationPolicy::Regular;
+    let request = if !launch.is_empty() && initial == regular {
+        "already-regular"
+    } else if app.setActivationPolicy(regular) {
+        "accepted"
+    } else {
+        "rejected"
+    };
+    let current = app.activationPolicy();
+    println!(
+        "status-overlay-focus: activation_policy initial={} current={} request={request}",
+        initial.0, current.0
+    );
+    if request == "rejected" || current != regular {
         eprintln!("status-overlay-focus: AppKit rejected the regular activation policy");
         std::process::exit(UNAVAILABLE);
     }
@@ -699,7 +793,7 @@ impl Fixture {
             );
             assert_eq!(self.editor.string().to_string(), "左|右");
             assert_eq!(NSEvent::mouseLocation(), inspection.pointer);
-            if inspection.check_previous_and_advance() {
+            if inspection.check_previous_and_advance(&self.editor) {
                 println!(
                     "status-overlay-focus: passed positive native key/AX baseline and all overlay transitions"
                 );
@@ -722,12 +816,18 @@ impl Fixture {
     fn close(mut self) {
         if let Some(inspection) = &mut self.inspection {
             inspection.overlay.close();
+            inspection.extra378.overlay.close();
+            inspection.located.hud.close();
+            inspection.edge_ticks.hud.close();
         }
         self.target.close();
     }
 }
 
 struct Inspection {
+    extra378: Extra378,
+    located: LocatedTicks,
+    edge_ticks: EdgeTicks,
     mtm: MainThreadMarker,
     overlay: Overlay,
     target_frame: NSRect,
@@ -778,6 +878,9 @@ impl Inspection {
         Self {
             mtm,
             overlay: Overlay::default(),
+            extra378: Extra378::default(),
+            located: LocatedTicks::default(),
+            edge_ticks: EdgeTicks::default(),
             target_frame,
             pointer: NSEvent::mouseLocation(),
             next_step: 0,
@@ -832,7 +935,7 @@ impl Inspection {
         self.next_step += 1;
     }
 
-    fn check_previous_and_advance(&mut self) -> bool {
+    fn check_previous_and_advance(&mut self, editor: &NSTextView) -> bool {
         let panel = self.overlay.panel.as_ref().unwrap();
         let Some(&(stage, text, reduce_motion, bars)) = STAGES.get(self.next_step - 1) else {
             assert!(!panel.window.isVisible());
@@ -846,6 +949,9 @@ impl Inspection {
                 self.show_next();
                 return false;
             }
+            if !self.extra378.advance(self.mtm, self.target_frame) { return false; }
+            if !self.located.advance(self.mtm, self.target_frame, editor) { return false; }
+            if !self.edge_ticks.advance(self.mtm, self.target_frame) { return false; }
             println!(
                 "status-overlay-focus: cancellation and quit preserved key window, AX identity, responder and caret"
             );
@@ -900,6 +1006,7 @@ impl Inspection {
         if stage == Stage::Capture(CaptureStage::Recording) {
             let dot = self.overlay.marker.as_ref().unwrap();
             assert!(dot.isVisible() && dot.ignoresMouseEvents());
+            assert!(!dot.isKeyWindow() && !dot.isMainWindow());
             assert!(!dot.canBecomeKeyWindow() && !dot.canBecomeMainWindow());
         } else {
             assert!(
@@ -913,10 +1020,478 @@ impl Inspection {
             panel.bars.iter().filter(|bar| !bar.isHidden()).count(),
             bars
         );
+        match stage {
+            Stage::Preparing => println!("status-overlay-focus: hint unconfirmed checked"),
+            Stage::Capture(CaptureStage::Opening) => println!("status-overlay-focus: hint unavailable checked"),
+            Stage::Capture(CaptureStage::Recording) if !reduce_motion => println!("status-overlay-focus: hint field checked"),
+            Stage::Capture(CaptureStage::Recording) => println!("status-overlay-focus: hint field reduced motion checked"),
+            _ => {}
+        }
         println!(
             "status-overlay-focus: {stage:?} reduce_motion={reduce_motion} preserved native focus"
         );
         self.show_next();
+        false
+    }
+}
+
+// A second overlay keeps the original cancellation and close checks intact.
+// Each ordered panel stays up across one real fixture tick and its focus checks.
+#[derive(Default)]
+struct Extra378 {
+    next: usize,
+    overlay: Overlay,
+    expected: Option<(NSRect, Option<NSRect>)>,
+}
+
+impl Extra378 {
+    fn advance(&mut self, mtm: MainThreadMarker, target: NSRect) -> bool {
+        const CASES: [(&str, f64, f64); 4] = [
+            ("compact 334x36", 334., 36.),
+            ("compact 334x24", 334., 24.),
+            ("compact 180x59", 180., 59.),
+            ("no target", 334., 59.),
+        ];
+        if self.next >= CASES.len() { return self.caret_tick(mtm, target); }
+        if let Some((frame, field)) = self.expected.take() {
+            let (name, width, height) = CASES[self.next];
+            let panel = self.overlay.panel.as_ref().unwrap();
+            let hud = panel.window.frame();
+            assert!(panel.window.isVisible() && panel.window.ignoresMouseEvents());
+            assert!(!panel.window.isKeyWindow() && !panel.window.isMainWindow());
+            assert_eq!(hud, frame);
+            assert_eq!(hud.size, NSSize::new(width, height));
+            assert_eq!(overlap(hud, target), 0.);
+            if let Some(field) = field { assert_eq!(overlap(hud, padded(field)), 0.); }
+            let (stage, hint) = match self.next {
+                0..=2 => ("正在录音", "无法自动写入，可复制结果"),
+                    _ => ("未开始录音", "未能确认目标应用，请点好输入框后重试"),
+            };
+            let label = panel.hint.as_ref().unwrap();
+            let view = panel.window.contentView().unwrap();
+            for (node, text) in [(&*panel.label, stage), (&**label, hint)] {
+                let obj: &AnyObject = node;
+                assert!(!node.isHiddenOrHasHiddenAncestor());
+                assert_eq!(node.stringValue().to_string(), text);
+                assert_eq!(node.accessibilityLabel().unwrap().to_string(), text);
+                assert_eq!(node.accessibilityRole().unwrap().to_string(), "AXStaticText");
+                assert!(NSAccessibility::accessibilityChildren(&*view).is_some_and(|children|
+                    children.iter().any(|child| std::ptr::eq(&*child, obj))));
+                let box_ = node.frame();
+                assert!(box_.origin.x >= 0. && box_.origin.y >= 0. && right(box_) <= width && top(box_) <= height);
+                assert!(node.fittingSize().width <= box_.size.width);
+                for bar in panel.bars.iter().filter(|b| !b.isHidden()) { assert_eq!(overlap(box_, bar.frame()), 0.); }
+            }
+            assert_eq!(overlap(panel.label.frame(), label.frame()), 0.);
+            assert_eq!(panel.bars.iter().filter(|b| !b.isHidden()).count(), if self.next == 3 { 0 } else { 3 });
+            assert!(self.overlay.marker.as_ref().is_none_or(|dot| !dot.isVisible()));
+            if self.next == 3 {
+                assert!(self.overlay.anchor.is_none() && self.overlay.notice_pointer.is_some());
+                self.overlay.update_with_motion(mtm, Snapshot { generation: 11, origin_pid: None,
+                    stage: None, hint: None, focus: None }, true, || panic!("unexpected level"), || false);
+            } else {
+                self.overlay.hide();
+            }
+            assert!(!self.overlay.panel.as_ref().unwrap().window.isVisible());
+            assert!(self.overlay.marker.as_ref().is_none_or(|dot| !dot.isVisible()));
+            println!("status-overlay-focus: layout {name} observed");
+            self.next += 1;
+            if self.next == CASES.len() { return false; }
+        }
+        let displays = screens(mtm);
+        let s = displays[0].visible;
+        assert!(s.size.width >= 850. && s.size.height >= 450.);
+        let mut bounds = Bounds::default();
+        if self.next == 3 {
+            let snapshot = Snapshot { generation: 11, origin_pid: None, focus: None,
+                stage: Some(Stage::StartRejected), hint: Some(TargetHint::NoTarget) };
+            self.overlay.update_with_motion(mtm, snapshot, true, || panic!("rejection sampled audio"), || false);
+            let expected = panel_frame(&displays, bounds, NSEvent::mouseLocation(), snapshot.hint).unwrap();
+            self.expected = Some((expected, None));
+            return false;
+        }
+        let hint = TargetHint::Unavailable;
+            bounds.field = Some(match self.next {
+                0 => rect(s.origin.x, s.origin.y, s.size.width, s.size.height-65.),
+                1 => rect(s.origin.x, s.origin.y, s.size.width, s.size.height-40.),
+                _ => rect(s.origin.x, s.origin.y, s.size.width-250., s.size.height),
+            });
+        let frame = panel_frame(&displays, bounds, NSEvent::mouseLocation(), Some(hint)).unwrap();
+        self.overlay.present(mtm, Some(frame), Stage::Capture(CaptureStage::Recording), Some(3), Some(hint));
+        self.expected = Some((frame, bounds.field));
+        false
+    }
+}
+
+// A synthetic external geometry binding on the existing guest's real active application.
+// No external AX permission or real cross-process geometry is inferred from this fixture.
+impl Extra378 {
+    fn caret_tick(&mut self, mtm: MainThreadMarker, target: NSRect) -> bool {
+        let main = screens(mtm)[0];
+        let s = main.visible;
+        let x = (s.origin.x + s.size.width / 2.).floor();
+        let line = rect(x, top(s) - 59., 0., 18.);
+        let dot_frame = rect(x - 5., top(s) - 38., 10., 10.);
+        let hud = &mut self.overlay;
+        if self.next == 4 {
+            let app = NSWorkspace::sharedWorkspace().frontmostApplication().unwrap();
+            assert_eq!(app.processIdentifier(), std::process::id() as i32);
+            hud.generation = Some(12);
+            hud.anchor = Some(Anchor { application: app, focus: super::Focus::External(None),
+                mouse_at_start: NSEvent::mouseLocation(), last_checked: None, bounds: Bounds::default(), matched: false });
+        } else if self.next == 8 {
+            assert!(!hud.marker.as_ref().unwrap().isVisible() && !hud.panel.as_ref().unwrap().window.isVisible());
+            return true;
+        } else {
+            let anchor = hud.anchor.as_ref().unwrap();
+            let panel = hud.panel.as_ref().unwrap();
+            let dot = hud.marker.as_ref().unwrap();
+            let frame = panel.window.frame();
+            let visible = self.next == 5;
+            assert!(panel.window.isVisible() && panel.window.ignoresMouseEvents());
+            assert!(!panel.window.isKeyWindow() && !panel.window.isMainWindow());
+            assert_eq!(overlap(frame, target), 0.);
+            assert!(anchor.bounds.field.is_none() && anchor.bounds.caret == Some(line));
+            assert_eq!(anchor.matched, visible);
+            assert_eq!(dot.isVisible(), visible, "marker visibility changed or relit");
+            assert_eq!(dot.frame(), dot_frame);
+            assert!(dot.ignoresMouseEvents() && !dot.isKeyWindow() && !dot.isMainWindow());
+            assert_eq!(overlap(frame, rect(x-8., line.origin.y-8., 17., 34.)), 0., "HUD obscured caret");
+            if visible { assert_eq!(overlap(frame, padded(dot.frame())), 0.); }
+            let (width, height) = if self.next == 7 { (180.,36.) } else { (334.,59.) };
+            assert_eq!(frame, rect(right(s)-width-14., top(s)-height-14., width, height));
+            let label = panel.hint.as_ref().map(|v| {
+                assert!(!v.isHiddenOrHasHiddenAncestor());
+                let text = v.stringValue().to_string();
+                assert_eq!(v.accessibilityLabel().unwrap().to_string(), text);
+                text
+            });
+            if self.next == 5 {
+                assert_eq!(label.as_deref(), Some("已定位当前输入框，请保持光标位置"));
+                if hud.marked_at.unwrap().elapsed() < MARK_TIME { return false; }
+                println!("status-overlay-focus: layout caret marked hud=right14,top14,334x59 dot=visible,center-5,top38 observed");
+            } else if self.next == 6 {
+                assert_eq!(label.as_deref(), Some("未能确认输入位置，文字可能无法自动写入"));
+                println!("status-overlay-focus: layout caret expired hud=right14,top14,334x59 dot=hidden,center-5,top38 observed");
+            } else {
+                assert!(label.is_none());
+                println!("status-overlay-focus: layout caret next hud=right14,top14,180x36 dot=hidden,center-5,top38 observed");
+                hud.close();
+                self.next = 8;
+                return false;
+            }
+        }
+        let mut binding = crate::delivery::Geometry { matched: true, ..Default::default() };
+        if self.next == 4 {
+            let mut r = core_graphics::geometry::CGRect::default();
+            r.origin.x = x;
+            r.origin.y = top(main.frame) - top(line);
+            r.size.height = 18.;
+            binding.caret = Some(r);
+        }
+        let recording = self.next < 6;
+        let snapshot = Snapshot { generation: 12, origin_pid: Some(std::process::id() as i32), focus: Some(binding),
+            stage: Some(if recording { Stage::Capture(CaptureStage::Recording) } else { Stage::Transcribing }),
+            hint: recording.then_some(TargetHint::Field) };
+        hud.update_with_motion(mtm, snapshot, true, || Some(3), || false);
+        self.next += 1;
+        false
+    }
+}
+
+// Geometry is supplied by this fixture. Window state and time are observed from AppKit.
+#[derive(Default)]
+struct EdgeTicks {
+    hud: Overlay,
+    case: usize,
+    step: usize,
+    started: Option<Instant>,
+}
+
+impl EdgeTicks {
+    fn start(&mut self, generation: u64) {
+        self.hud.close();
+        self.hidden();
+        let app = NSWorkspace::sharedWorkspace().frontmostApplication().unwrap();
+        assert_eq!(app.processIdentifier(), std::process::id() as i32);
+        self.hud = Overlay::default();
+        self.hud.generation = Some(generation);
+        self.hud.anchor = Some(Anchor {
+            application: app, focus: super::Focus::External(None), mouse_at_start: NSEvent::mouseLocation(),
+            last_checked: None, bounds: Bounds::default(), matched: false,
+        });
+    }
+
+    fn hidden(&self) {
+        assert!(self.hud.panel.as_ref().is_none_or(|p| !p.window.isVisible()));
+        assert!(self.hud.marker.as_ref().is_none_or(|dot| !dot.isVisible()));
+    }
+
+    fn read(&self, target: NSRect, expected: NSRect, stage: &str, warning: &str) {
+        let p = self.hud.panel.as_ref().unwrap();
+        let w = &p.window;
+        let r = w.frame();
+        assert!(w.isVisible() && w.ignoresMouseEvents());
+        assert!(w.styleMask().contains(NSWindowStyleMask::NonactivatingPanel));
+        assert!(!w.canBecomeKeyWindow() && !w.canBecomeMainWindow() && !w.isKeyWindow() && !w.isMainWindow());
+        assert!(self.hud.marker.as_ref().is_none_or(|dot| !dot.isVisible()));
+        assert_eq!(r.size, expected.size);
+        assert!((r.origin.x-expected.origin.x).abs() <= 0.5 && (r.origin.y-expected.origin.y).abs() <= 0.5);
+        assert_eq!(overlap(r, target), 0.);
+        let view = w.contentView().unwrap();
+        let hint = p.hint.as_ref().unwrap();
+        for (label, text) in [(&*p.label,stage), (&**hint,warning)] {
+            let obj: &AnyObject = label;
+            assert!(!label.isHiddenOrHasHiddenAncestor());
+            assert_eq!(label.stringValue().to_string(), text);
+            assert_eq!(label.accessibilityLabel().unwrap().to_string(), text);
+            assert_eq!(label.accessibilityRole().unwrap().to_string(), "AXStaticText");
+            assert!(NSAccessibility::accessibilityChildren(&*view).is_some_and(|nodes|
+                nodes.iter().any(|child| std::ptr::eq(&*child, obj))));
+            let b = label.frame();
+            assert!(b.origin.x >= 0. && b.origin.y >= 0. && right(b) <= r.size.width && top(b) <= r.size.height);
+            assert!(label.fittingSize().width <= b.size.width);
+            for bar in p.bars.iter().filter(|v| !v.isHidden()) { assert_eq!(overlap(b, bar.frame()), 0.); }
+        }
+        assert_eq!(overlap(hint.frame(), p.label.frame()), 0.);
+        assert_eq!(p.bars.iter().filter(|v| !v.isHidden()).count(), if stage == "正在录音" {3} else {0});
+    }
+
+    fn advance(&mut self, mtm: MainThreadMarker, target: NSRect) -> bool {
+        let screen = screens(mtm)[0];
+        let s = screen.visible;
+        let short = rect(s.origin.x + (s.size.width-334.)/2., top(s)-28., 334., 24.);
+        let side = rect(right(s)-338., top(s)-28., 334., 24.);
+        let regular = rect(short.origin.x, top(s)-73., 334., 59.);
+        let smaller = rect(s.origin.x,s.origin.y,s.size.width,s.size.height-40.);
+        let caret = rect(s.origin.x + s.size.width/2., top(s)-25., 0., 18.);
+        let ax = |r: NSRect| {
+            let mut a = core_graphics::geometry::CGRect::default();
+            a.origin.x = r.origin.x;
+            a.origin.y = top(screen.frame)-top(r);
+            a.size.width = r.size.width;
+            a.size.height = r.size.height;
+            a
+        };
+        let generation = 30 + self.case as u64;
+        let (name, hint, text, long) = match self.case {
+            0 => ("unavailable",TargetHint::Unavailable,"无法自动写入，可复制结果","无法自动写入，请从面板复制或点好输入框后重试"),
+            1 => ("unconfirmed",TargetHint::Unconfirmed,"位置未确认，可能写不进","未能确认输入位置，文字可能无法自动写入"),
+            _ => return true,
+        };
+        let snap = |stage: Option<Stage>, field: Option<NSRect>, point: Option<NSRect>| Snapshot {
+            generation, origin_pid: Some(std::process::id() as i32), stage,
+            hint: stage.filter(|stage| *stage != Stage::Transcribing).map(|_|hint),
+            focus: Some(crate::delivery::Geometry { window: Some(ax(s)), field: field.map(ax),
+                caret: point.map(ax), matched: false }),
+        };
+        let recording = Some(Stage::Capture(CaptureStage::Recording));
+        let full = snap(recording,Some(s),None);
+        let show = |hud: &mut Overlay, snapshot| hud.update_with_motion(mtm,snapshot,true,||Some(3),||false);
+        let begin = |hud: &Overlay| match &hud.edge {
+            EdgeWarning::Visible(start) => *start,
+            _ => panic!("edge interval missing"),
+        };
+        match self.step {
+            0 => {
+                self.start(generation);
+                show(&mut self.hud,snap(Some(Stage::Preparing),Some(s),None));
+            }
+            1 => {
+                self.read(target,short,"正在准备听写",text);
+                self.started = Some(begin(&self.hud));
+                let b = self.hud.anchor.as_ref().unwrap().bounds;
+                assert_eq!(b.field,Some(s));
+                assert_eq!(b.window,Some(s));
+                assert!(panel_frame(&[screen],b,NSPoint::ZERO,Some(hint)).is_none());
+                println!("status-overlay-focus: edge {name} first 334x24 observed");
+                show(&mut self.hud,snap(recording,Some(s),Some(caret)));
+            }
+            2 => {
+                self.read(target,side,"正在录音",text);
+                assert_eq!(Some(begin(&self.hud)),self.started);
+                assert_eq!(overlap(self.hud.panel.as_ref().unwrap().window.frame(),padded(caret)),0.);
+                if begin(&self.hud).elapsed() < MARK_TIME { return false; }
+                println!("status-overlay-focus: edge {name} recording caret clear observed");
+                show(&mut self.hud,full);
+            }
+            3 => {
+                self.hidden();
+                assert!(matches!(&self.hud.edge,EdgeWarning::Ended));
+                show(&mut self.hud,full);
+            }
+            4 => {
+                self.hidden();
+                println!("status-overlay-focus: edge {name} expired and stayed hidden");
+                self.start(generation+10);
+                show(&mut self.hud,Snapshot {generation:generation+10,..full});
+            }
+            5 => {
+                self.read(target,short,"正在录音",text);
+                self.started=Some(begin(&self.hud));
+                show(&mut self.hud,Snapshot {generation:generation+10,..snap(recording,Some(smaller),None)});
+            }
+            6 => {
+                self.read(target,short,"正在录音",text);
+                assert!(self.started.unwrap().elapsed()<MARK_TIME);
+                let b = self.hud.anchor.as_ref().unwrap().bounds;
+                assert_eq!((b.field,b.window),(Some(smaller),Some(s)));
+                assert_eq!(overlap(self.hud.panel.as_ref().unwrap().window.frame(),padded(smaller)),0.);
+                assert!(matches!(&self.hud.edge,EdgeWarning::Ended));
+                assert_eq!(panel_frame(&[screen],b,NSPoint::ZERO,Some(hint)),Some(short));
+                show(&mut self.hud,Snapshot {generation:generation+10,..full});
+            }
+            7 => {
+                self.hidden();
+                println!("status-overlay-focus: edge {name} supplied shrink ordinary priority observed");
+                self.start(generation+20);
+                show(&mut self.hud,Snapshot {generation:generation+20,..snap(recording,None,None)});
+            }
+            8 => {
+                self.read(target,regular,"正在录音",long);
+                let b = self.hud.anchor.as_ref().unwrap().bounds;
+                assert_eq!((b.field,b.window),(None,Some(s)));
+                assert!(matches!(&self.hud.edge,EdgeWarning::Unused));
+                println!("status-overlay-focus: edge {name} window only ordinary observed");
+                show(&mut self.hud,Snapshot {generation:generation+20,..full});
+            }
+            9 => {
+                self.read(target,short,"正在录音",text);
+                show(&mut self.hud,Snapshot {generation:generation+20,..snap(Some(Stage::Transcribing),Some(s),None)});
+            }
+            10 => {
+                self.hidden();
+                show(&mut self.hud,Snapshot {generation:generation+20,..full});
+                self.hidden();
+                self.start(generation+30);
+                show(&mut self.hud,Snapshot {generation:generation+30,..full});
+            }
+            11 => {
+                self.read(target,short,"正在录音",text);
+                show(&mut self.hud,Snapshot {generation:generation+30,stage:None,hint:None,..full});
+                self.hidden();
+                show(&mut self.hud,Snapshot {generation:generation+30,..full});
+            }
+            12 => {
+                self.hidden();
+                self.start(generation+40);
+                show(&mut self.hud,Snapshot {generation:generation+40,..full});
+            }
+            13 => {
+                self.read(target,short,"正在录音",text);
+                show(&mut self.hud,Snapshot {generation:generation+41,stage:None,hint:None,..full});
+                show(&mut self.hud,Snapshot {generation:generation+40,..full});
+                self.hidden();
+                self.start(generation+50);
+                show(&mut self.hud,Snapshot {generation:generation+50,..full});
+            }
+            14 => {
+                self.read(target,short,"正在录音",text);
+                self.hud.close();
+                show(&mut self.hud,Snapshot {generation:generation+51,..full});
+            }
+            15 => {
+                self.hidden();
+                assert!(self.hud.anchor.is_none());
+                println!("status-overlay-focus: edge {name} stop cancel generation close clean");
+                self.step=0;
+                self.case+=1;
+                return false;
+            }
+            _ => unreachable!(),
+        }
+        self.step+=1;
+        false
+    }
+}
+
+// The original editor remains first responder. Feed its actual insertion rectangle
+// on every tick, including both updates after expiry. No cross-process AX claim.
+#[derive(Default)]
+struct LocatedTicks {
+    hud: Overlay,
+    start: Option<Instant>,
+    caret: Option<NSRect>,
+    pre: bool,
+    expired: u8,
+}
+
+impl LocatedTicks {
+    fn advance(&mut self, mtm: MainThreadMarker, target: NSRect, editor: &NSTextView) -> bool {
+        let hud = &mut self.hud;
+        if self.expired == 2 {
+            assert!(!hud.marker.as_ref().unwrap().isVisible());
+            assert!(!hud.panel.as_ref().unwrap().window.isVisible());
+            return true;
+        }
+        assert_eq!(MARK_TIME, Duration::from_secs(2));
+        assert_eq!(NSTextInputClient::selectedRange(editor), SELECTION);
+        let mut actual = NSRange::new(usize::MAX, 0);
+        let caret: NSRect = unsafe {
+            objc2::msg_send![editor, firstRectForCharacterRange: SELECTION, actualRange: &mut actual as *mut NSRange]
+        };
+        assert_eq!(actual, SELECTION);
+        assert!(caret.size.height > 0. && caret.size.width >= 0.);
+        assert!((target.origin.x..=right(target)).contains(&caret.origin.x));
+        assert!(caret.origin.y >= target.origin.y && top(caret) <= top(target));
+        assert_eq!(*self.caret.get_or_insert(caret), caret);
+        let pid = std::process::id() as i32;
+        if self.start.is_none() {
+            let app = NSWorkspace::sharedWorkspace().frontmostApplication().unwrap();
+            assert_eq!(app.processIdentifier(), pid);
+            hud.generation = Some(13);
+            hud.anchor = Some(Anchor { application: app, focus: super::Focus::External(None),
+                mouse_at_start: NSEvent::mouseLocation(), last_checked: None, bounds: Bounds::default(), matched: false });
+        }
+        let mut r = core_graphics::geometry::CGRect::default();
+        r.origin.x = caret.origin.x;
+        r.origin.y = top(screens(mtm)[0].frame) - top(caret);
+        r.size.width = caret.size.width;
+        r.size.height = caret.size.height;
+        let snapshot = Snapshot { generation: 13, origin_pid: Some(pid),
+            focus: Some(crate::delivery::Geometry { matched: true, caret: Some(r), ..Default::default() }),
+            stage: Some(Stage::Capture(CaptureStage::Recording)), hint: Some(TargetHint::Field) };
+        let before = Instant::now();
+        hud.update_with_motion(mtm, snapshot, true, || Some(3), || false);
+        let marked = hud.marked_at.expect("no native mark");
+        assert_eq!(*self.start.get_or_insert(marked), marked);
+        assert_eq!(hud.generation, Some(13));
+        let anchor = hud.anchor.as_ref().unwrap();
+        assert!(anchor.matched && anchor.application.isActive());
+        assert_eq!(anchor.application.processIdentifier(), pid);
+        assert_eq!(anchor.bounds.caret, Some(caret));
+        let panel = hud.panel.as_ref().unwrap();
+        let dot = hud.marker.as_ref().unwrap();
+        assert!(panel.window.isVisible() && panel.window.ignoresMouseEvents());
+        assert!(!panel.window.isKeyWindow() && !panel.window.isMainWindow());
+        assert!(dot.ignoresMouseEvents() && !dot.isKeyWindow() && !dot.isMainWindow());
+        assert_eq!(overlap(panel.window.frame(), target), 0.);
+        assert_eq!(panel.label.stringValue().to_string(), "正在录音");
+        let label = panel.hint.as_ref().unwrap();
+        assert!(!label.isHiddenOrHasHiddenAncestor() && !panel.label.isHiddenOrHasHiddenAncestor());
+        assert_eq!(label.stringValue().to_string(), "已定位当前输入框，请保持光标位置");
+        assert_eq!(label.accessibilityLabel().unwrap().to_string(), label.stringValue().to_string());
+        let visible = dot.isVisible();
+        if marked.elapsed() < MARK_TIME {
+            assert!(visible);
+            let d = dot.frame();
+            assert_eq!(d.size, NSSize::new(10.,10.));
+            assert!((d.origin.x - (caret.origin.x - 5.)).abs() <= 0.5);
+            assert!((d.origin.y - (top(caret) + 3.)).abs() <= 0.5);
+            if !self.pre && before > marked {
+                println!("status-overlay-focus: located recording before two seconds native dot visible");
+                self.pre = true;
+            }
+        } else if before.saturating_duration_since(marked) > MARK_TIME {
+            assert!(self.pre && !visible);
+            self.expired += 1;
+            if self.expired == 1 {
+                println!("status-overlay-focus: located recording after two seconds native dot hidden");
+            } else {
+                println!("status-overlay-focus: located recording next tick native dot still hidden");
+                hud.close();
+            }
+        }
         false
     }
 }
