@@ -1,5 +1,4 @@
 use super::*;
-use std::os::unix::fs::{PermissionsExt, symlink};
 
 fn profile() -> (tempfile::TempDir, Store) {
     let dir = tempfile::tempdir().unwrap();
@@ -105,6 +104,8 @@ fn rollback_late_receipt_and_peer_reservation() {
 
 #[test]
 fn refuse_unprotected_linked_or_replaced_storage() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
     let (profile, store) = profile();
     store.begin_dictation().unwrap();
     let path = profile.path().join(DATABASE);
