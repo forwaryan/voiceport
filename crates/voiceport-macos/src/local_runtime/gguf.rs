@@ -407,11 +407,15 @@ impl<'a> Weight<'a> {
 }
 
 pub(super) fn open(model: &Model, language: &str) -> Result<Native, &'static str> {
-    checked_open(model, language).map_err(|failure| failure.reason)
+    let mut weight = Weight::open(model)?;
+    checked_open(&mut weight, model, language).map_err(|failure| failure.reason)
 }
 
-fn checked_open(model: &Model, language: &str) -> Result<Native, CheckFailure> {
-    let mut weight = Weight::open(model).map_err(CheckFailure::verification)?;
+fn checked_open(
+    weight: &mut Weight<'_>,
+    model: &Model,
+    language: &str,
+) -> Result<Native, CheckFailure> {
     weight.verify(engine)?;
     weight.load(|| native_open(model, language))
 }
@@ -434,7 +438,23 @@ fn native_open(model: &Model, language: &str) -> Result<Native, &'static str> {
     NonNull::new(pointer).map(Native).ok_or(LOAD)
 }
 
-pub(super) fn check_session(model: &Model, language: &str) -> Result<(), CheckFailure> {
+pub(super) struct CheckedInput {
+    pub metadata: Metadata,
+    pub result: Result<(), CheckFailure>,
+}
+
+pub(super) fn check_session(model: &Model, language: &str) -> Result<CheckedInput, &'static str> {
+    #[cfg(test)]
+    fixture::before_open(model);
+    let mut weight = Weight::open(model)?;
+    let result = check_input(&mut weight, model, language);
+    Ok(CheckedInput {
+        metadata: weight.metadata,
+        result,
+    })
+}
+
+fn check_input(weight: &mut Weight<'_>, model: &Model, language: &str) -> Result<(), CheckFailure> {
     if !model.kind.supports_language(language) {
         return Err(CheckFailure {
             reason: "本地转写语言不受支持。",
@@ -444,7 +464,6 @@ pub(super) fn check_session(model: &Model, language: &str) -> Result<(), CheckFa
     #[cfg(test)]
     if let Some((path, stage)) = fixture::STAGE.take() {
         assert_eq!(path, model.encoder);
-        let mut weight = Weight::open(model).map_err(CheckFailure::verification)?;
         return match stage {
             fixture::Stage::ReadError => {
                 // read(2) on a directory fails without touching the pinned file.
@@ -475,9 +494,44 @@ pub(super) fn check_session(model: &Model, language: &str) -> Result<(), CheckFa
             fixture::Stage::Session(success) => {
                 weight.load(|| if success { Ok(()) } else { Err(LOAD) })
             }
+            fixture::Stage::Replacement { loaded, stat_error } => {
+                weight.asset = &fixture::PIN;
+                weight.verify(|| Ok(())).unwrap();
+                let result = weight.load_checked(
+                    || {
+                        if loaded {
+                            Ok(())
+                        } else {
+                            // Restore A before the post-load check of failed B.
+                            fixture::swap(model);
+                            Err(LOAD)
+                        }
+                    },
+                    |path, original| {
+                        if stat_error {
+                            Err(std::io::Error::from_raw_os_error(libc::EIO))
+                        } else {
+                            verify_unchanged(path, original)
+                        }
+                    },
+                );
+                if loaded {
+                    // Restore A after B's check but before the caller accepts B.
+                    assert_eq!(result.is_ok(), !stat_error);
+                    fixture::swap(model);
+                } else {
+                    // Check actual publication, not the fallback for an evicted file.
+                    let history = weight.cache.lock().unwrap();
+                    let (file, entry) = history.entries.last().unwrap();
+                    assert!(same_weight(file, &weight.metadata));
+                    assert_eq!(entry.verdict, Err(LOAD));
+                    assert!(matches!(entry.session, SessionCheck::Failed(_)));
+                }
+                result
+            }
         };
     }
-    checked_open(model, language).map(drop)
+    checked_open(weight, model, language).map(drop)
 }
 
 // Isolated sparse stand-ins. They never initialize the native backend.
@@ -543,11 +597,38 @@ pub(crate) mod fixture {
         ReadError,
         LoadThenStatError,
         Session(bool),
+        Replacement { loaded: bool, stat_error: bool },
     }
 
     #[cfg(test)]
     thread_local! {
-        pub(super) static STAGE: std::cell::Cell<Option<(PathBuf, Stage)>> = const { std::cell::Cell::new(None) };
+        pub(super) static STAGE: std::cell::RefCell<Option<(PathBuf, Stage)>> = const { std::cell::RefCell::new(None) };
+    }
+
+    #[cfg(test)]
+    pub(super) static PIN: Asset = Asset {
+        sha256: "8fefe22a723b010a2b574ac881c49229a5c7cc898fa0ae8fa6cf1dc089d3d358",
+        ..GGUF_MODELS[0].assets[0]
+    };
+
+    #[cfg(test)]
+    pub(super) fn before_open(model: &Model) {
+        STAGE.with_borrow(|stage| {
+            if let Some((path, Stage::Replacement { .. })) = stage {
+                assert_eq!(path, &model.encoder);
+                swap(model);
+            }
+        });
+    }
+
+    #[cfg(test)]
+    pub(super) fn swap(model: &Model) {
+        use std::fs::rename;
+        let other = model.directory.with_file_name("other");
+        let parked = model.directory.with_file_name("parked");
+        rename(&model.directory, &parked).unwrap();
+        rename(&other, &model.directory).unwrap();
+        rename(parked, other).unwrap();
     }
 
     #[cfg(test)]
@@ -578,14 +659,25 @@ pub(crate) mod fixture {
             assert_eq!(available(&self.model), Err(PENDING));
         }
 
+        fn create_replacement(&self) -> Metadata {
+            use std::os::unix::fs::MetadataExt;
+            let original = self.model.encoder.metadata().unwrap();
+            let other = self.root.path().join("other");
+            std::fs::create_dir(&other).unwrap();
+            let file = std::fs::File::create_new(other.join(PIN.name)).unwrap();
+            file.set_len(PIN.bytes).unwrap();
+            assert_ne!(original.ino(), file.metadata().unwrap().ino());
+            original
+        }
+
+        pub fn swap_replacement(&self) {
+            swap(&self.model);
+        }
+
         pub fn recheck(&self, retry: impl FnOnce() -> bool) -> Verdict {
             // Check every byte of the sparse zero file against its own pin.
-            let pin = Asset {
-                sha256: "8fefe22a723b010a2b574ac881c49229a5c7cc898fa0ae8fa6cf1dc089d3d358",
-                ..GGUF_MODELS[0].assets[0]
-            };
             let mut weight = Weight::open(&self.model)?;
-            weight.asset = &pin;
+            weight.asset = &PIN;
             weight.verify(|| Ok(())).map_err(|failure| failure.reason)?;
             weight.refresh(|| if retry() { Ok(()) } else { Err(LOAD) })
         }
@@ -595,6 +687,8 @@ pub(crate) mod fixture {
         }
 
         pub fn with_stage<T>(&self, stage: Stage, route: impl FnOnce() -> T) -> T {
+            let original =
+                matches!(stage, Stage::Replacement { .. }).then(|| self.create_replacement());
             assert!(
                 STAGE
                     .replace(Some((self.model.encoder.clone(), stage)))
@@ -602,6 +696,9 @@ pub(crate) mod fixture {
             );
             let result = route();
             assert!(STAGE.take().is_none(), "local model was not prepared");
+            if let Some(original) = original {
+                verify_unchanged(&self.model.encoder, &original).unwrap();
+            }
             result
         }
     }

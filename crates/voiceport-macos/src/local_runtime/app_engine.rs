@@ -145,14 +145,14 @@ pub(crate) fn stage_app_model(
         replace();
     }
     if model.kind.gguf() {
-        // Never clone or stage borrowed weights. A change invalidates the
-        // preparation and the actual recognizer independently rechecks the pin.
-        let (_, _file, metadata) = open_input(model.encoder.clone())?;
+        // A directory can move away and back during preparation. Use the
+        // verified descriptor's identity for both the assets and any retry.
+        let checked = super::gguf::check_session(model, language).map_err(str::to_owned)?;
         let mut inputs = AppModelInputs {
-            files: vec![(model.encoder.clone(), metadata)],
+            files: vec![(model.encoder.clone(), checked.metadata)],
             gguf_retry: None,
         };
-        if let Err(failure) = super::gguf::check_session(model, language) {
+        if let Err(failure) = checked.result {
             inputs.gguf_retry = failure.retry;
             return Err(AppModelFailure {
                 message: failure.reason.into(),

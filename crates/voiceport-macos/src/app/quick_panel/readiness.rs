@@ -51,6 +51,28 @@ fn gguf_app_rule_keeps_load_failure_through_one_post_open_stat_error() {
 }
 
 #[cfg(all(test, debug_assertions, target_arch = "aarch64"))]
+#[test]
+fn gguf_app_rule_retries_only_the_failed_replacement_after_restoring_the_original() {
+    for stat_error in [false, true] {
+        check_gguf_rule(crate::local_runtime::gguf::fixture::Stage::Replacement {
+            loaded: false,
+            stat_error,
+        });
+    }
+}
+
+#[cfg(all(test, debug_assertions, target_arch = "aarch64"))]
+#[test]
+fn gguf_app_rule_rejects_a_loaded_replacement_after_restoring_the_original() {
+    for stat_error in [false, true] {
+        check_gguf_rule(crate::local_runtime::gguf::fixture::Stage::Replacement {
+            loaded: true,
+            stat_error,
+        });
+    }
+}
+
+#[cfg(all(test, debug_assertions, target_arch = "aarch64"))]
 fn check_gguf_rule(stage: crate::local_runtime::gguf::fixture::Stage) {
     use crate::{
         audio::devices::fixture::Backend,
@@ -96,14 +118,36 @@ fn check_gguf_rule(stage: crate::local_runtime::gguf::fixture::Stage) {
     let generation = c.state.generation();
     let issue = c.app_source_issue().unwrap().1.to_owned();
     refresh(&mut c);
-    assert_eq!(action(&c), Some(Action::AppRule));
-    let mut retries = 0;
-    if read_error {
-        assert!(issue.contains("未找到可读的 Orca GGUF"));
-        fixture
-            .recheck(|| panic!("unexpected session retry"))
-            .unwrap();
-    } else {
+    let needs_reopen = match stage {
+        Stage::Replacement { loaded, .. } => {
+            // A was selected at preflight. The session check saw B. A is back
+            // and must need only its own digest, even if B still owes a reopen.
+            assert!(c.failed_app_rule().is_none());
+            fixture.recheck(|| panic!("A inherited B's retry")).unwrap();
+            refresh(&mut c);
+            assert_eq!(action(&c), Some(Action::Start));
+            assert_eq!(c.state.generation(), generation);
+            if !loaded {
+                assert!(issue.contains("无法打开 Orca GGUF"));
+                fixture.swap_replacement();
+            }
+            !loaded
+        }
+        Stage::ReadError => {
+            assert_eq!(action(&c), Some(Action::AppRule));
+            assert!(issue.contains("未找到可读的 Orca GGUF"));
+            fixture
+                .recheck(|| panic!("unexpected session retry"))
+                .unwrap();
+            false
+        }
+        _ => {
+            assert_eq!(action(&c), Some(Action::AppRule));
+            true
+        }
+    };
+    if needs_reopen {
+        let mut retries = 0;
         if swap {
             fixture.swap_bad_digest();
         }
@@ -129,6 +173,14 @@ fn check_gguf_rule(stage: crate::local_runtime::gguf::fixture::Stage) {
             })
             .unwrap();
         assert_eq!(retries, 2);
+        if matches!(stage, Stage::Replacement { .. }) {
+            refresh(&mut c);
+            assert_eq!(action(&c), Some(Action::Start));
+            fixture.swap_replacement();
+            fixture
+                .recheck(|| panic!("unexpected reopen of A"))
+                .unwrap();
+        }
     }
     refresh(&mut c);
     assert_eq!(action(&c), Some(Action::Start));
