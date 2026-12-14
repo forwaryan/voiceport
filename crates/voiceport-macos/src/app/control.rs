@@ -38,6 +38,7 @@ pub(super) struct Control {
     window: Option<(product::Window, Pending)>,
     microphone_operation: Option<String>,
     microphone_inventory: Option<product::MicrophoneInventory>,
+    history_search: Option<history::PendingSearch>,
     models: models::ModelControl,
     files: files::FileControl,
     dictionary_import: Option<dictionary::ProposedImport>,
@@ -424,6 +425,10 @@ impl Delegate {
             completed.pending.respond(response);
         }
         self.poll_microphone_inventory(&mut control);
+        if let Some(search) = control.history_search.take() {
+            let slot = self.ivars().controller.borrow();
+            control.history_search = search.poll(slot.as_ref(), self.ivars().quitting.get());
+        }
         // Process at most four bounded requests per UI tick.
         for _ in 0..4 {
             let Some(pending) = control.server.as_ref().and_then(Server::next) else {
@@ -608,7 +613,10 @@ impl Delegate {
                 "Provide a target PID and bundle identifier.",
             ),
             Action::History { .. } if self.ivars().quitting.get() => busy(),
-            Action::History { request } => history::dispatch(c, request),
+            Action::History { request } => {
+                history::dispatch(c, request, pending, &mut control.history_search);
+                return;
+            }
             Action::File { .. } if self.ivars().quitting.get() => busy(),
             Action::File {
                 request:

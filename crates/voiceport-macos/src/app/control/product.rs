@@ -570,6 +570,7 @@ pub(super) fn capabilities() -> Response {
         "app_update":updates,
         "app_open_workbench":[Page::File, Page::History, Page::Updates],
         "history_filters":["query","delivery","application"],
+        "history_pagination":{"offset":true,"default_limit":20,"max_limit":100},
         "dictionary_exchange":["import","import-preview","import-apply","import-cancel","export"],
         "dictionary_output":["show","set","preview"],
         "dictation_output":["copy-last","paste-last"],

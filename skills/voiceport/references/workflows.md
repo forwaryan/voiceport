@@ -318,13 +318,13 @@ Check `data.exported:true`. The App preserves existing paths. If an export reply
 
 ## Use recent dictation without copying text implicitly
 
-`history list` retrieves metadata for the current App process. Use an exact `applicationBundleId` from a prior unfiltered list when `app capabilities` includes `application` in `data.history_filters`. For example, this finds up to three matches in TextEdit with a clear failure before writing.
+`history list` retrieves locally retained metadata, newest first. When `data.history_pagination.offset` is true, keep the same filters and advance `--offset` by the number of returned entries until it reaches `data.total`. New arrivals can shift offsets. Use stable entry IDs to avoid reading a result twice. Use an exact `applicationBundleId` from a prior unfiltered list when `app capabilities` includes `application` in `data.history_filters`. For example, this finds up to three matches in TextEdit with a clear failure before writing.
 
 ```sh
 vp_same && vp history list --application com.apple.TextEdit --query 'weekly notes' --delivery failed --limit 3
 ```
 
-Use `--delivery uncertain` for unverified or partial outcomes and `--delivery not-sent` for results without a recorded failure or write. Use `vp_same && vp history show "$ENTRY"` only when asked to disclose the selected entry; set `ENTRY` to its returned `id`. On request, `vp_same && vp app open history` opens the native list. `history clear --confirm` clears retained entries and new eligible GUI dictations continue to accrue on the always-on App. Check older builds with their installed `history --help` before relying on these settings and filters.
+Use `--delivery uncertain` for unverified or partial outcomes and `--delivery not-sent` for results without a recorded failure or write. Use `vp_same && vp history show "$ENTRY"` only when asked to disclose the selected entry; set `ENTRY` to its returned `id`. On request, `vp_same && vp app open history` opens the native list. `history clear --confirm` clears all pages of retained entries and new eligible GUI dictations continue to accrue on the always-on App. Check older builds with their installed `history --help` before relying on these settings and filters.
 
 ## Inspect microphone and update settings
 

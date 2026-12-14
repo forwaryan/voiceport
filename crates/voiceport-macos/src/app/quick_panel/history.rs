@@ -1,6 +1,6 @@
 //! A collapsed-by-default view of recent dictations.
 use super::*;
-use crate::controller::recent_dictations::{MAX_ENTRIES, RecentDictationMetadata};
+use crate::controller::recent_dictations::{PREVIEW_ROWS, RecentDictationMetadata};
 #[cfg(debug_assertions)]
 use voiceport_control::DeliveryState;
 
@@ -84,7 +84,6 @@ define_class!(
             let Some(history) = owner.active_quick_history() else { return; };
             owner.with_controller(|c| {
                 if let Some((generation, text)) = history.claim_copy(sender, c) {
-                    let text = text.to_owned();
                     let copied = !Delivery::secure_input() && owner.copy_dictation_text(&text);
                     if copied && let Some(generation) = generation {
                         c.record_final_copy(generation, &text);
@@ -180,7 +179,7 @@ impl History {
         self.view.setHidden(false);
         let expanded = self.expanded.get();
         let summaries = if expanded {
-            c.list_recent_dictations(MAX_ENTRIES)
+            c.list_recent_dictations(PREVIEW_ROWS)
         } else {
             Vec::new()
         };
@@ -298,7 +297,11 @@ impl History {
             return;
         };
         // Revalidate the selected ID even when the old row was left onscreen.
-        if c.recent_dictation_metadata(&id).is_none() {
+        if !c
+            .list_recent_dictations(PREVIEW_ROWS)
+            .iter()
+            .any(|e| e.id == id)
+        {
             return;
         }
         let text = c.read_recent_dictation(&id);
@@ -309,20 +312,20 @@ impl History {
             .is_some_and(|detail| detail.id == id);
         self.remove_detail();
         if !selected {
-            *self.detail.borrow_mut() = Some(Detail::new(d, self, id, text));
+            *self.detail.borrow_mut() = Some(Detail::new(d, self, id, text.as_deref()));
         }
     }
 
-    fn claim_copy<'a>(
-        &self,
-        sender: &NSButton,
-        c: &'a Controller,
-    ) -> Option<(Option<u64>, &'a str)> {
+    fn claim_copy(&self, sender: &NSButton, c: &Controller) -> Option<(Option<u64>, String)> {
         let detail = self.detail.borrow();
         let detail = detail.as_ref()?;
         if !self.expanded.get()
             || c.busy()
             || !sender.isEnabled()
+            || !c
+                .list_recent_dictations(PREVIEW_ROWS)
+                .iter()
+                .any(|e| e.id == detail.id)
             || !std::ptr::eq(&*detail.copy, sender)
         {
             return None;
@@ -397,7 +400,7 @@ impl Detail {
         body.setDrawsBackground(false);
         body.setAccessibilityLabel(Some(ns_string!("这条听写的正文")));
         body.setString(&NSString::from_str(
-            text.unwrap_or("文字超过 16 KB，本条仅保留时间与投递状态。"),
+            text.unwrap_or("正文不可用，仅显示条目信息。"),
         ));
         scroll.setDocumentView(Some(&body));
         view.addSubview(&scroll);
