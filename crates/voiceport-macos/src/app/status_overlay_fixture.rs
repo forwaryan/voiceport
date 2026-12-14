@@ -31,7 +31,7 @@ pub(crate) fn verify_read_only_refresh() {
     let mut edge = EdgeWarning::default();
     let mut tick = 0;
     let now = Instant::now();
-    crate::controller::stop_failure_regression::read_only_refresh(|snapshot| {
+    crate::controller::stop_failure_regression::refusal_refresh(false, |snapshot| {
         let stage = visibility.observe(snapshot, true);
         if tick < 2 {
             let geometry = snapshot.focus.expect("passive field identity");
@@ -66,6 +66,34 @@ pub(crate) fn verify_read_only_refresh() {
     assert_eq!(tick, 4);
     println!(
         "gui-delivery: read-only edge, normal layout after resize, focus dismissal and release passed"
+    );
+
+    let field = rect(520., 818., 400., 82.);
+    let mut visibility = Visibility::default();
+    let mut frames = 0;
+    crate::controller::stop_failure_regression::refusal_refresh(true, |snapshot| {
+        let stage = visibility.observe(snapshot, true);
+        if frames < 2 {
+            assert!(stage.is_some());
+            let geometry = snapshot.focus.unwrap();
+            assert!(!geometry.matched && geometry.caret.is_none());
+            // A fresh panel must avoid A even without a prior cached frame.
+            let mut bounds = Bounds::default();
+            let unsafe_frame = panel_frame(&screens, bounds, NSPoint::ZERO, snapshot.hint).unwrap();
+            assert!(overlap(unsafe_frame, field) > 0.);
+            assert!(!bounds.refresh_geometry(geometry, |r| Some(convert_rect(900., r))));
+            assert_eq!(bounds.field, Some(field));
+            assert!(bounds.caret.is_none() && bounds.marker.is_none());
+            let frame = panel_frame(&screens, bounds, NSPoint::ZERO, snapshot.hint).unwrap();
+            assert_eq!(overlap(frame, field), 0.);
+        } else {
+            assert!(stage.is_none() && snapshot.focus.is_none());
+        }
+        frames += 1;
+    });
+    assert_eq!(frames, 4);
+    println!(
+        "gui-delivery: same-tick Partial and missing field kept exclusion only, no overlap or revival"
     );
 }
 

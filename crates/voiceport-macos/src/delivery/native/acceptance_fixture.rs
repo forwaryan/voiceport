@@ -26,7 +26,8 @@ struct State {
     window_script: std::collections::VecDeque<i64>,
     last_paste_reads: Vec<i64>,
     empty_scans: usize,
-    read_only_height: Option<f64>,
+    read_only: bool,
+    field_bounds: Option<core_graphics::geometry::CGRect>,
     paste_counts: Option<Rc<Cell<(usize, usize)>>>,
     owner: i64,
     launch: f64,
@@ -74,7 +75,8 @@ impl Fixture {
                 window_script: Default::default(),
                 last_paste_reads: Vec::new(),
                 empty_scans: 0,
-                read_only_height: None,
+                read_only: false,
+                field_bounds: None,
                 paste_counts: None,
                 owner: WINDOW,
                 launch: 1.0,
@@ -356,20 +358,16 @@ pub(super) fn attribute(element: CFTypeRef, name: &str) -> Option<Result<OwnedCf
             return Some(Err(AX_NO_VALUE));
         }
         let value = match (handle(element), name) {
-            (COMPOSER, "AXEditable") if state.read_only_height.is_some() => {
+            (COMPOSER, "AXEditable") if state.read_only => {
                 owned(core_foundation::boolean::CFBoolean::false_value())
             }
-            (COMPOSER, "AXPosition") if state.read_only_height.is_some() => {
-                let point = core_graphics::geometry::CGPoint::new(
-                    0.,
-                    900. - state.read_only_height.unwrap(),
-                );
+            (COMPOSER, "AXPosition") if state.field_bounds.is_some() => {
+                let point = state.field_bounds.unwrap().origin;
                 OwnedCf::new(unsafe { AXValueCreate(1, std::ptr::from_ref(&point).cast()) })
                     .unwrap()
             }
-            (COMPOSER, "AXSize") if state.read_only_height.is_some() => {
-                let size =
-                    core_graphics::geometry::CGSize::new(1440., state.read_only_height.unwrap());
+            (COMPOSER, "AXSize") if state.field_bounds.is_some() => {
+                let size = state.field_bounds.unwrap().size;
                 OwnedCf::new(unsafe { AXValueCreate(2, std::ptr::from_ref(&size).cast()) }).unwrap()
             }
             (WINDOW | OTHER_WINDOW, "AXChildren") => {

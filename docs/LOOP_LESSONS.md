@@ -8,6 +8,8 @@
 - **原因**　从准备函数开始测试会漏掉此前读到的窗口。已固定的无控件粘贴与仍在等控件的准备阶段对晚到输入框处理不同。测试持有原绑定还会掩盖终端停止监听后旧提示无法撤下的问题。
 - **证据**　[PR #184 首版](https://github.com/forwaryan/voiceport/pull/184/commits/9faed409d76bc425e47a533aa2565dafbc2da62a) 静态复核发现，空搜索丢失原窗口、无控件粘贴已不可用却仍提示未确认，终端空队列拒写后原绑定释放。修订在解析时保留窗口，按实际粘贴条件告警，拒写后仅观察身份。[后续版本](https://github.com/forwaryan/voiceport/pull/184/commits/bea2b221b8a698db6ac55552cb1a5ac5edeefa4c) 的空队列回归通过后，静态复核又发现预览和停录会先释放监听，准备重试和粘贴终检也会再次搜索。补修将身份观察前移到启动阶段，并在每次搜索复核窗口。对应合成用例见 [gui-delivery](../crates/voiceport-macos/src/controller.rs) 和 [orca-input-routes](../crates/voiceport-macos/src/delivery/native/acceptance_fixture/orca_routes.rs)，不代表真实应用接收。
 
+- **同日返修**　[0758531b](https://github.com/forwaryan/voiceport/pull/184/commits/0758531bb248095703eaca4fa9e648c40ea22859) 的静态复核发现，初次只读到控件或只读到窗口时，拒写后可能漏掉换窗。预览在同一轮询内释放监听时，首次绘制还可能丢失避让区域。补修仅在原控件匹配时补记窗口，保留单独已知的窗口和最近可信的控件矩形。[合成回归](../crates/voiceport-macos/src/app/status_overlay_fixture.rs) 从无缓存面板检查首帧，避免旧帧或等待下一次采样掩盖问题。
+
 ## 更新包长度诊断要从传输入口复查（2026-12-14）
 
 - **规则**　用同一预期长度分别走 HTTP 和 CLI，离线核对尝试结果、失败原因和是否进入验包。另测响应类型错误、超时、非零退出和等长错摘要。

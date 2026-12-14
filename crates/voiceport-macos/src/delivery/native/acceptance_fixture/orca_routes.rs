@@ -33,12 +33,29 @@ impl Fixture {
     pub(crate) fn read_only(height: f64) -> Self {
         let fixture = Self::missing_field(false, false);
         fixture.show_field(true);
+        STATE.with_borrow_mut(|s| s.as_mut().unwrap().read_only = true);
         fixture.resize_read_only(height);
         fixture
     }
 
     pub(crate) fn resize_read_only(&self, height: f64) {
-        STATE.with_borrow_mut(|s| s.as_mut().unwrap().read_only_height = Some(height));
+        self.field_bounds(0., 900. - height, 1440., height);
+    }
+
+    pub(crate) fn field_bounds(&self, x: f64, y: f64, width: f64, height: f64) {
+        use core_graphics::geometry::{CGPoint, CGRect, CGSize};
+        let rect = CGRect::new(&CGPoint::new(x, y), &CGSize::new(width, height));
+        STATE.with_borrow_mut(|s| s.as_mut().unwrap().field_bounds = Some(rect));
+    }
+
+    pub(crate) fn hide_window(&self) {
+        STATE.with_borrow_mut(|s| s.as_mut().unwrap().window = 0);
+    }
+
+    pub(crate) fn window_only_refusal() -> Self {
+        let fixture = Self::missing_field(false, false);
+        STATE.with_borrow_mut(|s| s.as_mut().unwrap().missing_focus = -25204);
+        fixture
     }
 
     pub(crate) fn other_window(&self, changed: bool) {
@@ -60,10 +77,14 @@ impl Fixture {
         counts: Rc<Cell<(usize, usize)>>,
     ) -> Result<(), String> {
         let pin = Rc::new(overlay_focus::ShortcutFocus::default());
-        if bundle() == ORCA || STATE.with_borrow(|s| s.as_ref().unwrap().read_only_height.is_some())
-        {
-            pin.bind_window(&number(WINDOW)).unwrap();
-        }
+        STATE.with_borrow(|slot| {
+            let state = slot.as_ref().unwrap();
+            if state.read_only && state.window == 0 {
+                pin.bind(&number(state.focus)).unwrap();
+            } else if state.bundle == ORCA || state.read_only || state.missing_focus == -25204 {
+                pin.bind_window(&number(state.window)).unwrap();
+            }
+        });
         original.shortcut = Some(pin.clone());
         delivery.begin_with_capture(|| {
             let pid = pid().unwrap();

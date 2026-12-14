@@ -182,9 +182,10 @@ impl ShortcutFocus {
     }
 
     pub(crate) fn dismissal_watch(&self, rejected: bool) -> Option<Rc<DismissalWatch>> {
-        // A first-frame refusal without a known field still gets its warning,
-        // but must not adopt the next field as its identity.
-        (self.watch.pid.get() > 0 && (!rejected || self.pinned())).then(|| self.watch.clone())
+        // A window alone can dismiss a refusal on a later window change.
+        // A refusal with no identity keeps the unbound first-frame warning.
+        let identified = self.pinned() || self.watch.window.get().is_some();
+        (self.watch.pid.get() > 0 && (!rejected || identified)).then(|| self.watch.clone())
     }
 
     fn lose_focus(&self, failure: Failure) {
@@ -242,6 +243,11 @@ impl ShortcutFocus {
             && (self.watch.window.get().is_none() || window.is_some());
         let bounds = |owner: &OwnedCf| focus::bounds_rect(|key| read(owner, key, deadline));
         let field_bounds = field.as_ref().and_then(bounds);
+        // A preview can release the monitor before this sample is painted.
+        // Keep only the exclusion rectangle across the shared polling interval.
+        if let Some(rect) = field_bounds {
+            self.watch.exclusion.set(Some(rect));
+        }
         let mut geometry = Geometry {
             matched,
             field: field_bounds,
@@ -325,12 +331,19 @@ impl DismissalWatch {
         };
         if changed(&self.field, &field) || changed(&self.window, &window) {
             self.lost.set(true);
-        } else if display
-            && self.field.get().is_some()
+            return;
+        }
+        // A later window is trustworthy only alongside the same original field.
+        // A window-only refusal never takes ownership of a newly visible field.
+        if self.field.get().is_some()
             && let Some(field) = field
-            && let Some(rect) = focus::bounds_rect(|key| read(&field, key, deadline))
         {
-            self.exclusion.set(Some(rect));
+            if let Some(window) = window {
+                let _ = self.window.set(window);
+            }
+            if display && let Some(rect) = focus::bounds_rect(|key| read(&field, key, deadline)) {
+                self.exclusion.set(Some(rect));
+            }
         }
     }
 }

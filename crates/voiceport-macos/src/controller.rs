@@ -3915,7 +3915,10 @@ pub(crate) mod stop_failure_regression {
     }
     // Called on the OS main thread by stop_failure. Feed the live controller
     // snapshots to the normal display policy without opening a native window.
-    pub(crate) fn read_only_refresh(mut refresh: impl FnMut(crate::status_overlay::Snapshot)) {
+    pub(crate) fn refusal_refresh(
+        partial: bool,
+        mut refresh: impl FnMut(crate::status_overlay::Snapshot),
+    ) {
         use crate::delivery::AcceptanceFixture;
         use crate::status_overlay::TargetHint;
         use std::rc::Rc;
@@ -3925,7 +3928,11 @@ pub(crate) mod stop_failure_regression {
             pid: 42,
             bundle: "test.editor".into(),
         };
-        let fixture = AcceptanceFixture::read_only(900.);
+        let fixture = if partial {
+            AcceptanceFixture::missing_field(false, false)
+        } else {
+            AcceptanceFixture::read_only(900.)
+        };
         let counts = Rc::new(std::cell::Cell::new((0, 0)));
         let (generation, _) = c
             .prepare_gui_start(
@@ -3935,19 +3942,41 @@ pub(crate) mod stop_failure_regression {
                 |_| None,
             )
             .unwrap();
-        assert!(c.delivery.capture_failed() && c.shortcut_focus.upgrade().is_none());
         let watch = Rc::downgrade(c.shortcut_watch.as_ref().unwrap());
         c.capture_started(generation, false, None, None);
         let now = Instant::now();
+        if partial {
+            assert_eq!(c.delivery.method(), Some("clipboard_final"));
+            assert_eq!(c.shortcut_focus.strong_count(), 1);
+            fixture.show_field(true);
+            fixture.field_bounds(520., 0., 400., 82.);
+            // poll_dictation samples before processing this preview. No panel
+            // has seen the bounds when the paste failure releases the monitor.
+            c.observe_shortcut_at(now, || true);
+            assert!(c.overlay_snapshot().focus.unwrap().field.is_some());
+            c.events_tx
+                .send((generation, AudioEvent::Partial("预览".into())))
+                .unwrap();
+            c.poll();
+            assert_eq!(c.transcript, "预览");
+            assert_eq!(c.delivery.failure_stage(), Some("focus"));
+            fixture.show_field(false);
+        } else {
+            assert!(c.delivery.capture_failed());
+        }
+        assert!(c.shortcut_focus.upgrade().is_none() && !c.delivery.has_pending());
         for tick in 0..4 {
             match tick {
-                1 => fixture.resize_read_only(860.),
+                1 if !partial => fixture.resize_read_only(860.),
                 2 => fixture.change_focus(),
                 3 => fixture.show_field(true),
                 _ => {}
             }
-            c.poll();
-            c.observe_shortcut_at(now + Duration::from_secs(tick * 3), || true);
+            if !partial || tick > 0 {
+                c.poll();
+            }
+            let interval = if partial { 300 } else { 3000 };
+            c.observe_shortcut_at(now + Duration::from_millis(tick * interval), || true);
             let snapshot = c.overlay_snapshot();
             assert_eq!(snapshot.hint, (tick < 2).then_some(TargetHint::Unavailable));
             refresh(snapshot);
@@ -4150,6 +4179,93 @@ pub(crate) mod stop_failure_regression {
                     assert!(c.overlay_snapshot().stage.is_none());
                 }
             }
+            // Key-down can return just A or just W1. After refusal, only a
+            // fresh match of A may establish the missing window identity.
+            for (field_first, gap) in [(true, false), (true, true), (false, false), (false, true)] {
+                let fixture = if field_first {
+                    let field = crate::delivery::AcceptanceFixture::read_only(900.);
+                    field.hide_window();
+                    field
+                } else {
+                    crate::delivery::AcceptanceFixture::window_only_refusal()
+                };
+                let counts = Rc::new(std::cell::Cell::new((0, 0)));
+                let (generation, _) = c
+                    .prepare_gui_start(
+                        GuiStartOrigin::Shortcut(Some(&app)),
+                        None,
+                        |delivery, _, original| {
+                            fixture.begin_shortcut(delivery, original, counts.clone())
+                        },
+                        |_| None,
+                    )
+                    .unwrap();
+                assert!(c.delivery.capture_failed() && c.shortcut_focus.upgrade().is_none());
+                let watch = Rc::downgrade(c.shortcut_watch.as_ref().unwrap());
+                let mut visibility = crate::status_overlay::Visibility::default();
+                c.capture_started(generation, false, None, None);
+                let mut now = Instant::now();
+                let mut observe = |visible: bool, height: Option<f64>| {
+                    c.observe_shortcut_at(now, || true);
+                    now += Duration::from_millis(300);
+                    let snapshot = c.overlay_snapshot();
+                    assert_eq!(visibility.observe(snapshot, true).is_some(), visible);
+                    assert_eq!(snapshot.hint, visible.then_some(TargetHint::Unavailable));
+                    assert_eq!(snapshot.focus.is_some(), visible);
+                    if let Some(geometry) = snapshot.focus {
+                        assert!(!geometry.matched && geometry.caret.is_none());
+                        assert_eq!(geometry.field.map(|r| r.size.height), height);
+                    }
+                };
+                if field_first {
+                    if gap {
+                        fixture.show_field(false);
+                        fixture.other_window(true);
+                        observe(true, None); // Unrelated W2 must not be claimed.
+                        fixture.show_field(true);
+                    }
+                    fixture.other_window(false);
+                    observe(true, Some(900.));
+                    if gap {
+                        fixture.resize_read_only(860.);
+                        observe(true, Some(860.));
+                    }
+                } else {
+                    observe(true, None); // W1 confirmed, AXCannotComplete for the field.
+                    if gap {
+                        fixture.show_field(true);
+                        fixture.field_bounds(0., 0., 400., 82.);
+                        observe(true, None);
+                        fixture.change_focus();
+                        observe(true, None); // Neither A nor B was the original field.
+                    }
+                }
+                fixture.show_field(false);
+                if gap {
+                    fixture.hide_window();
+                    observe(true, field_first.then_some(860.));
+                }
+                fixture.other_window(true);
+                observe(false, None);
+                fixture.other_window(false);
+                fixture.show_field(true);
+                observe(false, None);
+                assert!(c.state.transcribe());
+                c.active = Some(ActiveJob {
+                    generation,
+                    cancel: CancellationToken::new(),
+                    custody: Custody::default(),
+                    _recording: None,
+                });
+                finish(&mut c, &outgoing, generation, "保留结果");
+                assert_eq!(c.transcript, "保留结果");
+                assert!(watch.upgrade().is_none() && c.overlay_snapshot().stage.is_none());
+                assert_eq!(c.delivery.receipt().submitted_operations, 0);
+                assert_eq!((counts.get(), fixture.readback().1), ((0, 0), 0));
+            }
+            println!(
+                "gui-delivery: field-first and window-only refusals dismissed on window change, no adoption or writes, result retained"
+            );
             // The delivery monitor is the only long-lived owner of the pin.
             // Test each first failure before the next HUD refresh, including
             // Partial and the synchronous stop flush that run before idle().
