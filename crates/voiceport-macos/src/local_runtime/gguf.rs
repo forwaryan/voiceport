@@ -112,10 +112,55 @@ pub(crate) fn available(model: &Model) -> Result<(), &'static str> {
 }
 
 type Verdict = Result<(), &'static str>;
-type Cache = Mutex<Option<Cached>>;
+type Cache = Mutex<History>;
 
+// A parent directory can move away and return with the original inode intact.
+// Only the last published identity is visible to passive polling. Discovery and
+// loads also consult earlier checks, including a successful reopen of that inode.
+struct History {
+    entries: Vec<(Metadata, Cached)>,
+    evicted_at: Option<Instant>,
+}
+
+impl History {
+    const LIMIT: usize = 16;
+
+    const fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+            evicted_at: None,
+        }
+    }
+
+    fn prior(&self, metadata: &Metadata) -> Option<Cached> {
+        self.entries
+            .iter()
+            .rev()
+            .find(|(old, _)| same_weight(old, metadata))
+            .map(|(_, result)| *result)
+            // After eviction an unknown identity might owe a reopen. Require one
+            // fresh session instead of guessing that verification alone suffices.
+            .or_else(|| {
+                self.evicted_at.map(|at| Cached {
+                    verdict: Err(LOAD),
+                    checked_at: at,
+                    session: SessionCheck::Failed(at),
+                })
+            })
+    }
+
+    fn publish(&mut self, metadata: &Metadata, result: Cached) {
+        self.entries.retain(|(old, _)| !same_weight(old, metadata));
+        if self.entries.len() == Self::LIMIT {
+            self.entries.remove(0);
+            self.evicted_at = Some(Instant::now());
+        }
+        self.entries.push((metadata.clone(), result));
+    }
+}
+
+#[derive(Clone, Copy)]
 struct Cached {
-    metadata: Metadata,
     verdict: Verdict,
     // Start of a successful check, or publication of a failure. An older
     // in-flight success must not overwrite either kind of newer evidence.
@@ -148,7 +193,7 @@ impl Retry {
             return false;
         }
         let cache = weight.cache.lock().unwrap();
-        let Some(current) = weight.current(&cache).filter(|entry| entry.verdict.is_ok()) else {
+        let Some(current) = cache.prior(original).filter(|entry| entry.verdict.is_ok()) else {
             return false;
         };
         match self {
@@ -187,7 +232,7 @@ struct Weight<'a> {
 impl<'a> Weight<'a> {
     fn open(model: &'a Model) -> Result<Self, &'static str> {
         static RESULTS: [Cache; GGUF_MODELS.len()] =
-            [const { Mutex::new(None) }; GGUF_MODELS.len()];
+            [const { Mutex::new(History::new()) }; GGUF_MODELS.len()];
         let index = GGUF_MODELS
             .iter()
             .position(|d| d.kind == model.kind)
@@ -218,17 +263,16 @@ impl<'a> Weight<'a> {
         })
     }
 
-    fn current<'b>(&self, cache: &'b Option<Cached>) -> Option<&'b Cached> {
-        cache
-            .as_ref()
-            .filter(|old| same_weight(&self.metadata, &old.metadata))
-    }
-
     // AppKit polling never reads model bytes, waits for a digest, or starts the engine.
     fn cached(&self) -> Result<Option<()>, &'static str> {
         let verdict = self
-            .current(&self.cache.lock().unwrap())
-            .map(|old| old.verdict);
+            .cache
+            .lock()
+            .unwrap()
+            .entries
+            .last()
+            .filter(|(old, _)| same_weight(old, &self.metadata))
+            .map(|(_, entry)| entry.verdict);
         verify_unchanged(self.path, &self.metadata).map_err(|_| CHANGED)?;
         verdict.transpose()
     }
@@ -241,15 +285,18 @@ impl<'a> Weight<'a> {
         if let Err(reason) = result {
             let mut cached = self.cache.lock().unwrap();
             let at = Instant::now();
-            *cached = Some(Cached {
-                session: self
-                    .current(&cached)
-                    .map(|old| old.session)
-                    .unwrap_or_default(),
-                metadata: self.metadata.clone(),
-                verdict: result,
-                checked_at: at,
-            });
+            let session = cached
+                .prior(&self.metadata)
+                .map(|old| old.session)
+                .unwrap_or_default();
+            cached.publish(
+                &self.metadata,
+                Cached {
+                    session,
+                    verdict: result,
+                    checked_at: at,
+                },
+            );
             return Err(CheckFailure {
                 reason,
                 retry: Some(Retry::Verification(at)),
@@ -262,7 +309,7 @@ impl<'a> Weight<'a> {
     // lock while creating a session, or publish a provisional success.
     fn refresh(&self, retry: impl FnOnce() -> Verdict) -> Verdict {
         let mut cached = self.cache.lock().unwrap();
-        let current = self.current(&cached);
+        let current = cached.prior(&self.metadata);
         if let Some(newer) = current.filter(|old| old.checked_at >= self.started) {
             return newer.verdict;
         }
@@ -271,25 +318,39 @@ impl<'a> Weight<'a> {
             drop(cached);
             return self.load(retry).map_err(|failure| failure.reason);
         }
-        *cached = Some(Cached {
-            metadata: self.metadata.clone(),
-            verdict: Ok(()),
-            checked_at: self.started,
-            session,
-        });
+        cached.publish(
+            &self.metadata,
+            Cached {
+                verdict: Ok(()),
+                checked_at: self.started,
+                session,
+            },
+        );
         Ok(())
     }
 
     fn load<T>(&self, open: impl FnOnce() -> Result<T, &'static str>) -> Result<T, CheckFailure> {
+        self.load_checked(open, verify_unchanged)
+    }
+
+    fn load_checked<T>(
+        &self,
+        open: impl FnOnce() -> Result<T, &'static str>,
+        check: impl FnOnce(&Path, &Metadata) -> std::io::Result<()>,
+    ) -> Result<T, CheckFailure> {
         let started = Instant::now();
         let result = open();
-        verify_unchanged(self.path, &self.metadata)
-            .map_err(|_| CheckFailure::verification(CHANGED))?;
+        let unchanged = check(self.path, &self.metadata);
+        // Never accept a handle without a post-load identity check. A failed
+        // native open still belongs to the pinned input even if lstat also fails.
+        if result.is_ok() && unchanged.is_err() {
+            return Err(CheckFailure::verification(CHANGED));
+        }
         let mut cached = self.cache.lock().unwrap();
         let (checked_at, session) = if result.is_err() {
             let at = Instant::now();
             (at, SessionCheck::Failed(at))
-        } else if let Some(old) = self.current(&cached) {
+        } else if let Some(old) = cached.prior(&self.metadata) {
             if let Err(reason) = old.verdict
                 && old.checked_at >= self.started
             {
@@ -313,12 +374,14 @@ impl<'a> Weight<'a> {
         } else {
             (self.started, SessionCheck::Opened(started))
         };
-        *cached = Some(Cached {
-            metadata: self.metadata.clone(),
-            verdict: result.as_ref().map(|_| ()).map_err(|e| *e),
-            checked_at,
-            session,
-        });
+        cached.publish(
+            &self.metadata,
+            Cached {
+                verdict: result.as_ref().map(|_| ()).map_err(|e| *e),
+                checked_at,
+                session,
+            },
+        );
         result.map_err(|reason| CheckFailure {
             reason,
             retry: Some(Retry::Session(checked_at)),
@@ -388,6 +451,27 @@ pub(super) fn check_session(model: &Model, language: &str) -> Result<(), CheckFa
                 weight.file = std::fs::File::open(&model.directory).unwrap();
                 weight.verify(|| panic!("unexpected engine init"))
             }
+            fixture::Stage::LoadThenStatError => {
+                assert!(matches!(
+                    weight.cache.lock().unwrap().prior(&weight.metadata),
+                    Some(Cached {
+                        verdict: Ok(()),
+                        session: SessionCheck::Untried,
+                        ..
+                    })
+                ));
+                let mut checks = 0;
+                let result = weight.load_checked(
+                    || Err(LOAD),
+                    |_, _| {
+                        checks += 1;
+                        Err(std::io::Error::from_raw_os_error(libc::EIO))
+                    },
+                );
+                assert_eq!(checks, 1);
+                verify_unchanged(weight.path, &weight.metadata).unwrap();
+                result
+            }
             fixture::Stage::Session(success) => {
                 weight.load(|| if success { Ok(()) } else { Err(LOAD) })
             }
@@ -409,7 +493,7 @@ pub(crate) mod fixture {
 
     impl Fixture {
         pub fn new() -> Self {
-            // Serialize tests sharing the one SenseVoice verdict slot.
+            // Serialize tests sharing the SenseVoice discovery cache.
             static SERIAL: Mutex<()> = Mutex::new(());
             let guard = SERIAL.lock().unwrap();
             let root = tempfile::tempdir().unwrap();
@@ -421,7 +505,17 @@ pub(crate) mod fixture {
                 _guard: guard,
             };
             fixture.replace();
-            fixture.refresh(true).unwrap();
+            // Each synthetic rule starts from a verified file with no session,
+            // independent of how many other fixtures have run in this process.
+            let weight = Weight::open(&fixture.model).unwrap();
+            weight.cache.lock().unwrap().publish(
+                &weight.metadata,
+                Cached {
+                    verdict: Ok(()),
+                    checked_at: weight.started,
+                    session: SessionCheck::Untried,
+                },
+            );
             fixture
         }
 
@@ -447,6 +541,7 @@ pub(crate) mod fixture {
     #[derive(Clone, Copy)]
     pub(crate) enum Stage {
         ReadError,
+        LoadThenStatError,
         Session(bool),
     }
 
@@ -457,7 +552,33 @@ pub(crate) mod fixture {
 
     #[cfg(test)]
     impl Fixture {
-        pub fn recheck(&self) -> Verdict {
+        pub fn swap_bad_digest(&self) {
+            use std::fs;
+            let original = self.model.encoder.metadata().unwrap();
+            let saved = self.root.path().join("saved");
+            assert_eq!(self.model.directory.parent(), Some(self.root.path()));
+            fs::rename(&self.model.directory, &saved).unwrap();
+            fs::create_dir(&self.model.directory).unwrap();
+            fs::write(&self.model.encoder, b"x").unwrap();
+            fs::OpenOptions::new()
+                .write(true)
+                .open(&self.model.encoder)
+                .unwrap()
+                .set_len(original.len())
+                .unwrap();
+            assert_eq!(
+                self.recheck(|| panic!("opened bad replacement")),
+                Err(INVALID)
+            );
+            assert_eq!(available(&self.model), Err(INVALID));
+            fs::remove_file(&self.model.encoder).unwrap();
+            fs::remove_dir(&self.model.directory).unwrap();
+            fs::rename(saved, &self.model.directory).unwrap();
+            verify_unchanged(&self.model.encoder, &original).unwrap();
+            assert_eq!(available(&self.model), Err(PENDING));
+        }
+
+        pub fn recheck(&self, retry: impl FnOnce() -> bool) -> Verdict {
             // Check every byte of the sparse zero file against its own pin.
             let pin = Asset {
                 sha256: "8fefe22a723b010a2b574ac881c49229a5c7cc898fa0ae8fa6cf1dc089d3d358",
@@ -466,7 +587,7 @@ pub(crate) mod fixture {
             let mut weight = Weight::open(&self.model)?;
             weight.asset = &pin;
             weight.verify(|| Ok(())).map_err(|failure| failure.reason)?;
-            weight.refresh(|| panic!("unexpected session retry"))
+            weight.refresh(|| if retry() { Ok(()) } else { Err(LOAD) })
         }
 
         pub fn with_session<T>(&self, success: bool, route: impl FnOnce() -> T) -> T {
@@ -522,7 +643,7 @@ mod tests {
             bytes: 3,
             sha256: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
         };
-        let cache = Mutex::new(None);
+        let cache = Mutex::new(History::new());
         let inspect = || Weight::inspect(&path, &asset, &cache).unwrap();
         let replace = |data: &[u8]| {
             let next = tmp.path().join("next");
@@ -560,7 +681,7 @@ mod tests {
         assert_eq!(reject_digest(), INVALID);
         poll(Err(INVALID));
         // Even a stale positive result for this identity cannot bypass a physical load.
-        cache.lock().unwrap().as_mut().unwrap().verdict = Ok(());
+        cache.lock().unwrap().entries.last_mut().unwrap().1.verdict = Ok(());
         assert_eq!(reject_digest(), INVALID);
         replace(b"abc");
         poll(Ok(None));
@@ -572,9 +693,12 @@ mod tests {
         poll(Err(ENGINE));
         refresh();
         poll(Ok(Some(())));
-        let verified = cache.lock().unwrap().as_ref().unwrap().checked_at;
+        let verified = cache.lock().unwrap().entries.last().unwrap().1.checked_at;
         stale.refresh(|| panic!("stale retry")).unwrap();
-        assert_eq!(cache.lock().unwrap().as_ref().unwrap().checked_at, verified);
+        assert_eq!(
+            cache.lock().unwrap().entries.last().unwrap().1.checked_at,
+            verified
+        );
         let fail_load = || inspect().load(|| Err::<(), _>(LOAD)).unwrap_err().reason;
         assert_eq!(fail_load(), LOAD);
         for retry in [Err(LOAD), Ok(())] {
@@ -621,6 +745,55 @@ mod tests {
         poll(Ok(None));
         refresh();
         poll(Ok(Some(())));
+    }
+
+    #[test]
+    fn gguf_reopen_history_is_bounded_and_rejects_stale_or_other_success() {
+        let tmp = tempfile::tempdir().unwrap();
+        let asset = Asset {
+            name: "test.gguf",
+            url: "",
+            bytes: 3,
+            sha256: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+        };
+        let cache = Mutex::new(History::new());
+        let paths: Vec<_> = (0..=History::LIMIT)
+            .map(|i| {
+                let path = tmp.path().join(i.to_string());
+                std::fs::write(&path, b"abc").unwrap();
+                path
+            })
+            .collect();
+        let verified = |i: usize| {
+            let mut weight = Weight::inspect(&paths[i], &asset, &cache).unwrap();
+            weight.verify(|| Ok(())).unwrap();
+            weight
+        };
+        let stale = verified(0);
+        assert_eq!(
+            verified(0).load(|| Err::<(), _>(LOAD)).unwrap_err().reason,
+            LOAD
+        );
+        verified(1).load(|| Ok(())).unwrap();
+        assert_eq!(stale.load(|| Ok(())).unwrap_err().reason, LOAD);
+        // Even a successful native call is unusable if its final stat failed.
+        assert_eq!(
+            verified(0)
+                .load_checked(|| Ok(()), |_, _| Err(std::io::Error::other("stat")))
+                .unwrap_err()
+                .reason,
+            CHANGED
+        );
+        assert_eq!(verified(0).refresh(|| Err(LOAD)), Err(LOAD));
+        for i in 1..=History::LIMIT {
+            verified(i).refresh(|| panic!("unrelated retry")).unwrap();
+        }
+        assert_eq!(cache.lock().unwrap().entries.len(), History::LIMIT);
+        assert_eq!(stale.load(|| Ok(())).unwrap_err().reason, LOAD);
+        assert_eq!(verified(0).refresh(|| Err(LOAD)), Err(LOAD));
+        verified(0).refresh(|| Ok(())).unwrap();
+        verified(0).refresh(|| panic!("repeated retry")).unwrap();
+        assert_eq!(cache.lock().unwrap().entries.len(), History::LIMIT);
     }
 
     #[test]

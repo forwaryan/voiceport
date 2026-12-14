@@ -35,6 +35,23 @@ impl Action {
 #[cfg(all(test, debug_assertions, target_arch = "aarch64"))]
 #[test]
 fn gguf_app_rule_rechecks_the_same_file_after_a_digest_read_error() {
+    check_gguf_rule(crate::local_runtime::gguf::fixture::Stage::ReadError);
+}
+
+#[cfg(all(test, debug_assertions, target_arch = "aarch64"))]
+#[test]
+fn gguf_app_rule_reopens_after_bad_directory_swap_and_remembers_recovery() {
+    check_gguf_rule(crate::local_runtime::gguf::fixture::Stage::Session(false));
+}
+
+#[cfg(all(test, debug_assertions, target_arch = "aarch64"))]
+#[test]
+fn gguf_app_rule_keeps_load_failure_through_one_post_open_stat_error() {
+    check_gguf_rule(crate::local_runtime::gguf::fixture::Stage::LoadThenStatError);
+}
+
+#[cfg(all(test, debug_assertions, target_arch = "aarch64"))]
+fn check_gguf_rule(stage: crate::local_runtime::gguf::fixture::Stage) {
     use crate::{
         audio::devices::fixture::Backend,
         local_models::{CHATGPT, SessionSource},
@@ -68,22 +85,62 @@ fn gguf_app_rule_rechecks_the_same_file_after_a_digest_read_error() {
         );
         assert_eq!(c.catalog_revision, revision + 1);
     };
-    // A session opened before the read error must not release the failed rule.
-    assert!(fixture.with_session(true, || route(&mut c)).is_some());
+    let read_error = matches!(stage, Stage::ReadError);
+    let swap = matches!(stage, Stage::Session(false));
+    if read_error {
+        // A session opened before the read error must not release the failed rule.
+        assert!(fixture.with_session(true, || route(&mut c)).is_some());
+    }
     assert_eq!(action(&c), Some(Action::Start));
-    assert!(
-        fixture
-            .with_stage(Stage::ReadError, || route(&mut c))
-            .is_none()
-    );
+    assert!(fixture.with_stage(stage, || route(&mut c)).is_none());
     let generation = c.state.generation();
     let issue = c.app_source_issue().unwrap().1.to_owned();
-    assert!(issue.contains("未找到可读的 Orca GGUF"));
     refresh(&mut c);
     assert_eq!(action(&c), Some(Action::AppRule));
-    fixture.recheck().unwrap();
+    let mut retries = 0;
+    if read_error {
+        assert!(issue.contains("未找到可读的 Orca GGUF"));
+        fixture
+            .recheck(|| panic!("unexpected session retry"))
+            .unwrap();
+    } else {
+        if swap {
+            fixture.swap_bad_digest();
+        }
+        assert!(
+            fixture
+                .recheck(|| {
+                    retries += 1;
+                    false
+                })
+                .is_err()
+        );
+        refresh(&mut c);
+        for _ in 0..10 {
+            assert_eq!(action(&c), Some(Action::AppRule));
+            assert!(c.catalog.snapshot(&fixture.entry().id).is_err());
+        }
+        assert_eq!(retries, 1);
+        assert_eq!(c.state.generation(), generation);
+        fixture
+            .recheck(|| {
+                retries += 1;
+                true
+            })
+            .unwrap();
+        assert_eq!(retries, 2);
+    }
     refresh(&mut c);
     assert_eq!(action(&c), Some(Action::Start));
+    if swap {
+        // Returning to the already recovered identity must retain its Opened proof.
+        fixture.swap_bad_digest();
+        fixture
+            .recheck(|| panic!("lost successful reopen"))
+            .unwrap();
+        refresh(&mut c);
+        assert_eq!(action(&c), Some(Action::Start));
+    }
     assert!(c.failed_app_rule().is_none());
     assert_eq!(c.app_source_issue().unwrap().1, issue);
     assert_eq!(c.state.generation(), generation);
