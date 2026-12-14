@@ -16,7 +16,7 @@ mod native;
 mod trace;
 #[doc(hidden)]
 pub use native::overlay_focus::ShortcutFocus;
-pub(crate) use native::overlay_focus::{Geometry, MenuFocus, OverlayFocus};
+pub(crate) use native::overlay_focus::{DismissalWatch, Geometry, MenuFocus, OverlayFocus};
 use voiceport_control::trace::{DeliveryCheck, DeliveryProgress, DeliveryRoute};
 
 /// The controls for one menu recording, shared with the input monitor.
@@ -372,6 +372,10 @@ impl Delivery {
 
     pub(crate) fn capture_failed(&self) -> bool {
         self.failure_check == Some(DeliveryCheck::TargetCapture)
+    }
+
+    pub(crate) fn terminal_selection_refused(&self) -> bool {
+        self.method == Some("terminal") && self.failure == Some(Failure::Selection)
     }
 
     pub(crate) fn original_focus_unavailable(&self) -> bool {

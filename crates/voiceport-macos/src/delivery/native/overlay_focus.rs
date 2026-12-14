@@ -170,38 +170,23 @@ impl ShortcutFocus {
         }
         self.last_checked.set(Some(now));
         self.geometry.set(Geometry::default());
-        let pid = self.pid.get();
         let deadline = read_deadline();
-        #[cfg(test)]
-        if acceptance_fixture::active() {
-            self.compare(
-                focused(pid).ok(),
-                application_window(pid).ok(),
-                deadline,
-                display,
-                mark,
-            );
-            return;
+        match current_focus(self.pid.get(), deadline) {
+            Ok((field, window)) => self.compare(field, window, deadline, display, mark),
+            Err(failure) => self.failure.set(Some(failure)),
         }
-        let Some(front) = NSWorkspace::sharedWorkspace().frontmostApplication() else {
-            return;
-        };
-        if front.processIdentifier() <= 0 {
-            return;
+    }
+
+    pub(crate) fn dismissal_watch(&self) -> DismissalWatch {
+        let retain =
+            |element: &OwnedCf| OwnedCf(unsafe { core_foundation::base::CFRetain(element.0) });
+        DismissalWatch {
+            pid: self.pid.get(),
+            field: self.field.get().map(retain),
+            window: self.window.get().map(retain),
+            last_checked: Cell::new(self.last_checked.get()),
+            lost: Cell::new(self.lost_focus()),
         }
-        if front.processIdentifier() != pid {
-            self.failure.set(Some(Failure::FocusApplicationChanged));
-            return;
-        }
-        if !trusted() || secure_input() {
-            return;
-        }
-        let Some(app) = OwnedCf::new(unsafe { AXUIElementCreateApplication(pid) }) else {
-            return;
-        };
-        let field = element(&app, "AXFocusedUIElement", deadline);
-        let window = element(&app, "AXFocusedWindow", deadline);
-        self.compare(field, window, deadline, display, mark);
     }
 
     fn compare(
@@ -282,6 +267,72 @@ impl ShortcutFocus {
         }
         self.geometry.set(geometry);
     }
+}
+
+// After a terminal refusal the session and its input monitors are gone. Keep
+// only the original identities needed to dismiss the still-recording HUD.
+pub(crate) struct DismissalWatch {
+    pid: i32,
+    field: Option<OwnedCf>,
+    window: Option<OwnedCf>,
+    last_checked: Cell<Option<Instant>>,
+    lost: Cell<bool>,
+}
+
+impl DismissalWatch {
+    pub(crate) fn lost_focus(&self) -> bool {
+        self.lost.get()
+    }
+
+    pub(crate) fn observe(&self, now: Instant) {
+        if self.lost_focus()
+            || self.last_checked.get().is_some_and(|last| {
+                now.saturating_duration_since(last) < Duration::from_millis(300)
+            })
+        {
+            return;
+        }
+        self.last_checked.set(Some(now));
+        let changed = |original: &Option<OwnedCf>, current: Option<OwnedCf>| {
+            original
+                .as_ref()
+                .zip(current)
+                .is_some_and(|(a, b)| unsafe { CFEqual(a.0, b.0) == 0 })
+        };
+        self.lost
+            .set(match current_focus(self.pid, read_deadline()) {
+                Ok((field, window)) => changed(&self.field, field) || changed(&self.window, window),
+                Err(failure) => failure == Failure::FocusApplicationChanged,
+            });
+    }
+}
+
+fn current_focus(
+    pid: i32,
+    deadline: Instant,
+) -> Result<(Option<OwnedCf>, Option<OwnedCf>), Failure> {
+    #[cfg(test)]
+    if acceptance_fixture::active() {
+        return Ok((focused(pid).ok(), application_window(pid).ok()));
+    }
+    let Some(front) = NSWorkspace::sharedWorkspace().frontmostApplication() else {
+        return Ok((None, None));
+    };
+    if front.processIdentifier() <= 0 {
+        return Ok((None, None));
+    }
+    if front.processIdentifier() != pid {
+        return Err(Failure::FocusApplicationChanged);
+    }
+    if !trusted() || secure_input() {
+        return Ok((None, None));
+    }
+    let Some(app) = OwnedCf::new(unsafe { AXUIElementCreateApplication(pid) }) else {
+        return Ok((None, None));
+    };
+    let field = element(&app, "AXFocusedUIElement", deadline);
+    let window = element(&app, "AXFocusedWindow", deadline);
+    Ok((field, window))
 }
 
 #[test]

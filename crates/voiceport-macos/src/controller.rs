@@ -433,6 +433,7 @@ pub struct Controller {
     gui_owns_delivery: bool,
     overlay_origin_pid: Option<i32>,
     shortcut_focus: std::rc::Weak<crate::delivery::ShortcutFocus>,
+    shortcut_watch: Option<crate::delivery::DismissalWatch>,
     shortcut_start: Option<(u64, ShortcutStart)>,
     gui_diagnostics: GuiDiagnostics,
     stop_failure: Option<String>,
@@ -635,6 +636,7 @@ impl Controller {
             gui_owns_delivery: false,
             overlay_origin_pid: None,
             shortcut_focus: std::rc::Weak::new(),
+            shortcut_watch: None,
             shortcut_start: None,
             gui_diagnostics: GuiDiagnostics::default(),
             stop_failure: None,
@@ -760,12 +762,17 @@ impl Controller {
         None
     }
 
-    // The target monitor is the sole long-lived owner, including after Stop.
     pub(crate) fn observe_shortcut(&self, display: impl FnOnce() -> bool) {
-        if let Some(pin) = self.shortcut_focus.upgrade() {
+        self.observe_shortcut_at(Instant::now(), display);
+    }
+
+    fn observe_shortcut_at(&self, now: Instant, display: impl FnOnce() -> bool) {
+        if let Some(watch) = &self.shortcut_watch {
+            watch.observe(now);
+        } else if let Some(pin) = self.shortcut_focus.upgrade() {
             let mark = matches!(self.state.phase, Phase::Permissions | Phase::Recording)
                 && self.delivery.target_hint() == crate::status_overlay::TargetHint::Field;
-            pin.observe(Instant::now(), display(), mark);
+            pin.observe(now, display(), mark);
         }
     }
 
@@ -784,7 +791,11 @@ impl Controller {
             rejected
                 || !self.gui_owns_delivery
                 || (!self.delivery.original_focus_unavailable()
-                    && !pin.as_ref().is_some_and(|pin| pin.lost_focus()))
+                    && !pin.as_ref().is_some_and(|pin| pin.lost_focus())
+                    && !self
+                        .shortcut_watch
+                        .as_ref()
+                        .is_some_and(|watch| watch.lost_focus()))
         });
         let mut snapshot = crate::status_overlay::Snapshot::project(
             &self.state,
@@ -1153,12 +1164,14 @@ impl Controller {
         self.audio_lane.input_snapshot()
     }
     fn detach_gui_delivery(&mut self) {
+        self.shortcut_watch = None;
         if self.gui_owns_delivery {
             self.gui_receipt = self.gui_dictation_receipt();
             self.gui_owns_delivery = false;
         }
     }
     fn begin_gui_receipt(&mut self, generation: u64, automatic: bool) {
+        self.shortcut_watch = None;
         let context = std::mem::take(&mut self.gui_result_context);
         if let Some(receipt) = self.gui_dictation_receipt()
             && self
@@ -1204,6 +1217,7 @@ impl Controller {
             }
             let generation = receipt.generation;
             let reason = receipt.block_reason;
+            self.shortcut_watch = None;
             self.gui_traces.record(
                 generation,
                 TraceEvent::Transcription {
@@ -3317,6 +3331,8 @@ impl Controller {
     }
 
     fn poll_delivery(&mut self) {
+        // An idle terminal poll can release the last monitor before returning.
+        let pin = self.shortcut_focus.upgrade();
         let status = if self.capture_suspends_preview() && !self.opening_microphone() {
             None
         } else {
@@ -3330,6 +3346,14 @@ impl Controller {
                 .gui_receipt
                 .as_ref()
                 .is_some_and(|receipt| receipt.transcription != TranscriptionState::Pending);
+        if !settled
+            && self.gui_owns_delivery
+            && self.delivery.terminal_selection_refused()
+            && self.shortcut_watch.is_none()
+            && let Some(pin) = pin
+        {
+            self.shortcut_watch = Some(pin.dismissal_watch());
+        }
         self.observe_gui_delivery(settled);
         if let Some(status) = status {
             self.delivery_status = status;
@@ -4061,6 +4085,68 @@ pub(crate) mod stop_failure_regression {
                     c.capture_failure_until = Some(Instant::now());
                     assert!(c.overlay_snapshot().stage.is_none());
                 }
+            }
+            // No preview and no external strong pin. The real idle poll refuses
+            // a programmatic selection change and drops the terminal monitor.
+            for switch in [
+                None,
+                Some(Stage::Capture(CaptureStage::Recording)),
+                Some(Stage::Transcribing),
+            ] {
+                let fixture = crate::delivery::AcceptanceFixture::shortcut_terminal();
+                let counts = Rc::new(std::cell::Cell::new((0, 0)));
+                let (generation, _) = c
+                    .prepare_gui_start(
+                        GuiStartOrigin::Shortcut(Some(&app)),
+                        None,
+                        |delivery, _, original| {
+                            fixture.begin_shortcut(delivery, original, counts.clone())
+                        },
+                        |_| None,
+                    )
+                    .unwrap();
+                c.capture_started(generation, false, None, None);
+                assert_eq!(c.delivery.method(), Some("terminal"));
+                let weak = c.shortcut_focus.clone();
+                assert_eq!(weak.strong_count(), 1);
+                crate::delivery::AcceptanceFixture::select_first_character();
+                c.poll_delivery();
+                assert_eq!(c.delivery.failure_stage(), Some("selection"));
+                assert!(weak.upgrade().is_none() && !c.delivery.has_pending());
+                assert!(c.shortcut_watch.is_some());
+                assert_eq!(c.overlay_snapshot().hint, Some(TargetHint::Unavailable));
+                let mut lost = false;
+                let mut now = Instant::now();
+                for stage in [Stage::Capture(CaptureStage::Recording), Stage::Transcribing] {
+                    if stage == Stage::Transcribing {
+                        assert!(c.state.transcribe());
+                    }
+                    if switch == Some(stage) {
+                        fixture.change_focus();
+                        lost = true;
+                    } else {
+                        fixture.show_field(false);
+                    }
+                    c.observe_shortcut_at(now, || true);
+                    assert_eq!(c.overlay_snapshot().stage, (!lost).then_some(stage));
+                    fixture.show_field(true);
+                    now += Duration::from_millis(300);
+                    c.observe_shortcut_at(now, || true);
+                    assert_eq!(c.overlay_snapshot().stage, (!lost).then_some(stage));
+                    now += Duration::from_millis(300);
+                }
+                c.active = Some(ActiveJob {
+                    generation,
+                    cancel: CancellationToken::new(),
+                    custody: Custody::default(),
+                    _recording: None,
+                });
+                finish(&mut c, &outgoing, generation, "保留终端结果");
+                assert_eq!(c.transcript, "保留终端结果");
+                assert!(c.shortcut_watch.is_none() && c.overlay_snapshot().stage.is_none());
+                assert_eq!(c.delivery.receipt().submitted_operations, 0);
+                let (text, posts, _) = fixture.readback();
+                assert_eq!((text.as_str(), posts, counts.get()), ("甲乙丙", 0, (0, 0)));
             }
             // No field at key-down or in the bounded descendant scan. A window
             // change immediately after that scan must not become a new target.

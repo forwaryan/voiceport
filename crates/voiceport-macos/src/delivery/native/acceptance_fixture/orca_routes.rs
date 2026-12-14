@@ -32,6 +32,16 @@ impl PasteTarget for Paste {
 }
 
 impl Fixture {
+    pub(crate) fn shortcut_terminal() -> Self {
+        let fixture = Self::field("Terminal input", "AXTextField", true, true);
+        STATE.with_borrow_mut(|slot| {
+            let state = slot.as_mut().unwrap();
+            state.text = "甲乙丙".into();
+            state.character_count = Some(3);
+        });
+        fixture
+    }
+
     pub(crate) fn missing_field(delayed: bool, switch: bool) -> Self {
         let fixture = Self::field("编辑框", "AXTextArea", false, true);
         STATE.with_borrow_mut(|slot| {
@@ -56,6 +66,9 @@ impl Fixture {
         counts: Rc<Cell<(usize, usize)>>,
     ) -> Result<(), String> {
         let pin = Rc::new(overlay_focus::ShortcutFocus::default());
+        if bundle() == ORCA {
+            pin.bind_window(&number(WINDOW)).unwrap();
+        }
         original.shortcut = Some(pin.clone());
         delivery.begin_with_capture(|| {
             let pid = pid().unwrap();
