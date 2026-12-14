@@ -65,26 +65,34 @@ impl<'a> Readiness<'a> {
         microphone: impl FnOnce() -> &'static str,
         frontmost: impl FnOnce() -> (bool, Option<ApplicationTarget>),
     ) -> Self {
+        let recording = c.state.phase == Phase::Recording;
+        if recording || !snapshot.idle || !snapshot.can_toggle {
+            return Self {
+                state: if recording || snapshot.appearance == StatusAppearance::Working {
+                    snapshot.state
+                } else {
+                    "当前操作尚未结束"
+                },
+                action: (recording && snapshot.can_toggle).then_some(Action::Stop),
+                reason: c.active_app_rule().map(Cow::Borrowed),
+                local_preset: None,
+            };
+        }
+        Self::idle(c, snapshot.trusted, microphone, frontmost)
+    }
+
+    pub(super) fn idle(
+        c: &'a Controller,
+        trusted: bool,
+        microphone: impl FnOnce() -> &'static str,
+        frontmost: impl FnOnce() -> (bool, Option<ApplicationTarget>),
+    ) -> Self {
         let mut panel = Self {
             state: "就绪",
             action: Some(Action::Start),
             reason: None,
             local_preset: None,
         };
-        if c.state.phase == Phase::Recording {
-            panel.state = snapshot.state;
-            panel.action = snapshot.can_toggle.then_some(Action::Stop);
-            panel.reason = c.active_app_rule().map(Cow::Borrowed);
-            return panel;
-        }
-        if !snapshot.idle || !snapshot.can_toggle {
-            let state = if snapshot.appearance == StatusAppearance::Working {
-                snapshot.state
-            } else {
-                "当前操作尚未结束"
-            };
-            return panel.with_state(state, None, c.active_app_rule().map(Cow::Borrowed));
-        }
         if c.discovering() {
             return panel.with_state("正在检查来源…", None, None);
         }
@@ -157,7 +165,7 @@ impl<'a> Readiness<'a> {
                 Some(Action::Checks),
                 Some(reason.into()),
             )
-        } else if c.automatic && !snapshot.trusted {
+        } else if c.automatic && !trusted {
             panel.with_state(
                 "权限待检查 · 辅助功能",
                 Some(Action::Checks),

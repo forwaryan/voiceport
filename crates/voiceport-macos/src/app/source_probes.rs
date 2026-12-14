@@ -48,7 +48,7 @@ define_class!(
         }
         #[unsafe(method(testAllProbes:))]
         fn test_all(&self, _sender: Option<&AnyObject>) {
-            let ids = self.ivars().rows.borrow().iter().filter(|row| row.entry.source.is_ok()).map(|row| row.entry.id.clone()).collect();
+            let ids = self.ivars().rows.borrow().iter().filter(|row| row.entry.current().is_ok()).map(|row| row.entry.id.clone()).collect();
             self.start(ids);
         }
         #[unsafe(method(closeSourceProbes:))]
@@ -201,31 +201,32 @@ impl Panel {
             self.window().recalculateKeyViewLoop();
         }
         for row in self.ivars().rows.borrow().iter() {
+            let current = row.entry.current();
             let result = c.source_tests.row(&row.entry);
             let (text, detail) = result
                 .map(|result| (result.display(), result.detail.clone()))
                 .unwrap_or_else(|| {
                     (
-                        if row.entry.source.is_ok() {
+                        if current.is_ok() {
                             "未测试 · 耗时 —"
                         } else {
                             "未测试 · 来源不可用"
                         }
                         .into(),
-                        row.entry.detail.clone(),
+                        current.err().unwrap_or(&row.entry.detail).to_owned(),
                     )
                 });
             if row.result.stringValue().to_string() != text {
                 row.result.setStringValue(&NSString::from_str(&text));
             }
             row.result.setToolTip(Some(&NSString::from_str(&detail)));
-            row.test.setEnabled(ready && row.entry.source.is_ok());
+            row.test.setEnabled(ready && current.is_ok());
         }
         self.ivars()
             .all
             .get()
             .unwrap()
-            .setEnabled(ready && c.catalog.entries.iter().any(|e| e.source.is_ok()));
+            .setEnabled(ready && c.catalog.entries.iter().any(|e| e.current().is_ok()));
         self.ivars()
             .cancel
             .get()

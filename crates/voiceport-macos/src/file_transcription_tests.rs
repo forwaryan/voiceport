@@ -12,10 +12,193 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[cfg(target_arch = "aarch64")]
+#[test]
+#[ignore = "requires both Orca originals and the 36-second synthetic English boundary fixture"]
+fn gguf_originals_long_queue_matches_file_including_tail() {
+    use crate::local_audio::{MAX_PACKET_FRAMES, Packet, RATE, channel};
+    let path = std::path::PathBuf::from(std::env::var_os("VOICEPORT_TEST_GGUF_LONG_WAV").unwrap());
+    let mut samples = Vec::new();
+    crate::audio::read_pcm(&path, |packet| {
+        assert_eq!((packet.rate, packet.channels), (RATE as f64, 1));
+        samples.extend(packet.samples);
+        Ok(())
+    })
+    .unwrap();
+    assert!((31 * RATE..=40 * RATE).contains(&samples.len()));
+    let cancel = CancellationToken::new();
+    let catalog = Catalog::system_models(CHATGPT, None);
+    for d in crate::model_library::GGUF_MODELS {
+        let SessionSource::Local(model) = catalog.snapshot(d.id).unwrap() else {
+            panic!("local model required")
+        };
+        let (input, incoming) = channel();
+        // Repack the 4096-frame file buffers to fit the entire fixture in the 128-packet queue.
+        for chunk in samples.chunks(MAX_PACKET_FRAMES) {
+            input
+                .send(Packet {
+                    rate: RATE as f64,
+                    channels: 1,
+                    samples: chunk.to_vec(),
+                })
+                .unwrap();
+        }
+        input.finish();
+        let queued = crate::local_runtime::transcribe_live(&model, "en", incoming, &cancel, |_| {
+            panic!("unexpected partial")
+        })
+        .unwrap();
+        let file =
+            crate::local_runtime::transcribe_file_classified(&model, "en", &path, &cancel, false)
+                .unwrap();
+        println!("{} long queue: {queued}\nfile: {}", d.id, file.text);
+        assert_eq!(queued, file.text);
+        let lower = queued.to_ascii_lowercase();
+        let markers: Vec<_> = lower
+            .split(|ch: char| !ch.is_alphabetic())
+            .filter(|word| matches!(*word, "london" | "fox" | "dreams"))
+            .collect();
+        assert_eq!(markers, ["london", "fox", "dreams"]);
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[test]
+#[ignore = "requires both original Orca GGUF files and a synthetic English test WAV"]
+fn gguf_originals_decode_queued_audio_and_app_file() {
+    let wav = std::path::PathBuf::from(std::env::var_os("VOICEPORT_TEST_GGUF_WAV").unwrap());
+    let root = crate::local_models::orca_model_root().unwrap();
+    let cancel = CancellationToken::new();
+    for d in crate::model_library::GGUF_MODELS {
+        let catalog = Catalog::system_models(d.id, None);
+        let SessionSource::Local(model) = catalog.snapshot(d.id).unwrap() else {
+            panic!("local model required")
+        };
+        assert_eq!(model.encoder, root.join(d.directory).join(d.assets[0].name));
+        assert!(!model.managed && !model.supports_subtitles());
+        let plan = Plan::resolve(&catalog, d.id, "en").unwrap();
+        assert_eq!(plan.target.destination, Destination::OnDevice);
+        let file = Work {
+            plan,
+            cancel: cancel.clone(),
+            custody: Custody::default(),
+        }
+        .execute(|| Input::open(&wav), run_source)
+        .unwrap();
+        assert!(file.text.to_lowercase().contains("quick brown fox"));
+        assert!(file.text.to_lowercase().contains("lazy dog"));
+        let (prepared, assets) = crate::local_runtime::stage_app_model(&model, "en")
+            .map_err(|e| e.message)
+            .unwrap();
+        assert_eq!(model, prepared);
+        assets.verify().unwrap();
+        let (input, incoming) = crate::local_audio::channel();
+        crate::audio::read_pcm(&wav, |packet| input.send(packet)).unwrap();
+        input.finish();
+        let text =
+            crate::local_runtime::transcribe_live(&prepared, "en", incoming, &cancel, |_| {
+                panic!("unexpected partial")
+            })
+            .unwrap();
+        assert_eq!(file.text, text);
+        println!(
+            "{} {}/{} app file = queued: {text}",
+            d.id, d.directory, d.assets[0].name
+        );
+    }
+}
+
+impl Jobs {
+    pub(crate) fn simulate_gguf_open_failure(&mut self) {
+        self.use_test_transcriber(|plan, _, _, _| {
+            let SessionSource::Local(model) = &plan.source else {
+                panic!("expected local model")
+            };
+            let reason = crate::local_runtime::gguf::fixture::fail_open(model);
+            Err(local_batch_error(
+                crate::local_runtime::FileError::Unavailable(reason),
+            ))
+        });
+    }
+}
+
 fn wav(directory: &Path) -> std::path::PathBuf {
     let path = directory.join("selected.wav");
     fs::write(&path, crate::plugin_runtime::sample()).unwrap();
     path
+}
+
+#[cfg(target_arch = "aarch64")]
+#[test]
+fn gguf_removed_after_selection_fails_single_batch_and_app_without_text() {
+    use crate::local_runtime::{FileError, transcribe_file_classified};
+    let folder = tempfile::tempdir().unwrap();
+    let selected = wav(folder.path());
+    let entry = crate::local_runtime::gguf::removed_entry();
+    let plan = Plan {
+        target: Target {
+            source: entry.id,
+            source_name: entry.title,
+            language: "en".into(),
+            destination: Destination::OnDevice,
+        },
+        source: entry.source.unwrap(),
+    };
+    let SessionSource::Local(model) = &plan.source else {
+        panic!("local model required")
+    };
+    let cancel = CancellationToken::new();
+    let single = transcribe_local_input(&selected, &cancel, |audio| {
+        transcribe_file_classified(model, "en", audio, &cancel, false).map_err(local_file_error)
+    });
+    let error = single.unwrap_err();
+    assert_eq!(error.code, "source_unavailable");
+    assert!(error.message.contains("Orca GGUF") && !error.message.contains("安装"));
+    let paths = [selected.clone(), selected.clone()];
+    let batch = transcribe_selected_batch(
+        &paths,
+        model.clone(),
+        "en",
+        &cancel,
+        &AtomicBool::new(false),
+        false,
+    );
+    assert_eq!(batch.as_ref().unwrap_err(), &error);
+    let response = local_response(batch, &cancel).unwrap_err();
+    assert!(response.data.is_null());
+    assert_eq!(response.error.unwrap().code, error.code);
+    let work = || Work {
+        plan: plan.clone(),
+        cancel: cancel.clone(),
+        custody: Custody::default(),
+    };
+    for run in [run_source as Transcriber, run_local_batch_source] {
+        assert_eq!(
+            work().execute(|| Input::open(&selected), run).unwrap_err(),
+            error
+        );
+    }
+    for message in ["decode failed", "GGUF transcript truncated"] {
+        assert_eq!(
+            local_file_error(FileError::Failed(message.into())),
+            TRANSCRIPTION
+        );
+        assert_eq!(
+            local_batch_error(FileError::Failed(message.into())),
+            TRANSCRIPTION
+        );
+    }
+    let result = work().execute(
+        || Input::open(&selected),
+        |_, _, token, _| {
+            token.cancel();
+            Err(error.clone())
+        },
+    );
+    assert_eq!(result, Err(CANCELLED));
+    let response = local_response::<FileTranscript>(Err(error), &cancel).unwrap_err();
+    assert!(response.data.is_null());
+    assert_eq!(response.error.unwrap().code, "cancelled");
 }
 
 fn http_catalog(endpoint: &str) -> Catalog {

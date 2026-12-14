@@ -1,7 +1,7 @@
 //! Native model library. One retained window owns installation and its admission lock.
 use super::*;
 use crate::model_library::{
-    Definition, Installation, Job, MODELS, Operation, Paths, removal_identity,
+    ALL_MODELS as MODELS, Definition, Installation, Job, Operation, Paths, removal_identity,
 };
 use block2::RcBlock;
 use local_state::{LocalRefresh, ModelView, PrimaryAction, RefreshReason};
@@ -132,7 +132,7 @@ define_class!(
                     owner.refresh();
                 }
                 PrimaryAction::Download | PrimaryAction::Reinstall => self.start(d, Operation::Download),
-                PrimaryAction::AwaitCatalog => {}
+                PrimaryAction::AwaitCatalog | PrimaryAction::ReadOnlyUnavailable => {}
             }
         }
         #[unsafe(method(modelUpdate:))]
@@ -499,7 +499,12 @@ impl Manager {
         self.set_current(&view.current_title);
         self.ivars().recommendation.get().unwrap().render(view);
         let engine = self.ivars().engine.get().unwrap();
-        engine.setEnabled(view.ready && !view.engine_ready);
+        let root = crate::model_library::protected_root(self.ivars().orca_root.as_deref());
+        if let Err(reason) = root {
+            self.notice(reason);
+        }
+        let can_write = view.ready && root.is_ok();
+        engine.setEnabled(can_write && !view.engine_ready);
         engine.setTitle(if view.engine_ready {
             ns_string!("识别引擎已安装")
         } else {
@@ -556,6 +561,8 @@ impl Manager {
                 }
             } else if model.primary == PrimaryAction::AwaitCatalog {
                 "正在刷新来源…"
+            } else if model.primary == PrimaryAction::ReadOnlyUnavailable {
+                "Orca 原件不可用"
             } else if own {
                 "文件或引擎不可用"
             } else {
@@ -596,20 +603,18 @@ impl Manager {
                 .setTitle(&NSString::from_str(match model.primary {
                     PrimaryAction::Use if selected => "使用中",
                     PrimaryAction::Use => "使用",
+                    PrimaryAction::ReadOnlyUnavailable => "只读",
                     PrimaryAction::Download => "下载",
                     PrimaryAction::Reinstall => "更新 / 重装",
                     PrimaryAction::AwaitCatalog => "正在刷新…",
                 }));
-            row.primary.setEnabled(
-                view.ready
-                    && match model.primary {
-                        PrimaryAction::Use => !selected && compatible,
-                        PrimaryAction::Download | PrimaryAction::Reinstall => true,
-                        PrimaryAction::AwaitCatalog => false,
-                    },
-            );
+            row.primary.setEnabled(match model.primary {
+                PrimaryAction::Use => view.ready && !selected && compatible,
+                PrimaryAction::Download | PrimaryAction::Reinstall => can_write,
+                PrimaryAction::AwaitCatalog | PrimaryAction::ReadOnlyUnavailable => false,
+            });
             row.import
-                .setEnabled(view.ready && model.primary == PrimaryAction::Download);
+                .setEnabled(can_write && model.primary == PrimaryAction::Download);
             row.update.setHidden(!own || !usable);
             row.update.setTitle(&NSString::from_str(
                 if installation == Installation::Legacy {
@@ -618,12 +623,12 @@ impl Manager {
                     "重装"
                 },
             ));
-            row.update.setEnabled(view.ready && own && usable);
+            row.update.setEnabled(can_write && own && usable);
             row.update.setToolTip(Some(ns_string!(
                 "校验完整的新副本后再替换；失败或取消会保留旧副本。"
             )));
             row.details.setEnabled(view.ready);
-            row.remove.setEnabled(view.ready && own && !selected);
+            row.remove.setEnabled(can_write && own && !selected);
             row.remove.setToolTip(Some(&NSString::from_str(if selected {
                 "请先选择其他转写来源，再删除此模型。"
             } else {
@@ -639,9 +644,11 @@ impl Manager {
         }
         let alert = NSAlert::new(self.mtm());
         alert.setMessageText(&NSString::from_str(d.name));
-        alert.setInformativeText(ns_string!(
-            "固定 ONNX int8 文件集。下载和导入均校验完整大小与 SHA-256；质量未测量。"
-        ));
+        alert.setInformativeText(if d.kind.gguf() {
+            ns_string!("只读复用 Orca 原件，校验大小与 SHA-256。请在 Orca 中管理模型。")
+        } else {
+            ns_string!("固定 ONNX int8 文件集。下载和导入均校验完整大小与 SHA-256；质量未测量。")
+        });
         alert.addButtonWithTitle(ns_string!("完成"));
         let scroll =
             NSScrollView::initWithFrame(NSScrollView::alloc(self.mtm()), rect(0., 0., 540., 300.));
@@ -654,15 +661,26 @@ impl Manager {
         text.setFont(Some(&NSFont::systemFontOfSize(12.)));
         text.setTextColor(Some(&NSColor::textColor()));
         text.setTextContainerInset(NSSize::new(6., 6.));
-        let mut details = format!(
-            "来源 ID：{}\n支持语言：{}\n模型下载：{}（{} bytes）\n共享引擎：sherpa-onnx {}，另计 {}\n\n",
-            d.id,
-            d.languages,
-            model_size(d.bytes()),
-            d.bytes(),
-            crate::local_models::RUNTIME_VERSION,
-            model_size(crate::model_library::runtime_bytes())
-        );
+        let mut details = if d.kind.gguf() {
+            let reason = self
+                .model_view(d)
+                .map(|view| view.reason.clone())
+                .unwrap_or_default();
+            format!(
+                "来源 ID：{}\n支持语言：{}\n内置引擎：transcribe.cpp 0.4.1 · CPU\norca/speech-models/{}/\n{}\n",
+                d.id, d.languages, d.directory, reason
+            )
+        } else {
+            format!(
+                "来源 ID：{}\n支持语言：{}\n模型下载：{}（{} bytes）\n共享引擎：sherpa-onnx {}，另计 {}\n\n",
+                d.id,
+                d.languages,
+                model_size(d.bytes()),
+                d.bytes(),
+                crate::local_models::RUNTIME_VERSION,
+                model_size(crate::model_library::runtime_bytes())
+            )
+        };
         for asset in d.assets {
             details.push_str(&format!(
                 "{}\n{} bytes\nSHA-256：{}\n{}\n\n",

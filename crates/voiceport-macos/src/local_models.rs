@@ -5,6 +5,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
+pub const GGUF_SENSEVOICE: &str = "orca:gguf-sensevoice-small";
+pub const GGUF_WHISPER: &str = "orca:gguf-whisper-tiny";
 pub const CHATGPT: &str = "chatgpt";
 pub const PARAFORMER: &str = "orca:paraformer-bilingual-zh-en";
 pub const WHISPER: &str = "orca:whisper-tiny";
@@ -42,8 +44,13 @@ pub enum ModelKind {
     ParakeetTdtV2,
     ParakeetUnified,
     Nemotron,
+    GgufSenseVoice,
+    GgufWhisper,
 }
 impl ModelKind {
+    pub fn gguf(self) -> bool {
+        matches!(self, Self::GgufSenseVoice | Self::GgufWhisper)
+    }
     /// Must match the explicit modes in local_runtime/bridge.cc.
     pub(crate) fn native_mode(self) -> i32 {
         match self {
@@ -55,6 +62,7 @@ impl ModelKind {
             Self::ParakeetTdtV2 => 6,
             Self::ParakeetUnified => 7,
             Self::Nemotron => 8,
+            Self::GgufWhisper | Self::GgufSenseVoice => unreachable!("separate transcribe.cpp ABI"),
         }
     }
     pub fn streaming(self) -> bool {
@@ -74,9 +82,13 @@ impl ModelKind {
         }
         match self {
             Self::Paraformer => matches!(language, "zh" | "en"),
-            Self::Whisper => language != "yue" && voiceport_core::language::supported(language),
+            Self::Whisper | Self::GgufWhisper => {
+                language != "yue" && voiceport_core::language::supported(language)
+            }
             Self::WhisperTurbo => voiceport_core::language::supported(language),
-            Self::SenseVoice => matches!(language, "zh" | "en" | "ja" | "ko" | "yue"),
+            Self::SenseVoice | Self::GgufSenseVoice => {
+                matches!(language, "zh" | "en" | "ja" | "ko" | "yue")
+            }
             Self::ParakeetTdtV3 => PARAKEET_V3_LANGUAGES.contains(&language),
             Self::ParakeetTdtV2 | Self::ParakeetUnified => language == "en",
             Self::Nemotron => NEMOTRON_LANGUAGES.contains(&language),
@@ -117,8 +129,10 @@ impl SessionSource {
             Self::ChatGpt => CHATGPT_PLUGIN,
             Self::Local(m) => match m.kind {
                 ModelKind::Paraformer => PARA_PLUGIN,
-                ModelKind::Whisper | ModelKind::WhisperTurbo => WHISPER_PLUGIN,
-                ModelKind::SenseVoice => SENSEVOICE_PLUGIN,
+                ModelKind::Whisper | ModelKind::WhisperTurbo | ModelKind::GgufWhisper => {
+                    WHISPER_PLUGIN
+                }
+                ModelKind::SenseVoice | ModelKind::GgufSenseVoice => SENSEVOICE_PLUGIN,
                 ModelKind::ParakeetTdtV3 | ModelKind::ParakeetTdtV2 => PARAKEET_PLUGIN,
                 ModelKind::ParakeetUnified => PARAKEET_STREAMING_PLUGIN,
                 ModelKind::Nemotron => NEMOTRON_PLUGIN,
@@ -150,6 +164,18 @@ pub struct Entry {
     pub title: String,
     pub detail: String,
     pub source: Result<SessionSource, String>,
+}
+impl Entry {
+    pub(crate) fn current(&self) -> Result<&SessionSource, &str> {
+        let source = self.source.as_ref().map_err(String::as_str)?;
+        #[cfg(target_os = "macos")]
+        if let SessionSource::Local(model) = source
+            && model.kind.gguf()
+        {
+            crate::local_runtime::gguf::available(model)?;
+        }
+        Ok(source)
+    }
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Catalog {
@@ -216,10 +242,17 @@ impl Catalog {
         catalog
     }
     pub fn discover(root: &Path, runtime: &Path, saved: &str, architecture: &str) -> Self {
-        Self::discover_orca(
+        let catalog = Self::discover_orca(
             &OrcaDiscovery::new(root, runtime.into(), architecture),
             saved,
-        )
+        );
+        #[cfg(target_os = "macos")]
+        if architecture == "aarch64" {
+            let mut catalog = catalog;
+            catalog.add_gguf(Some(root), saved);
+            return catalog;
+        }
+        catalog
     }
     fn discover_orca(orca: &OrcaDiscovery<'_>, saved: &str) -> Self {
         let mut catalog = Self {
@@ -269,6 +302,12 @@ impl Catalog {
     }
     #[cfg(target_os = "macos")]
     pub(crate) fn system_models(saved: &str, paths: Option<&crate::model_library::Paths>) -> Self {
+        let mut catalog = Self::onnx_models(saved, paths);
+        catalog.add_gguf(orca_model_root().as_deref(), saved);
+        catalog
+    }
+    #[cfg(target_os = "macos")]
+    pub(crate) fn onnx_models(saved: &str, paths: Option<&crate::model_library::Paths>) -> Self {
         let root = orca_model_root();
         let orca = OrcaDiscovery::system(root.as_deref(), paths);
         let mut catalog = Self::discover_orca(&orca, saved);
@@ -285,6 +324,18 @@ impl Catalog {
             }
         }
         catalog
+    }
+    #[cfg(target_os = "macos")]
+    fn add_gguf(&mut self, root: Option<&Path>, saved: &str) {
+        for d in crate::model_library::GGUF_MODELS {
+            let entry = match crate::local_runtime::gguf::discover(root, d) {
+                Ok(model) => local_entry(d.id, model),
+                Err(error) if d.id == saved => unavailable(d.id, error),
+                Err(_) => continue,
+            };
+            self.entries.retain(|e| e.id != d.id);
+            self.entries.push(entry);
+        }
     }
     #[cfg(not(target_os = "macos"))]
     pub fn system(saved: &str) -> Self {
@@ -351,17 +402,23 @@ impl Catalog {
         self.entries
             .iter()
             .find(|e| e.id == selected)
-            .ok_or_else(|| "所选转写来源不可用，请在设置中重新选择或刷新模型。".to_string())?
-            .source
-            .clone()
+            .ok_or("所选转写来源不可用，请在设置中重新选择或刷新模型。")?
+            .current()
+            .cloned()
+            .map_err(String::from)
     }
     pub fn detail(&self, selected: &str) -> &str {
-        self.entries
-            .iter()
-            .find(|e| e.id == selected)
-            .map_or("所选来源不可用，请重新选择。", |e| {
-                e.detail.as_str()
-            })
+        self.entries.iter().find(|e| e.id == selected).map_or(
+            "所选来源不可用，请重新选择。",
+            |e| {
+                if e.source.is_ok()
+                    && let Err(reason) = e.current()
+                {
+                    return reason;
+                }
+                &e.detail
+            },
+        )
     }
 }
 impl Model {
@@ -378,6 +435,9 @@ impl Model {
         kind: ModelKind,
     ) -> Result<Self, String> {
         let (encoder, decoder, tokens) = match kind {
+            ModelKind::GgufSenseVoice | ModelKind::GgufWhisper => {
+                return Err("GGUF 不使用 ONNX 引擎。".into());
+            }
             ModelKind::Paraformer => ("encoder.int8.onnx", "decoder.int8.onnx", "tokens.txt"),
             ModelKind::Whisper => (
                 "tiny-encoder.int8.onnx",
@@ -418,6 +478,10 @@ impl Model {
         Ok(model)
     }
     pub fn validate(&self) -> Result<(), String> {
+        #[cfg(target_os = "macos")]
+        if self.kind.gguf() {
+            return crate::local_runtime::gguf::available(self).map_err(String::from);
+        }
         for path in [&self.encoder, &self.decoder, &self.tokens] {
             readable(path)?;
         }
@@ -464,6 +528,8 @@ fn unavailable(id: &str, reason: &str) -> Entry {
 pub fn title(id: &str) -> &str {
     match id {
         CHATGPT => "ChatGPT",
+        GGUF_SENSEVOICE => "SenseVoice Small · Orca GGUF",
+        GGUF_WHISPER => "Whisper Tiny · Orca GGUF",
         PARAFORMER => "Paraformer · 本地流式",
         WHISPER => "Whisper Tiny · 本地离线",
         WHISPER_TURBO => "Whisper Large v3 Turbo · 本地离线",
@@ -477,6 +543,9 @@ pub fn title(id: &str) -> &str {
 }
 fn description(id: &str) -> &'static str {
     match id {
+        GGUF_SENSEVOICE | GGUF_WHISPER => {
+            "只读使用 Orca 的 GGUF Q8_0 原件，停止后在本机分段识别，无需联网。"
+        }
         CHATGPT => "系统设备端预览；停止后上传至 ChatGPT 完成转写。",
         PARAFORMER => "中英双语边说边出字；停止后在本地完成，无需联网。语言提示不限制双语识别。",
         WHISPER | WHISPER_TURBO => {

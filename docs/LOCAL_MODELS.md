@@ -2,9 +2,35 @@
 
 在「偏好设置」中滚到底部的「来源与模型」，点说明下方的「语音模型…」。同一操作行也有「刷新」「管理来源…」和「测试各来源连通性与耗时…」。菜单栏也有「语音模型…」入口。「这台电脑」列出本地模型；「云端」配置 GPT Transcribe 或 OpenAI-compatible 服务，详见 [云端配置](CUSTOM_SOURCES.md#模型窗口中的云端配置)。
 
-可以按支持的语言和预览方式筛选，按模型下载量从小到大或从大到小排序。「所有语言」是浏览筛选，不会改动右上角的「听写语言」。下载量不代表速度或识别质量；「已安装」与「使用中」分别表示模型可在本机找到和当前所用来源。
+可以按支持的语言和预览方式筛选，按模型大小从小到大或从大到小排序。「所有语言」是浏览筛选，不会改动右上角的「听写语言」。模型大小不代表速度或识别质量；「已安装」与「使用中」分别表示模型可在本机找到和当前所用来源。
 
 「本地推荐」按「听写语言」和所选预览方式，从固定 ONNX 目录中选下载量最小的兼容模型。大小相同时按稳定来源 ID 排序。建议同时显示模型的预览方式、下载量及安装状态。对于 VoicePort 已安装的自有副本，若模型文件或共享引擎有问题，推荐显示「当前不可用」，不直接建议重装。浏览语言、「已安装」和列表排序只影响下方列表。选择自动听写时，各模型仍按自身语言范围识别。中文或英语选择实时预览时建议 Paraformer，选择「全部预览方式」时建议 Whisper Tiny。粤语选择「全部预览方式」时建议 SenseVoice Small，选择实时预览时没有兼容模型。打开窗口、查看建议或改变浏览筛选均只读。要安装或切换，请在模型行明确点击「下载」或「使用」。CLI 查询见 [本地模型命令](../skills/voiceport/references/cli.md#local-models)。
+
+## 只读使用 Orca 的 GGUF
+
+在 Apple Silicon Mac 上，点「刷新」，在「这台电脑」找到标有 **Orca GGUF** 的行，点「使用」。已有的 ONNX 来源、云端来源和听写语言都不会因刷新而改变。一次明确选择同时保存来源 ID，重开后仍指向该格式。移走模型后，已保存的选择仍会保留。快捷面板会显示「当前来源不可用」和「更换来源」。即使刚才还看见「开始听写」，点击时复查失败也不会录音。若在切换前移走或替换文件，来源页、快捷面板和 CLI 都会拒绝将旧条目保存为新首选。恢复原件后再刷新即可。模型详情显示原因、文件名、大小、完整 SHA-256 和许可。
+
+VoicePort 从 `~/Library/Application Support/orca/speech-models/` 直接读取下列两个固定文件。引擎已内置，无需启动 Orca、安装 sherpa-onnx 或额外下载 Silero VAD。不会复制、转换或更新模型，下载、导入、更新和删除操作对这两行均不可用。
+
+| 来源 ID | 相对路径 | 语言 | 原件声明的权重许可 |
+| --- | --- | --- | --- |
+| `orca:gguf-sensevoice-small` | `sense-voice-zh-en-ja-ko-yue/SenseVoiceSmall-Q8_0.gguf` | 自动、中、英、日、韩、粤 | FunASR Model License v1.1 |
+| `orca:gguf-whisper-tiny` | `whisper-tiny/whisper-tiny-Q8_0.gguf` | 自动、99 种 Whisper 语言，不含粤语 | Apache-2.0 |
+
+两者均在停止后分段识别。App 文件转写也可选择相同来源。独立 CLI 可在 App 关闭时运行，默认自动检测语言，支持正文、TXT 和 Markdown。GGUF 暂不提供 SRT。
+
+```sh
+voiceport --json transcribe-local ./sample.wav --model orca:gguf-sensevoice-small
+voiceport --json transcribe-local ./sample.wav --model orca:gguf-whisper-tiny --language en
+```
+
+只接受[目录](../crates/voiceport-macos/src/model_library/catalog.rs)中大小和 SHA-256 均匹配的 GGUF v3 Q8_0 版本。后台发现、明确刷新及每次实际加载都会重新计算摘要。窗口轮询只检查可读性、设备、inode、字节数和纳秒级修改及状态变更时间，并复用同一文件的成功或失败结果。身份变化后先停用旧条目，打开模型窗口可触发后台复查。若同一原件上次加载失败，后台复查还会重试打开模型、创建识别会话，成功后才恢复可用。也可以点「刷新」主动重试。
+
+内置 [transcribe.cpp 0.4.1](../crates/voiceport-macos/src/local_runtime/SOURCE.md) 使用双线程 CPU，加载时检查模型架构和变体，加载前后核对文件身份。应用规则同样只读核验原件。缺少依赖、版本不匹配、加载期间文件变化或识别截断时报告错误，不会改用同名 ONNX 或云端。若单文件或批量任务无法打开 GGUF 原件或创建识别会话，返回 `source_unavailable`。同一模型仍不可用时，App 队列的后续文件和「只重试失败」会显示加载原因。请按提示在 Orca 中检查原件或检查内置引擎，再刷新模型。解码失败或结果截断返回 `transcription_error`，不会把该文件前几段的文字作为完整结果。
+
+## 可下载安装的 ONNX 模型
+
+VoicePort 需要用 `HOME` 确认写入目录与 Orca 原件相互独立。即使指定了 `VOICEPORT_MODELS_PATH`，缺少有效的 `HOME` 时仍会停用安装、导入、更新和删除。已有的独立 ONNX 模型仍可使用。请恢复 `HOME` 为用户主目录的绝对路径，再重启 VoicePort。
 
 | 模型 | 模型下载大小 | 支持范围 | 识别方式 |
 | --- | ---: | --- | --- |
@@ -21,7 +47,7 @@
 
 本地识别支持 **Apple Silicon / arm64 macOS**。音频留在本机，不读取云端登录；下载需要联网，识别无需联网。下载、导入和更新不会自动更改转写来源，点击「使用」后才切换。模型缺失或识别失败会报告错误，不会自动上传云端。
 
-安装后可关闭 App，用 `voiceport transcribe-local AUDIO --model ID` 转写已有文件。命令复用下文的模型/引擎发现和文件校验，不读取当前来源选择，不触发安装或下载。默认语言为 `auto`；需要显式语言时传 `--language CODE`。命令在加载前按固定发行物校验两份引擎库的字节数和 SHA-256，再从本次运行的私有副本加载。兼容 2.0.1 和 1.12.37 的原始发行库。缺少模型或引擎时，先在「语音模型」安装，再运行文件命令。若库与发行物不符，可先移出该引擎目录再安装，保留已有模型。支持范围与回执见 [独立本地文件转写](../skills/voiceport/references/cli.md#standalone-local-file-transcription)。
+安装后可关闭 App，用 `voiceport transcribe-local AUDIO --model ID` 转写已有文件。命令复用下文的模型/引擎发现和文件校验，不读取当前来源选择，不触发安装或下载。默认语言为 `auto`；需要显式语言时传 `--language CODE`。使用 ONNX 时，命令在加载前按固定发行物校验两份引擎库的字节数和 SHA-256，再从本次运行的私有副本加载。兼容 2.0.1 和 1.12.37 的原始发行库。缺少模型或引擎时，先在「语音模型」安装，再运行文件命令。若库与发行物不符，可先移出该引擎目录再安装，保留已有模型。支持范围与回执见 [独立本地文件转写](../skills/voiceport/references/cli.md#standalone-local-file-transcription)。
 
 ### 文件字幕（SRT）
 
@@ -44,7 +70,7 @@ Apple Silicon macOS 上使用 **Whisper Tiny 与 sherpa-onnx 2.0.1** 转写文�
 7. 「删除」只移除 VoicePort 副本。当前所选模型须先切换到其他来源；保存的来源丢失后保留不可用选择，直到用户修复或主动更改，不自动回退。
 8. 「详情」展示稳定来源 ID、语言、固定文件大小、完整 SHA-256、带 revision 的上游地址及许可/归属材料。
 
-首次安装模型后即使模型阶段被取消，已经完整安装的共享引擎仍会保留。本版不做断点续传，也不自动后台升级。不同 VoicePort 实例通过文件锁串行安装。窗口打开期间暂停录音、快捷键启动和其他来源编辑，避免安装、删除与识别争用文件。退出 App 会请求取消安装，等后台释放文件后退出。
+首次安装模型后即使模型阶段被取消，已经完整安装的共享引擎仍会保留。本版不做断点续传，也不自动后台升级。不同 VoicePort 实例通过文件锁串行安装。安装、更新及删除前会核对写入目录和实际目标。若它们与 Orca 目录或原件所在目录相同、互相包含，或软链接导致归属无法确认，操作将被拒绝。请将 VoicePort 的存储指向独立目录。窗口打开期间暂停录音、快捷键启动和其他来源编辑，避免安装、删除与识别争用文件。退出 App 会请求取消安装，等后台释放文件后退出。
 
 ## 存储与格式
 
@@ -71,11 +97,11 @@ VoicePort 独立存储，不要求安装 Orca：
 
 每件模型的文件名以 [固定目录](../crates/voiceport-macos/src/model_library/catalog.rs) 和窗口「详情」为准。四种新增模型均为 `encoder.int8.onnx`、`decoder.int8.onnx`、`joiner.int8.onnx`、`tokens.txt`。新安装副本写入 `VOICEPORT_MODEL.json`；有权重许可与归属要求的模型同时保留 `MODEL_LICENSE.txt`、`ATTRIBUTION.txt` 以及适用的 `Notice.txt`。下载和离线导入使用相同的资料，不需要另行联网获取。
 
-只接受目录中固定 revision 对应的 ONNX 文件集。任意改名文件、GGML/GGUF、zip、其他精度或版本不会通过。导入拒绝符号链接、FIFO 等特殊文件，打开后再次核验实际 descriptor 类型。
+「导入…」只接受目录中固定 revision 对应的 ONNX 文件集。任意改名文件、GGML/GGUF、zip、其他精度或版本不会通过。导入拒绝符号链接、FIFO 等特殊文件，打开后再次核验实际 descriptor 类型。
 
 旧 `runtime-1.12.37` 可继续供原四模型和 TDT 模型使用；Unified EN 与 Nemotron 3.5 必须使用 2.0.1。安装引擎入口检查当前 2.0.1，不会因存在旧引擎而隐藏升级入口。C 桥针对两个版本分别使用其原始 C 头文件和配置布局，核对实际加载版本。
 
-兼容的既有 Orca 模型仍只读发现于 `~/Library/Application Support/orca/speech-models/`，并可只读复用其旧 sherpa 1.12.37 引擎。Orca 新的 transcribe.cpp/GGUF 模型不能由此 ONNX 桥加载。VoicePort 自有副本优先；自有副本损坏时明确显示不可用，不悄悄改用另一份文件。
+兼容的既有 Orca 模型仍只读发现于 `~/Library/Application Support/orca/speech-models/`，并可只读复用其旧 sherpa 1.12.37 引擎。同名 GGUF 由独立来源加载。对 ONNX，VoicePort 自有副本优先；自有副本损坏时明确显示不可用，不悄悄改用另一份文件。
 
 稳定来源 ID 保留 `chatgpt`、`orca:paraformer-bilingual-zh-en`、`orca:whisper-tiny`、`orca:sensevoice`、`orca:whisper-large-v3-turbo`，新增 `orca:parakeet-tdt-v3`、`orca:parakeet-tdt-v2`、`orca:parakeet-unified-en`、`orca:nemotron-3.5`。`orca:` 是历史 ID，不表示必须安装 Orca。
 
@@ -122,6 +148,8 @@ Nemotron 的原始模型准确对应 [`nvidia/nemotron-3.5-asr-streaming-0.6b`](
 ## 开发验证
 
 GUI 隔离验证为测试实例设置非空绝对 `VOICEPORT_MODELS_PATH`，将自有模型与引擎存到专用目录；保留正常 HOME，配合独立 bundle ID、`VOICEPORT_SOURCES_PATH`、合成 CODEX_HOME 和私有控制 socket。模型 override 不改变 Orca 模型目录。App 可用 `--show-models` 直接打开模型库。
+
+显式测试 `gguf_originals_decode_queued_audio_and_app_file` 需要上述两个原件与 `VOICEPORT_TEST_GGUF_WAV` 指定的合成英文 WAV。使用隔离 HOME 中的 Orca 模型根只读引用，独立 `VOICEPORT_MODELS_PATH`、`VOICEPORT_SOURCES_PATH` 和 `CODEX_HOME`。用 `say -v Samantha -o test.wav --data-format=LEI16@16000 'The quick brown fox jumps over the lazy dog.'` 生成样本，再运行 `cargo test -p voiceport-macos --lib --offline --locked gguf_originals_decode_queued_audio_and_app_file -- --ignored --nocapture`。该测试对照 App 文件路径和合成 PCM 队列，不启动麦克风。另一个显式测试 `gguf_originals_long_queue_matches_file_including_tail` 用 `VOICEPORT_TEST_GGUF_LONG_WAV` 指定的 31 至 40 秒、16 kHz 单声道英文合成样例，核对超过 30 秒时队列与文件结果一致，并核对首、中、尾的 London、fox、dreams 各出现一次。
 
 普通测试不联网、不申请权限、不录音：
 

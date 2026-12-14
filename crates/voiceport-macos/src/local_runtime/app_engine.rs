@@ -12,14 +12,14 @@ use std::{
 use tempfile::TempDir;
 
 pub(crate) struct AppModelAssets {
-    _directory: TempDir,
+    _directory: Option<TempDir>,
     files: Vec<(PathBuf, Metadata)>,
 }
 
 impl AppModelAssets {
     #[cfg(test)]
     pub(crate) fn path(&self) -> &Path {
-        self._directory.path()
+        self._directory.as_ref().expect("staged ONNX model").path()
     }
 
     pub(crate) fn verify(&self) -> Result<(), String> {
@@ -102,6 +102,26 @@ pub(crate) fn stage_app_model(
     #[cfg(all(debug_assertions, target_arch = "aarch64"))]
     if let Some(replace) = BEFORE_FIXTURE_STAGE.take() {
         replace();
+    }
+    if model.kind.gguf() {
+        // Never clone or stage borrowed weights. A change invalidates the
+        // preparation and the actual recognizer independently rechecks the pin.
+        let (_, _file, metadata) = open_input(model.encoder.clone())?;
+        let inputs = AppModelInputs(vec![(model.encoder.clone(), metadata)]);
+        drop(
+            Native::open(model, language, false).map_err(|message| AppModelFailure {
+                message,
+                inputs: inputs.unchanged().then(|| inputs.clone()),
+            })?,
+        );
+        inputs.verify()?;
+        return Ok((
+            model.clone(),
+            AppModelAssets {
+                _directory: None,
+                files: inputs.0,
+            },
+        ));
     }
     let definition = model.managed.then(|| {
         MODELS
@@ -191,7 +211,7 @@ pub(crate) fn stage_app_model(
     Ok((
         staged,
         AppModelAssets {
-            _directory: stage,
+            _directory: Some(stage),
             files,
         },
     ))
@@ -228,7 +248,7 @@ fn copy_bytes(input: &File, bytes: u64, target: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn verify_unchanged(path: &Path, original: &Metadata) -> io::Result<()> {
+pub(super) fn same_weight(current: &Metadata, original: &Metadata) -> bool {
     let identity = |metadata: &Metadata| {
         (
             metadata.dev(),
@@ -240,8 +260,12 @@ fn verify_unchanged(path: &Path, original: &Metadata) -> io::Result<()> {
             metadata.ctime_nsec(),
         )
     };
+    current.is_file() && identity(current) == identity(original)
+}
+
+pub(super) fn verify_unchanged(path: &Path, original: &Metadata) -> io::Result<()> {
     let current = fs::symlink_metadata(path)?;
-    if !current.is_file() || identity(&current) != identity(original) {
+    if !same_weight(&current, original) {
         return Err(io::Error::other("文件在准备期间发生变化，请重试"));
     }
     Ok(())

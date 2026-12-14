@@ -66,23 +66,99 @@ struct StartSettings {
 }
 
 impl StartSettings {
-    fn read(c: &Controller, readiness: &Readiness<'_>) -> Option<Self> {
+    fn read(c: &Controller, readiness: &Readiness<'_>) -> Result<Option<Self>, String> {
         if readiness.action != Some(Action::Start) {
-            return None;
+            return Ok(None);
         }
         let (source_id, language) = readiness
             .local_preset
             .map_or((&c.source_id, &c.language), |preset| {
                 (&preset.source_id, &preset.language)
             });
-        Some(Self {
-            source: c.catalog.snapshot(source_id).ok()?,
+        Ok(Some(Self {
+            source: c.catalog.snapshot(source_id)?,
             language: language.clone(),
             automatic: c.automatic,
             microphone: c.microphone_uid.clone(),
             application_rule: readiness.local_preset.is_some(),
-        })
+        }))
     }
+
+    fn confirm(
+        c: &Controller,
+        readiness: &Readiness<'_>,
+        shown: Option<Self>,
+    ) -> Result<bool, String> {
+        if matches!(readiness.action, Some(Action::Source | Action::AppRule)) {
+            return Err(readiness
+                .reason
+                .as_deref()
+                .unwrap_or(readiness.state)
+                .to_owned());
+        }
+        let current = Self::read(c, readiness)?;
+        Ok(shown.is_some() && shown == current)
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn gguf_idle_panel_and_stale_start_follow_removal_replacement_and_recovery() {
+    let fixture = crate::local_runtime::gguf::fixture::Fixture::new();
+    let mut c = Controller::new();
+    c.automatic = false;
+    let entry = fixture.entry();
+    c.source_id = entry.id.clone();
+    c.catalog.entries.push(entry);
+    let generation = c.state.generation();
+    let idle = || {
+        Readiness::idle(
+            &c,
+            true,
+            || "authorized",
+            || panic!("unexpected focus query"),
+        )
+    };
+    let ready = idle();
+    assert_eq!(ready.action, Some(Action::Start));
+    let dictation = Dictation::default();
+    assert!(dictation.rendered(&c, &ready).unwrap());
+    let shown = dictation.shown_settings.take().unwrap();
+    std::fs::remove_file(&fixture.model.encoder).unwrap();
+    // A stale projection must also fail during binding and final handoff.
+    assert!(dictation.rendered(&c, &ready).unwrap_err().contains("GGUF"));
+    assert!(
+        StartSettings::confirm(&c, &ready, Some(shown))
+            .unwrap_err()
+            .contains("GGUF")
+    );
+    let blocked = || {
+        let panel = Readiness::idle(
+            &c,
+            true,
+            || panic!("unexpected permission query"),
+            || panic!("unexpected focus query"),
+        );
+        assert_eq!(panel.state, "当前来源不可用");
+        assert_eq!(panel.action, Some(Action::Source));
+        let reason = panel.reason.as_deref().unwrap();
+        assert!(reason.contains("GGUF"));
+        assert_eq!(
+            StartSettings::confirm(&c, &panel, None).unwrap_err(),
+            reason
+        );
+    };
+    blocked();
+    fixture.replace();
+    blocked();
+    fixture.refresh(true).unwrap();
+    let restored = idle();
+    assert_eq!(restored.state, "就绪");
+    assert_eq!(restored.action, Some(Action::Start));
+    assert!(dictation.rendered(&c, &restored).unwrap());
+    assert!(StartSettings::confirm(&c, &restored, dictation.shown_settings.take()).unwrap());
+    assert_eq!(c.state.generation(), generation);
+    assert_eq!(c.source_id, fixture.entry().id);
 }
 
 struct Handoff {
@@ -176,13 +252,19 @@ impl Dictation {
         readiness
     }
 
-    pub(super) fn rendered(&self, c: &Controller, readiness: &Readiness<'_>) -> bool {
-        let settings = StartSettings::read(c, readiness);
+    pub(super) fn rendered(
+        &self,
+        c: &Controller,
+        readiness: &Readiness<'_>,
+    ) -> Result<bool, String> {
+        let settings = StartSettings::read(c, readiness).inspect_err(|_| {
+            self.shown_settings.take();
+        })?;
         if *self.shown_settings.borrow() == settings {
-            return false;
+            return Ok(false);
         }
         self.shown_settings.replace(settings);
-        true
+        Ok(true)
     }
 
     pub(super) fn act(&self, d: &Delegate, action: Action) {
@@ -303,8 +385,13 @@ impl Dictation {
             }
             let snapshot = menu_surface::Snapshot::read(d, c, c.accessibility_trusted());
             let readiness = Self::project(c, &snapshot, origin.as_deref());
-            if settings.is_none() || settings != StartSettings::read(c, &readiness) {
-                return;
+            match StartSettings::confirm(c, &readiness, settings) {
+                Ok(true) => {}
+                Ok(false) => return,
+                Err(reason) => {
+                    c.message = format!("当前来源不可用，未开始录音。{reason}");
+                    return;
+                }
             }
             let status = d.ivars().status.get()
                 .and_then(|item| item.button(d.mtm()))

@@ -19,7 +19,10 @@ pub const PARAKEET_V2_ATTRIBUTION: &str = "Parakeet TDT 0.6B v2 — NVIDIA Corpo
 pub const PARAKEET_UNIFIED_ATTRIBUTION: &str = "Parakeet Unified EN 0.6B — NVIDIA Corporation\nLicensed by NVIDIA Corporation under the NVIDIA Open Model License\nOriginal model: https://huggingface.co/nvidia/parakeet-unified-en-0.6b/tree/fe53cd885760c96b6a5f51a0bfd362cb4584a98b\nONNX int8 buffered-streaming conversion (560ms): csukuangfj / sherpa-onnx; exported/quantized from the original model.\nhttps://huggingface.co/csukuangfj2/sherpa-onnx-nemo-parakeet-unified-en-0.6b-int8-streaming-560ms/tree/7551fd26fc810cc1e4e043e608db4d13b59be31e\nLicense: NVIDIA Open Model License Agreement, October 24, 2025\nhttps://www.nvidia.com/en-us/agreements/enterprise-software/nvidia-open-model-license/\nModel conversion source: https://github.com/k2-fsa/sherpa-onnx/tree/af2d8d81dbfa61c4cea4c568da78f3982edca005/scripts/nemo/parakeet-unified-en-0.6b\nNo NVIDIA endorsement. See MODEL_LICENSE.txt and Notice.txt.\n";
 pub const NEMOTRON_ATTRIBUTION: &str = "Nemotron 3.5 ASR Streaming 0.6B — NVIDIA Corporation\nOriginal multilingual model: https://huggingface.co/nvidia/nemotron-3.5-asr-streaming-0.6b/tree/ea30d66debe3740a08b573244286791d423d6b3e\nONNX int8 cache-aware streaming conversion (560ms): csukuangfj / sherpa-onnx; exported/quantized from the original model.\nhttps://huggingface.co/csukuangfj2/sherpa-onnx-nemotron-3.5-asr-streaming-0.6b-560ms-int8-2026-06-11/tree/ab43d895f5985b1bbab8b6eac8607fcdc05343f3\nLicense: OpenMDW License Agreement version 1.1, https://openmdw.ai/license/1-1/\nModel conversion source: https://github.com/k2-fsa/sherpa-onnx/tree/af2d8d81dbfa61c4cea4c568da78f3982edca005/scripts/nemo/nemotron-3.5-asr-streaming-0.6b\nThe eight adaptation-only locales in the original card require fine-tuning and are not advertised as out-of-box supported languages.\nNo NVIDIA endorsement. See MODEL_LICENSE.txt.\n";
 
-pub static MODELS: &[Definition] = &[
+// Only the original ONNX catalog participates in installation and recommendations.
+pub static MODELS: &[Definition] = ALL_MODELS.split_at(8).0;
+pub(crate) static GGUF_MODELS: &[Definition] = ALL_MODELS.split_at(8).1;
+pub static ALL_MODELS: &[Definition] = &[
     Definition {
         id: PARAFORMER,
         directory: "paraformer-bilingual-zh-en",
@@ -269,6 +272,36 @@ pub static MODELS: &[Definition] = &[
                 sha256: "729cc103155bafa785f9cd45746cd41cabe97eab7182fc04d594129587958f8a",
             },
         ],
+    },
+    Definition {
+        id: crate::local_models::GGUF_SENSEVOICE,
+        directory: "sense-voice-zh-en-ja-ko-yue",
+        name: "SenseVoice Small · Orca GGUF",
+        languages: "中文、English、日本語、한국어、粤语",
+        description: "只读使用 Orca 已有的 SenseVoice Small Q8_0，停止后离线转写。",
+        recommendation: "",
+        kind: ModelKind::GgufSenseVoice,
+        assets: &[Asset {
+            name: "SenseVoiceSmall-Q8_0.gguf",
+            url: "https://huggingface.co/FunAudioLLM/SenseVoiceSmall",
+            bytes: 252_684_608,
+            sha256: "6c759ee4c9748c9b3f7a5a60ca74f0f7e685fb9d45d1378fce7cfd62f59adf29",
+        }],
+    },
+    Definition {
+        id: crate::local_models::GGUF_WHISPER,
+        directory: "whisper-tiny",
+        name: "Whisper Tiny · Orca GGUF",
+        languages: "99 种语言 · 不含粤语",
+        description: "只读使用 Orca 已有的 Whisper Tiny Q8_0，停止后离线转写。",
+        recommendation: "",
+        kind: ModelKind::GgufWhisper,
+        assets: &[Asset {
+            name: "whisper-tiny-Q8_0.gguf",
+            url: "https://huggingface.co/openai/whisper-tiny",
+            bytes: 45_981_088,
+            sha256: "325b9c7997cd1eff81ef709d55766565e71be696130cc3a3d444713798706834",
+        }],
     },
 ];
 pub const RUNTIME_ARCHIVE: Asset = Asset {

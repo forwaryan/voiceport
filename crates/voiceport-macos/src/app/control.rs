@@ -324,13 +324,26 @@ impl Delegate {
         Ok(())
     }
     pub(super) fn set_source(&self, c: &mut Controller, id: String) {
-        let defaults = NSUserDefaults::standardUserDefaults();
+        if let Err(reason) = self.try_set_source(c, id) {
+            c.message = reason;
+        }
+    }
+    fn try_set_source(&self, c: &mut Controller, id: String) -> Result<(), String> {
+        let defaults = &NSUserDefaults::standardUserDefaults();
         #[cfg(debug_assertions)]
         let defaults = self
             .ivars()
             .source_defaults_fixture
             .get()
-            .unwrap_or(&defaults);
+            .unwrap_or(defaults);
+        Self::save_source(c, id, defaults)
+    }
+    fn save_source(
+        c: &mut Controller,
+        id: String,
+        defaults: &NSUserDefaults,
+    ) -> Result<(), String> {
+        c.catalog.snapshot(&id)?;
         c.source_id = id;
         unsafe {
             defaults.setObject_forKey(
@@ -339,6 +352,7 @@ impl Delegate {
             );
         }
         defaults.synchronize();
+        Ok(())
     }
     pub(super) fn poll_control(&self) {
         // First settle an owned operation, before a later GUI session can expose a new transcript.
@@ -749,13 +763,12 @@ impl Delegate {
             Action::SourcesSelect { id } => {
                 if !c.catalog.entries.iter().any(|e| e.id == id) {
                     missing()
-                } else if c.catalog.snapshot(&id).is_err() {
+                } else if self.try_set_source(c, id).is_err() {
                     err(
                         "invalid_config",
                         "Source is disabled or unavailable; selection was not changed.",
                     )
                 } else {
-                    self.set_source(c, id);
                     Response::ok(json!({"source":c.source_id}))
                 }
             }
@@ -830,12 +843,7 @@ impl Delegate {
                 }
             }
             action => {
-                let catalog: Vec<_> = c
-                    .catalog
-                    .entries
-                    .iter()
-                    .map(|e| json!({"id":e.id,"name":e.title,"available":e.source.is_ok()}))
-                    .collect();
+                let catalog: Vec<_> = c.catalog.entries.iter().map(source_listing).collect();
                 drop(slot);
                 self.background_control(control, pending, move || manage(action, catalog));
                 return;
@@ -946,6 +954,9 @@ fn phase(p: Phase) -> &'static str {
         Phase::Ready => "ready",
         Phase::Failed => "failed",
     }
+}
+fn source_listing(entry: &crate::local_models::Entry) -> Value {
+    json!({"id":entry.id,"name":entry.title,"available":entry.current().is_ok()})
 }
 fn manage(action: Action, catalog: Vec<Value>) -> Outcome {
     let mut changed = false;
@@ -1126,6 +1137,139 @@ fn manage(action: Action, catalog: Vec<Value>) -> Outcome {
 #[cfg(test)]
 mod operation_tests {
     use super::*;
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn gguf_removed_source_cannot_be_saved_or_listed_as_available() {
+        use crate::local_models::WHISPER;
+        let prefs = fixture::Defaults::new();
+        let mut c = Controller::new();
+        let entry = crate::local_runtime::gguf::removed_entry();
+        let id = entry.id.clone();
+        assert_eq!(source_listing(&entry)["available"], false);
+        c.catalog.entries.push(entry);
+        c.source_id = WHISPER.into();
+        unsafe {
+            prefs.store.setObject_forKey(
+                Some(&NSString::from_str(WHISPER)),
+                ns_string!("transcriptionSource"),
+            );
+        }
+        assert!(Delegate::save_source(&mut c, id.clone(), &prefs.store).is_err());
+        assert_eq!(c.source_id, WHISPER);
+        assert_eq!(
+            Delegate::load_controller_preferences(&prefs.store).source_id,
+            WHISPER
+        );
+        let data = product::models(&c).data;
+        let row = data["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["id"] == id)
+            .unwrap();
+        assert_eq!(row["available"], false);
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn gguf_selection_survives_reload_and_unavailable_discovery() {
+        use crate::local_models::{Catalog, GGUF_SENSEVOICE, GGUF_WHISPER, WHISPER};
+        let prefs = fixture::Defaults::new();
+        let empty = tempfile::tempdir().unwrap();
+        for id in [WHISPER, GGUF_WHISPER, GGUF_SENSEVOICE] {
+            // Simulate an earlier session that saved the selection before removal.
+            unsafe {
+                prefs.store.setObject_forKey(
+                    Some(&NSString::from_str(id)),
+                    ns_string!("transcriptionSource"),
+                );
+            }
+            let mut restored = Delegate::load_controller_preferences(&prefs.store);
+            restored.catalog =
+                Catalog::discover(empty.path(), empty.path(), &restored.source_id, "aarch64");
+            assert_eq!(restored.source_id, id);
+            assert!(restored.catalog.snapshot(id).is_err());
+            assert_eq!(
+                Delegate::load_controller_preferences(&prefs.store).source_id,
+                id
+            );
+        }
+    }
+
+    #[cfg(all(debug_assertions, target_arch = "aarch64"))]
+    #[test]
+    #[ignore = "requires both original Orca GGUF files in an isolated HOME"]
+    fn gguf_originals_reopen_with_an_independent_onnx_choice() {
+        use crate::{
+            local_models::{Catalog, WHISPER},
+            model_library::{GGUF_MODELS, MODELS, Paths},
+        };
+        let prefs = fixture::Defaults::new();
+        let temp = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            root: temp.path().into(),
+        };
+        // Synthetic ONNX catalog entry only. No fake engine is executed.
+        let tiny = MODELS.iter().find(|d| d.id == WHISPER).unwrap();
+        std::fs::create_dir(paths.model(tiny)).unwrap();
+        for asset in tiny.assets {
+            std::fs::File::create(paths.model(tiny).join(asset.name))
+                .unwrap()
+                .set_len(asset.bytes)
+                .unwrap();
+        }
+        std::fs::create_dir(paths.runtime()).unwrap();
+        std::fs::write(
+            paths.runtime().join("package.json"),
+            br#"{"version":"2.0.1"}"#,
+        )
+        .unwrap();
+        for name in ["libsherpa-onnx-c-api.dylib", "libonnxruntime.dylib"] {
+            std::fs::write(
+                paths.runtime().join(name),
+                [0xcf, 0xfa, 0xed, 0xfe, 0x0c, 0, 0, 1],
+            )
+            .unwrap();
+        }
+        let mut c = Controller::new();
+        c.catalog = Catalog::system_models(WHISPER, Some(&paths));
+        Delegate::save_source(&mut c, WHISPER.to_owned(), &prefs.store).unwrap();
+        for id in std::iter::once(WHISPER).chain(GGUF_MODELS.iter().map(|d| d.id)) {
+            c.catalog = Catalog::system_models(&c.source_id, Some(&paths));
+            assert_eq!(
+                Delegate::load_controller_preferences(&prefs.store).source_id,
+                c.source_id
+            );
+            assert!(c.catalog.snapshot(id).unwrap().is_local());
+            Delegate::save_source(&mut c, id.to_owned(), &prefs.store).unwrap();
+            c = Delegate::load_controller_preferences(&prefs.store);
+            c.catalog = Catalog::system_models(&c.source_id, Some(&paths));
+            assert_eq!(c.source_id, id);
+            let rows = product::models(&c).data;
+            let available = rows["models"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|row| row["available"] == true)
+                .collect::<Vec<_>>();
+            assert!(available.iter().any(|row| row["id"] == WHISPER));
+            assert_eq!(
+                available
+                    .iter()
+                    .filter(|row| row["format"] == "gguf" && row["read_only"] == true)
+                    .count(),
+                2
+            );
+            assert_eq!(
+                available
+                    .iter()
+                    .find(|row| row["selected"] == true)
+                    .unwrap()["id"],
+                id
+            );
+        }
+    }
     #[test]
     fn completed_cli_text_can_still_be_retained_after_a_new_gui_session() {
         let mut c = Controller::new();
