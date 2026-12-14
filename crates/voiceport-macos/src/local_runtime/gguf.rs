@@ -12,6 +12,7 @@ use std::{
     ffi::{CString, c_char, c_void},
     fs::Metadata,
     io::Read,
+    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     ptr::NonNull,
     sync::Mutex,
@@ -21,6 +22,8 @@ use std::{
 const MISSING: &str = "未找到可读的 Orca GGUF 原件。请在 Orca 中检查模型后刷新。";
 const INVALID: &str = "Orca GGUF 文件损坏或版本不兼容。需要指定的 GGUF v3 Q8_0 原件。";
 const CHANGED: &str = "Orca GGUF 文件在加载期间发生变化，请刷新后重试。";
+const REFERENCE: &str =
+    "无法按文件编号访问 Orca GGUF 原件。请确认磁盘支持按文件编号打开且原件可读，然后刷新模型。";
 const ENGINE: &str = "无法加载内置 transcribe.cpp 0.4.1 CPU 引擎，请检查临时目录和应用完整性。";
 const LOAD: &str =
     "内置 CPU 引擎无法打开 Orca GGUF 模型或创建识别会话。请在 Orca 中检查原件，刷新模型后重试。";
@@ -96,7 +99,7 @@ pub(crate) fn discover(root: Option<&Path>, d: &Definition) -> Result<Model, &'s
     let model = candidate(root, d)?;
     let mut weight = Weight::open(&model)?;
     weight.verify(engine).map_err(|failure| failure.reason)?;
-    weight.refresh(|| native_open(&model, "").map(drop))?;
+    weight.refresh(|| weight.native_open(model.kind, "").map(drop))?;
     Ok(model)
 }
 
@@ -223,6 +226,7 @@ impl CheckFailure {
 struct Weight<'a> {
     started: Instant,
     path: &'a Path,
+    reference: PathBuf,
     file: std::fs::File,
     metadata: Metadata,
     asset: &'a Asset,
@@ -253,9 +257,14 @@ impl<'a> Weight<'a> {
         if metadata.len() != asset.bytes {
             return Err(INVALID);
         }
+        // transcribe.cpp opens the file several times. Darwin's /dev/fd
+        // shares an offset, whereas each volume-ID open starts at byte zero.
+        // Keep the original descriptor alive through the last native read.
+        let reference = PathBuf::from(format!("/.vol/{}/{}", metadata.dev(), metadata.ino()));
         Ok(Self {
             started,
             path,
+            reference,
             file,
             metadata,
             asset,
@@ -263,8 +272,13 @@ impl<'a> Weight<'a> {
         })
     }
 
+    fn check_reference(&self) -> Verdict {
+        verify_unchanged(&self.reference, &self.metadata).map_err(|_| REFERENCE)
+    }
+
     // AppKit polling never reads model bytes, waits for a digest, or starts the engine.
     fn cached(&self) -> Result<Option<()>, &'static str> {
+        self.check_reference()?;
         let verdict = self
             .cache
             .lock()
@@ -279,7 +293,10 @@ impl<'a> Weight<'a> {
 
     // A good digest and engine do not clear a failed model/session open.
     fn verify(&mut self, ready: impl FnOnce() -> Verdict) -> Result<(), CheckFailure> {
-        let result = self.digest().and_then(|()| ready());
+        let result = self
+            .check_reference()
+            .and_then(|()| self.digest())
+            .and_then(|()| ready());
         verify_unchanged(self.path, &self.metadata)
             .map_err(|_| CheckFailure::verification(CHANGED))?;
         if let Err(reason) = result {
@@ -308,6 +325,7 @@ impl<'a> Weight<'a> {
     // Only background discovery retries a failed open. Never hold the cache
     // lock while creating a session, or publish a provisional success.
     fn refresh(&self, retry: impl FnOnce() -> Verdict) -> Verdict {
+        self.check_reference()?;
         let mut cached = self.cache.lock().unwrap();
         let current = cached.prior(&self.metadata);
         if let Some(newer) = current.filter(|old| old.checked_at >= self.started) {
@@ -338,13 +356,15 @@ impl<'a> Weight<'a> {
         open: impl FnOnce() -> Result<T, &'static str>,
         check: impl FnOnce(&Path, &Metadata) -> std::io::Result<()>,
     ) -> Result<T, CheckFailure> {
+        self.check_reference().map_err(CheckFailure::verification)?;
         let started = Instant::now();
         let result = open();
         let unchanged = check(self.path, &self.metadata);
         // Never accept a handle without a post-load identity check. A failed
         // native open still belongs to the pinned input even if lstat also fails.
-        if result.is_ok() && unchanged.is_err() {
-            return Err(CheckFailure::verification(CHANGED));
+        if result.is_ok() {
+            unchanged.map_err(|_| CheckFailure::verification(CHANGED))?;
+            self.check_reference().map_err(CheckFailure::verification)?;
         }
         let mut cached = self.cache.lock().unwrap();
         let (checked_at, session) = if result.is_err() {
@@ -417,25 +437,27 @@ fn checked_open(
     language: &str,
 ) -> Result<Native, CheckFailure> {
     weight.verify(engine)?;
-    weight.load(|| native_open(model, language))
+    weight.load(|| weight.native_open(model.kind, language))
 }
 
-fn native_open(model: &Model, language: &str) -> Result<Native, &'static str> {
-    let path = CString::new(model.encoder.as_os_str().as_encoded_bytes()).map_err(|_| MISSING)?;
-    let language = CString::new(language).map_err(|_| "无效的识别语言。")?;
-    let mut error = [0; 256];
-    // The library reopens the pathname while parsing. It owns the loaded data
-    // after this call (no mmap). Discard the result on concurrent replacement.
-    let pointer = unsafe {
-        vp_gguf_open(
-            path.as_ptr(),
-            model.kind == ModelKind::GgufWhisper,
-            language.as_ptr(),
-            error.as_mut_ptr(),
-            error.len(),
-        )
-    };
-    NonNull::new(pointer).map(Native).ok_or(LOAD)
+impl Weight<'_> {
+    fn native_open(&self, kind: ModelKind, language: &str) -> Result<Native, &'static str> {
+        let path =
+            CString::new(self.reference.as_os_str().as_encoded_bytes()).map_err(|_| REFERENCE)?;
+        let language = CString::new(language).map_err(|_| "无效的识别语言。")?;
+        let mut error = [0; 256];
+        // Every library reopen uses the same file ID, never the mutable catalog path.
+        let pointer = unsafe {
+            vp_gguf_open(
+                path.as_ptr(),
+                kind == ModelKind::GgufWhisper,
+                language.as_ptr(),
+                error.as_mut_ptr(),
+                error.len(),
+            )
+        };
+        NonNull::new(pointer).map(Native).ok_or(LOAD)
+    }
 }
 
 pub(super) struct CheckedInput {
@@ -660,7 +682,6 @@ pub(crate) mod fixture {
         }
 
         fn create_replacement(&self) -> Metadata {
-            use std::os::unix::fs::MetadataExt;
             let original = self.model.encoder.metadata().unwrap();
             let other = self.root.path().join("other");
             std::fs::create_dir(&other).unwrap();
@@ -724,6 +745,10 @@ pub(crate) fn removed_entry() -> crate::local_models::Entry {
     root.close().unwrap();
     entry
 }
+
+#[cfg(all(test, target_arch = "aarch64"))]
+#[path = "gguf_native_tests.rs"]
+mod native_tests;
 
 #[cfg(test)]
 mod tests {
