@@ -425,6 +425,29 @@ impl Controller {
             .find(|entry| entry.metadata.id == id)
     }
 
+    pub(super) fn confirmed_dictation_saved(&self, generation: u64) -> bool {
+        let history = &self.recent_dictations;
+        let Some(entry) = history.entries.iter().find(|entry| {
+            entry.generation == Some(generation)
+                && !entry.awaiting_delivery
+                && entry.pending_save.is_none()
+                && entry.metadata.delivery_filter() == HistoryDelivery::Confirmed
+                && entry.text.as_deref() == Some(self.transcript.as_str())
+        }) else {
+            return false;
+        };
+        // A completed flush may have skipped an entry after a clear or evicted
+        // it under the history limits. Check what a new process can restore.
+        let Some(snapshot) = history.store.as_ref().and_then(|store| store.load().ok()) else {
+            return false;
+        };
+        entry.clear_id.as_ref() == Some(&snapshot.clear_id)
+            && snapshot
+                .entries
+                .iter()
+                .any(|saved| saved.metadata == entry.metadata && saved.text == entry.text)
+    }
+
     pub(super) fn flush_recent_dictations(&mut self) {
         self.recent_dictations.flush();
     }
