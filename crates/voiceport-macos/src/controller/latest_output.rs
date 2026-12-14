@@ -81,13 +81,17 @@ impl Controller {
         let final_generation = self
             .visible_transcript
             .and_then(VisibleTranscript::final_generation);
-        (!self.transcript.trim().is_empty()
-            && (final_generation.is_none() || self.copied_final_generation != final_generation))
-            || (self
-                .raw_transcript
-                .as_deref()
-                .is_some_and(|text| !text.trim().is_empty())
-                && self.copied_raw_generation != Some(self.raw_transcript_generation()))
+        !self.transcript.trim().is_empty()
+            && (final_generation.is_none() || self.copied_final_generation != final_generation)
+            && !matches!(self.visible_transcript, Some(VisibleTranscript::Final(generation))
+                if self.confirmed_dictation_saved(generation))
+    }
+
+    pub(crate) fn has_unretrieved_raw_transcript(&self) -> bool {
+        self.raw_transcript
+            .as_deref()
+            .is_some_and(|text| !text.trim().is_empty())
+            && self.copied_raw_generation != Some(self.raw_transcript_generation())
     }
 
     pub(crate) fn record_final_copy(&mut self, generation: u64, copied: &str) {

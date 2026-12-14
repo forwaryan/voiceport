@@ -15,6 +15,36 @@ use std::{
 const BATCH_LIMIT: u64 = 64 * 1024;
 const ROW_LIMIT: usize = 1024;
 
+struct JournalLock(File);
+
+impl JournalLock {
+    fn writer(path: &Path) -> io::Result<Self> {
+        let file = open_private(path, true)?;
+        file.try_lock()?;
+        Ok(Self(file))
+    }
+
+    fn reader(path: &Path) -> Result<Option<Self>, Response> {
+        // Older capture journals may have no lock file after the App exits.
+        let Some(file) = open_existing(path).map_err(|_| unavailable())? else {
+            return Ok(None);
+        };
+        file.try_lock_shared().map_err(|error| match error {
+            TryLockError::WouldBlock => Response::error("busy", "Local trace journal is busy."),
+            _ => unavailable(),
+        })?;
+        Ok(Some(Self(file)))
+    }
+}
+
+impl Drop for JournalLock {
+    fn drop(&mut self) {
+        // A concurrent fork can retain the open file description until exec.
+        // Closing our descriptor alone would leave the next operation locked out.
+        let _ = self.0.unlock();
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Journal {
     socket: PathBuf,
@@ -52,8 +82,7 @@ impl Journal {
     pub(super) fn append(&self, record: impl serde::Serialize) -> io::Result<()> {
         let _order = self.write_order.lock().map_err(|_| io::ErrorKind::Other)?;
         private_parent(&self.socket, false).map_err(|_| io::ErrorKind::PermissionDenied)?;
-        let lock = open_private(&self.lock, true)?;
-        lock.try_lock()?;
+        let _lock = JournalLock::writer(&self.lock)?;
 
         let mut line = serde_json::to_vec(&record)?;
         line.push(b'\n');
@@ -93,15 +122,7 @@ impl Journal {
                 unavailable()
             }
         })?;
-        // Capture rows from earlier App builds do not have a lock file. The
-        // size-limited reader can also read that journal after the App exits.
-        let lock = open_existing(&self.lock).map_err(|_| unavailable())?;
-        if let Some(lock) = &lock {
-            lock.try_lock_shared().map_err(|error| match error {
-                TryLockError::WouldBlock => Response::error("busy", "Local trace journal is busy."),
-                _ => unavailable(),
-            })?;
-        }
+        let _lock = JournalLock::reader(&self.lock)?;
         let mut events = Vec::new();
         for path in [&self.previous, &self.current] {
             if let Some(file) = open_existing(path).map_err(|_| unavailable())? {
