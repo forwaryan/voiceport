@@ -22,6 +22,169 @@ pub(super) fn load(controller: &mut Controller, defaults: &NSUserDefaults) {
     }
 }
 
+#[cfg(all(test, debug_assertions, target_arch = "aarch64"))]
+#[test]
+fn gguf_scene_final_check_preserves_all_preferences_then_switches_together() {
+    use crate::local_models::{CHATGPT, SessionSource};
+    let prefs = control::FixtureDefaults::new();
+    let fixture = crate::local_runtime::gguf::fixture::Fixture::new();
+    let mut c = Controller::new();
+    let entry = fixture.entry();
+    let old = Preset {
+        name: "旧场景".into(),
+        source_id: CHATGPT.into(),
+        language: "en".into(),
+        dictionary_enabled: false,
+        output_rules: OutputRules::default(),
+    };
+    let local = Preset {
+        name: "本机".into(),
+        source_id: entry.id.clone(),
+        language: "zh".into(),
+        dictionary_enabled: true,
+        output_rules: OutputRules {
+            trim_edges: true,
+            normalize_newlines: true,
+        },
+    };
+    c.catalog.entries.push(entry);
+    let mut settings = Workflows {
+        presets: vec![old.clone(), local.clone()],
+        ..Workflows::default()
+    };
+    settings.app_rules.enable_fixture();
+    let check = |c: &Controller, scene: &Preset| {
+        let saved = Delegate::load_controller_preferences(&prefs.store);
+        for current in [c, &saved] {
+            assert_eq!(current.source_id, scene.source_id);
+            assert_eq!(current.language, scene.language);
+            assert_eq!(
+                current.workflows.dictionary_enabled,
+                scene.dictionary_enabled
+            );
+            assert_eq!(current.workflows.output_rules, scene.output_rules);
+            assert!(
+                matches!(current.workflows.app_rules.selection(None, &current.workflows.presets),
+                crate::dictation_app_rules::AppRuleSelection::Manual(name) if name == scene.name)
+            );
+        }
+        assert_eq!(
+            serde_json::to_string(&c.workflows).unwrap(),
+            serde_json::to_string(&saved.workflows).unwrap()
+        );
+    };
+    Delegate::commit_preset(
+        &mut c,
+        &old,
+        &SessionSource::ChatGpt,
+        settings,
+        &prefs.store,
+    )
+    .unwrap();
+    let before = serde_json::to_string(&c.workflows).unwrap();
+    let confirmed = local.source(&c.catalog).unwrap();
+    let apply = |c: &mut Controller| {
+        let settings = c.workflows.clone();
+        Delegate::commit_preset(c, &local, &confirmed, settings, &prefs.store)
+    };
+    std::fs::remove_file(&fixture.model.encoder).unwrap();
+    let error = apply(&mut c).unwrap_err();
+    assert_eq!(c.message, error);
+    assert!(error.contains("GGUF") && !error.contains("已应用"));
+    assert_eq!(serde_json::to_string(&c.workflows).unwrap(), before);
+    assert_eq!(
+        prefs
+            .store
+            .stringForKey(ns_string!("dictationWorkflowsV1"))
+            .unwrap()
+            .to_string(),
+        before
+    );
+    check(&c, &old);
+    assert_eq!(c.catalog.snapshot(&c.source_id), Ok(SessionSource::ChatGpt));
+    fixture.replace();
+    fixture.refresh(true).unwrap();
+    // Fail only the first sync, after all three new values have been written.
+    let settings = c.workflows.clone();
+    let syncs = std::cell::Cell::new(0);
+    let error = Delegate::commit_preset_with_sync(
+        &mut c,
+        &local,
+        &confirmed,
+        settings,
+        &prefs.store,
+        || {
+            syncs.set(syncs.get() + 1);
+            if syncs.get() == 1 {
+                assert_eq!(
+                    prefs
+                        .store
+                        .stringForKey(ns_string!("transcriptionSource"))
+                        .unwrap()
+                        .to_string(),
+                    local.source_id
+                );
+                assert_eq!(
+                    prefs
+                        .store
+                        .stringForKey(ns_string!("language"))
+                        .unwrap()
+                        .to_string(),
+                    local.language
+                );
+                assert_ne!(
+                    prefs
+                        .store
+                        .stringForKey(ns_string!("dictationWorkflowsV1"))
+                        .unwrap()
+                        .to_string(),
+                    before
+                );
+                false
+            } else {
+                prefs.store.synchronize()
+            }
+        },
+    )
+    .unwrap_err();
+    assert_eq!(syncs.get(), 2);
+    assert!(error.contains("已恢复原设置"));
+    assert_eq!(c.message, error);
+    check(&c, &old);
+    let check_route = |mut restored: Controller, expected: SessionSource, language: &str| {
+        use crate::{
+            audio::devices::fixture::Backend,
+            storage::{NAMESPACE, Storage},
+        };
+        let backend = Backend::new(Storage::at(
+            fixture.root.path().canonicalize().unwrap().join(NAMESPACE),
+        ));
+        let asr = restored.install_audio_fixture(backend.clone());
+        restored.catalog.entries.push(fixture.entry());
+        assert_eq!(
+            restored.fixture_gui_route(None),
+            Some((expected, language.to_owned()))
+        );
+        asr.assert_no_job();
+        assert_eq!(backend.counts(), (0, 0, 0, 0));
+    };
+    check_route(
+        Delegate::load_controller_preferences(&prefs.store),
+        SessionSource::ChatGpt,
+        "en",
+    );
+    apply(&mut c).unwrap();
+    check(&c, &local);
+    assert!(c.message.starts_with("已应用"));
+    assert_eq!(c.catalog.snapshot(&c.source_id), Ok(confirmed.clone()));
+    check_route(
+        Delegate::load_controller_preferences(&prefs.store),
+        confirmed,
+        "zh",
+    );
+    println!("scene sync failed, rollback read back, prepared ChatGPT/en then GGUF/zh, ASR jobs=0");
+}
+
 impl Delegate {
     pub(super) fn workflow_dialog(&self, action: impl FnOnce() -> Result<(), String>) {
         let iv = self.ivars();
@@ -352,7 +515,7 @@ impl Delegate {
                 .catalog
                 .entries
                 .iter()
-                .filter(|entry| entry.source.is_ok())
+                .filter(|entry| entry.current().is_ok())
                 .map(|entry| (entry.id.clone(), entry.title.clone()))
                 .collect();
             let selected_source = sources.iter().position(|(id, _)| *id == c.source_id);
@@ -437,7 +600,7 @@ impl Delegate {
         });
     }
 
-    fn apply_preset(&self, preset: &Preset, mut preferences: Workflows) -> Result<(), String> {
+    fn apply_preset(&self, preset: &Preset, preferences: Workflows) -> Result<(), String> {
         let (source, source_title) = {
             let slot = self.ivars().controller.borrow();
             let catalog = &slot.as_ref().unwrap().catalog;
@@ -487,19 +650,83 @@ impl Delegate {
         {
             return Ok(());
         }
-        {
-            let slot = self.ivars().controller.borrow();
-            if preset.source(&slot.as_ref().unwrap().catalog)? != source {
+        let mut result = Err("听写尚未就绪。".into());
+        self.with_controller(|c| {
+            result =
+                Self::commit_preset(c, preset, &source, preferences, &self.workflow_defaults());
+        });
+        result
+    }
+
+    fn commit_preset(
+        c: &mut Controller,
+        preset: &Preset,
+        confirmed: &crate::local_models::SessionSource,
+        preferences: Workflows,
+        defaults: &NSUserDefaults,
+    ) -> Result<(), String> {
+        Self::commit_preset_with_sync(c, preset, confirmed, preferences, defaults, || {
+            defaults.synchronize()
+        })
+    }
+
+    fn commit_preset_with_sync(
+        c: &mut Controller,
+        preset: &Preset,
+        confirmed: &crate::local_models::SessionSource,
+        mut preferences: Workflows,
+        defaults: &NSUserDefaults,
+        synchronize: impl Fn() -> bool,
+    ) -> Result<(), String> {
+        preferences.apply_preset_output(preset);
+        let save = || -> Result<(), String> {
+            let encoded = serde_json::to_string(&preferences).map_err(|_| "无法保存听写设置。")?;
+            let changes = [
+                (
+                    ns_string!("transcriptionSource"),
+                    NSString::from_str(&preset.source_id),
+                ),
+                (ns_string!("language"), NSString::from_str(&preset.language)),
+                (
+                    ns_string!("dictationWorkflowsV1"),
+                    NSString::from_str(&encoded),
+                ),
+            ];
+            let previous = changes
+                .each_ref()
+                .map(|(key, _)| defaults.objectForKey(key));
+            // Last fallible source check, after preparation and before **any** write.
+            if &preset.source(&c.catalog)? != confirmed {
                 return Err("来源配置已变化，请重新确认音频去向。".into());
             }
+            for (key, value) in &changes {
+                unsafe { defaults.setObject_forKey(Some(value), key) };
+            }
+            if !synchronize() {
+                for ((key, _), old) in changes.iter().zip(previous) {
+                    if let Some(value) = old {
+                        unsafe { defaults.setObject_forKey(Some(&value), key) };
+                    } else {
+                        defaults.removeObjectForKey(key);
+                    }
+                }
+                return Err(if synchronize() {
+                    "无法保存听写设置，已恢复原设置。"
+                } else {
+                    "无法同步听写设置，请在重启后核对来源和语言。"
+                }
+                .into());
+            }
+            Ok(())
+        };
+        if let Err(error) = save() {
+            c.message = format!("未应用听写场景「{}」。{error}", preset.name);
+            return Err(c.message.clone());
         }
-        preferences.apply_preset_output(preset);
-        self.update_workflows(preferences)?;
-        self.with_controller(|c| {
-            self.set_language(c, preset.language.clone());
-            self.set_source(c, preset.source_id.clone());
-            c.message = format!("已应用听写场景「{}」。", preset.name);
-        });
+        c.source_id.clone_from(&preset.source_id);
+        c.language.clone_from(&preset.language);
+        c.workflows = preferences;
+        c.message = format!("已应用听写场景「{}」。", preset.name);
         Ok(())
     }
 
@@ -509,21 +736,26 @@ impl Delegate {
         result
     }
 
+    fn workflow_defaults(&self) -> Retained<NSUserDefaults> {
+        #[cfg(debug_assertions)]
+        if let Some(defaults) = self
+            .ivars()
+            .dictionary_fixture_defaults
+            .get()
+            .or_else(|| self.ivars().source_defaults_fixture.get())
+        {
+            return defaults.clone();
+        }
+        NSUserDefaults::standardUserDefaults()
+    }
+
     pub(super) fn commit_workflows(
         &self,
         c: &mut Controller,
         preferences: Workflows,
     ) -> Result<(), String> {
         let encoded = serde_json::to_string(&preferences).map_err(|_| "无法保存听写设置。")?;
-        #[cfg(not(debug_assertions))]
-        let defaults = NSUserDefaults::standardUserDefaults();
-        #[cfg(debug_assertions)]
-        let defaults = self
-            .ivars()
-            .dictionary_fixture_defaults
-            .get()
-            .cloned()
-            .unwrap_or_else(NSUserDefaults::standardUserDefaults);
+        let defaults = self.workflow_defaults();
         unsafe {
             defaults.setObject_forKey(
                 Some(&NSString::from_str(&encoded)),

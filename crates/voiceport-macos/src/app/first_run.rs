@@ -48,7 +48,7 @@ impl LoginFile {
 
 fn selected_local(c: &Controller) -> bool {
     c.catalog.snapshot(&c.source_id).is_ok_and(|s| s.is_local())
-        || crate::model_library::MODELS
+        || crate::model_library::ALL_MODELS
             .iter()
             .any(|m| m.id == c.source_id)
 }

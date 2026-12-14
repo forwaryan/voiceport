@@ -314,6 +314,12 @@ impl Plan {
             .find(|entry| entry.id == source_id)
             .ok_or(UNAVAILABLE)?;
         let source = entry.source.clone().map_err(|_| UNAVAILABLE)?;
+        if let SessionSource::Local(model) = &source
+            && model.kind.gguf()
+        {
+            crate::local_runtime::gguf::available(model)
+                .map_err(|reason| Error::new("source_unavailable", reason))?;
+        }
         let destination = destination(&source).ok_or(Error::new(
             "unsupported_source",
             "所选来源不支持文件转写，请选择支持文件的来源。",
@@ -339,7 +345,21 @@ impl Plan {
     }
 
     pub(crate) fn verify_source(&self, catalog: &Catalog) -> Result<(), Error> {
-        if catalog.snapshot(&self.target.source).as_ref() != Ok(&self.source) {
+        let configured = catalog
+            .entries
+            .iter()
+            .find(|entry| entry.id == self.target.source)
+            .and_then(|entry| entry.source.as_ref().ok());
+        // Discovery may have replaced the failed entry with a diagnostic or
+        // omitted it altogether. Keep the original failure for that exact plan.
+        if let SessionSource::Local(model) = &self.source
+            && model.kind.gguf()
+            && configured.is_none_or(|source| source == &self.source)
+        {
+            crate::local_runtime::gguf::available(model)
+                .map_err(|reason| Error::new("source_unavailable", reason))?;
+        }
+        if configured != Some(&self.source) {
             return Err(Error::new(
                 "source_changed",
                 "所选来源配置已变化，请重新选取音频。",
@@ -395,9 +415,9 @@ impl Work {
             snapshot.path.clone()
         };
         check_cancel(&self.cancel)?;
-        let result = transcribe(&self.plan, &path, &self.cancel, &self.custody)?;
+        let result = transcribe(&self.plan, &path, &self.cancel, &self.custody);
         check_cancel(&self.cancel)?;
-        finish_result(result)
+        finish_result(result?)
     }
 }
 
@@ -459,18 +479,8 @@ pub fn transcribe_local_batch(
 ) -> Result<Vec<Result<FileTranscript, voiceport_control::Failure>>, voiceport_control::Response> {
     let run = || {
         check_batch_cancel(cancel, interrupted)?;
-        let (mut model, language) = select_local_model(model_id, language, subtitles)?;
-        check_batch_cancel(cancel, interrupted)?;
-        let _runtime = stage_local_runtime(&mut model)?;
-        check_batch_cancel(cancel, interrupted)?;
-        let mut recognizer =
-            crate::local_runtime::BatchRecognizer::open(&model, language, cancel, subtitles)
-                .map_err(|_| LOCAL_UNAVAILABLE)?;
-        transcribe_local_batch_inputs(paths, cancel, interrupted, |audio| {
-            recognizer
-                .transcribe(audio, cancel)
-                .map_err(local_file_error)
-        })
+        let (model, language) = select_local_model(model_id, language, subtitles)?;
+        transcribe_selected_batch(paths, model, language, cancel, interrupted, subtitles)
     };
     Ok(local_response(run(), cancel)?
         .into_iter()
@@ -481,6 +491,33 @@ pub fn transcribe_local_batch(
             })
         })
         .collect())
+}
+
+#[cfg(target_arch = "aarch64")]
+fn transcribe_selected_batch(
+    paths: &[std::path::PathBuf],
+    mut model: crate::local_models::Model,
+    language: &str,
+    cancel: &CancellationToken,
+    interrupted: &AtomicBool,
+    subtitles: bool,
+) -> Result<Vec<Result<FileTranscript, Error>>, Error> {
+    check_batch_cancel(cancel, interrupted)?;
+    let _runtime = stage_local_runtime(&mut model)?;
+    check_batch_cancel(cancel, interrupted)?;
+    let opened = crate::local_runtime::BatchRecognizer::open(&model, language, cancel, subtitles);
+    check_batch_cancel(cancel, interrupted)?;
+    let mut recognizer = opened.map_err(|error| match error {
+        crate::local_runtime::FileError::Unavailable(reason) => {
+            Error::new("source_unavailable", reason)
+        }
+        _ => LOCAL_UNAVAILABLE,
+    })?;
+    transcribe_local_batch_inputs(paths, cancel, interrupted, |audio| {
+        recognizer
+            .transcribe(audio, cancel)
+            .map_err(local_file_error)
+    })
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -495,7 +532,7 @@ fn select_local_model<'a>(
     language: &'a str,
     subtitles: bool,
 ) -> Result<(crate::local_models::Model, &'a str), Error> {
-    use crate::model_library::{MODELS, Paths};
+    use crate::model_library::{ALL_MODELS as MODELS, Paths};
     let definition = MODELS.iter().find(|m| m.id == model_id).ok_or(Error::new(
         "not_found",
         "未知本地模型 ID。请查看 voiceport transcribe-local --help。",
@@ -513,13 +550,19 @@ fn select_local_model<'a>(
         let error = export::ExportError::UnsupportedFormat;
         return Err(Error::new(error.code(), error.message()));
     }
+    if definition.kind.gguf() {
+        let root = crate::local_models::orca_model_root();
+        let model = crate::local_runtime::gguf::discover(root.as_deref(), definition)
+            .map_err(|reason| Error::new("source_unavailable", reason))?;
+        return Ok((model, language));
+    }
     let paths = Paths::system().map_err(|_| {
         Error::new(
             "invalid_config",
             "无法定位模型目录。请检查 HOME 或非空绝对路径 VOICEPORT_MODELS_PATH。",
         )
     })?;
-    let catalog = Catalog::system_models(model_id, Some(&paths));
+    let catalog = Catalog::onnx_models(model_id, Some(&paths));
     let Ok(SessionSource::Local(model)) = catalog.snapshot(model_id) else {
         return Err(LOCAL_UNAVAILABLE);
     };
@@ -533,7 +576,12 @@ fn select_local_model<'a>(
 }
 
 #[cfg(target_arch = "aarch64")]
-fn stage_local_runtime(model: &mut crate::local_models::Model) -> Result<tempfile::TempDir, Error> {
+fn stage_local_runtime(
+    model: &mut crate::local_models::Model,
+) -> Result<Option<tempfile::TempDir>, Error> {
+    if model.kind.gguf() {
+        return Ok(None);
+    }
     let runtime = crate::local_runtime::stage_verified_runtime(&model.runtime).map_err(|_| {
         Error::new(
             "source_unavailable",
@@ -541,7 +589,7 @@ fn stage_local_runtime(model: &mut crate::local_models::Model) -> Result<tempfil
         )
     })?;
     model.runtime = runtime.path().to_path_buf();
-    Ok(runtime)
+    Ok(Some(runtime))
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -549,7 +597,7 @@ fn local_file_error(error: crate::local_runtime::FileError) -> Error {
     use crate::local_runtime::FileError;
     match error {
         FileError::NoSpeech | FileError::NoText => EMPTY_TRANSCRIPT,
-        FileError::Failed(_) => TRANSCRIPTION,
+        other => transcription_error(other),
     }
 }
 
@@ -635,7 +683,7 @@ fn run_source(
     match source {
         SessionSource::Local(model) => {
             crate::local_runtime::transcribe_file_classified(&model, language, path, cancel, true)
-                .map_err(|_| TRANSCRIPTION)
+                .map_err(transcription_error)
         }
         SessionSource::Plugin(plugin) => plugin
             .transcribe(path, language, cancel, custody)
@@ -692,7 +740,16 @@ pub(crate) fn local_batch_error(error: crate::local_runtime::FileError) -> Error
     match error {
         FileError::NoSpeech => Error::new("no_speech", "未检测到可转写的声音。"),
         FileError::NoText => EMPTY_TRANSCRIPT,
-        FileError::Failed(_) => TRANSCRIPTION,
+        other => transcription_error(other),
+    }
+}
+
+fn transcription_error(error: crate::local_runtime::FileError) -> Error {
+    match error {
+        crate::local_runtime::FileError::Unavailable(reason) => {
+            Error::new("source_unavailable", reason)
+        }
+        _ => TRANSCRIPTION,
     }
 }
 

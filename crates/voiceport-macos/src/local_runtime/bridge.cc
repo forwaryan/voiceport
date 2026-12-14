@@ -19,7 +19,15 @@
  X(SherpaOnnxAcceptWaveformOffline) X(SherpaOnnxDecodeOfflineStream) \
  X(SherpaOnnxGetOfflineStreamResult) X(SherpaOnnxDestroyOfflineRecognizerResult)
 
+#define CATCH_ERROR(target, capacity) \
+  catch (const std::exception &e) { snprintf(target, capacity, "%s", e.what()); } \
+  catch (...) { snprintf(target, capacity, "Unknown native inference exception"); }
+
+#include <memory>
+#include "transcribe/engine.h"
+
 struct Runtime {
+  std::unique_ptr<GgufRecognizer> gguf;
   void *ort = nullptr, *library = nullptr;
   const SherpaOnnxOnlineRecognizer *online = nullptr;
   const SherpaOnnxOnlineStream *stream = nullptr;
@@ -37,10 +45,6 @@ struct Runtime {
     if (ort) dlclose(ort);
   }
 };
-#define CATCH_ERROR(target, capacity) \
-  catch (const std::exception &e) { snprintf(target, capacity, "%s", e.what()); } \
-  catch (...) { snprintf(target, capacity, "Unknown native inference exception"); }
-
 // Keep these values aligned with ModelKind::native_mode in local_models.rs.
 enum ModelMode {
   Paraformer = 1, WhisperTiny = 2, WhisperTurbo = 3, SenseVoice = 4,
@@ -116,6 +120,18 @@ struct OfflineResultView {
 extern "C" {
 void vp_local_close(Runtime *r) { delete r; }
 const char *vp_local_error(Runtime *r) { return r->error; }
+
+Runtime *vp_gguf_open(const char *path, bool whisper, const char *language,
+    char *error, size_t capacity) {
+  try {
+    if (!api.library) throw std::runtime_error("transcribe.cpp is not initialized");
+    auto r = std::make_unique<Runtime>();
+    r->gguf = std::make_unique<GgufRecognizer>();
+    r->gguf->open(path, whisper, language);
+    return r.release();
+  } CATCH_ERROR(error, capacity)
+  return nullptr;
+}
 
 Runtime *vp_local_open(const char *directory, const char *encoder,
     const char *decoder, const char *joiner, const char *tokens, const char *language,
@@ -227,11 +243,16 @@ char *vp_local_result(Runtime *r) {
   } CATCH_ERROR(r->error, sizeof(r->error))
   return nullptr;
 }
-const SherpaOnnxOfflineRecognizerResult *vp_local_offline(Runtime *r,
+const void *vp_local_offline(Runtime *r,
     const float *samples, int32_t count, OfflineResultView *view) {
   const SherpaOnnxOfflineStream *stream = nullptr;
   const SherpaOnnxOfflineRecognizerResult *result = nullptr;
   try {
+    if (r->gguf) {
+      char *text = r->gguf->decode(samples, count);
+      *view = {text, nullptr, nullptr, nullptr, 0};
+      return text;
+    }
     stream = r->SherpaOnnxCreateOfflineStream(r->offline);
     if (!stream) return nullptr;
     r->SherpaOnnxAcceptWaveformOffline(stream, 16000, samples, count);
@@ -245,8 +266,9 @@ const SherpaOnnxOfflineRecognizerResult *vp_local_offline(Runtime *r,
   if (stream) r->SherpaOnnxDestroyOfflineStream(stream);
   return result;
 }
-void vp_local_offline_release(Runtime *r, const SherpaOnnxOfflineRecognizerResult *result) {
-  r->SherpaOnnxDestroyOfflineRecognizerResult(result);
+void vp_local_offline_release(Runtime *r, const void *result) {
+  if (r->gguf) free(const_cast<void *>(result));
+  else r->SherpaOnnxDestroyOfflineRecognizerResult(static_cast<const SherpaOnnxOfflineRecognizerResult *>(result));
 }
 void vp_local_free(char *text) { free(text); }
 }

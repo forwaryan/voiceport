@@ -16,6 +16,7 @@ pub const SENSEVOICE_PLUGIN: &str = "voiceport.sensevoice";
 pub const PARAKEET_PLUGIN: &str = "voiceport.parakeet";
 pub const PARAKEET_STREAMING_PLUGIN: &str = "voiceport.parakeet-streaming";
 pub const NEMOTRON_PLUGIN: &str = "voiceport.nemotron";
+pub const MAX_SOURCES: usize = 128;
 pub const MAX_CONFIG: u64 = 262_144;
 pub const MAX_MANIFEST: u64 = 32_768;
 type Result<T> = std::result::Result<T, String>;
@@ -272,7 +273,10 @@ impl Store {
             .ok_or_else(|| "来源引用的插件未安装。".into())
     }
     pub fn validate(&self) -> Result<()> {
-        if self.schema_version != VERSION || self.plugins.len() > 64 || self.sources.len() > 128 {
+        if self.schema_version != VERSION
+            || self.plugins.len() > 64
+            || self.sources.len() > MAX_SOURCES
+        {
             return Err("来源配置版本不受支持或数量超限。".into());
         }
         let mut plugins = BTreeSet::new();

@@ -15,6 +15,8 @@ use voiceport_core::CancellationToken;
 
 #[path = "local_runtime/app_engine.rs"]
 mod app_engine;
+#[path = "local_runtime/gguf.rs"]
+pub(crate) mod gguf;
 #[cfg(all(test, debug_assertions, target_arch = "aarch64"))]
 pub(crate) use app_engine::write_fixture_weights;
 pub(crate) use app_engine::{AppModelAssets, AppModelFailure, AppModelInputs, stage_app_model};
@@ -193,10 +195,16 @@ impl Drop for OfflineResult<'_> {
 struct Native(NonNull<c_void>);
 impl Native {
     fn open(model: &Model, language: &str, subtitles: bool) -> Result<Self, String> {
-        model.validate()?;
+        Self::open_classified(model, language, subtitles).map_err(FileError::into_message)
+    }
+    fn open_classified(model: &Model, language: &str, subtitles: bool) -> Result<Self, FileError> {
         if !model.kind.supports_language(language) {
-            return Err("本地转写语言不受支持。".into());
+            return Err(FileError::Failed("本地转写语言不受支持。".into()));
         }
+        if model.kind.gguf() {
+            return gguf::open(model, language).map_err(FileError::Unavailable);
+        }
+        model.validate()?;
         let string = |path: &Path| {
             CString::new(path.as_os_str().as_encoded_bytes())
                 .map_err(|_| "本地模型路径包含无效字符。".to_string())
@@ -232,10 +240,10 @@ impl Native {
             )
         };
         NonNull::new(pointer).map(Self).ok_or_else(|| {
-            format!(
+            FileError::Failed(format!(
                 "无法启动本地识别：{}",
                 unsafe { CStr::from_ptr(error.as_ptr()) }.to_string_lossy()
-            )
+            ))
         })
     }
     fn json(pointer: *mut c_char) -> Result<String, String> {
@@ -257,11 +265,16 @@ impl Native {
         }
         result
     }
+    fn last_error(&self) -> String {
+        let error = unsafe { CStr::from_ptr(vp_local_error(self.0.as_ptr())) }.to_string_lossy();
+        if error.is_empty() {
+            return "本地识别未返回有效结果。".into();
+        }
+        format!("本地模型运行失败：{error}")
+    }
     fn status(&self, status: i32) -> Result<i32, String> {
         if status < 0 {
-            let error =
-                unsafe { CStr::from_ptr(vp_local_error(self.0.as_ptr())) }.to_string_lossy();
-            Err(format!("本地模型运行失败：{error}"))
+            Err(self.last_error())
         } else {
             Ok(status)
         }
@@ -290,7 +303,7 @@ impl Native {
             )
         };
         if handle.is_null() {
-            return Err("本地识别未返回有效结果。".into());
+            return Err(self.last_error());
         }
         Ok(OfflineResult {
             native: self,
@@ -325,6 +338,7 @@ fn check_cancel(cancel: &CancellationToken) -> Result<(), String> {
 }
 #[derive(Debug)]
 pub(crate) enum FileError {
+    Unavailable(&'static str),
     NoSpeech,
     NoText,
     Failed(String),
@@ -341,9 +355,33 @@ impl FileError {
         match self {
             Self::NoSpeech => "未检测到可转写的声音，请重新录音。".into(),
             Self::NoText => "本地模型未识别出文字，可重试或重新录音。".into(),
+            Self::Unavailable(reason) => reason.into(),
             Self::Failed(error) => error,
         }
     }
+}
+
+// Keep every segment private until the complete recording succeeds. A failed or
+// cancelled tail must not publish the already decoded prefix, even within Session.
+fn offline_transcript(
+    samples: &[f32],
+    cancel: &CancellationToken,
+    mut decode: impl FnMut(&[f32], usize) -> Result<String, String>,
+) -> Result<Transcript, String> {
+    let mut transcript = Transcript::default();
+    let mut offset = 0;
+    while offset < samples.len() {
+        check_cancel(cancel)?;
+        let count = quiet_split(&samples[offset..]);
+        let segment = &samples[offset..offset + count];
+        if segment.iter().any(|s| s.abs() > 0.0001) {
+            let text = decode(segment, offset)?;
+            check_cancel(cancel)?;
+            transcript.commit(&text);
+        }
+        offset += count;
+    }
+    Ok(transcript)
 }
 
 struct Session {
@@ -358,7 +396,7 @@ struct Session {
 }
 impl Session {
     fn new(model: &Model, language: &str, cancel: &CancellationToken) -> Result<Self, String> {
-        Self::with_subtitles(model, language, cancel, false)
+        Self::with_subtitles(model, language, cancel, false).map_err(FileError::into_message)
     }
 
     fn with_subtitles(
@@ -366,11 +404,12 @@ impl Session {
         language: &str,
         cancel: &CancellationToken,
         subtitles: bool,
-    ) -> Result<Self, String> {
+    ) -> Result<Self, FileError> {
         check_cancel(cancel)?;
         let subtitles = subtitles && model.supports_subtitles();
-        let native = Native::open(model, language, false)?;
+        let native = Native::open_classified(model, language, false);
         check_cancel(cancel)?;
+        let native = native?;
         let timed = if subtitles {
             // Timestamp mode can change recognized text. It must never replace
             // the ordinary recognizer, even if it is the only mode that has cues.
@@ -438,6 +477,8 @@ impl Session {
                 }
             }
             ModelKind::Whisper
+            | ModelKind::GgufWhisper
+            | ModelKind::GgufSenseVoice
             | ModelKind::WhisperTurbo
             | ModelKind::SenseVoice
             | ModelKind::ParakeetTdtV3
@@ -492,40 +533,34 @@ impl Session {
                 self.transcript.commit(&self.native.result()?);
             }
             ModelKind::Whisper
+            | ModelKind::GgufWhisper
+            | ModelKind::GgufSenseVoice
             | ModelKind::WhisperTurbo
             | ModelKind::SenseVoice
             | ModelKind::ParakeetTdtV3
             | ModelKind::ParakeetTdtV2 => {
-                let mut offset = 0;
-                while offset < self.offline.len() {
-                    check_cancel(cancel)?;
-                    let count = quiet_split(&self.offline[offset..]);
-                    let samples = &self.offline[offset..offset + count];
-                    if samples.iter().any(|s| s.abs() > 0.0001) {
-                        let result = self.native.offline(samples)?;
-                        let text = result.text()?;
-                        self.transcript.commit(text);
-                        if let (Some(recognizer), Some(cues)) = (timed, subtitles.as_mut())
-                            && !text.is_empty()
+                self.transcript = offline_transcript(&self.offline, cancel, |samples, offset| {
+                    let count = samples.len();
+                    let result = self.native.offline(samples)?;
+                    let text = result.text()?;
+                    if let (Some(recognizer), Some(cues)) = (timed, subtitles.as_mut())
+                        && !text.is_empty()
+                    {
+                        check_cancel(cancel)?;
+                        if recognizer
+                            .offline(samples)
+                            .ok()
+                            .and_then(|segments| segments.append_cues(cues, text, offset, count))
+                            .is_none()
                         {
-                            check_cancel(cancel)?;
-                            if recognizer
-                                .offline(samples)
-                                .ok()
-                                .and_then(|segments| {
-                                    segments.append_cues(cues, text, offset, count)
-                                })
-                                .is_none()
-                            {
-                                // Continue ordinary decoding, but do not spend any
-                                // more time on this file's already incomplete SRT.
-                                cues.clear();
-                                timed = None;
-                            }
+                            // Continue ordinary decoding, but do not spend any
+                            // more time on this file's already incomplete SRT.
+                            cues.clear();
+                            timed = None;
                         }
                     }
-                    offset += count;
-                }
+                    Ok(text.to_owned())
+                })?;
             }
         }
         check_cancel(cancel)?;
@@ -621,7 +656,7 @@ impl<'a> BatchRecognizer<'a> {
         language: &'a str,
         cancel: &CancellationToken,
         subtitles: bool,
-    ) -> Result<Self, String> {
+    ) -> Result<Self, FileError> {
         Ok(Self {
             model,
             language,
@@ -643,7 +678,9 @@ impl<'a> BatchRecognizer<'a> {
         // Offline decoding creates a fresh native stream for each segment. The
         // other recognizers own a stream that cannot be reused after InputFinished.
         // Drop a failed native session rather than carrying it into the next file.
-        if !self.model.kind.streaming() && !matches!(result, Err(FileError::Failed(_))) {
+        if !self.model.kind.streaming()
+            && matches!(result, Ok(_) | Err(FileError::NoSpeech | FileError::NoText))
+        {
             self.ready = Some(Session::from_native(
                 session.native,
                 self.model.kind,
@@ -674,6 +711,8 @@ pub(crate) fn probe(
             native.result()?;
         }
         ModelKind::Whisper
+        | ModelKind::GgufWhisper
+        | ModelKind::GgufSenseVoice
         | ModelKind::WhisperTurbo
         | ModelKind::SenseVoice
         | ModelKind::ParakeetTdtV3
@@ -687,6 +726,40 @@ pub(crate) fn probe(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gguf_late_segment_failure_or_cancellation_discards_the_prefix() {
+        let samples = vec![0.25; 36 * RATE];
+        for outcome in ["error", "cancel", "ok"] {
+            let cancel = CancellationToken::new();
+            let mut offsets = Vec::new();
+            let result = offline_transcript(&samples, &cancel, |_, offset| {
+                offsets.push(offset);
+                if offset == 0 {
+                    return Ok("London fox".into());
+                }
+                match outcome {
+                    "error" => return Err("tail failed".into()),
+                    "cancel" => cancel.cancel(),
+                    _ => {}
+                }
+                Ok("train dreams".into())
+            })
+            .map(|text| text.current(""));
+            assert_eq!(offsets, [0, 25 * RATE + RATE / 20]);
+            match outcome {
+                "error" => assert_eq!(result, Err("tail failed".into())),
+                "cancel" => assert_eq!(result, Err(TRANSCRIPTION_CANCELLED.into())),
+                _ => assert_eq!(result.unwrap(), "London fox train dreams"),
+            }
+        }
+    }
+
+    #[test]
+    fn null_native_result_never_becomes_an_empty_success() {
+        assert!(Native::json(std::ptr::null_mut()).is_err());
+    }
+
     #[cfg(all(debug_assertions, target_arch = "aarch64"))]
     #[test]
     fn native_single_and_batch_decode_with_offline_recognizer_reuse() {

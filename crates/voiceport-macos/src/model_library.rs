@@ -21,7 +21,9 @@ use std::{
 mod catalog;
 #[cfg(test)]
 mod tests;
-pub use catalog::MODELS;
+pub(crate) use catalog::GGUF_MODELS;
+pub use catalog::{ALL_MODELS, MODELS};
+pub(crate) const READ_ONLY: &str = "Orca GGUF 模型仅供只读使用，请在 Orca 中管理。";
 use voiceport_control::ModelPreview;
 
 pub(crate) fn recommend(language: &str, preview: ModelPreview) -> Option<&'static Definition> {
@@ -123,6 +125,23 @@ impl Paths {
             root: PathBuf::from(home).join("Library/Application Support/VoicePort/speech-models"),
         })
     }
+    pub(crate) fn check_operation(
+        &self,
+        d: &Definition,
+        operation: &Operation,
+    ) -> Result<(), String> {
+        if d.kind.gguf() {
+            return Err(READ_ONLY.into());
+        }
+        check_destination(&self.root)?;
+        if !matches!(operation, Operation::Engine) {
+            check_destination(&self.model(d))?;
+        }
+        if matches!(operation, Operation::Engine | Operation::Download) {
+            check_destination(&self.runtime())?;
+        }
+        Ok(())
+    }
     pub fn model(&self, d: &Definition) -> PathBuf {
         self.root.join(d.directory)
     }
@@ -130,6 +149,9 @@ impl Paths {
         self.root.join(format!("runtime-{RUNTIME_VERSION}"))
     }
     pub fn discover(&self, d: &Definition) -> Result<Model, String> {
+        if d.kind.gguf() {
+            return Err(READ_ONLY.into());
+        }
         let directory = self.model(d);
         d.validate_assets(&directory)?;
         let mut model = Model::discover(directory, &self.runtime_for_kind(d.kind), d.kind)?;
@@ -137,6 +159,9 @@ impl Paths {
         Ok(model)
     }
     pub(crate) fn discover_owned(&self, d: &Definition) -> Option<Result<Model, String>> {
+        if d.kind.gguf() {
+            return None;
+        }
         self.model(d).symlink_metadata().ok()?;
         Some(self.discover(d))
     }
@@ -242,6 +267,7 @@ impl Job {
         definition: &'static Definition,
         operation: Operation,
     ) -> Result<Self, String> {
+        paths.check_operation(definition, &operation)?;
         let cancel = Arc::new(AtomicBool::new(false));
         let preparing = match operation {
             Operation::Engine => "正在准备识别引擎…",
@@ -260,6 +286,7 @@ impl Job {
                     if std::env::consts::ARCH != "aarch64" {
                         return Err("本地模型目前仅支持 Apple Silicon。".into());
                     }
+                    paths.check_operation(definition, &operation)?;
                     let _lock = Lock::acquire(&paths.root)?;
                     match operation {
                         Operation::Remove { identity } => remove(&paths, definition, identity, &c),
@@ -315,9 +342,63 @@ impl Drop for Job {
     }
 }
 
+// Resolve the deepest existing directory and append only genuinely absent
+// components. A dangling link, permission failure or ambiguous parent fails closed.
+fn resolved_directory(path: &Path) -> Result<PathBuf, String> {
+    use std::path::Component;
+    if !path.is_absolute() || path.components().any(|part| part == Component::ParentDir) {
+        return Err(READ_ONLY.into());
+    }
+    for parent in path.ancestors() {
+        match parent.symlink_metadata() {
+            Ok(_) => {
+                let resolved = parent.canonicalize().map_err(io_error)?;
+                if !resolved.is_dir() {
+                    return Err(READ_ONLY.into());
+                }
+                return Ok(resolved.join(path.strip_prefix(parent).map_err(|_| READ_ONLY)?));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(io_error(error)),
+        }
+    }
+    Err(READ_ONLY.into())
+}
+
+fn check_writable_root(target: &Path, orca: &Path) -> Result<(), String> {
+    let overlaps = |a: &Path, b: &Path| a.starts_with(b) || b.starts_with(a);
+    if overlaps(target, orca) || overlaps(&resolved_directory(target)?, &resolved_directory(orca)?)
+    {
+        return Err(READ_ONLY.into());
+    }
+    Ok(())
+}
+
+pub(crate) fn protected_root(root: Option<&Path>) -> Result<&Path, &'static str> {
+    root.filter(|path| path.is_absolute()).ok_or(
+        "无法确认模型目录独立，已停用安装、导入、更新和删除。请恢复 HOME 为用户主目录的绝对路径后重启 VoicePort。",
+    )
+}
+
+fn check_destination(target: &Path) -> Result<(), String> {
+    let root = crate::local_models::orca_model_root();
+    let orca = protected_root(root.as_deref())?;
+    check_writable_root(target, orca)?;
+    if !voiceport_core::test_build::active() {
+        check_writable_root(target, orca.parent().ok_or(READ_ONLY)?)?;
+    }
+    // A model subdirectory can itself be an alias into an otherwise independent
+    // VoicePort library. An atomic swap removes the entire old subtree.
+    for d in GGUF_MODELS {
+        check_writable_root(target, &orca.join(d.directory))?;
+    }
+    Ok(())
+}
+
 struct Lock(File);
 impl Lock {
     fn acquire(root: &Path) -> Result<Self, String> {
+        check_destination(root)?;
         fs::create_dir_all(root).map_err(io_error)?;
         if !root.symlink_metadata().map_err(io_error)?.is_dir() {
             return Err("VoicePort 模型目录必须是普通文件夹。".into());
@@ -506,6 +587,7 @@ async fn install(
     cancel: &AtomicBool,
     progress: &Mutex<Progress>,
 ) -> Result<String, String> {
+    paths.check_operation(d, &operation)?;
     let target = paths.model(d);
     if let Ok(metadata) = target.symlink_metadata()
         && (!metadata.is_dir() || metadata.file_type().is_symlink())
@@ -623,6 +705,12 @@ pub(crate) fn bundled_notices(kind: ModelKind) -> Vec<(&'static str, &'static st
             catalog::PARAKEET_UNIFIED_ATTRIBUTION,
         ),
         ModelKind::Nemotron => (catalog::OPENMDW_LICENSE, catalog::NEMOTRON_ATTRIBUTION),
+        ModelKind::GgufSenseVoice => {
+            return vec![("FunASR Model License v1.1", catalog::SENSEVOICE_LICENSE)];
+        }
+        ModelKind::GgufWhisper => {
+            return vec![("Apache-2.0", "https://www.apache.org/licenses/LICENSE-2.0")];
+        }
         ModelKind::Paraformer => return vec![],
     };
     let mut result = vec![
@@ -638,6 +726,7 @@ pub(crate) fn bundled_notices(kind: ModelKind) -> Vec<(&'static str, &'static st
     result
 }
 fn publish_model(stage: &Path, target: &Path) -> Result<(), String> {
+    check_destination(target)?;
     if let Ok(metadata) = target.symlink_metadata() {
         if !metadata.is_dir() || metadata.file_type().is_symlink() {
             return Err("模型目录类型异常，保留现有副本。".into());
@@ -671,6 +760,10 @@ fn publish_model(stage: &Path, target: &Path) -> Result<(), String> {
     Ok(())
 }
 pub(crate) fn removal_identity(paths: &Paths, d: &Definition) -> Result<(u64, u64), String> {
+    if d.kind.gguf() {
+        return Err(READ_ONLY.into());
+    }
+    check_destination(&paths.model(d))?;
     let metadata = paths.model(d).symlink_metadata().map_err(io_error)?;
     if !metadata.is_dir() {
         return Err("模型目录类型异常，未执行删除。".into());
@@ -700,6 +793,7 @@ async fn install_runtime(
 ) -> Result<(), String> {
     use catalog::{RUNTIME_ARCHIVE, RUNTIME_FILES, RUNTIME_INTEGRITY, RUNTIME_NOTICES};
     let target = paths.runtime();
+    check_destination(&target)?;
     if crate::local_models::validate_runtime(&target, std::env::consts::ARCH).is_ok() {
         return Ok(());
     }

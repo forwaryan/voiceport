@@ -60,6 +60,22 @@ fn state_label(state: Option<State>) -> &'static str {
 }
 
 impl Batch {
+    fn new(paths: Vec<PathBuf>, plan: Plan) -> Self {
+        let rows = paths
+            .into_iter()
+            .map(|path| Row {
+                name: file_name(&path),
+                path,
+                state: RowState::Queued,
+            })
+            .collect();
+        Self {
+            plan,
+            rows,
+            started: false,
+        }
+    }
+
     fn operations(&self) -> impl Iterator<Item = (&str, &std::path::Path)> {
         self.rows
             .iter()
@@ -133,25 +149,76 @@ impl Batch {
     }
 }
 
+#[cfg(test)]
+#[test]
+fn gguf_batch_keeps_load_failure_for_next_row_retry_and_prepared_file() {
+    use std::time::{Duration, Instant};
+    let fixture = crate::local_runtime::gguf::fixture::Fixture::new();
+    let mut c = Controller::new();
+    let entry = fixture.entry();
+    let id = entry.id.clone();
+    c.catalog.entries.push(entry);
+    let plan = Plan::resolve(&c.catalog, &id, "en").unwrap();
+    let paths = ["one.wav", "two.wav"].map(|name| {
+        let path = fixture.root.path().join(name);
+        std::fs::write(&path, crate::plugin_runtime::sample()).unwrap();
+        path
+    });
+    let prepared = Input::open(&paths[0]).unwrap();
+    let mut batch = Batch::new(paths.into(), plan.clone());
+    c.file_jobs.simulate_gguf_open_failure();
+    batch.start(&mut c);
+    assert!(batch.rows[0].operation().is_some());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while c.file_jobs.has_active() {
+        c.file_jobs.poll();
+        assert!(Instant::now() < deadline, "first file did not settle");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let first = batch.rows[0].status(&c.file_jobs).unwrap();
+    assert_eq!(first.state, State::Failed);
+    let error = first.error.as_ref().unwrap().clone();
+    assert_eq!(error.code, "source_unavailable");
+    assert!(error.message.contains("GGUF") && error.message.contains("识别会话"));
+    let check = |row: &Row| {
+        let RowState::Failed(failure) = &row.state else {
+            panic!("expected preflight failure")
+        };
+        assert_eq!((failure.code, failure.message), (error.code, error.message));
+    };
+    batch.advance(&mut c);
+    check(&batch.rows[1]);
+    assert!(!c.file_jobs.busy());
+    let single = c
+        .start_prepared_file(prepared, plan.clone(), false)
+        .unwrap_err();
+    assert_eq!((single.code, single.message), (error.code, error.message));
+    // Even after background discovery omits this unselected source, the batch
+    // still knows which local model failed. No new worker should start.
+    let mut entry = c.catalog.entries.pop().unwrap();
+    batch.start(&mut c);
+    check(&batch.rows[0]);
+    batch.advance(&mut c);
+    check(&batch.rows[1]);
+    assert!(!c.file_jobs.busy());
+    assert_eq!(batch.successful_results(&c.file_jobs).count(), 0);
+    entry.source = Ok(crate::local_models::SessionSource::ChatGpt);
+    c.catalog.entries.push(entry);
+    assert_eq!(
+        plan.verify_source(&c.catalog).unwrap_err().code,
+        "source_changed"
+    );
+    assert!(!c.file_jobs.has_active());
+}
+
 impl Page {
     pub(super) fn accept_batch(&self, owner: &Delegate, paths: Vec<PathBuf>, plan: Plan) {
-        let rows: Vec<_> = paths
-            .into_iter()
-            .map(|path| Row {
-                name: file_name(&path),
-                path,
-                state: RowState::Queued,
-            })
-            .collect();
+        let batch = Batch::new(paths, plan);
         self.selection.borrow_mut().take();
         self.operation.borrow_mut().take();
         self.queue
-            .replace_files(rows.iter().map(|row| row.name.clone()));
-        self.batch.replace(Some(Batch {
-            plan,
-            rows,
-            started: false,
-        }));
+            .replace_files(batch.rows.iter().map(|row| row.name.clone()));
+        self.batch.replace(Some(batch));
         self.displayed_result.borrow_mut().take();
         self.displayed_error.set(None);
         self.file_label.setToolTip(None);
@@ -258,8 +325,9 @@ impl Page {
                     _ => current.and_then(|(status, _)| status.error.as_ref()),
                 };
                 let label = state_label(row.display_state(jobs));
-                let key = format!("{}:{label}", self.queue.selectedRow());
                 let detail = error.map_or(label, |error| error.message);
+                // A retry can fail before launch with a different diagnosis.
+                let key = format!("{}:{detail}", self.queue.selectedRow());
                 self.show_result(Some((&key, &row.name, detail)));
             }
         } else {

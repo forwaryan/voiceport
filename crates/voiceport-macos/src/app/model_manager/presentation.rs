@@ -180,8 +180,14 @@ fn divider(owner: &Delegate, view: &NSView, frame: NSRect) {
     line.setFillColor(&NSColor::separatorColor());
 }
 
+fn action_identifier(d: &Definition, action: &str) -> String {
+    let key = if d.kind.gguf() { d.id } else { d.directory };
+    format!("voiceport.model.{key}.{action}")
+}
+
 fn description(kind: ModelKind) -> &'static str {
     match kind {
+        ModelKind::GgufSenseVoice | ModelKind::GgufWhisper => "只读使用 Orca 原件，无需下载。",
         ModelKind::SenseVoice => "自动识别中日韩英粤，停止后转写。",
         ModelKind::WhisperTurbo => "覆盖多种语言，支持粤语。",
         ModelKind::Whisper => "下载量小，停止后转写。",
@@ -195,7 +201,7 @@ fn description(kind: ModelKind) -> &'static str {
 
 fn languages(d: &Definition) -> String {
     match d.kind {
-        ModelKind::SenseVoice => "5 种语言".into(),
+        ModelKind::SenseVoice | ModelKind::GgufSenseVoice => "5 种语言".into(),
         ModelKind::Paraformer => "中文 / 英语".into(),
         ModelKind::ParakeetTdtV3 => format!(
             "{} 种语言",
@@ -315,10 +321,7 @@ fn row(
     ] {
         button.setFont(Some(&NSFont::systemFontOfSize(12.)));
         button.setTag(index as isize);
-        button.setAccessibilityIdentifier(Some(&NSString::from_str(&format!(
-            "voiceport.model.{}.{action}",
-            d.directory
-        ))));
+        button.setAccessibilityIdentifier(Some(&NSString::from_str(&action_identifier(d, action))));
         button.setAccessibilityLabel(Some(&NSString::from_str(&format!("{}：{label}", d.name))));
     }
     Row {
@@ -428,7 +431,7 @@ pub(super) fn build(manager: &Manager, owner: &Delegate) {
     engine.setFont(Some(&NSFont::systemFontOfSize(11.)));
     engine.setAccessibilityIdentifier(Some(ns_string!("voiceport.models.engine")));
     engine.setToolTip(Some(&NSString::from_str(&format!(
-        "模型下载时也会自动安装共享引擎（{}）。",
+        "下载 ONNX 时安装共享引擎（{}），GGUF 引擎已内置。",
         model_size(crate::model_library::runtime_bytes())
     ))));
     manager.ivars().engine.set(engine).ok();
@@ -514,7 +517,7 @@ pub(super) fn build(manager: &Manager, owner: &Delegate) {
         "列表排序",
         "voiceport.models.browse-order",
     );
-    for title in ["默认顺序", "下载量：从小到大", "下载量：从大到小"] {
+    for title in ["默认顺序", "模型大小：从小到大", "模型大小：从大到小"] {
         order.addItemWithTitle(&NSString::from_str(title));
     }
     manager.ivars().browse_bar.set(browse_bar).ok();
@@ -626,6 +629,26 @@ pub(super) fn build(manager: &Manager, owner: &Delegate) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gguf_model_actions_have_unique_stable_identifiers() {
+        let mut ids = std::collections::HashMap::new();
+        for d in MODELS {
+            for action in ["primary", "import", "update", "details", "remove"] {
+                let key = action_identifier(d, action);
+                assert_eq!(ids.insert(key, d.id), None);
+            }
+        }
+        assert_eq!(ids.len(), 50);
+        assert_eq!(
+            ids["voiceport.model.whisper-tiny.primary"],
+            crate::local_models::WHISPER
+        );
+        assert_eq!(
+            ids["voiceport.model.orca:gguf-whisper-tiny.primary"],
+            crate::local_models::GGUF_WHISPER
+        );
+    }
 
     #[test]
     fn progress_modes_follow_bytes_stages_cancellation_and_exit() {
