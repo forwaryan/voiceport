@@ -1,7 +1,7 @@
 //! Exercises the workbench's native history controls in an unshown AppKit window.
 use super::*;
 use crate::app::{quick_panel::fixture::capture_view, workbench::Page};
-use crate::controller::recent_dictations::{MAX_ENTRY_BYTES, fixture::SyntheticDictations};
+use crate::controller::recent_dictations::fixture::SyntheticDictations;
 use objc2::AnyThread;
 use std::path::Path;
 
@@ -46,7 +46,7 @@ fn check_upgraded_workbench(mtm: MainThreadMarker, defaults: &NSUserDefaults, ou
     assert!(
         source
             .controller
-            .list_recent_dictations(MAX_ENTRIES)
+            .list_recent_dictations(PAGE_SIZE)
             .is_empty()
     );
     let (generation, _) = source.begin(true, false);
@@ -116,16 +116,166 @@ pub(in crate::app) fn verify_restored_history(
     page.refresh_from_owner();
     assert_eq!(
         serde_json::to_value(&*page.ivars().entries.borrow()).unwrap(),
-        *cli_entries
+        serde_json::json!(&cli_entries.as_array().unwrap()[..PAGE_SIZE])
     );
     let controls = page.controls();
     assert!(controls.rows.iter().all(|row| !row.isHidden()));
+    assert!(!controls.previous.isEnabled() && controls.next.isEnabled());
+    click(&controls.rows[1]);
+    let long = controls.text.string().to_string();
+    assert!(long.len() > voiceport_control::MAX_FRAME && long.ends_with("末尾检索标记"));
+    {
+        let slot = owner.ivars().controller.borrow();
+        let copy = page.copy_with(slot.as_ref().unwrap(), &controls.copy, |value| {
+            value == long
+        });
+        assert!(copy.is_some_and(|(generation, text)| generation.is_none() && text == long));
+    }
+    for n in [1, 2] {
+        click(&controls.next);
+        assert!(controls.detail.isHidden() && controls.copy.isHidden());
+        let expected =
+            &cli_entries.as_array().unwrap()[n * PAGE_SIZE..((n + 1) * PAGE_SIZE).min(13)];
+        assert_eq!(
+            serde_json::to_value(&*page.ivars().entries.borrow()).unwrap(),
+            serde_json::json!(expected)
+        );
+        assert!(controls.previous.isEnabled());
+        assert_eq!(controls.next.isEnabled(), n == 1);
+    }
+    click(&controls.rows[2]);
+    assert_eq!(controls.text.string().to_string(), "Restart fixture 0");
+    controls
+        .application
+        .selectItemWithTitle(ns_string!("com.example.Old"));
+    apply_filter(&controls.application);
+    assert_eq!(page.ivars().page.get(), 0);
+    controls.delivery.selectItemAtIndex(1);
+    apply_filter(&controls.delivery);
+    controls
+        .search
+        .setStringValue(ns_string!("  RESTART fixture  "));
+    apply_filter(&controls.search);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while !controls.next.isEnabled() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "background search did not return"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        page.refresh_from_owner();
+    }
+    click(&controls.next);
+    assert_eq!(page.ivars().entries.borrow().len(), 1);
+    click(&controls.rows[0]);
+    assert_eq!(controls.text.string().to_string(), "Restart fixture 0");
+    controls.search.setStringValue(ns_string!(""));
+    apply_filter(&controls.search);
+    controls.application.selectItemAtIndex(0);
+    apply_filter(&controls.application);
+    controls.delivery.selectItemAtIndex(0);
+    apply_filter(&controls.delivery);
+    assert!(!controls.previous.isEnabled() && controls.next.isEnabled());
+    assert_eq!(
+        controls.position.stringValue().to_string(),
+        "第 1 / 3 页  ·  共 13 条"
+    );
+    println!(
+        "PASS restored native history: three pages match CLI, long body copy, combined search and reset"
+    );
     click(&controls.rows[0]);
     assert_eq!(controls.text.string().to_string(), body);
     let slot = owner.ivars().controller.borrow();
     let copied = page.copy_with(slot.as_ref().unwrap(), &controls.copy, |text| text == body);
     assert_eq!(copied, Some((None, body.to_owned())));
     assert!(!window.isVisible() && !window.isKeyWindow());
+}
+
+pub(in crate::app) fn capture_pages(mtm: MainThreadMarker, output: &Path) {
+    let owner = Delegate::new(mtm);
+    let mut source = SyntheticDictations::new();
+    for i in 0..13 {
+        let (g, _) = source.begin_in_application(
+            if i % 2 == 0 {
+                "com.example.Notes"
+            } else {
+                "com.example.Editor"
+            },
+            i % 3 != 0,
+        );
+        source.finish(
+            g,
+            &format!(
+                "第 {} 条合成听写。今天整理了会议记录，明天继续核对细节。",
+                i + 1
+            ),
+        );
+    }
+    let expected = source.controller.list_recent_dictations(13);
+    *owner.ivars().controller.borrow_mut() = Some(std::mem::take(&mut source.controller));
+    owner.show_workbench_page(Page::History);
+    let page = owner.ivars().history_page.get().unwrap();
+    let controls = page.controls();
+    let window = owner.ivars().window.get().unwrap();
+    let content = window.contentView().unwrap();
+    page.refresh_from_owner();
+    for n in 0..3 {
+        assert_eq!(controls.previous.isEnabled(), n > 0);
+        assert_eq!(controls.next.isEnabled(), n < 2);
+        assert_eq!(
+            &*page.ivars().entries.borrow(),
+            &expected[n * PAGE_SIZE..((n + 1) * PAGE_SIZE).min(13)]
+        );
+        click(&controls.rows[0]);
+        assert!(
+            controls
+                .text
+                .string()
+                .to_string()
+                .starts_with(&format!("第 {} 条", 13 - n * PAGE_SIZE))
+        );
+        capture_view(
+            window,
+            &content,
+            &output.join(format!("history-{}.png", n + 1)),
+        );
+        if n < 2 {
+            click(&controls.next);
+            assert!(controls.detail.isHidden() && controls.text.string().is_empty());
+        }
+    }
+    click(&controls.previous);
+    assert_eq!(page.ivars().page.get(), 1);
+    click(&controls.rows[4]);
+    assert_eq!(
+        page.ivars().selection.borrow().as_deref(),
+        Some(expected[9].id.as_str())
+    );
+    std::mem::swap(
+        owner.ivars().controller.borrow_mut().as_mut().unwrap(),
+        &mut source.controller,
+    );
+    let (g, _) = source.begin(true, false);
+    source.finish(g, "翻页时到达的新听写");
+    std::mem::swap(
+        owner.ivars().controller.borrow_mut().as_mut().unwrap(),
+        &mut source.controller,
+    );
+    page.refresh_from_owner();
+    assert!(controls.detail.isHidden() && controls.copy.isHidden());
+    assert_eq!(
+        controls.position.stringValue().to_string(),
+        "第 2 / 3 页  ·  共 14 条"
+    );
+    click(&controls.clear);
+    assert_eq!(controls.position.stringValue().to_string(), "共 0 条");
+    assert!(!controls.next.isEnabled() && !controls.previous.isEnabled());
+    assert!(page.ivars().entries.borrow().is_empty());
+    assert!(!window.isVisible() && !window.isKeyWindow());
+    window.close();
+    println!(
+        "PASS native history buttons 1→2→3→2, selection after insertion and empty after clear"
+    );
 }
 
 pub(in crate::app) fn run(mtm: MainThreadMarker, output: &Path) {
@@ -200,7 +350,7 @@ pub(in crate::app) fn run(mtm: MainThreadMarker, output: &Path) {
     assert!(
         source
             .controller
-            .list_recent_dictations(MAX_ENTRIES)
+            .list_recent_dictations(PAGE_SIZE)
             .is_empty()
     );
     println!(
@@ -329,24 +479,27 @@ pub(in crate::app) fn run(mtm: MainThreadMarker, output: &Path) {
         assert_eq!(controls.text.string().to_string(), "第一条🙂");
     }
     let (sixth, _) = source.begin(true, false);
-    source.finish(sixth, &"a".repeat(MAX_ENTRY_BYTES + 1));
+    source.finish(sixth, &"a".repeat(16 * 1024 + 1));
     page.refresh(&source.controller);
-    assert_eq!(page.ivars().entries.borrow().len(), MAX_ENTRIES);
+    assert_eq!(page.ivars().entries.borrow().len(), PAGE_SIZE);
     assert_eq!(
         controls.rows.iter().filter(|row| !row.isHidden()).count(),
-        MAX_ENTRIES
+        PAGE_SIZE
     );
     assert!(
         source
             .controller
             .recent_dictation_metadata(&first_id)
-            .is_none()
+            .is_some()
     );
     assert!(controls.detail.isHidden() && controls.text.string().is_empty());
     assert!(page.has_focus(&controls.search) || controls.search.currentEditor().is_some());
     with_controller(&owner, &mut source, || click(&controls.rows[0]));
-    assert!(controls.text.string().to_string().contains("超过保留上限"));
-    assert!(controls.copy.isHidden());
+    assert_eq!(
+        controls.text.string().to_string(),
+        "a".repeat(16 * 1024 + 1)
+    );
+    assert!(!controls.copy.isHidden());
     with_controller(&owner, &mut source, || {
         controls.delivery.selectItemAtIndex(4);
         apply_filter(&controls.delivery);
@@ -384,7 +537,7 @@ pub(in crate::app) fn run(mtm: MainThreadMarker, output: &Path) {
     assert!(
         source
             .controller
-            .list_recent_dictations(MAX_ENTRIES)
+            .list_recent_dictations(PAGE_SIZE)
             .is_empty()
     );
 
@@ -516,7 +669,7 @@ pub(in crate::app) fn run(mtm: MainThreadMarker, output: &Path) {
     with_controller(&owner, &mut source, || click(&controls.clear));
     let (generation, _) = source.begin(true, false);
     source.finish(generation, "清空后新收录的听写");
-    let retained = source.controller.list_recent_dictations(MAX_ENTRIES);
+    let retained = source.controller.list_recent_dictations(PAGE_SIZE);
     assert_eq!(retained.len(), 1);
     page.refresh(&source.controller);
     with_controller(&owner, &mut source, || {
@@ -529,7 +682,7 @@ pub(in crate::app) fn run(mtm: MainThreadMarker, output: &Path) {
     });
     page.refresh(&source.controller);
     assert_eq!(
-        source.controller.list_recent_dictations(MAX_ENTRIES),
+        source.controller.list_recent_dictations(PAGE_SIZE),
         retained
     );
     assert!(controls.text.string().is_empty() && controls.detail.isHidden());

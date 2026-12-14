@@ -147,7 +147,7 @@ open "$HOME/Applications/VoicePort.app" --args --show-window
 
 ### 最近听写
 
-在工作台的「最近听写」或快捷面板查看本机保留的记录，重启后可继续查找。在工作台按应用、正文或投递状态找回条目。选中后可查看应用和当时实际使用的来源，再点「复制」并自行选择粘贴位置。离开工作台的历史页、关闭或最小化窗口会收起详情。通过「清空」可立即移除记录。支持该入口的版本也可用 `voiceport app open history` 直达，或用 `voiceport --json history list --application com.apple.TextEdit` 查看指定应用的条目信息。 [最近听写的留存规则](DICTATION_WORKFLOWS.md#最近听写)
+打开工作台的「最近听写」，用「上一页」「下一页」浏览本机记录。页码旁显示符合条件的总条数。按应用、正文和投递状态组合查找时，结果从第一页开始。快捷面板预览最新五条。选中后可查看应用和当时实际使用的来源，再点「复制」并自行选择粘贴位置。离开工作台的历史页、关闭或最小化窗口会收起详情。「清空」会移除全部历史，包括其他页和被筛选隐藏的记录。支持该入口的版本也可用 `voiceport app open history` 直达，或用 `voiceport --json history list --application com.apple.TextEdit` 查看指定应用的条目信息。 [最近听写的留存规则](DICTATION_WORKFLOWS.md#最近听写)
 
 ### 取消与重试
 

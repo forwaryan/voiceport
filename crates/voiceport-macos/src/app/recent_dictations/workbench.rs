@@ -1,9 +1,10 @@
 //! Native workbench page for recent dictations.
 use super::*;
-use crate::controller::recent_dictations::{ApplicationFilter, MAX_ENTRIES};
+use crate::controller::recent_dictations::{ApplicationFilter, search::HistorySearch};
 use objc2::{Message, rc::Weak};
 use voiceport_control::HistoryDelivery;
 
+const PAGE_SIZE: usize = 5;
 const ALL_APPLICATIONS: &str = "所有应用";
 const UNKNOWN_APPLICATION: &str = "应用未知";
 
@@ -19,20 +20,34 @@ const DELIVERY_FILTERS: [(Option<HistoryDelivery>, &str); 6] = [
 #[cfg(debug_assertions)]
 mod fixture;
 #[cfg(debug_assertions)]
-pub(in crate::app) use fixture::{run as run_fixture, verify_restored_history};
+pub(in crate::app) use fixture::{capture_pages, run as run_fixture, verify_restored_history};
 
 struct Controls {
+    previous: Retained<NSButton>,
+    next: Retained<NSButton>,
+    position: Retained<NSTextField>,
+    retention: Retained<NSTextField>,
     clear: Retained<NSButton>,
     search: Retained<NSSearchField>,
     delivery: Retained<NSPopUpButton>,
     application: Retained<NSPopUpButton>,
     empty: Retained<NSTextField>,
-    rows: [Retained<NSButton>; MAX_ENTRIES],
+    rows: [Retained<NSButton>; PAGE_SIZE],
     context: Retained<NSTextField>,
     detail: Retained<NSScrollView>,
     text: Retained<NSTextView>,
     copy: Retained<NSButton>,
     feedback: Retained<NSTextField>,
+}
+
+#[derive(PartialEq)]
+struct PageRequest {
+    revision: u64,
+    page: usize,
+    query: String,
+    delivery: Option<HistoryDelivery>,
+    application: String,
+    storage_error: bool,
 }
 
 pub(in crate::app) struct Ivars {
@@ -41,6 +56,9 @@ pub(in crate::app) struct Ivars {
     entries: RefCell<Vec<RecentDictationMetadata>>,
     selection: RefCell<Option<String>>,
     copy_attempted: Cell<bool>,
+    page: Cell<usize>,
+    rendered: RefCell<Option<PageRequest>>,
+    search: RefCell<Option<HistorySearch>>,
 }
 
 define_class!(
@@ -90,7 +108,25 @@ define_class!(
                 && let Ok(slot) = owner.ivars().controller.try_borrow()
                 && let Some(c) = slot.as_ref()
             {
+                self.ivars().page.set(0);
                 self.refresh(c);
+            }
+        }
+
+        #[unsafe(method(turnHistoryPage:))]
+        fn turn_page(&self, sender: &NSButton) {
+            if !sender.isEnabled() || self.action_owner().is_none() { return; }
+            let page = &self.ivars().page;
+            if std::ptr::eq(sender, &*self.controls().next) {
+                page.set(page.get() + 1);
+            } else if std::ptr::eq(sender, &*self.controls().previous) {
+                page.set(page.get().saturating_sub(1));
+            } else { return; }
+            self.ivars().selection.borrow_mut().take();
+            self.hide_detail();
+            self.refresh_from_owner();
+            if !sender.isEnabled() && self.has_focus(sender) {
+                self.focus(&self.controls().rows[0]);
             }
         }
 
@@ -127,6 +163,9 @@ impl HistoryPage {
             entries: RefCell::new(Vec::new()),
             selection: RefCell::new(None),
             copy_attempted: Cell::new(false),
+            page: Cell::new(0),
+            rendered: RefCell::new(None),
+            search: RefCell::new(None),
         });
         let page: Retained<Self> = unsafe { msg_send![super(page), initWithFrame: frame] };
         let width = frame.size.width;
@@ -135,28 +174,39 @@ impl HistoryPage {
         let wide = NSAutoresizingMaskOptions::ViewWidthSizable;
         page.setAutoresizingMask(wide | NSAutoresizingMaskOptions::ViewHeightSizable);
         page.setAccessibilityIdentifier(Some(ns_string!("voiceport.workbench.history")));
-        let title = owner.label(
-            &page,
-            "最近听写",
-            rect(16., height - 38., width - 32., 24.),
-            17.,
-        );
+        let title = owner.label(&page, "最近听写", rect(16., height - 38., 92., 24.), 17.);
         title.setFont(Some(&NSFont::systemFontOfSize_weight(17., unsafe {
             NSFontWeightSemibold
         })));
-        title.setAutoresizingMask(top | wide);
-        owner
-            .caption(
-                &page,
-                "在本机保留最近五条符合条件的听写。",
-                rect(16., height - 58., width - 124., 18.),
-            )
-            .setAutoresizingMask(top | wide);
+        title.setAutoresizingMask(top);
+        let previous = page.button(
+            "上一页",
+            sel!(turnHistoryPage:),
+            "previous",
+            rect(width - 174., height - 39., 76., 28.),
+        );
+        let next = page.button(
+            "下一页",
+            sel!(turnHistoryPage:),
+            "next",
+            rect(width - 92., height - 39., 76., 28.),
+        );
+        for button in [&previous, &next] {
+            button.setAutoresizingMask(top | NSAutoresizingMaskOptions::ViewMinXMargin);
+            button.setEnabled(false);
+        }
+        let position = owner.label(&page, "", rect(106., height - 36., width - 284., 21.), 12.);
+        position.setAlignment(NSTextAlignment::Right);
+        position.setAutoresizingMask(top | wide);
+        position
+            .setAccessibilityIdentifier(Some(ns_string!("voiceport.workbench.history.position")));
+        let retention = owner.caption(&page, "", rect(16., height - 58., width - 124., 18.));
+        retention.setAutoresizingMask(top | wide);
         let clear = page.button(
             "清空",
             sel!(clearWorkbenchDictations:),
             "clear",
-            rect(width - 100., height - 62., 84., 28.),
+            rect(width - 100., height - 65., 84., 26.),
         );
         clear.setAutoresizingMask(top | NSAutoresizingMaskOptions::ViewMinXMargin);
         clear.setAccessibilityLabel(Some(ns_string!("清空最近听写")));
@@ -263,6 +313,10 @@ impl HistoryPage {
         let feedback = owner.caption(&page, "", rect(112., 17., width - 128., 18.));
         feedback.setAutoresizingMask(wide);
         let _ = page.ivars().controls.set(Controls {
+            previous,
+            next,
+            position,
+            retention,
             clear,
             search,
             delivery,
@@ -282,6 +336,8 @@ impl HistoryPage {
     pub(in crate::app) fn key_views(&self) -> Vec<&NSView> {
         let controls = self.controls();
         let mut views: Vec<&NSView> = vec![
+            &controls.previous,
+            &controls.next,
             &controls.clear,
             &controls.search,
             &controls.application,
@@ -360,20 +416,106 @@ impl HistoryPage {
                 self.focus_search_or_window();
             }
         }
+        let can_clear = c.can_clear_recent_dictations();
+        if !can_clear && self.has_focus(&controls.clear) {
+            self.focus_search_or_window();
+        }
+        controls.clear.setEnabled(can_clear);
         controls.delivery.setEnabled(has_history);
         let query = controls.search.stringValue().to_string();
         let delivery = DELIVERY_FILTERS
             .get(controls.delivery.indexOfSelectedItem() as usize)
             .and_then(|(filter, _)| *filter);
-        let history = c.list_recent_dictations(MAX_ENTRIES);
-        let application = self.refresh_applications(&history);
+        let iv = self.ivars();
+        if iv
+            .rendered
+            .borrow()
+            .as_ref()
+            .is_none_or(|old| old.revision != c.history_revision())
+        {
+            self.refresh_applications(&c.history_applications());
+        }
         controls.application.setEnabled(has_history);
-        let filter = match application.as_str() {
+        let application = controls
+            .application
+            .titleOfSelectedItem()
+            .map_or_else(|| ALL_APPLICATIONS.to_owned(), |title| title.to_string());
+        let request = PageRequest {
+            revision: c.history_revision(),
+            page: iv.page.get(),
+            query,
+            delivery,
+            application,
+            storage_error: c.history_storage_error(),
+        };
+        // AppKit also refreshes while idle. Avoid rescanning filtered metadata
+        // on every tick, but still track busy/copy state and pending searches.
+        if iv.rendered.borrow().as_ref() == Some(&request) {
+            self.refresh_selection(c, &iv.entries.borrow());
+            return;
+        }
+        let query = request.query.as_str();
+        let filter = match request.application.as_str() {
             ALL_APPLICATIONS => ApplicationFilter::Any,
             UNKNOWN_APPLICATION => ApplicationFilter::Unknown,
             id => ApplicationFilter::Bundle(id),
         };
-        let summaries = c.search_recent_dictations(MAX_ENTRIES, &query, delivery, filter);
+        let mut search = iv.search.borrow_mut();
+        if query.trim().is_empty() {
+            search.take();
+        } else if search.as_ref().is_none_or(|s| !s.current(c, query)) {
+            *search = Some(HistorySearch::new(c, query));
+        }
+        let mut notice = None;
+        let ids = match search.as_mut().map(HistorySearch::poll) {
+            None => None,
+            Some(Some(Ok(ids))) => Some(ids),
+            Some(None) => {
+                notice = Some(ns_string!("正在搜索听写…"));
+                None
+            }
+            Some(Some(Err(_))) => {
+                notice = Some(ns_string!("无法读取历史，请重试"));
+                None
+            }
+        };
+        let fetch = |page| c.history_page(page * PAGE_SIZE, PAGE_SIZE, ids, delivery, filter);
+        let (total, mut summaries) = if notice.is_some() {
+            (0, Vec::new())
+        } else {
+            fetch(iv.page.get())
+        };
+        let pages = total.div_ceil(PAGE_SIZE);
+        if iv.page.get() >= pages && notice.is_none() {
+            iv.page.set(pages.saturating_sub(1));
+            if pages > 0 {
+                summaries = fetch(iv.page.get()).1;
+            }
+        }
+        let page = iv.page.get();
+        iv.rendered.replace(notice.is_none().then_some(request));
+        controls.previous.setEnabled(notice.is_none() && page > 0);
+        controls.next.setEnabled(page + 1 < pages);
+        let position = if notice.is_some() {
+            String::new()
+        } else if total == 0 {
+            "共 0 条".to_owned()
+        } else {
+            format!("第 {} / {pages} 页  ·  共 {total} 条", page + 1)
+        };
+        if controls.position.stringValue().to_string() != position {
+            controls
+                .position
+                .setStringValue(&NSString::from_str(&position));
+        }
+        let retention = if c.history_storage_error() {
+            ns_string!("本机历史存储异常，部分听写可能未保存。")
+        } else {
+            ns_string!("符合条件的听写保存在本机，直到手动清空。")
+        };
+        if *controls.retention.stringValue() != *retention {
+            controls.retention.setStringValue(retention);
+        }
         let mut entries = self.ivars().entries.borrow_mut();
         if *entries != summaries {
             let focused_id = entries
@@ -411,13 +553,10 @@ impl HistoryPage {
             }
             *entries = summaries;
         }
-        let can_clear = c.can_clear_recent_dictations();
-        if !can_clear && self.has_focus(&controls.clear) {
-            self.focus_search_or_window();
-        }
-        controls.clear.setEnabled(can_clear);
         controls.empty.setHidden(!entries.is_empty());
-        let empty_text = if has_history {
+        let empty_text = if let Some(notice) = notice {
+            notice
+        } else if has_history {
             ns_string!("没有符合筛选条件的听写")
         } else {
             ns_string!("暂无听写记录")
@@ -469,9 +608,15 @@ impl HistoryPage {
             controls.context.setToolTip(Some(&context));
             controls.context.setHidden(false);
             let text = c.read_recent_dictation(&entry.id);
-            controls.text.setString(&NSString::from_str(
-                text.unwrap_or("这条听写的文字超过保留上限，仅保留条目信息。"),
-            ));
+            controls
+                .text
+                .setString(&NSString::from_str(text.as_deref().unwrap_or(
+                    if entry.text_available {
+                        "无法读取正文，请重新选择后重试。"
+                    } else {
+                        "旧版未保留这条听写的正文。"
+                    },
+                )));
             controls.detail.setHidden(false);
             controls.copy.setHidden(text.is_none());
         }
@@ -482,18 +627,14 @@ impl HistoryPage {
         controls.copy.setEnabled(can_copy);
     }
 
-    fn refresh_applications(&self, history: &[RecentDictationMetadata]) -> String {
+    fn refresh_applications(&self, applications: &[Option<&str>]) {
         let popup = &self.controls().application;
         let mut titles = vec![ALL_APPLICATIONS];
-        for entry in history {
-            let title = entry
-                .application_bundle_id
-                .as_deref()
-                .unwrap_or(UNKNOWN_APPLICATION);
-            if !titles.contains(&title) {
-                titles.push(title);
-            }
-        }
+        titles.extend(
+            applications
+                .iter()
+                .map(|title| title.unwrap_or(UNKNOWN_APPLICATION)),
+        );
         let selected = popup.titleOfSelectedItem().map(|title| title.to_string());
         let current = popup.itemTitles();
         let filter = selected
@@ -511,10 +652,12 @@ impl HistoryPage {
             }
             popup.selectItemWithTitle(&NSString::from_str(&filter));
         }
-        filter
     }
 
     fn reset_filters(&self) {
+        self.ivars().page.set(0);
+        self.ivars().search.borrow_mut().take();
+        self.ivars().rendered.borrow_mut().take();
         let controls = self.controls();
         if controls.search.currentEditor().is_some() {
             controls.search.abortEditing();
@@ -540,6 +683,9 @@ impl HistoryPage {
             row.setHidden(true);
         }
         controls.clear.setEnabled(false);
+        controls.previous.setEnabled(false);
+        controls.next.setEnabled(false);
+        controls.position.setStringValue(ns_string!(""));
         self.ivars().selection.borrow_mut().take();
         self.hide_detail();
     }
@@ -597,7 +743,7 @@ impl HistoryPage {
         if self.ivars().copy_attempted.replace(true) {
             return None;
         }
-        let copied = copy(text);
+        let copied = copy(&text);
         controls.copy.setEnabled(false);
         controls.feedback.setStringValue(if copied {
             ns_string!("已复制")
@@ -607,7 +753,7 @@ impl HistoryPage {
         if self.has_focus(&controls.copy) {
             self.focus(&controls.text);
         }
-        copied.then(|| (generation, text.to_owned()))
+        copied.then_some((generation, text))
     }
 
     fn has_focus(&self, view: &NSView) -> bool {

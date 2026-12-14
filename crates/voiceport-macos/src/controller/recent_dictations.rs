@@ -10,6 +10,10 @@ use std::{
 };
 use voiceport_control::{DeliveryReceipt, DeliveryState, HistoryDelivery};
 
+#[path = "recent_dictations/search.rs"]
+pub(crate) mod search;
+#[path = "recent_dictations/sqlite.rs"]
+mod sqlite;
 #[path = "recent_dictations/store.rs"]
 mod store;
 use store::{ClearId, Store};
@@ -18,9 +22,7 @@ use store::{ClearId, Store};
 #[path = "recent_dictations/fixture.rs"]
 pub(crate) mod fixture;
 
-pub(crate) const MAX_ENTRIES: usize = 5;
-pub(crate) const MAX_ENTRY_BYTES: usize = 16 * 1024;
-const MAX_TOTAL_BYTES: usize = 48 * 1024;
+pub(crate) const PREVIEW_ROWS: usize = 5;
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -84,6 +86,7 @@ struct Entry {
     metadata: RecentDictationMetadata,
     #[serde(skip_serializing_if = "Option::is_none")]
     completion_order: Option<CompletionOrder>,
+    #[serde(skip_serializing)]
     text: Option<String>,
     possible_duplicate: bool,
     repasted: bool,
@@ -118,6 +121,10 @@ pub(super) struct RecentDictations {
     entries: VecDeque<Entry>,
     store: Option<Store>,
     load_failed: bool,
+    dirty: bool,
+    removed: Vec<String>,
+    revision: u64,
+    retry_at: Option<Instant>,
     shutdown_deadline: Option<Instant>,
     #[cfg(debug_assertions)]
     fixture_completion_time: Option<Duration>,
@@ -129,7 +136,7 @@ impl RecentDictations {
     fn open(store: Store) -> Self {
         let mut history = Self::default();
         match store.load() {
-            Ok(snapshot) => history.entries = snapshot.entries,
+            Ok(entries) => history.entries = entries,
             Err(_) => {
                 eprintln!("VoicePort could not load recent dictations.");
                 history.load_failed = true;
@@ -141,72 +148,81 @@ impl RecentDictations {
 
     fn save_entry(&mut self, index: usize, update: SaveEntry) {
         let entry = &mut self.entries[index];
-        if entry.clear_id.is_some() && entry.pending_save != Some(SaveEntry::Insert) {
-            entry.pending_save = Some(update);
+        if entry.clear_id.is_some() {
+            if entry.pending_save != Some(SaveEntry::Insert) {
+                entry.pending_save = Some(update);
+            }
+            self.dirty = true;
+            self.retry_at = None;
+            self.flush();
         }
-        self.flush();
     }
 
-    /// The bounded in-memory list is also the retry queue. Never queue a
-    /// tentative result or replay an entire view of the disk snapshot.
+    // Only unsaved and provisional entries hold text. Never publish a cached
+    // copy of the entire index. Keep the queue on contention and I/O errors.
     fn flush(&mut self) -> bool {
+        if !self.dirty {
+            return true;
+        }
+        if self.retry_at.is_some_and(|when| Instant::now() < when) {
+            return false;
+        }
         let Some(store) = &self.store else {
             return true;
         };
-        if !self
-            .entries
-            .iter()
-            .any(|entry| entry.pending_save.is_some())
-        {
-            return true;
-        }
-        match store.edit(|snapshot| {
-            let mut changed = false;
-            for entry in &self.entries {
-                let Some(update) = entry.pending_save else {
-                    continue;
-                };
-                if entry.clear_id.as_ref() != Some(&snapshot.clear_id) {
-                    continue;
+        let current = match store.flush(self.entries.iter().rev(), &self.removed) {
+            Ok(id) => id,
+            Err(error) => {
+                if error.kind() != io::ErrorKind::WouldBlock {
+                    if !self.load_failed {
+                        eprintln!("VoicePort could not save recent dictations.");
+                    }
+                    self.load_failed = true;
+                    self.retry_at = Some(Instant::now() + Duration::from_millis(500));
                 }
-                if let Some(saved) = snapshot
-                    .entries
-                    .iter_mut()
-                    .find(|saved| saved.metadata.id == entry.metadata.id)
-                {
-                    let repasted = saved.repasted || entry.repasted;
-                    *saved = entry.clone();
-                    saved.repasted = repasted;
-                    changed = true;
-                } else if update == SaveEntry::Insert {
-                    snapshot.entries.push_back(entry.clone());
-                    changed = true;
-                }
+                return false;
             }
-            (changed, ())
-        }) {
-            Ok(()) => self.load_failed = false,
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => return false,
-            Err(_) => eprintln!("VoicePort could not save recent dictations."),
-        }
-        for entry in &mut self.entries {
-            entry.pending_save = None;
-        }
+        };
+        self.removed.clear();
+        self.dirty = false;
+        self.retry_at = None;
+        self.entries.retain_mut(|entry| {
+            if entry.clear_id.as_ref().is_some_and(|id| id != &current) {
+                return false;
+            }
+            if entry.pending_save.take().is_some() {
+                entry.text = None;
+            }
+            true
+        });
+        self.revision += 1;
+        self.load_failed = self.entries.iter().any(|entry| entry.clear_id.is_none());
         true
     }
 
     fn clear(&mut self) -> io::Result<usize> {
-        if let Some(store) = &self.store {
-            store.clear()?;
+        let removed = if let Some(store) = &self.store {
+            store.clear()?
+                + self
+                    .entries
+                    .iter()
+                    .filter(|entry| {
+                        entry.awaiting_delivery
+                            || entry.clear_id.is_none()
+                            || entry.pending_save == Some(SaveEntry::Insert)
+                    })
+                    .count()
         } else if self.load_failed {
-            // An unresolved profile can still have history on disk. Do not
-            // report it cleared when we couldn't even locate its snapshot.
-            return Err(std::io::ErrorKind::NotFound.into());
-        }
+            return Err(io::ErrorKind::NotFound.into());
+        } else {
+            self.entries.len()
+        };
         self.candidate = None;
         self.load_failed = false;
-        let removed = self.entries.len();
+        self.dirty = false;
+        self.removed.clear();
         self.entries.clear();
+        self.revision += 1;
         Ok(removed)
     }
 
@@ -229,7 +245,7 @@ impl RecentDictations {
         if text.trim().is_empty() {
             return;
         }
-        let text = (text.len() <= MAX_ENTRY_BYTES).then(|| text.to_owned());
+        let text = Some(text.to_owned());
         let elapsed = SystemTime::UNIX_EPOCH.elapsed().unwrap_or_default();
         #[cfg(debug_assertions)]
         let elapsed = self.fixture_completion_time.unwrap_or(elapsed);
@@ -238,7 +254,7 @@ impl RecentDictations {
             nanos_within_ms: elapsed.subsec_nanos() % 1_000_000,
             host_tick: host_clock_nanos(),
         };
-        self.entries.push_front(Entry {
+        let entry = Entry {
             generation: Some(generation),
             awaiting_delivery,
             clear_id: candidate.clear_id,
@@ -257,29 +273,31 @@ impl RecentDictations {
             text,
             possible_duplicate,
             repasted: false,
-        });
-        enforce_limits(&mut self.entries);
+        };
+        let index = self
+            .entries
+            .partition_point(|other| other.order_key() > entry.order_key());
+        self.entries.insert(index, entry);
+        self.revision += 1;
         if !awaiting_delivery {
-            self.save_entry(0, SaveEntry::Insert);
+            self.save_entry(index, SaveEntry::Insert);
         }
     }
 
     fn remove_sensitive_entry(&mut self, index: usize) {
         let entry = self.entries.remove(index).expect("retained entry");
-        if !entry.awaiting_delivery
-            && let Some(store) = &self.store
-            && store
-                .edit(|snapshot| {
-                    let before = snapshot.entries.len();
-                    snapshot
-                        .entries
-                        .retain(|saved| saved.metadata.id != entry.metadata.id);
-                    (snapshot.entries.len() != before, ())
-                })
-                .is_err()
-        {
-            eprintln!("VoicePort could not remove a recent dictation.");
+        self.revision += 1;
+        if !entry.awaiting_delivery && self.store.is_some() {
+            self.removed.push(entry.metadata.id);
+            self.dirty = true;
+            self.flush();
         }
+    }
+}
+
+impl Entry {
+    fn order_key(&self) -> (u64, Option<CompletionOrder>) {
+        (self.metadata.created_at_unix_ms, self.completion_order)
     }
 }
 
@@ -292,14 +310,11 @@ fn sanitize(entries: &mut VecDeque<Entry>) {
         {
             return false;
         }
-        entry.text = entry
-            .text
-            .take()
-            .filter(|text| !text.trim().is_empty() && text.len() <= MAX_ENTRY_BYTES);
+        entry.text = entry.text.take().filter(|text| !text.trim().is_empty());
         entry.metadata.text_available = entry.text.is_some();
         true
     });
-    order_and_limit(entries);
+    order(entries);
 }
 
 fn host_clock_nanos() -> u64 {
@@ -314,28 +329,15 @@ fn host_clock_nanos() -> u64 {
     }
 }
 
-fn order_and_limit(entries: &mut VecDeque<Entry>) {
+fn order(entries: &mut VecDeque<Entry>) {
     // Stable sort retains the original order for legacy records sharing a
     // millisecond, or records with identical completion readings.
-    entries.make_contiguous().sort_by_key(|entry| {
-        std::cmp::Reverse((entry.metadata.created_at_unix_ms, entry.completion_order))
-    });
-    enforce_limits(entries);
+    entries
+        .make_contiguous()
+        .sort_by_key(|entry| std::cmp::Reverse(entry.order_key()));
 }
 
-fn enforce_limits(entries: &mut VecDeque<Entry>) {
-    let mut bytes = 0;
-    let keep = entries
-        .iter()
-        .take(MAX_ENTRIES)
-        .take_while(|entry| {
-            bytes += entry.text.as_ref().map_or(0, String::len);
-            bytes <= MAX_TOTAL_BYTES
-        })
-        .count();
-    entries.truncate(keep);
-}
-
+#[derive(Clone, Copy)]
 pub(crate) enum ApplicationFilter<'a> {
     Any,
     Unknown,
@@ -356,66 +358,62 @@ impl Controller {
     }
 
     pub(crate) fn list_recent_dictations(&self, limit: usize) -> Vec<RecentDictationMetadata> {
-        self.search_recent_dictations(limit, "", None, ApplicationFilter::Any)
+        self.recent_dictations
+            .entries
+            .iter()
+            .take(limit)
+            .map(|e| e.metadata.clone())
+            .collect()
     }
 
     pub(crate) fn has_recent_dictations(&self) -> bool {
         !self.recent_dictations.entries.is_empty()
     }
 
-    pub(crate) fn search_recent_dictations(
-        &self,
-        limit: usize,
-        query: &str,
-        delivery: Option<HistoryDelivery>,
-        application: ApplicationFilter<'_>,
-    ) -> Vec<RecentDictationMetadata> {
-        let query = query.trim();
-        let query = (!query.is_empty()).then(|| NSString::from_str(query));
-        self.recent_dictations
-            .entries
-            .iter()
-            .filter(|entry| {
-                delivery.is_none_or(|filter| entry.metadata.delivery_filter() == filter)
-            })
-            .filter(|entry| match application {
-                ApplicationFilter::Any => true,
-                ApplicationFilter::Unknown => entry.metadata.application_bundle_id.is_none(),
-                ApplicationFilter::Bundle(id) => {
-                    entry.metadata.application_bundle_id.as_deref() == Some(id)
-                }
-            })
-            .filter(|entry| {
-                query.as_ref().is_none_or(|query| {
-                    entry.text.as_deref().is_some_and(|text| {
-                        // Search original ranges, so a query cannot match half of ß → ss.
-                        NSString::from_str(text)
-                            .rangeOfString_options(
-                                query,
-                                NSStringCompareOptions::CaseInsensitiveSearch,
-                            )
-                            .length
-                            > 0
-                    })
-                })
-            })
-            .take(limit)
-            .map(|entry| entry.metadata.clone())
-            .collect()
+    pub(crate) fn history_revision(&self) -> u64 {
+        self.recent_dictations.revision
+    }
+
+    pub(crate) fn history_storage_error(&self) -> bool {
+        self.recent_dictations.load_failed
     }
 
     pub(crate) fn recent_dictation_metadata(&self, id: &str) -> Option<&RecentDictationMetadata> {
         self.recent_dictation_entry(id).map(|entry| &entry.metadata)
     }
 
-    /// A missing, cleared, evicted, or oversized entry has no text.
-    pub(crate) fn read_recent_dictation(&self, id: &str) -> Option<&str> {
-        self.recent_dictation_entry(id)?.text.as_deref()
+    pub(crate) fn read_recent_dictation(&self, id: &str) -> Option<String> {
+        let entry = self.recent_dictation_entry(id)?;
+        entry
+            .text
+            .clone()
+            .or_else(|| self.recent_dictations.store.as_ref()?.text(id).ok())
     }
 
-    pub(crate) fn recent_dictation_for_copy(&self, id: &str) -> Option<(Option<u64>, &str)> {
+    pub(crate) fn history_text_chunk(
+        &self,
+        id: &str,
+        offset: usize,
+        limit: usize,
+    ) -> io::Result<(String, usize)> {
+        let entry = self
+            .recent_dictation_entry(id)
+            .ok_or(io::ErrorKind::NotFound)?;
+        if let Some(text) = &entry.text {
+            let end = text.floor_char_boundary(offset.saturating_add(limit).min(text.len()));
+            let part = text.get(offset..end).ok_or(io::ErrorKind::InvalidInput)?;
+            return Ok((part.to_owned(), text.len()));
+        }
+        self.recent_dictations
+            .store
+            .as_ref()
+            .ok_or(io::ErrorKind::NotFound)?
+            .text_chunk(id, offset, limit)
+    }
+
+    pub(crate) fn recent_dictation_for_copy(&self, id: &str) -> Option<(Option<u64>, String)> {
         let entry = self.recent_dictation_entry(id)?;
-        Some((entry.generation, entry.text.as_deref()?))
+        Some((entry.generation, self.read_recent_dictation(id)?))
     }
 
     fn recent_dictation_entry(&self, id: &str) -> Option<&Entry> {
@@ -488,7 +486,13 @@ impl Controller {
                 clear_id: history
                     .store
                     .as_ref()
-                    .and_then(|store| store.begin_dictation().ok()),
+                    .and_then(|store| match store.begin_dictation() {
+                        Ok(id) => Some(id),
+                        Err(_) => {
+                            history.load_failed = true;
+                            None
+                        }
+                    }),
             });
     }
 
@@ -570,6 +574,9 @@ impl Controller {
             metadata.delivery = receipt.delivery;
             metadata.method = receipt.method;
             metadata.failure_stage = receipt.failure_stage;
+            if changed {
+                self.recent_dictations.revision += 1;
+            }
             if changed && !awaiting_delivery {
                 self.recent_dictations.save_entry(
                     index,
@@ -606,11 +613,11 @@ impl Controller {
     }
 }
 
-/// Metadata paired with a borrowed, already retained result.
+/// Borrow the visible result, or own just the selected history body.
 pub(super) struct LatestResult<'a> {
     pub generation: Option<u64>,
     pub history_id: Option<&'a str>,
-    pub text: &'a str,
+    pub text: std::borrow::Cow<'a, str>,
     pub possible_duplicate: bool,
 }
 
@@ -663,19 +670,23 @@ impl Controller {
             return Some(LatestResult {
                 generation: Some(generation),
                 history_id: entry.map(|entry| entry.metadata.id.as_str()),
-                text: &self.transcript,
+                text: std::borrow::Cow::Borrowed(&self.transcript),
                 possible_duplicate: history.repasted_visible == Some(generation)
                     || original_may_be_partial(&receipt),
             });
         }
-        history.entries.iter().find_map(|entry| {
-            Some(LatestResult {
-                generation: entry.generation,
-                history_id: Some(entry.metadata.id.as_str()),
-                text: entry.text.as_deref()?,
-                possible_duplicate: entry.possible_duplicate || entry.repasted,
+        history
+            .entries
+            .iter()
+            .find(|e| e.metadata.text_available)
+            .and_then(|entry| {
+                Some(LatestResult {
+                    generation: entry.generation,
+                    history_id: Some(entry.metadata.id.as_str()),
+                    text: std::borrow::Cow::Owned(self.read_recent_dictation(&entry.metadata.id)?),
+                    possible_duplicate: entry.possible_duplicate || entry.repasted,
+                })
             })
-        })
     }
 
     /// Claim a persisted result before attempting a write to the input field.
@@ -683,33 +694,12 @@ impl Controller {
         let Some(store) = &self.recent_dictations.store else {
             return Ok(true);
         };
-        store
-            .edit(|snapshot| {
-                let Some(entry) = snapshot.entries.iter_mut().find(|e| e.metadata.id == id) else {
-                    return (false, None);
-                };
-                if entry.repasted || entry.possible_duplicate {
-                    return (false, Some(false));
-                }
-                entry.repasted = true;
-                (true, Some(true))
-            })?
-            .ok_or_else(|| io::ErrorKind::NotFound.into())
+        store.repaste(id, true)
     }
 
     pub(super) fn release_repaste(&self, id: &str) {
         if let Some(store) = &self.recent_dictations.store
-            && store
-                .edit(|snapshot| {
-                    let entry = snapshot.entries.iter_mut().find(|e| e.metadata.id == id);
-                    if let Some(entry) = entry {
-                        entry.repasted = false;
-                        (true, ())
-                    } else {
-                        (false, ())
-                    }
-                })
-                .is_err()
+            && store.repaste(id, false).is_err()
         {
             eprintln!("VoicePort could not release a recent dictation repaste reservation.");
         }

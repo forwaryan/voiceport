@@ -48,7 +48,9 @@ fn may_have_written(receipt: DeliveryReceipt) -> bool {
 
 impl Controller {
     pub(crate) fn has_latest_result(&self) -> bool {
-        self.incomplete_result().is_some() || self.latest_result().is_some()
+        self.incomplete_result().is_some()
+            || self.has_readable_history()
+            || self.latest_result().is_some()
     }
 
     fn incomplete_result(&self) -> Option<u64> {
@@ -162,8 +164,8 @@ impl Controller {
         };
         let generation = result.generation;
         let possible_duplicate = result.possible_duplicate;
-        let current = generation.is_some_and(|g| self.is_current_final_text(g, result.text));
-        if !copy(result.text) {
+        let current = generation.is_some_and(|g| self.is_current_final_text(g, &result.text));
+        if !copy(&result.text) {
             if let Some(generation) = generation {
                 self.trace_copy(generation, CopyKind::Final, Outcome::Failed);
             }
@@ -214,7 +216,7 @@ impl Controller {
         if result.possible_duplicate {
             return self.reject_duplicate_repaste(generation);
         }
-        let text = result.text.to_owned();
+        let text = result.text.into_owned();
         let history_id = result.history_id.map(str::to_owned);
         self.latest_output.history_id = history_id.clone();
         self.latest_output.generation = generation;

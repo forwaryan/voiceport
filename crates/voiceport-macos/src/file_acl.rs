@@ -12,6 +12,7 @@ const ACL_EXTENDED_DENY: libc::c_uint = 2;
 
 unsafe extern "C" {
     fn acl_get_fd_np(fd: RawFd, acl_type: libc::c_uint) -> *mut libc::c_void;
+    fn acl_get_link_np(path: *const libc::c_char, acl_type: libc::c_uint) -> *mut libc::c_void;
     fn acl_valid(acl: *mut libc::c_void) -> libc::c_int;
     fn acl_get_entry(
         acl: *mut libc::c_void,
@@ -95,6 +96,25 @@ pub(super) fn has_no_acl_grants(fd: RawFd) -> io::Result<bool> {
     match read_acl(fd)? {
         Some(acl) => acl.has_only_denials(),
         None => Ok(true),
+    }
+}
+
+// Closing an independently opened fd would drop this process's SQLite locks.
+// Use a non-following path check together with lstat and SQLITE_OPEN_NOFOLLOW.
+pub(crate) fn has_no_extended_acl_at(path: &std::path::Path) -> io::Result<bool> {
+    use std::os::unix::ffi::OsStrExt;
+    let name = std::ffi::CString::new(path.as_os_str().as_bytes())?;
+    let acl = unsafe { acl_get_link_np(name.as_ptr(), ACL_TYPE_EXTENDED) };
+    if let Some(acl) = NonNull::new(acl) {
+        let acl = Acl(acl);
+        acl.validate()?;
+        return Ok(acl.entry(ACL_FIRST_ENTRY)?.is_none());
+    }
+    let error = io::Error::last_os_error();
+    if error.raw_os_error() == Some(libc::ENOENT) {
+        Ok(true)
+    } else {
+        Err(error)
     }
 }
 

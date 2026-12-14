@@ -1589,7 +1589,7 @@ pub fn run() {
     if let [flag, directory, rest @ ..] = arguments.as_slice()
         && matches!(
             flag.as_str(),
-            "--quick-panel-fixture" | "--quick-panel-readiness-fixture"
+            "--quick-panel-fixture" | "--quick-panel-readiness-fixture" | "--history-fixture"
         )
         && rest.len() <= 1
     {
@@ -1600,6 +1600,7 @@ pub fn run() {
                 std::path::Path::new(directory),
                 rest.first().map(std::path::Path::new),
                 flag == "--quick-panel-readiness-fixture",
+                flag == "--history-fixture",
             )
         });
         return;

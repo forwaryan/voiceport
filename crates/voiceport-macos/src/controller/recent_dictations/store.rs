@@ -1,49 +1,43 @@
-//! A private, bounded snapshot in the same profile as the source configuration.
-use super::{Entry, order_and_limit, sanitize};
+//! Private profile history. The in-memory index and the `entries` table contain
+//! metadata only. Bodies are immutable and looked up by stable ID on demand.
+use super::{Entry, SaveEntry, order, sanitize, sqlite::Database};
 use crate::file_acl::has_no_extended_acl;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use std::{
     cell::Cell,
     collections::VecDeque,
-    ffi::CString,
-    fs::{DirBuilder, File, OpenOptions, Permissions},
-    io::{self, Read, Write},
-    os::fd::{AsRawFd, FromRawFd},
-    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
+    fs::{self, DirBuilder, File, OpenOptions},
+    io::{self, Read},
+    os::{
+        fd::AsRawFd,
+        unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
+    },
     path::{Path, PathBuf},
 };
 use uuid::Uuid;
 
-const FILE_NAME: &std::ffi::CStr = c"recent-dictations-v1.json";
-// Account for JSON escaping and metadata in addition to the retained text budget.
-const MAX_FILE_BYTES: usize = 1024 * 1024;
+#[cfg(test)]
+#[path = "store_tests.rs"]
+mod tests;
 
-pub(super) type ClearId = Option<String>;
-
-#[derive(Default, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub(super) struct Snapshot {
-    #[serde(deserialize_with = "Deserialize::deserialize")]
-    pub(super) clear_id: ClearId,
-    pub(super) entries: VecDeque<Entry>,
-}
-
-impl Snapshot {
-    fn cleared() -> Self {
-        Self {
-            clear_id: Some(Uuid::new_v4().to_string()),
-            entries: VecDeque::new(),
-        }
-    }
-}
+const LEGACY: &str = "recent-dictations-v1.json";
+const DATABASE: &str = "recent-dictations-v2.sqlite3";
+// This is the old writer's maximum *snapshot* size. Never applied to new text.
+const LEGACY_BYTES: u64 = 1024 * 1024;
+pub(super) type ClearId = String;
 
 #[derive(Deserialize)]
 #[serde(untagged)]
-enum StoredSnapshot {
-    Current(Snapshot),
-    Legacy(VecDeque<Entry>),
+enum Legacy {
+    Snapshot {
+        #[serde(rename = "clearId", deserialize_with = "Deserialize::deserialize")]
+        clear_id: Option<String>,
+        entries: VecDeque<Entry>,
+    },
+    Array(VecDeque<Entry>),
 }
 
+#[derive(Clone)]
 pub(super) struct Store {
     parent: PathBuf,
     directory_id: Cell<Option<(u64, u64)>>,
@@ -51,12 +45,15 @@ pub(super) struct Store {
 
 impl Store {
     pub(super) fn for_sources(sources: &Path) -> io::Result<Self> {
-        let path = sources.with_file_name(FILE_NAME.to_str().unwrap());
-        if !path.is_absolute() || path == sources {
+        if !sources.is_absolute()
+            || sources
+                .file_name()
+                .is_none_or(|name| name == LEGACY || name == DATABASE)
+        {
             return Err(io::ErrorKind::InvalidInput.into());
         }
         Ok(Self {
-            parent: path.parent().expect("absolute history file path").into(),
+            parent: sources.parent().unwrap().into(),
             directory_id: Cell::new(None),
         })
     }
@@ -78,83 +75,11 @@ impl Store {
         Ok(directory)
     }
 
-    pub(super) fn load(&self) -> io::Result<Snapshot> {
-        let directory = match self.open_directory() {
-            Err(error) if self.new_profile(&error) => return Ok(Snapshot::default()),
-            result => result?,
-        };
-        match Self::read(&directory) {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Snapshot::default()),
-            result => result,
-        }
-    }
-
-    fn new_profile(&self, error: &io::Error) -> bool {
-        self.directory_id.get().is_none() && error.kind() == io::ErrorKind::NotFound
-    }
-
-    pub(super) fn begin_dictation(&self) -> io::Result<ClearId> {
-        let directory = match self.open_directory() {
-            Err(error) if self.new_profile(&error) => {
-                DirBuilder::new()
-                    .recursive(true)
-                    .mode(0o700)
-                    .create(&self.parent)?;
-                self.open_directory()?
-            }
-            result => result?,
-        };
-        match Self::read(&directory) {
-            Ok(snapshot) => return Ok(snapshot.clear_id),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                return self.initialize_missing(&directory);
-            }
-            Err(error) if error.kind() != io::ErrorKind::InvalidData => return Err(error),
-            Err(_) => {}
-        }
-        // Replacing a damaged file (unlike creating a missing one) must
-        // synchronize with other writers. Recheck in case it was repaired.
-        directory.try_lock()?;
-        match Self::read(&directory) {
-            Ok(snapshot) => Ok(snapshot.clear_id),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                self.initialize_missing(&directory)
-            }
-            Err(error) if error.kind() == io::ErrorKind::InvalidData => {
-                let snapshot = Snapshot::cleared();
-                self.publish(&directory, &snapshot, 0)?;
-                Ok(snapshot.clear_id)
-            }
-            Err(error) => Err(error),
-        }
-    }
-
-    fn initialize_missing(&self, directory: &File) -> io::Result<ClearId> {
-        // Only a fresh dictation may initialize a missing snapshot. Publish
-        // empty data without waiting for the lock, but never replace a peer's
-        // snapshot (including a clear marker) published in the meantime.
-        let snapshot = Snapshot::cleared();
-        match self.publish(directory, &snapshot, libc::RENAME_EXCL) {
-            Ok(()) => Ok(snapshot.clear_id),
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                Self::read(directory).map(|snapshot| snapshot.clear_id)
-            }
-            Err(error) => Err(error),
-        }
-    }
-
-    fn read(directory: &File) -> io::Result<Snapshot> {
-        let fd = unsafe {
-            libc::openat(
-                directory.as_raw_fd(),
-                FILE_NAME.as_ptr(),
-                libc::O_RDONLY | libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            )
-        };
-        if fd < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let file = unsafe { File::from_raw_fd(fd) };
+    fn private_file(&self, name: &str) -> io::Result<File> {
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(self.parent.join(name))?;
         let metadata = file.metadata()?;
         if !metadata.is_file()
             || metadata.uid() != unsafe { libc::geteuid() }
@@ -164,124 +89,325 @@ impl Store {
         {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
-        if metadata.len() > MAX_FILE_BYTES as u64 {
-            return Err(io::ErrorKind::InvalidData.into());
+        Ok(file)
+    }
+
+    fn database(&self, write: bool) -> io::Result<Database> {
+        self.open_directory()?;
+        let parent = self.parent.canonicalize()?;
+        for suffix in ["", "-journal", "-wal", "-shm"] {
+            let path = parent.join(format!("{DATABASE}{suffix}"));
+            let metadata = match fs::symlink_metadata(&path) {
+                Err(e) if !suffix.is_empty() && e.kind() == io::ErrorKind::NotFound => continue,
+                other => other?,
+            };
+            if !metadata.is_file()
+                || metadata.uid() != unsafe { libc::geteuid() }
+                || metadata.mode() & 0o077 != 0
+                || metadata.nlink() != 1
+                || !crate::file_acl::has_no_extended_acl_at(&path)?
+            {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
         }
-        let mut bytes = Vec::new();
-        file.take(MAX_FILE_BYTES as u64 + 1)
-            .read_to_end(&mut bytes)?;
-        if bytes.len() > MAX_FILE_BYTES {
-            return Err(io::ErrorKind::InvalidData.into());
+        Database::open(&parent.join(DATABASE), write)
+    }
+
+    fn import(&self, dir: &File) -> io::Result<()> {
+        if !self.parent.join(LEGACY).try_exists()? {
+            return Ok(());
         }
-        let mut snapshot = match serde_json::from_slice(&bytes) {
-            Ok(StoredSnapshot::Current(snapshot)) => snapshot,
-            Ok(StoredSnapshot::Legacy(entries)) => Snapshot {
-                entries,
-                ..Snapshot::default()
-            },
-            Err(error) => return Err(io::Error::new(io::ErrorKind::InvalidData, error)),
+        dir.try_lock()?;
+        let file = match self.private_file(LEGACY) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            other => other?,
         };
-        if snapshot
-            .clear_id
-            .as_deref()
-            .is_some_and(|id| Uuid::parse_str(id).is_err())
-        {
-            return Err(io::ErrorKind::InvalidData.into());
+        match self.database(false) {
+            Ok(db) => {
+                epoch(&db)?;
+            } // Published before a crash. Never import twice.
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                let mut bytes = Vec::new();
+                file.take(LEGACY_BYTES + 1).read_to_end(&mut bytes)?;
+                if bytes.len() as u64 > LEGACY_BYTES {
+                    return Err(io::ErrorKind::InvalidData.into());
+                }
+                let (id, mut entries) =
+                    match serde_json::from_slice(&bytes).map_err(|_| io::ErrorKind::InvalidData)? {
+                        Legacy::Snapshot { clear_id, entries } => (clear_id, entries),
+                        Legacy::Array(entries) => (None, entries),
+                    };
+                if id.as_ref().is_some_and(|id| Uuid::parse_str(id).is_err()) {
+                    return Err(io::ErrorKind::InvalidData.into());
+                }
+                sanitize(&mut entries);
+                self.initialize(dir, id, &entries)?;
+            }
+            Err(e) => return Err(e),
         }
-        sanitize(&mut snapshot.entries);
-        Ok(snapshot)
+        // The fully committed database is authoritative before removing v1.
+        fs::remove_file(self.parent.join(LEGACY))?;
+        dir.sync_all()
     }
 
-    pub(super) fn edit<R>(&self, update: impl FnOnce(&mut Snapshot) -> (bool, R)) -> io::Result<R> {
-        let directory = self.open_directory()?;
-        // Lock the directory inode because every successful edit replaces the file.
-        directory.try_lock()?;
-        let mut snapshot = Self::read(&directory)?;
-        let (changed, result) = update(&mut snapshot);
-        if changed {
-            order_and_limit(&mut snapshot.entries);
-            self.publish(&directory, &snapshot, 0)?;
-        }
-        Ok(result)
-    }
-
-    pub(super) fn clear(&self) -> io::Result<()> {
-        let directory = self.open_directory()?;
-        directory.try_lock()?;
-        // An empty snapshot durably invalidates candidates started before this clear.
-        self.publish(&directory, &Snapshot::cleared(), 0)
+    fn initialize(
+        &self,
+        dir: &File,
+        id: Option<String>,
+        entries: &VecDeque<Entry>,
+    ) -> io::Result<()> {
+        self.publish(dir, id, entries, false)
     }
 
     fn publish(
         &self,
-        directory: &File,
-        snapshot: &Snapshot,
-        rename_flags: libc::c_uint,
+        dir: &File,
+        id: Option<String>,
+        entries: &VecDeque<Entry>,
+        replace_damaged: bool,
     ) -> io::Result<()> {
-        let bytes = serde_json::to_vec(snapshot)?;
-        if bytes.len() > MAX_FILE_BYTES {
-            return Err(io::ErrorKind::InvalidData.into());
+        let temp = tempfile::Builder::new()
+            .prefix(".history-")
+            .tempfile_in(self.parent.canonicalize()?)?;
+        if !has_no_extended_acl(temp.as_raw_fd())? {
+            return Err(io::ErrorKind::PermissionDenied.into());
         }
-        let name = CString::new(format!(".recent-dictations-{}.tmp", Uuid::new_v4())).unwrap();
-        let dir = directory.as_raw_fd();
-        let fd = unsafe {
-            libc::openat(
-                dir,
-                name.as_ptr(),
-                libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_CLOEXEC,
-                0o600 as libc::c_int,
-            )
+        let db = Database::open(temp.path(), true)?;
+        db.run(c"BEGIN IMMEDIATE", &[])?;
+        db.run(c"CREATE TABLE state (clear_id TEXT NOT NULL)", &[])?;
+        db.run(
+            c"INSERT INTO state VALUES (?)",
+            &[&id.unwrap_or_else(new_id)],
+        )?;
+        db.run(c"CREATE TABLE entries (id TEXT UNIQUE NOT NULL, info TEXT NOT NULL, repasted INTEGER NOT NULL)", &[])?;
+        db.run(
+            c"CREATE TABLE bodies (id TEXT PRIMARY KEY, body TEXT NOT NULL) WITHOUT ROWID",
+            &[],
+        )?;
+        for entry in entries.iter().rev() {
+            save(&db, entry, SaveEntry::Insert)?;
+        }
+        db.run(c"COMMIT", &[])?;
+        drop(db);
+        temp.as_file().sync_all()?;
+        self.open_directory()?;
+        // A peer can initialize or clear while the very first dictation starts.
+        // Publish without replacement, even if the directory lock is busy.
+        if replace_damaged {
+            temp.persist(self.parent.join(DATABASE))
+                .map_err(|e| e.error)?;
+            return dir.sync_all();
+        }
+        match temp.persist_noclobber(self.parent.join(DATABASE)) {
+            Ok(_) => dir.sync_all(),
+            Err(e) if e.error.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+            Err(e) => Err(e.error),
+        }
+    }
+
+    pub(super) fn load(&self) -> io::Result<VecDeque<Entry>> {
+        let directory = match self.open_directory() {
+            Err(e) if self.directory_id.get().is_none() && e.kind() == io::ErrorKind::NotFound => {
+                return Ok(VecDeque::new());
+            }
+            result => result?,
         };
-        if fd < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let mut temporary = unsafe { File::from_raw_fd(fd) };
-        let result = (|| {
-            temporary.set_permissions(Permissions::from_mode(0o600))?;
-            if !has_no_extended_acl(temporary.as_raw_fd())? {
-                return Err(io::ErrorKind::PermissionDenied.into());
+        self.import(&directory)?;
+        let db = match self.database(false) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(VecDeque::new()),
+            other => other?,
+        };
+        let mut entries = VecDeque::new();
+        db.run(c"BEGIN", &[])?;
+        let id = epoch(&db)?;
+        db.query(
+            c"SELECT info, repasted FROM entries ORDER BY rowid DESC",
+            &[],
+            |info, repasted| {
+                let mut entry: Entry =
+                    serde_json::from_str(info).map_err(|_| io::ErrorKind::InvalidData)?;
+                entry.repasted = repasted == "1";
+                entry.clear_id = Some(id.clone());
+                entries.push_back(entry);
+                Ok(())
+            },
+        )?;
+        order(&mut entries);
+        Ok(entries)
+    }
+
+    pub(super) fn begin_dictation(&self) -> io::Result<ClearId> {
+        let directory = match self.open_directory() {
+            Err(e) if self.directory_id.get().is_none() && e.kind() == io::ErrorKind::NotFound => {
+                DirBuilder::new()
+                    .recursive(true)
+                    .mode(0o700)
+                    .create(&self.parent)?;
+                self.open_directory()?
             }
-            temporary.write_all(&bytes)?;
-            temporary.sync_all()?;
-            self.open_directory()?;
-            if unsafe {
-                libc::renameatx_np(dir, name.as_ptr(), dir, FILE_NAME.as_ptr(), rename_flags)
-            } != 0
-            {
-                return Err(io::Error::last_os_error());
+            result => result?,
+        };
+        self.import(&directory)?;
+        let db = match self.database(false) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                self.initialize(&directory, None, &VecDeque::new())?;
+                self.database(false)?
             }
-            Ok(())
-        })();
-        if result.is_err() {
-            unsafe { libc::unlinkat(dir, name.as_ptr(), 0) };
+            result => result?,
+        };
+        epoch(&db)
+    }
+
+    pub(super) fn text(&self, id: &str) -> io::Result<String> {
+        let mut text = None;
+        self.database(false)?.query(
+            c"SELECT body, id FROM bodies WHERE id=?",
+            &[id],
+            |body, _| {
+                text = Some(body.to_owned());
+                Ok(())
+            },
+        )?;
+        text.ok_or_else(|| io::ErrorKind::NotFound.into())
+    }
+
+    pub(super) fn text_chunk(
+        &self,
+        id: &str,
+        offset: usize,
+        limit: usize,
+    ) -> io::Result<(String, usize)> {
+        self.database(false)?.text_chunk(id, offset, limit)
+    }
+
+    pub(super) fn scan(&self, row: impl FnMut(&str, &str) -> io::Result<()>) -> io::Result<()> {
+        self.database(false)?
+            .query(c"SELECT id, body FROM bodies", &[], row)
+    }
+
+    fn write<T>(&self, action: impl FnOnce(&Database) -> io::Result<T>) -> io::Result<T> {
+        let dir = self.open_directory()?;
+        dir.try_lock()?;
+        self.write_locked(&dir, action)
+    }
+
+    fn write_locked<T>(
+        &self,
+        _directory: &File,
+        action: impl FnOnce(&Database) -> io::Result<T>,
+    ) -> io::Result<T> {
+        let db = self.database(true)?;
+        db.run(c"BEGIN IMMEDIATE", &[])?;
+        let value = action(&db)?;
+        self.open_directory()?;
+        db.run(c"COMMIT", &[])?;
+        Ok(value)
+    }
+
+    pub(super) fn flush<'a>(
+        &self,
+        pending: impl Iterator<Item = &'a Entry>,
+        removed: &[String],
+    ) -> io::Result<ClearId> {
+        self.write(|db| {
+            let current = epoch(db)?;
+            for id in removed {
+                db.run(c"DELETE FROM entries WHERE id=?", &[id])?;
+                db.run(c"DELETE FROM bodies WHERE id=?", &[id])?;
+            }
+            for entry in pending {
+                if let Some(update) = entry.pending_save
+                    && entry.clear_id.as_ref() == Some(&current)
+                {
+                    save(db, entry, update)?;
+                }
+            }
+            Ok(current)
+        })
+    }
+
+    pub(super) fn clear(&self) -> io::Result<usize> {
+        let dir = self.open_directory()?;
+        dir.try_lock()?;
+        match self.database(false).and_then(|db| epoch(&db)) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                self.initialize(&dir, None, &VecDeque::new())?
+            }
+            // Only explicit clear may replace an unreadable database.
+            Err(e) if e.kind() == io::ErrorKind::InvalidData => {
+                self.publish(&dir, None, &VecDeque::new(), true)?
+            }
+            Err(e) => return Err(e),
+            Ok(_) => {}
         }
-        result?;
-        directory.sync_all()
+        self.write_locked(&dir, |db| {
+            if self.parent.join(LEGACY).try_exists()? {
+                self.private_file(LEGACY)?;
+                fs::remove_file(self.parent.join(LEGACY))?;
+                dir.sync_all()?;
+            }
+            db.run(c"UPDATE state SET clear_id=?", &[&new_id()])?;
+            db.run(c"DELETE FROM bodies", &[])?;
+            db.run(c"DELETE FROM entries", &[])
+        })
+    }
+
+    pub(super) fn repaste(&self, id: &str, reserve: bool) -> io::Result<bool> {
+        self.write(|db| {
+            let mut allowed = None;
+            db.query(
+                c"SELECT info, repasted FROM entries WHERE id=?",
+                &[id],
+                |info, repasted| {
+                    let entry: Entry =
+                        serde_json::from_str(info).map_err(|_| io::ErrorKind::InvalidData)?;
+                    allowed = Some(!reserve || (repasted == "0" && !entry.possible_duplicate));
+                    Ok(())
+                },
+            )?;
+            if !allowed.ok_or(io::ErrorKind::NotFound)? {
+                return Ok(false);
+            }
+            db.run(
+                c"UPDATE entries SET repasted=? WHERE id=?",
+                &[if reserve { "1" } else { "0" }, id],
+            )?;
+            Ok(true)
+        })
     }
 }
 
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn exclusive_initialization_keeps_an_intervening_clear_marker() {
-        use super::*;
-        use std::fs;
+fn new_id() -> String {
+    Uuid::new_v4().to_string()
+}
 
-        let profile = tempfile::tempdir().unwrap();
-        let store = Store::for_sources(&profile.path().join("sources.json")).unwrap();
-        let peer = Store::for_sources(&profile.path().join("sources.json")).unwrap();
-        let directory = store.open_directory().unwrap();
-        assert_eq!(
-            Store::read(&directory).err().unwrap().kind(),
-            io::ErrorKind::NotFound
-        );
-        peer.clear().unwrap();
-        let path = profile.path().join(FILE_NAME.to_str().unwrap());
-        let inode = fs::metadata(&path).unwrap().ino();
-        let clear_id = peer.load().unwrap().clear_id;
-        assert!(clear_id.is_some());
-        assert_eq!(store.initialize_missing(&directory).unwrap(), clear_id);
-        assert_eq!(fs::metadata(&path).unwrap().ino(), inode);
-        assert_eq!(fs::read_dir(profile.path()).unwrap().count(), 1);
+fn epoch(db: &Database) -> io::Result<ClearId> {
+    let mut result = None;
+    db.query(c"SELECT clear_id, 1 FROM state", &[], |id, _| {
+        if result.is_some() || Uuid::parse_str(id).is_err() {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        result = Some(id.to_owned());
+        Ok(())
+    })?;
+    result.ok_or_else(|| io::ErrorKind::InvalidData.into())
+}
+
+fn save(db: &Database, entry: &Entry, update: SaveEntry) -> io::Result<()> {
+    let id = &entry.metadata.id;
+    let info = serde_json::to_string(entry)?;
+    // Receipt changes must not rewrite text, resurrect a deleted record, or
+    // reset a reservation made in another process.
+    if update == SaveEntry::Insert {
+        db.run(c"INSERT INTO entries VALUES (?, ?, ?) ON CONFLICT(id) DO UPDATE SET info=excluded.info", &[id, &info, if entry.repasted {"1"} else {"0"}])?;
+        if let Some(text) = &entry.text {
+            db.run(
+                c"INSERT INTO bodies VALUES (?, ?) ON CONFLICT(id) DO NOTHING",
+                &[id, text],
+            )?;
+        }
+    } else {
+        db.run(c"UPDATE entries SET info=? WHERE id=?", &[&info, id])?;
     }
+    Ok(())
 }
