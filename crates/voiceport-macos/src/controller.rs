@@ -377,6 +377,9 @@ pub struct Controller {
     pub language: String,
     pub source_id: String,
     pub catalog: Catalog,
+    // A refresh can finish between UI ticks, even with identical catalog entries
+    // when only a borrowed model's verified availability changed.
+    pub(crate) catalog_revision: u64,
     pub source_tests: crate::source_tests::SourceTests,
     pub(crate) file_jobs: crate::file_transcription::Jobs,
     discovery: Option<Receiver<Catalog>>,
@@ -577,6 +580,7 @@ impl Controller {
             language: String::new(),
             source_id: CHATGPT.into(),
             catalog: Catalog::pending(CHATGPT),
+            catalog_revision: 0,
             source_tests: crate::source_tests::SourceTests::new(),
             file_jobs: crate::file_transcription::Jobs::default(),
             discovery: None,
@@ -2828,6 +2832,7 @@ impl Controller {
                 Ok(catalog) => {
                     self.source_tests.retain_catalog(&catalog.entries);
                     self.catalog = catalog;
+                    self.catalog_revision = self.catalog_revision.wrapping_add(1);
                     self.discovery = None;
                     self.catalog_refresh_failed = false;
                 }

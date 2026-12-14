@@ -57,6 +57,7 @@ pub(super) struct Page {
     queue_scroll: Retained<NSScrollView>,
     source: Retained<NSPopUpButton>,
     source_choice: RefCell<FileSourceChoice>,
+    source_catalog_revision: Cell<u64>,
     destination: Retained<NSTextField>,
     start: Retained<NSButton>,
     cancel: Retained<NSButton>,
@@ -396,6 +397,7 @@ impl Page {
             queue_scroll,
             source,
             source_choice: RefCell::default(),
+            source_catalog_revision: Cell::new(0),
             destination,
             start,
             cancel,
@@ -506,6 +508,8 @@ impl Page {
         );
         disambiguate_source_titles(&mut rows);
         picker::set_rows(&self.source, &rows);
+        self.source_catalog_revision
+            .set(controller.catalog_revision);
         match &*self.source_choice.borrow() {
             FileSourceChoice::Inherit => {}
             FileSourceChoice::Selected(id) => {
@@ -678,6 +682,7 @@ impl Page {
                 self.destination.setToolTip(None);
             } else if !controller.discovering()
                 && (self.source.numberOfItems() == 0
+                    || self.source_catalog_revision.get() != controller.catalog_revision
                     || *self.language.borrow() != controller.language)
             {
                 self.prepare_sources(controller);

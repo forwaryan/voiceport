@@ -376,7 +376,14 @@ fn gguf_selection(app: &NSApplication) {
         assert_eq!(page.local_plan().unwrap().target.source, id);
     };
     let blocked = || {
-        assert!(page.selection.borrow().is_some());
+        let selection = page.selection.borrow();
+        let file = selection.as_ref().unwrap();
+        assert_eq!(file.name, "first.wav");
+        assert!(!file.attempted);
+        assert!(matches!(
+            *page.source_choice.borrow(),
+            FileSourceChoice::Reselect
+        ));
         assert!(picker::selected_id(&page.source).is_none());
         assert!(page.plan.borrow().is_none() && !page.start.isEnabled());
         assert!(
@@ -398,14 +405,35 @@ fn gguf_selection(app: &NSApplication) {
     blocked();
     act(&page.start);
     blocked();
+    assert_eq!(page.source.numberOfItems(), 1);
     fixture.replace();
     fixture.refresh(true).unwrap();
-    page.source.removeAllItems(); // discovery clears the popup before replacing its rows
-    owner.with_controller(|c| page.refresh(c));
+    // Finish discovery before the next file-page tick. The entries themselves
+    // are unchanged and the page never sees the intermediate discovering state.
+    let complete_refresh = || {
+        owner.with_controller(|c| {
+            let reply = c.fixture_catalog_refresh();
+            reply.send(c.catalog.clone()).unwrap();
+            c.poll_with_start_gate(|_| false);
+            assert!(!c.discovering() && !c.busy());
+            assert_eq!(c.source_id, CHATGPT);
+            assert_eq!(c.language, "en");
+        });
+        owner.refresh_file_page();
+    };
+    complete_refresh();
     blocked();
-    choose(&[&urls[0]]);
+    assert_eq!(page.source.numberOfItems(), 2);
+    let menu = page.source.menu().unwrap();
+    owner.refresh_file_page();
     blocked();
+    assert!(std::ptr::eq(&*menu, &*page.source.menu().unwrap()));
+    assert_eq!(REQUESTS.load(Ordering::SeqCst), 0);
     select();
+    assert!(page.start.isEnabled());
+    complete_refresh();
+    assert_eq!(page.local_plan().unwrap().target.source, id);
+    assert_eq!(page.selection.borrow().as_ref().unwrap().name, "first.wav");
     assert!(page.start.isEnabled());
     choose(&[&urls[0], &urls[1]]);
     assert!(page.batch.borrow().is_some() && page.start.isEnabled());
@@ -416,7 +444,9 @@ fn gguf_selection(app: &NSApplication) {
         assert!(!c.busy());
     });
     assert_eq!(REQUESTS.load(Ordering::SeqCst), 0);
-    println!("PASS GGUF chooser: reselect required, local batch preserved, requests=0");
+    println!(
+        "PASS GGUF chooser: same-tick discovery, original WAV retained, explicit reselect, local batch preserved, requests=0"
+    );
 }
 
 pub fn isolated_file_transcription_regression(mtm: MainThreadMarker) {
