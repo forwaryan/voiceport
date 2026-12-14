@@ -5725,6 +5725,7 @@ pub(crate) mod stop_failure_regression {
                 menu_terminal_stop();
                 #[cfg(debug_assertions)]
                 {
+                    super::recent_dictations::fixture::verify_refused_shortcut_history();
                     super::recent_dictations::fixture::verify_update_result_protection();
                     super::dictation_workflow_tests::verify_manual_scene_history_and_repaste(true);
                 }

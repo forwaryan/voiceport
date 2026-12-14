@@ -333,6 +333,118 @@ pub(crate) fn set_saved_availability(sources: &std::path::Path, id: &str, availa
 }
 
 #[cfg(test)]
+pub(in crate::controller) fn verify_refused_shortcut_history() {
+    use super::{ApplicationFilter, RecentDictations, Store};
+    use crate::delivery::{AcceptanceFixture, HistoryFocus};
+    let profile = tempfile::tempdir().unwrap();
+    let open = || {
+        RecentDictations::open(Store::for_sources(&profile.path().join("sources.json")).unwrap())
+    };
+    let mut rig = SyntheticDictations::new();
+    rig.controller.recent_dictations = open();
+    rig.set_focus_safe(true);
+    let app = ApplicationTarget {
+        pid: crate::acceptance::tests::preferences().orca_pid,
+        bundle: "com.example.Editor".into(),
+    };
+    // Fill the first page before the refusal moves the oldest entry to page two.
+    for i in 1..=5 {
+        rig.set_completion_time(Duration::from_secs(i));
+        let (g, _) = rig.begin(true, false);
+        rig.finish(g, &format!("历史 {i}"));
+    }
+    let prior = rig.controller.list_recent_dictations(5);
+    assert_eq!(prior.len(), 5);
+    rig.set_completion_time(Duration::from_secs(6));
+    for (known, cancel) in [(true, false), (false, false), (true, true)] {
+        let fixture = if known {
+            AcceptanceFixture::read_only(82.)
+        } else {
+            AcceptanceFixture::window_only_refusal()
+        };
+        let counts = Rc::new(std::cell::Cell::new((0, 0)));
+        let c = &mut rig.controller;
+        c.automatic = true;
+        let (generation, _) = c
+            .prepare_gui_start(
+                GuiStartOrigin::Shortcut(Some(&app)),
+                None,
+                |delivery, expected, original| {
+                    // Simulate the original role check. A later readable field cannot grant history.
+                    original.history_focus =
+                        HistoryFocus::checked(expected, app.pid, &app.bundle, known);
+                    fixture.begin_shortcut(delivery, original, counts.clone())
+                },
+                |_| None,
+            )
+            .unwrap();
+        assert!(c.delivery.capture_failed());
+        c.capture_started(generation, false, None, None);
+        fixture.show_field(true);
+        let now = Instant::now();
+        c.observe_shortcut_at(now, || true);
+        assert_eq!(
+            c.overlay_snapshot().hint,
+            Some(crate::status_overlay::TargetHint::Unavailable)
+        );
+        fixture.other_window(true);
+        c.observe_shortcut_at(now + Duration::from_millis(300), || true);
+        assert!(c.overlay_snapshot().stage.is_none());
+        if cancel {
+            c.cancel();
+        } else {
+            assert!(c.state.transcribe());
+            c.active = Some(ActiveJob {
+                generation,
+                cancel: CancellationToken::new(),
+                custody: Custody::default(),
+                _recording: None,
+            });
+            let text = if known { "可找回" } else { "仅面板" };
+            rig.finish(generation, text);
+            let c = &mut rig.controller;
+            assert_eq!(c.transcript, text);
+            assert_eq!(
+                c.visible_transcript
+                    .and_then(VisibleTranscript::final_generation),
+                Some(generation)
+            );
+            assert!(c.has_unretrieved_dictation_text());
+            let latest = c.latest_result().unwrap();
+            assert_eq!(latest.text, "可找回");
+            assert_eq!(latest.generation == Some(generation), known);
+            c.record_final_copy(generation, text);
+            assert!(!c.has_unretrieved_dictation_text());
+        }
+        rig.poll();
+        assert_eq!(rig.controller.list_recent_dictations(7).len(), 6);
+        assert_eq!((counts.get(), fixture.readback().1), ((0, 0), 0));
+    }
+    let saved = rig.controller.list_recent_dictations(7);
+    assert_eq!(&saved[1..], prior.as_slice());
+    assert_eq!(saved[0].delivery.submitted_operations, 0);
+    assert_eq!(
+        saved[0].delivery_filter(),
+        voiceport_control::HistoryDelivery::Failed
+    );
+    let mut reopened = Controller::new();
+    reopened.recent_dictations = open();
+    for offset in [0, 5] {
+        let (total, page) = reopened.history_page(offset, 5, None, None, ApplicationFilter::Any);
+        assert_eq!(total, 6);
+        assert_eq!(page, saved[offset..(offset + 5).min(total)]);
+    }
+    assert_eq!(reopened.latest_result().unwrap().text, "可找回");
+    assert_eq!(
+        reopened.read_recent_dictation(&saved[5].id).as_deref(),
+        Some("历史 1")
+    );
+    println!(
+        "gui-delivery: refused shortcut kept eligible final once across history reopen and pages, unknown role and cancel excluded"
+    );
+}
+
+#[cfg(test)]
 pub(in crate::controller) fn verify_update_result_protection() {
     update_waits_for_confirmed_delivery_and_the_exact_saved_result();
     update_protects_uncertain_unsaved_and_cleared_results();
