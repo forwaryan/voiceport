@@ -81,6 +81,10 @@ impl HistorySearch {
         search
     }
 
+    pub(crate) fn failed(&self) -> bool {
+        matches!(self.result, Some(Err(_)))
+    }
+
     pub(crate) fn current(&self, c: &Controller, query: &str) -> bool {
         self.query == query.trim() && self.revision == c.history_revision()
     }

@@ -106,6 +106,66 @@ fn check_upgraded_workbench(mtm: MainThreadMarker, defaults: &NSUserDefaults, ou
     );
 }
 
+pub(in crate::app) fn verify_search_recovery(
+    owner: &Delegate,
+    entries: &serde_json::Value,
+    database: &Path,
+) {
+    let page = owner.ivars().history_page.get().unwrap();
+    let controls = page.controls();
+    let rows = || serde_json::to_value(&*page.ivars().entries.borrow()).unwrap();
+    page.refresh_from_owner();
+    assert_eq!(&rows(), entries);
+    let wait = |failed: bool| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        loop {
+            page.refresh_from_owner();
+            if page.ivars().rendered.borrow().is_some() {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "search did not settle"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        if failed {
+            assert_eq!(
+                controls.empty.stringValue().to_string(),
+                "无法读取历史，请重试"
+            );
+            assert!(page.ivars().entries.borrow().is_empty());
+        } else {
+            assert_eq!(&rows(), entries);
+        }
+    };
+    let displaced = database.with_extension("moved");
+    let retries: [&NSControl; 3] = [&controls.search, &controls.delivery, &controls.application];
+    for (attempt, retry) in retries.into_iter().enumerate() {
+        controls.search.setStringValue(ns_string!(""));
+        apply_filter(&controls.search);
+        std::fs::rename(database, &displaced).unwrap();
+        controls.search.setStringValue(ns_string!("fixture"));
+        apply_filter(&controls.search);
+        wait(true);
+        std::fs::rename(&displaced, database).unwrap();
+        for _ in 0..3 {
+            page.refresh_from_owner();
+            assert!(page.ivars().search.borrow().as_ref().unwrap().failed());
+        }
+        if attempt == 1 {
+            controls.delivery.selectItemAtIndex(1);
+        } else if attempt == 2 {
+            controls
+                .application
+                .selectItemWithTitle(ns_string!("com.example.VoicePortFixture"));
+        }
+        apply_filter(retry);
+        wait(false);
+    }
+    assert!(!owner.ivars().window.get().unwrap().isVisible());
+}
+
 pub(in crate::app) fn verify_restored_history(
     owner: &Delegate,
     cli_entries: &serde_json::Value,

@@ -37,6 +37,13 @@ enum Legacy {
     Array(VecDeque<Entry>),
 }
 
+#[derive(Default)]
+pub(super) struct Index {
+    pub(super) entries: VecDeque<Entry>,
+    pub(super) clear_id: Option<ClearId>,
+    pub(super) legacy_pending: bool,
+}
+
 #[derive(Clone)]
 pub(super) struct Store {
     parent: PathBuf,
@@ -113,59 +120,94 @@ impl Store {
         Database::open(&parent.join(DATABASE), write)
     }
 
-    fn import(&self, dir: &File) -> io::Result<()> {
-        if !self.parent.join(LEGACY).try_exists()? {
+    pub(super) fn has_legacy(&self) -> bool {
+        !matches!(fs::symlink_metadata(self.parent.join(LEGACY)), Err(e) if e.kind() == io::ErrorKind::NotFound)
+    }
+
+    fn legacy_bytes(&self) -> io::Result<((u64, u64), Vec<u8>)> {
+        let file = self.private_file(LEGACY)?;
+        let stat = file.metadata()?;
+        let mut bytes = Vec::new();
+        file.take(LEGACY_BYTES + 1).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > LEGACY_BYTES {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        Ok(((stat.dev(), stat.ino()), bytes))
+    }
+
+    fn import(&self) -> io::Result<()> {
+        let dir = self.open_directory()?;
+        dir.try_lock()?;
+        if !self.has_legacy() {
             return Ok(());
         }
-        dir.try_lock()?;
-        let file = match self.private_file(LEGACY) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
-            other => other?,
-        };
-        match self.database(false) {
-            Ok(db) => {
-                epoch(&db)?;
-            } // Published before a crash. Never import twice.
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                let mut bytes = Vec::new();
-                file.take(LEGACY_BYTES + 1).read_to_end(&mut bytes)?;
-                if bytes.len() as u64 > LEGACY_BYTES {
-                    return Err(io::ErrorKind::InvalidData.into());
-                }
-                let (id, mut entries) =
-                    match serde_json::from_slice(&bytes).map_err(|_| io::ErrorKind::InvalidData)? {
-                        Legacy::Snapshot { clear_id, entries } => (clear_id, entries),
-                        Legacy::Array(entries) => (None, entries),
-                    };
-                if id.as_ref().is_some_and(|id| Uuid::parse_str(id).is_err()) {
-                    return Err(io::ErrorKind::InvalidData.into());
-                }
-                sanitize(&mut entries);
-                self.initialize(dir, id, &entries)?;
-            }
-            Err(e) => return Err(e),
+        let source = self.legacy_bytes()?;
+        let (marker, mut entries) =
+            match serde_json::from_slice(&source.1).map_err(|_| io::ErrorKind::InvalidData)? {
+                Legacy::Snapshot { clear_id, entries } => (clear_id, entries),
+                Legacy::Array(entries) => (None, entries),
+            };
+        if marker
+            .as_ref()
+            .is_some_and(|id| Uuid::parse_str(id).is_err())
+        {
+            return Err(io::ErrorKind::InvalidData.into());
         }
-        // The fully committed database is authoritative before removing v1.
+        sanitize(&mut entries)?;
+        let digest: String = ring::digest::digest(&ring::digest::SHA256, &source.1)
+            .as_ref()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        if !self.parent.join(DATABASE).try_exists()? {
+            self.publish(&dir, false)?;
+        }
+        let marker = marker.as_deref().unwrap_or("unmarked");
+        self.write_locked(&dir, |db| {
+            epoch(db)?;
+            // Older v2 databases without a receipt have an unknown clear history.
+            // A clear removes the row permanently, including the old fingerprint.
+            let mut receipt = None;
+            db.query(
+                c"SELECT origin, digest FROM legacy_import",
+                &[],
+                |origin, hash| {
+                    if receipt.is_some() {
+                        return Err(io::ErrorKind::InvalidData.into());
+                    }
+                    receipt = Some((origin.to_owned(), hash.to_owned()));
+                    Ok(())
+                },
+            )?;
+            let (origin, hash) = receipt.ok_or(io::ErrorKind::InvalidData)?;
+            let replay = hash == digest;
+            if origin != "fresh" && (origin != marker || (marker == "unmarked" && !replay)) {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            for entry in entries.iter().rev() {
+                merge_legacy(db, entry, replay)?;
+            }
+            if !replay
+                && db.run(
+                    c"UPDATE legacy_import SET origin=?, digest=?",
+                    &[marker, &digest],
+                )? != 1
+            {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            Ok(())
+        })?;
+        // v1 publishes by rename under the same lock. Never unlink a replacement
+        // or a snapshot modified after we read it, even after a successful COMMIT.
+        self.open_directory()?;
+        if self.legacy_bytes()? != source {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
         fs::remove_file(self.parent.join(LEGACY))?;
         dir.sync_all()
     }
 
-    fn initialize(
-        &self,
-        dir: &File,
-        id: Option<String>,
-        entries: &VecDeque<Entry>,
-    ) -> io::Result<()> {
-        self.publish(dir, id, entries, false)
-    }
-
-    fn publish(
-        &self,
-        dir: &File,
-        id: Option<String>,
-        entries: &VecDeque<Entry>,
-        replace_damaged: bool,
-    ) -> io::Result<()> {
+    fn publish(&self, dir: &File, replace_damaged: bool) -> io::Result<()> {
         let temp = tempfile::Builder::new()
             .prefix(".history-")
             .tempfile_in(self.parent.canonicalize()?)?;
@@ -175,18 +217,16 @@ impl Store {
         let db = Database::open(temp.path(), true)?;
         db.run(c"BEGIN IMMEDIATE", &[])?;
         db.run(c"CREATE TABLE state (clear_id TEXT NOT NULL)", &[])?;
-        db.run(
-            c"INSERT INTO state VALUES (?)",
-            &[&id.unwrap_or_else(new_id)],
-        )?;
+        db.run(c"INSERT INTO state VALUES (?)", &[&new_id()])?;
+        db.run(LEGACY_SCHEMA, &[])?;
+        if !replace_damaged {
+            db.run(c"INSERT INTO legacy_import VALUES ('fresh', '')", &[])?;
+        }
         db.run(c"CREATE TABLE entries (id TEXT UNIQUE NOT NULL, info TEXT NOT NULL, repasted INTEGER NOT NULL)", &[])?;
         db.run(
             c"CREATE TABLE bodies (id TEXT PRIMARY KEY, body TEXT NOT NULL) WITHOUT ROWID",
             &[],
         )?;
-        for entry in entries.iter().rev() {
-            save(&db, entry, SaveEntry::Insert)?;
-        }
         db.run(c"COMMIT", &[])?;
         drop(db);
         temp.as_file().sync_all()?;
@@ -205,21 +245,44 @@ impl Store {
         }
     }
 
-    pub(super) fn load(&self) -> io::Result<VecDeque<Entry>> {
+    // Start a consistent read. Only SQLite's explicit hot-journal signal
+    // warrants taking the profile lock and letting a writer roll it back.
+    fn snapshot(&self, dir: &File) -> io::Result<(Database, ClearId)> {
+        let read = |write| -> io::Result<(Database, ClearId)> {
+            let db = self.database(write)?;
+            db.run(c"BEGIN", &[])?;
+            let id = epoch(&db)?;
+            Ok((db, id))
+        };
+        match read(false) {
+            Err(e) if e.kind() == io::ErrorKind::ReadOnlyFilesystem => {
+                dir.try_lock()?;
+                read(true)
+            }
+            result => result,
+        }
+    }
+
+    pub(super) fn load(&self) -> io::Result<Index> {
         let directory = match self.open_directory() {
             Err(e) if self.directory_id.get().is_none() && e.kind() == io::ErrorKind::NotFound => {
-                return Ok(VecDeque::new());
+                return Ok(Index::default());
             }
             result => result?,
         };
-        self.import(&directory)?;
-        let db = match self.database(false) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(VecDeque::new()),
+        let migration = if self.has_legacy() {
+            self.import()
+        } else {
+            Ok(())
+        };
+        let (db, id) = match self.snapshot(&directory) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                migration?;
+                return Ok(Index::default());
+            }
             other => other?,
         };
         let mut entries = VecDeque::new();
-        db.run(c"BEGIN", &[])?;
-        let id = epoch(&db)?;
         db.query(
             c"SELECT info, repasted FROM entries ORDER BY rowid DESC",
             &[],
@@ -233,9 +296,14 @@ impl Store {
             },
         )?;
         order(&mut entries);
-        Ok(entries)
+        Ok(Index {
+            entries,
+            clear_id: Some(id),
+            legacy_pending: migration.is_err(),
+        })
     }
 
+    // The controller reloads the index first when a v1 file has appeared.
     pub(super) fn begin_dictation(&self) -> io::Result<ClearId> {
         let directory = match self.open_directory() {
             Err(e) if self.directory_id.get().is_none() && e.kind() == io::ErrorKind::NotFound => {
@@ -247,15 +315,13 @@ impl Store {
             }
             result => result?,
         };
-        self.import(&directory)?;
-        let db = match self.database(false) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                self.initialize(&directory, None, &VecDeque::new())?;
-                self.database(false)?
+        match self.snapshot(&directory) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound && !self.has_legacy() => {
+                self.publish(&directory, false)?;
+                self.snapshot(&directory).map(|(_, id)| id)
             }
-            result => result?,
-        };
-        epoch(&db)
+            result => result.map(|(_, id)| id),
+        }
     }
 
     pub(super) fn text(&self, id: &str) -> io::Result<String> {
@@ -271,12 +337,22 @@ impl Store {
         text.ok_or_else(|| io::ErrorKind::NotFound.into())
     }
 
+    pub(super) fn contains(&self, id: &str) -> io::Result<bool> {
+        let mut present = false;
+        self.database(false)?
+            .query(c"SELECT id, 1 FROM entries WHERE id=?", &[id], |_, _| {
+                present = true;
+                Ok(())
+            })?;
+        Ok(present)
+    }
+
     pub(super) fn text_chunk(
         &self,
         id: &str,
         offset: usize,
         limit: usize,
-    ) -> io::Result<(String, usize)> {
+    ) -> io::Result<Option<(String, usize)>> {
         self.database(false)?.text_chunk(id, offset, limit)
     }
 
@@ -329,27 +405,45 @@ impl Store {
     pub(super) fn clear(&self) -> io::Result<usize> {
         let dir = self.open_directory()?;
         dir.try_lock()?;
-        match self.database(false).and_then(|db| epoch(&db)) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                self.initialize(&dir, None, &VecDeque::new())?
-            }
+        let legacy = if self.has_legacy() {
+            Some(self.private_file(LEGACY)?)
+        } else {
+            None
+        };
+        match self.database(true).and_then(|db| epoch(&db)) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => self.publish(&dir, false)?,
             // Only explicit clear may replace an unreadable database.
             Err(e) if e.kind() == io::ErrorKind::InvalidData => {
-                self.publish(&dir, None, &VecDeque::new(), true)?
+                // A stale journal must never be replayed over the replacement.
+                for suffix in ["-journal", "-wal", "-shm"] {
+                    match fs::remove_file(self.parent.join(format!("{DATABASE}{suffix}"))) {
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+                        other => other?,
+                    }
+                }
+                self.publish(&dir, true)?
             }
             Err(e) => return Err(e),
             Ok(_) => {}
         }
-        self.write_locked(&dir, |db| {
-            if self.parent.join(LEGACY).try_exists()? {
-                self.private_file(LEGACY)?;
-                fs::remove_file(self.parent.join(LEGACY))?;
-                dir.sync_all()?;
-            }
+        let removed = self.write_locked(&dir, |db| {
+            db.run(LEGACY_SCHEMA, &[])?;
+            db.run(c"DELETE FROM legacy_import", &[])?;
             db.run(c"UPDATE state SET clear_id=?", &[&new_id()])?;
             db.run(c"DELETE FROM bodies", &[])?;
             db.run(c"DELETE FROM entries", &[])
-        })
+        })?;
+        // The committed clear fence also covers interruption before v1 removal.
+        if let Some(file) = legacy {
+            let old = file.metadata()?;
+            let current = self.private_file(LEGACY)?.metadata()?;
+            if (old.dev(), old.ino()) != (current.dev(), current.ino()) {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            fs::remove_file(self.parent.join(LEGACY))?;
+            dir.sync_all()?;
+        }
+        Ok(removed)
     }
 
     pub(super) fn repaste(&self, id: &str, reserve: bool) -> io::Result<bool> {
@@ -377,11 +471,75 @@ impl Store {
     }
 }
 
+const LEGACY_SCHEMA: &std::ffi::CStr =
+    c"CREATE TABLE IF NOT EXISTS legacy_import (origin TEXT NOT NULL, digest TEXT NOT NULL)";
+
+fn merge_legacy(db: &Database, entry: &Entry, replay: bool) -> io::Result<()> {
+    let id = &entry.metadata.id;
+    let mut present = false;
+    db.query(
+        c"SELECT info, repasted FROM entries WHERE id=?",
+        &[id],
+        |info, _| {
+            let stored: Entry =
+                serde_json::from_str(info).map_err(|_| io::ErrorKind::InvalidData)?;
+            if stored.metadata != entry.metadata
+                || stored.completion_order != entry.completion_order
+                || stored.possible_duplicate != entry.possible_duplicate
+            {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            present = true;
+            Ok(())
+        },
+    )?;
+    let mut has_body = false;
+    db.query(
+        c"SELECT body, id FROM bodies WHERE id=?",
+        &[id],
+        |text, _| {
+            if !present || entry.text.as_deref() != Some(text) {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            has_body = true;
+            Ok(())
+        },
+    )?;
+    if !present {
+        // An already imported row might since have been withdrawn as sensitive.
+        if replay {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        return save(db, entry, SaveEntry::Insert);
+    }
+    if has_body != entry.text.is_some() {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    if entry.repasted {
+        db.run(
+            c"UPDATE entries SET repasted=1 WHERE id=? AND repasted=0",
+            &[id],
+        )?;
+    }
+    Ok(())
+}
+
 fn new_id() -> String {
     Uuid::new_v4().to_string()
 }
 
 fn epoch(db: &Database) -> io::Result<ClearId> {
+    // SQLite recognizes a zero-byte file as a database. Classify a missing
+    // history schema explicitly, without treating arbitrary SQL/I/O failures
+    // as permission to replace a database on clear.
+    let tables = c"SELECT count(*), 1 FROM sqlite_master
+                   WHERE type='table' AND name IN ('state','entries','bodies')";
+    db.query(tables, &[], |count, _| {
+        if count != "3" {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        Ok(())
+    })?;
     let mut result = None;
     db.query(c"SELECT clear_id, 1 FROM state", &[], |id, _| {
         if result.is_some() || Uuid::parse_str(id).is_err() {

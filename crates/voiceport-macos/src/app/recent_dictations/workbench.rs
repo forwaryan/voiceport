@@ -20,7 +20,9 @@ const DELIVERY_FILTERS: [(Option<HistoryDelivery>, &str); 6] = [
 #[cfg(debug_assertions)]
 mod fixture;
 #[cfg(debug_assertions)]
-pub(in crate::app) use fixture::{capture_pages, run as run_fixture, verify_restored_history};
+pub(in crate::app) use fixture::{
+    capture_pages, run as run_fixture, verify_restored_history, verify_search_recovery,
+};
 
 struct Controls {
     previous: Retained<NSButton>,
@@ -47,7 +49,7 @@ struct PageRequest {
     query: String,
     delivery: Option<HistoryDelivery>,
     application: String,
-    storage_error: bool,
+    warning: Option<&'static str>,
 }
 
 pub(in crate::app) struct Ivars {
@@ -58,6 +60,7 @@ pub(in crate::app) struct Ivars {
     copy_attempted: Cell<bool>,
     page: Cell<usize>,
     rendered: RefCell<Option<PageRequest>>,
+    applications_revision: Cell<Option<u64>>,
     search: RefCell<Option<HistorySearch>>,
 }
 
@@ -108,7 +111,12 @@ define_class!(
                 && let Ok(slot) = owner.ivars().controller.try_borrow()
                 && let Some(c) = slot.as_ref()
             {
-                self.ivars().page.set(0);
+                let iv = self.ivars();
+                iv.page.set(0);
+                if iv.search.borrow().as_ref().is_some_and(HistorySearch::failed) {
+                    iv.search.borrow_mut().take();
+                    iv.rendered.borrow_mut().take();
+                }
                 self.refresh(c);
             }
         }
@@ -165,6 +173,7 @@ impl HistoryPage {
             copy_attempted: Cell::new(false),
             page: Cell::new(0),
             rendered: RefCell::new(None),
+            applications_revision: Cell::new(None),
             search: RefCell::new(None),
         });
         let page: Retained<Self> = unsafe { msg_send![super(page), initWithFrame: frame] };
@@ -427,13 +436,9 @@ impl HistoryPage {
             .get(controls.delivery.indexOfSelectedItem() as usize)
             .and_then(|(filter, _)| *filter);
         let iv = self.ivars();
-        if iv
-            .rendered
-            .borrow()
-            .as_ref()
-            .is_none_or(|old| old.revision != c.history_revision())
-        {
+        if iv.applications_revision.get() != Some(c.history_revision()) {
             self.refresh_applications(&c.history_applications());
+            iv.applications_revision.set(Some(c.history_revision()));
         }
         controls.application.setEnabled(has_history);
         let application = controls
@@ -446,7 +451,7 @@ impl HistoryPage {
             query,
             delivery,
             application,
-            storage_error: c.history_storage_error(),
+            warning: c.history_storage_warning(),
         };
         // AppKit also refreshes while idle. Avoid rescanning filtered metadata
         // on every tick, but still track busy/copy state and pending searches.
@@ -493,7 +498,8 @@ impl HistoryPage {
             }
         }
         let page = iv.page.get();
-        iv.rendered.replace(notice.is_none().then_some(request));
+        let completed = notice.is_none() || search.as_ref().is_some_and(HistorySearch::failed);
+        iv.rendered.replace(completed.then_some(request));
         controls.previous.setEnabled(notice.is_none() && page > 0);
         controls.next.setEnabled(page + 1 < pages);
         let position = if notice.is_some() {
@@ -508,13 +514,13 @@ impl HistoryPage {
                 .position
                 .setStringValue(&NSString::from_str(&position));
         }
-        let retention = if c.history_storage_error() {
-            ns_string!("本机历史存储异常，部分听写可能未保存。")
-        } else {
-            ns_string!("符合条件的听写保存在本机，直到手动清空。")
-        };
-        if *controls.retention.stringValue() != *retention {
-            controls.retention.setStringValue(retention);
+        let retention = c
+            .history_storage_warning()
+            .unwrap_or("符合条件的听写保存在本机，直到手动清空。");
+        if controls.retention.stringValue().to_string() != retention {
+            controls
+                .retention
+                .setStringValue(&NSString::from_str(retention));
         }
         let mut entries = self.ivars().entries.borrow_mut();
         if *entries != summaries {
@@ -658,6 +664,7 @@ impl HistoryPage {
         self.ivars().page.set(0);
         self.ivars().search.borrow_mut().take();
         self.ivars().rendered.borrow_mut().take();
+        self.ivars().applications_revision.set(None);
         let controls = self.controls();
         if controls.search.currentEditor().is_some() {
             controls.search.abortEditing();

@@ -1,7 +1,7 @@
 //! Independent offscreen AppKit processes sharing only a private history profile.
 use super::*;
 use crate::{
-    app::recent_dictations::workbench::verify_restored_history,
+    app::recent_dictations::workbench::{verify_restored_history, verify_search_recovery},
     audio::devices::fixture::Backend,
     delivery::model::Failure,
     local_models::{CHATGPT, Catalog},
@@ -43,6 +43,8 @@ fn run_phase(cli: &Path, profile: &Path, phase: &str) {
 fn profile_dir(phase: &str) -> &str {
     if phase.starts_with("first-profile-") {
         "fresh-profile"
+    } else if phase.starts_with("downgrade-") {
+        "rollback-profile"
     } else {
         "profile"
     }
@@ -54,6 +56,12 @@ pub fn isolated_history_restart_regression(mtm: MainThreadMarker, cli: &Path, ph
         "restore-and-clear",
         "empty",
         "fault",
+        "migration-retry",
+        "migration-diverged",
+        "migration-fenced",
+        "downgrade-write",
+        "downgrade-restore",
+        "chunk-clear",
         "legacy-migration",
         "legacy-damaged-clear",
         "damaged-clear",
@@ -76,13 +84,22 @@ pub fn isolated_history_restart_regression(mtm: MainThreadMarker, cli: &Path, ph
             .tempdir_in("/tmp")
             .unwrap();
         let suite = suite.path().canonicalize().unwrap();
-        for name in ["profile", "fresh-profile"] {
+        for name in ["profile", "fresh-profile", "rollback-profile"] {
             let path = suite.join(name);
             fs::create_dir(&path).unwrap();
             fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
         }
         for phase in PHASES {
-            run_phase(cli, &suite.join(profile_dir(phase)), phase);
+            let profile = suite.join(profile_dir(phase));
+            if *phase == "downgrade-restore" {
+                // After v2 exits, model the independent v1 snapshot that the old
+                // writer creates when its file is absent in this same profile.
+                let legacy = profile.join(LEGACY_FILE);
+                assert!(profile.join(HISTORY_FILE).is_file() && !legacy.exists());
+                fs::copy(suite.join("migration-source.json"), &legacy).unwrap();
+                fs::set_permissions(&legacy, fs::Permissions::from_mode(0o600)).unwrap();
+            }
+            run_phase(cli, &profile, phase);
         }
         return;
     };
@@ -125,7 +142,30 @@ pub fn isolated_history_restart_regression(mtm: MainThreadMarker, cli: &Path, ph
         .setBool_forKey(false, ns_string!("keepRecentDictations"));
     let history_file = root.join(HISTORY_FILE);
     let legacy = root.join(LEGACY_FILE);
-    if phase == "fault" {
+    let mut startup_lock = None;
+    if phase.starts_with("migration-") {
+        let seed = suite.join("migration-source.json");
+        if phase == "migration-retry" {
+            assert_empty_snapshot(&history_file);
+            fs::remove_file(&history_file).unwrap();
+            let entries: Value =
+                serde_json::from_slice(&fs::read(suite.join("pre-clear-fixture.json")).unwrap())
+                    .unwrap();
+            let snapshot =
+                json!({"clearId":uuid::Uuid::new_v4().to_string(), "entries":[entries[0]]});
+            fs::write(&seed, serde_json::to_vec(&snapshot).unwrap()).unwrap();
+            let lock = fs::File::open(root).unwrap();
+            lock.try_lock().unwrap();
+            startup_lock = Some(lock);
+        }
+        let mut snapshot: Value = serde_json::from_slice(&fs::read(seed).unwrap()).unwrap();
+        if phase == "migration-diverged" {
+            snapshot["clearId"] = json!(uuid::Uuid::new_v4().to_string());
+            snapshot["entries"][0]["metadata"]["id"] = json!(uuid::Uuid::new_v4().to_string());
+        }
+        fs::write(&legacy, serde_json::to_vec(&snapshot).unwrap()).unwrap();
+        fs::set_permissions(&legacy, fs::Permissions::from_mode(0o600)).unwrap();
+    } else if phase == "fault" {
         assert_empty_snapshot(&history_file);
         fs::remove_file(&history_file).unwrap();
         fs::write(&legacy, b"{bad synthetic JSON").unwrap();
@@ -388,6 +428,116 @@ pub fn isolated_history_restart_regression(mtm: MainThreadMarker, cli: &Path, ph
                 fixture.call(&["history", "clear", "--confirm"], 0)["data"]["removed"],
                 2
             );
+            assert_empty_snapshot(&history_file);
+        }
+        "migration-retry" => {
+            let before = fixture.call(&["history", "list"], 0);
+            assert_eq!(before["data"]["total"], 0);
+            assert_eq!(before["data"]["storageError"], true);
+            assert!(legacy.exists() && !history_file.exists());
+            drop(startup_lock);
+            assert_eq!(
+                fixture.finish_gui(&mut rig, "Fixture added after contention"),
+                1
+            );
+            let after = fixture.call(&["history", "list"], 0);
+            let entries = &after["data"]["entries"];
+            assert_eq!(after["data"]["total"], 2);
+            assert!(after["data"].get("storageError").is_none());
+            assert!(!legacy.exists());
+            let original: Value =
+                serde_json::from_slice(&fs::read(suite.join("migration-source.json")).unwrap())
+                    .unwrap();
+            assert_eq!(entries[1], original["entries"][0]["metadata"]);
+            assert_ne!(entries[0]["id"], entries[1]["id"]);
+            assert_eq!(
+                &fixture.call(&["history", "list", "--query", "fixture"], 0)["data"]["entries"],
+                entries
+            );
+            fixture.call(&["app", "open", "history"], 0);
+            verify_search_recovery(&fixture.owner, entries, &history_file);
+            println!(
+                "PASS same-process migration retry: both IDs in CLI and workbench, search recovered"
+            );
+        }
+        "migration-diverged" | "migration-fenced" => {
+            let source = fs::read(&legacy).unwrap();
+            let expected = if phase == "migration-diverged" { 2 } else { 0 };
+            for n in 0..=1 {
+                let reply = fixture.call(&["history", "list"], 0);
+                assert_eq!(reply["data"]["total"], expected + n);
+                assert_eq!(reply["data"]["storageError"], true);
+                assert!(
+                    reply["data"]["storageMessage"]
+                        .as_str()
+                        .unwrap()
+                        .contains("旧版")
+                );
+                assert_eq!(fs::read(&legacy).unwrap(), source);
+                if n == 0 {
+                    assert_eq!(fixture.finish_gui(&mut rig, RESUMED), 1);
+                }
+            }
+            fixture.call(&["history", "clear", "--confirm"], 0);
+            assert_empty_snapshot(&history_file);
+        }
+        "downgrade-write" => {
+            assert!(!history_file.exists() && !legacy.exists());
+            assert_eq!(fixture.finish_gui(&mut rig, RESUMED), 1);
+            fs::write(snapshot, serde_json::to_vec(&list()[0]).unwrap()).unwrap();
+        }
+        "downgrade-restore" => {
+            let original: Value = serde_json::from_slice(&fs::read(snapshot).unwrap()).unwrap();
+            let legacy_source = suite.join("migration-source.json");
+            let source: Value = serde_json::from_slice(&fs::read(&legacy_source).unwrap()).unwrap();
+            let entries = list();
+            assert_eq!(entries, json!([original, source["entries"][0]["metadata"]]));
+            assert!(!legacy.exists());
+            for (index, text) in [RESUMED, CONFIRMED].into_iter().enumerate() {
+                let id = entries[index]["id"].as_str().unwrap();
+                assert_eq!(
+                    fixture.call(&["history", "show", id], 0)["data"]["text"],
+                    text
+                );
+            }
+            fs::copy(legacy_source, &legacy).unwrap();
+            fs::set_permissions(&legacy, fs::Permissions::from_mode(0o600)).unwrap();
+            assert_eq!(fixture.finish_gui(&mut rig, POST_CLEAR), 1);
+            let after = list();
+            assert_eq!(
+                &after.as_array().unwrap()[1..],
+                entries.as_array().unwrap().as_slice()
+            );
+            assert!(!legacy.exists());
+            println!(
+                "PASS CLI: v2 and simulated rollback v1 retained both IDs, receipts and bodies, replay did not duplicate"
+            );
+        }
+        "chunk-clear" => {
+            assert_eq!(fixture.finish_gui(&mut rig, CONFIRMED), 1);
+            with_rig(&fixture, &mut rig, |rig| {
+                let (g, _) = rig.begin_in_application(OLD_APP, false);
+                rig.finish(g, &long_body());
+            });
+            let cached = list();
+            let long = cached[0]["id"].as_str().unwrap();
+            let short = cached[1]["id"].as_str().unwrap();
+            assert_eq!(
+                fixture.call(&["history", "show", long], 0)["data"]["text"],
+                long_body()
+            );
+            let displaced = root.join("displaced-v2");
+            fs::rename(&history_file, &displaced).unwrap();
+            let unavailable = fixture.call(&["history", "show", short], 1);
+            fs::rename(&displaced, &history_file).unwrap();
+            assert_eq!(unavailable["error"]["code"], "storage_error");
+            verify_clear_during_show(&fixture, root, long);
+            for id in [short, long] {
+                assert_eq!(
+                    fixture.call(&["history", "show", id], 1)["error"]["code"],
+                    "not_found"
+                );
+            }
             assert_empty_snapshot(&history_file);
         }
         "legacy-migration" => {
@@ -716,6 +866,49 @@ pub fn isolated_history_restart_regression(mtm: MainThreadMarker, cli: &Path, ph
         "PASS history restart phase {phase} (pid {})",
         std::process::id()
     );
+}
+
+// Dispatch the actual CLI's three requests one by one so a peer can clear
+// deterministically after the CLI has received the first complete chunk.
+fn verify_clear_during_show(fixture: &Fixture<'_>, root: &Path, id: &str) {
+    use voiceport_control::HistoryRequest;
+    let mut child = fixture.spawn(&["history", "show", id]);
+    let deadline = Instant::now() + LIMIT;
+    let mut requests = 0;
+    while child.try_wait().unwrap().is_none() {
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("timed out reading history chunks");
+        }
+        let mut control = fixture.owner.ivars().control.borrow_mut();
+        let Some(pending) = control.server.as_ref().and_then(Server::next) else {
+            thread::sleep(Duration::from_millis(2));
+            continue;
+        };
+        let Action::History { request } = &pending.request.action else {
+            panic!("unexpected CLI request")
+        };
+        match (requests, request) {
+            (0, HistoryRequest::Show { id: got }) if got == id => (),
+            (1, HistoryRequest::ShowPart { id: got, offset: 0 }) if got == id => (),
+            (2, HistoryRequest::ShowPart { id: got, offset }) if got == id && *offset > 0 => {
+                run_phase(fixture.cli, root, "peer-clear");
+            }
+            _ => panic!("unexpected chunk sequence"),
+        }
+        requests += 1;
+        fixture.owner.dispatch_control(&mut control, pending);
+    }
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(requests, 3);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stderr.is_empty());
+    let response: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(response["error"]["code"], "not_found");
+    assert!(response["data"].is_null());
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("长篇听写"));
+    println!("PASS real CLI: peer clear between chunks returned not_found without partial output");
 }
 
 fn verify_history_during_audio_fault(

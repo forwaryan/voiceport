@@ -25,8 +25,9 @@ impl List {
                 .map_or(ApplicationFilter::Any, ApplicationFilter::Bundle),
         );
         let mut data = json!({"enabled":true,"entries":entries,"total":total,"offset":self.offset});
-        if c.history_storage_error() {
+        if let Some(message) = c.history_storage_warning() {
             data["storageError"] = json!(true);
+            data["storageMessage"] = json!(message);
         }
         Response::ok(data)
     }
@@ -130,10 +131,14 @@ fn show(c: &Controller, id: String, offset: Option<usize>) -> Response {
         return missing();
     };
     if !meta.text_available {
-        return err(
-            "text_unavailable",
-            "Only metadata is retained for this entry.",
-        );
+        return match c.history_metadata_retained(&id) {
+            Ok(true) => err(
+                "text_unavailable",
+                "Only metadata is retained for this entry.",
+            ),
+            Ok(false) => missing(),
+            Err(_) => storage_error(),
+        };
     }
     // For a normal show keep the original shape. If it cannot fit, the CLI
     // requests smaller chunks. A byte may expand to six bytes of JSON.
@@ -144,7 +149,8 @@ fn show(c: &Controller, id: String, offset: Option<usize>) -> Response {
         40 * 1024
     };
     let (text, bytes) = match c.history_text_chunk(&id, start, limit) {
-        Ok(chunk) if !chunk.0.is_empty() => chunk,
+        Ok(Some(chunk)) if !chunk.0.is_empty() => chunk,
+        Ok(None) => return missing(),
         Err(e) if e.kind() != std::io::ErrorKind::InvalidInput => return storage_error(),
         _ => return err("invalid_request", "Invalid history text offset."),
     };

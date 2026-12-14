@@ -38,6 +38,7 @@ unsafe extern "C" {
     fn sqlite3_column_bytes(stmt: Handle, column: c_int) -> c_int;
     fn sqlite3_finalize(stmt: Handle) -> c_int;
     fn sqlite3_changes(db: Handle) -> c_int;
+    fn sqlite3_extended_errcode(db: Handle) -> c_int;
 }
 
 fn check(code: c_int) -> io::Result<()> {
@@ -80,6 +81,15 @@ impl Database {
         Ok(db)
     }
 
+    fn check(&self, code: c_int) -> io::Result<()> {
+        // SQLITE_READONLY_ROLLBACK (8 | 3 << 8). Read the extended code
+        // before finalizing the statement can replace it.
+        if code == 8 && unsafe { sqlite3_extended_errcode(self.0) } == 776 {
+            return Err(io::ErrorKind::ReadOnlyFilesystem.into());
+        }
+        check(code)
+    }
+
     pub(super) fn run(&self, sql: &CStr, values: &[&str]) -> io::Result<usize> {
         self.execute(sql, values, |_| Ok(()))?;
         Ok(unsafe { sqlite3_changes(self.0) } as usize)
@@ -101,11 +111,11 @@ impl Database {
         id: &str,
         offset: usize,
         limit: usize,
-    ) -> io::Result<(String, usize)> {
+    ) -> io::Result<Option<(String, usize)>> {
         // SQLite substr on BLOB counts bytes. Trim only an incomplete final
         // scalar. Interior invalid UTF-8 or a non-boundary offset is an error.
         let mut result = None;
-        self.execute(c"SELECT substr(CAST(body AS BLOB),?+1,?),length(CAST(body AS BLOB)) FROM bodies WHERE id=?",
+        self.execute(c"SELECT substr(CAST(body AS BLOB),?+1,?),length(CAST(body AS BLOB)) FROM entries LEFT JOIN bodies USING(id) WHERE entries.id=?",
             &[&offset.to_string(), &limit.to_string(), id], |stmt| {
                 let bytes = stmt.bytes(0)?;
                 let total = stmt.column(1)?.parse::<usize>().map_err(|_| io::ErrorKind::InvalidData)?;
@@ -119,7 +129,7 @@ impl Database {
                 result = Some((part.to_owned(), total));
                 Ok(())
             })?;
-        result.ok_or_else(|| io::ErrorKind::NotFound.into())
+        Ok(result)
     }
 
     fn execute(
@@ -129,7 +139,7 @@ impl Database {
         mut row: impl FnMut(&Statement) -> io::Result<()>,
     ) -> io::Result<()> {
         let mut stmt = Statement(ptr::null_mut());
-        check(unsafe {
+        self.check(unsafe {
             sqlite3_prepare_v2(self.0, sql.as_ptr(), -1, &mut stmt.0, ptr::null_mut())
         })?;
         for (index, value) in values.iter().enumerate() {
@@ -153,7 +163,7 @@ impl Database {
             match unsafe { sqlite3_step(stmt.0) } {
                 100 => row(&stmt)?,   // ROW
                 101 => return Ok(()), // DONE
-                code => return check(code),
+                code => return self.check(code),
             }
         }
     }

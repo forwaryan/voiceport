@@ -121,6 +121,9 @@ pub(super) struct RecentDictations {
     entries: VecDeque<Entry>,
     store: Option<Store>,
     load_failed: bool,
+    index_error: Option<io::ErrorKind>,
+    legacy_pending: bool,
+    receipt_lookup: Option<(u64, u64, Option<usize>)>,
     dirty: bool,
     removed: Vec<String>,
     revision: u64,
@@ -134,16 +137,84 @@ pub(super) struct RecentDictations {
 
 impl RecentDictations {
     fn open(store: Store) -> Self {
-        let mut history = Self::default();
-        match store.load() {
-            Ok(entries) => history.entries = entries,
-            Err(_) => {
-                eprintln!("VoicePort could not load recent dictations.");
-                history.load_failed = true;
+        let mut history = Self {
+            store: Some(store),
+            ..Self::default()
+        };
+        history.reload();
+        history
+    }
+
+    fn reload(&mut self) {
+        let Some(store) = &self.store else {
+            return;
+        };
+        let mut index = match store.load() {
+            Ok(index) => index,
+            Err(error) => {
+                self.index_error = Some(error.kind());
+                return;
+            }
+        };
+        // Recover startup contention or a newly published legacy snapshot. Keep
+        // live generations and unsaved work, never a row deleted by a peer.
+        if !self.entries.is_empty() || !self.removed.is_empty() {
+            let mut local = std::collections::HashMap::new();
+            self.entries.retain(|entry| {
+                if entry.clear_id.is_none() {
+                    return true;
+                }
+                if entry.clear_id != index.clear_id {
+                    return false;
+                }
+                if entry.awaiting_delivery || entry.pending_save == Some(SaveEntry::Insert) {
+                    return true;
+                }
+                if entry.generation.is_some() || entry.pending_save.is_some() {
+                    local.insert(entry.metadata.id.clone(), entry.clone());
+                }
+                false
+            });
+            let pending: HashSet<_> = self.entries.iter().map(|e| &e.metadata.id).collect();
+            index.entries.retain_mut(|entry| {
+                if self.removed.contains(&entry.metadata.id) || pending.contains(&entry.metadata.id)
+                {
+                    return false;
+                }
+                if let Some(mut live) = local.remove(&entry.metadata.id) {
+                    if live.pending_save.is_some() {
+                        live.repasted |= entry.repasted;
+                        *entry = live;
+                    } else {
+                        entry.generation = live.generation;
+                    }
+                }
+                true
+            });
+        }
+        if self.entries.is_empty() {
+            self.entries = index.entries;
+        } else {
+            self.entries.append(&mut index.entries);
+            order(&mut self.entries);
+        }
+        self.load_failed |= self.entries.iter().any(|entry| entry.clear_id.is_none());
+        self.legacy_pending = index.legacy_pending;
+        self.index_error = None;
+        self.revision += 1;
+    }
+
+    fn begin(&mut self) -> Option<ClearId> {
+        if self.index_error.is_some() || self.legacy_pending || self.store.as_ref()?.has_legacy() {
+            self.reload();
+        }
+        match self.store.as_ref()?.begin_dictation() {
+            Ok(id) => Some(id),
+            Err(error) => {
+                self.index_error.get_or_insert(error.kind());
+                None
             }
         }
-        history.store = Some(store);
-        history
     }
 
     fn save_entry(&mut self, index: usize, update: SaveEntry) {
@@ -219,6 +290,8 @@ impl RecentDictations {
         };
         self.candidate = None;
         self.load_failed = false;
+        self.legacy_pending = false;
+        self.index_error = None;
         self.dirty = false;
         self.removed.clear();
         self.entries.clear();
@@ -301,20 +374,20 @@ impl Entry {
     }
 }
 
-fn sanitize(entries: &mut VecDeque<Entry>) {
+fn sanitize(entries: &mut VecDeque<Entry>) -> io::Result<()> {
     let mut ids = HashSet::new();
-    entries.retain_mut(|entry| {
-        if sensitive(entry.metadata.failure_stage.as_deref())
-            || uuid::Uuid::parse_str(&entry.metadata.id).is_err()
+    entries.retain(|entry| !sensitive(entry.metadata.failure_stage.as_deref()));
+    for entry in entries.iter_mut() {
+        if uuid::Uuid::parse_str(&entry.metadata.id).is_err()
             || !ids.insert(entry.metadata.id.clone())
         {
-            return false;
+            return Err(io::ErrorKind::InvalidData.into());
         }
         entry.text = entry.text.take().filter(|text| !text.trim().is_empty());
         entry.metadata.text_available = entry.text.is_some();
-        true
-    });
+    }
     order(entries);
+    Ok(())
 }
 
 fn host_clock_nanos() -> u64 {
@@ -375,7 +448,20 @@ impl Controller {
     }
 
     pub(crate) fn history_storage_error(&self) -> bool {
-        self.recent_dictations.load_failed
+        self.history_storage_warning().is_some()
+    }
+
+    pub(crate) fn history_storage_warning(&self) -> Option<&'static str> {
+        let history = &self.recent_dictations;
+        if history.index_error == Some(io::ErrorKind::InvalidData) {
+            Some("本机历史格式异常，未覆盖原件。清空会删除全部历史。")
+        } else if history.load_failed || history.index_error.is_some() {
+            Some("本机历史存储异常，部分听写可能未保存。")
+        } else if history.legacy_pending {
+            Some("旧版历史未能合并，原件已保留。清空会同时删除旧版历史。")
+        } else {
+            None
+        }
     }
 
     pub(crate) fn recent_dictation_metadata(&self, id: &str) -> Option<&RecentDictationMetadata> {
@@ -390,19 +476,26 @@ impl Controller {
             .or_else(|| self.recent_dictations.store.as_ref()?.text(id).ok())
     }
 
+    pub(crate) fn history_metadata_retained(&self, id: &str) -> io::Result<bool> {
+        self.recent_dictations
+            .store
+            .as_ref()
+            .map_or(Ok(true), |store| store.contains(id))
+    }
+
     pub(crate) fn history_text_chunk(
         &self,
         id: &str,
         offset: usize,
         limit: usize,
-    ) -> io::Result<(String, usize)> {
+    ) -> io::Result<Option<(String, usize)>> {
         let entry = self
             .recent_dictation_entry(id)
             .ok_or(io::ErrorKind::NotFound)?;
         if let Some(text) = &entry.text {
             let end = text.floor_char_boundary(offset.saturating_add(limit).min(text.len()));
             let part = text.get(offset..end).ok_or(io::ErrorKind::InvalidInput)?;
-            return Ok((part.to_owned(), text.len()));
+            return Ok(Some((part.to_owned(), text.len())));
         }
         self.recent_dictations
             .store
@@ -447,7 +540,7 @@ impl Controller {
 
     pub(crate) fn can_clear_recent_dictations(&self) -> bool {
         let history = &self.recent_dictations;
-        history.candidate.is_some() || history.load_failed || !history.entries.is_empty()
+        history.candidate.is_some() || self.history_storage_error() || !history.entries.is_empty()
     }
 
     pub(crate) fn clear_recent_dictations(&mut self) -> std::io::Result<usize> {
@@ -483,16 +576,7 @@ impl Controller {
             .map(|focus| Candidate {
                 generation,
                 application_bundle_id: focus.bundle_id(),
-                clear_id: history
-                    .store
-                    .as_ref()
-                    .and_then(|store| match store.begin_dictation() {
-                        Ok(id) => Some(id),
-                        Err(_) => {
-                            history.load_failed = true;
-                            None
-                        }
-                    }),
+                clear_id: history.begin(),
             });
     }
 
@@ -528,11 +612,20 @@ impl Controller {
         }
         let candidate = self.recent_dictations.latest_candidate == Some(generation)
             && self.state.accepts(generation);
-        let existing = self
-            .recent_dictations
-            .entries
-            .iter()
-            .position(|entry| entry.generation == Some(generation));
+        // Polling the same receipt (including an excluded generation) must not
+        // walk the entire history every 100 ms. Mutations advance revision.
+        let history = &mut self.recent_dictations;
+        let existing = match history.receipt_lookup {
+            Some((g, rev, index)) if g == generation && rev == history.revision => index,
+            _ => {
+                let index = history
+                    .entries
+                    .iter()
+                    .position(|e| e.generation == Some(generation));
+                history.receipt_lookup = Some((generation, history.revision, index));
+                index
+            }
+        };
         if !candidate && existing.is_none() {
             return;
         }
