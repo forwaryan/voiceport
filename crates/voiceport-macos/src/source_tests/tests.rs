@@ -438,9 +438,29 @@ fn invalid_suites_are_atomic_and_bounded() {
 }
 
 #[test]
+fn gguf_all_sources_fit_with_configured_sources_and_missing_selection() {
+    let mut tests = SourceTests::with_executor(BUDGET, |_, _, _, _| Ok(()));
+    for count in [131, 133, MAX_ENTRIES] {
+        let entries: Vec<_> = (0..count).map(|i| entry(&format!("local-{i}"))).collect();
+        tests.start(entries.clone(), String::new()).unwrap();
+        finish(&mut tests);
+        assert!(
+            entries
+                .iter()
+                .all(|e| tests.row(e).unwrap().status == Status::Success)
+        );
+    }
+    let too_many = (0..=MAX_ENTRIES)
+        .map(|i| entry(&format!("local-{i}")))
+        .collect();
+    assert!(tests.start(too_many, String::new()).is_err());
+    assert!(!tests.busy());
+}
+
+#[test]
 fn maximum_catalog_completes_all_preflight_failures_without_workers() {
     let mut tests = SourceTests::with_executor(BUDGET, |_, _, _, _| panic!("must not execute"));
-    let entries: Vec<_> = (0..132)
+    let entries: Vec<_> = (0..MAX_ENTRIES)
         .map(|i| {
             let mut source = entry(&format!("unavailable-{i}"));
             source.source = Err("configuration unavailable".into());
@@ -451,7 +471,7 @@ fn maximum_catalog_completes_all_preflight_failures_without_workers() {
     assert!(!tests.busy());
     assert!(tests.active.is_none());
     assert!(tests.queue.is_empty());
-    assert_eq!(tests.rows.len(), 132);
+    assert_eq!(tests.rows.len(), MAX_ENTRIES);
     for source in &entries {
         let result = tests.row(source).unwrap();
         assert_eq!(result.status, Status::Failed);
@@ -459,7 +479,11 @@ fn maximum_catalog_completes_all_preflight_failures_without_workers() {
         assert!(result.elapsed.is_none());
         assert!(result.completed_at.is_some());
     }
-    assert!(tests.summary().contains("通过 0，失败 132，超时 0，取消 0"));
+    assert!(
+        tests
+            .summary()
+            .contains(&format!("通过 0，失败 {MAX_ENTRIES}，超时 0，取消 0"))
+    );
 }
 
 #[test]

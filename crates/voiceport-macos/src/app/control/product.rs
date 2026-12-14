@@ -10,7 +10,7 @@ use crate::{
     dictation_output::{OutputPipeline, OutputRules},
     dictation_workflows::{Preset, Workflows},
     local_models::SessionSource,
-    model_library::MODELS,
+    model_library::ALL_MODELS as MODELS,
     shortcut::ShortcutMode,
 };
 use objc2::DefinedClass;
@@ -634,6 +634,7 @@ pub(super) fn destination_data(destination: &Destination) -> Value {
 pub(super) fn models(c: &Controller) -> Response {
     let entries: Vec<Value> = MODELS.iter().map(|model| {
         json!({"id":model.id, "name":model.name, "languages":model.languages, "bytes":model.bytes(),
+            "read_only": model.kind.gguf(), "format": if model.kind.gguf() { "gguf" } else { "onnx" },
             "available":c.catalog.snapshot(model.id).is_ok(),"selected":c.source_id == model.id})
     }).collect();
     Response::ok(json!({"models":entries,"discovering":c.discovering()}))

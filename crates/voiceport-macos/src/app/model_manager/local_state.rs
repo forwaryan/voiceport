@@ -1,7 +1,7 @@
 use crate::local_models::{
     Catalog, OrcaDiscovery, SessionSource, unavailable_reason, validate_runtime,
 };
-use crate::model_library::{Installation, MODELS, Paths};
+use crate::model_library::{ALL_MODELS as MODELS, Installation, Paths};
 use std::time::{Duration, Instant};
 use std::{borrow::Cow, cell::OnceCell, path::Path};
 
@@ -52,6 +52,7 @@ impl LocalRefresh {
 pub(super) struct LocalDisk {
     pub engine_ready: bool,
     pub rows: Vec<ModelDisk>,
+    needs_verification: bool,
 }
 
 impl LocalDisk {
@@ -60,9 +61,22 @@ impl LocalDisk {
         tests::count(|counts| counts.engine += 1);
         let engine_ready = validate_runtime(&paths.runtime(), std::env::consts::ARCH).is_ok();
         let orca = OnceCell::new();
+        let mut needs_verification = false;
         let rows = MODELS
             .iter()
             .map(|definition| {
+                if definition.kind.gguf() {
+                    use crate::local_runtime::gguf;
+                    let status = gguf::probe(orca_root, definition);
+                    needs_verification |= matches!(status, Ok(None));
+                    return ModelDisk {
+                        installation: Installation::Missing,
+                        source: status
+                            .and_then(|model| model.ok_or(gguf::PENDING))
+                            .map(SessionSource::Local)
+                            .map_err(|error| unavailable_reason(definition.id, error)),
+                    };
+                }
                 #[cfg(test)]
                 tests::count(|counts| counts.installation += 1);
                 let (installation, owned) = paths.inspect_installation(definition);
@@ -85,18 +99,23 @@ impl LocalDisk {
                 }
             })
             .collect();
-        Self { engine_ready, rows }
+        Self {
+            engine_ready,
+            rows,
+            needs_verification,
+        }
     }
 
     pub fn catalog_differs(&self, catalog: &Catalog, selected: &str) -> bool {
-        MODELS.iter().zip(&self.rows).any(|(definition, row)| {
-            // The catalog omits unavailable Orca copies unless their source is selected.
-            let expected = (row.source.is_ok()
-                || row.installation != Installation::Missing
-                || definition.id == selected)
-                .then_some(&row.source);
-            catalog_source(catalog, definition.id) != expected
-        })
+        self.needs_verification
+            || MODELS.iter().zip(&self.rows).any(|(definition, row)| {
+                // The catalog omits unavailable Orca copies unless their source is selected.
+                let expected = (row.source.is_ok()
+                    || row.installation != Installation::Missing
+                    || definition.id == selected)
+                    .then_some(&row.source);
+                catalog_source(catalog, definition.id) != expected
+            })
     }
 }
 
@@ -119,6 +138,7 @@ pub(super) enum PrimaryAction {
     Download,
     Reinstall,
     AwaitCatalog,
+    ReadOnlyUnavailable,
 }
 
 #[derive(PartialEq, Eq)]
@@ -137,6 +157,9 @@ impl ModelDisk {
                 PrimaryAction::AwaitCatalog,
                 "正在将磁盘上的模型同步到来源列表。".into(),
             ),
+            Err(error) if crate::model_library::GGUF_MODELS.iter().any(|d| d.id == id) => {
+                (PrimaryAction::ReadOnlyUnavailable, error.clone().into())
+            }
             Err(_) if self.installation == Installation::Missing && entry.is_none() => (
                 PrimaryAction::Download,
                 "所选转写来源不可用，请在设置中重新选择或刷新模型。".into(),
@@ -161,7 +184,7 @@ impl ModelView {
             PrimaryAction::Use => "已安装",
             PrimaryAction::AwaitCatalog => "已安装 · 正在刷新",
             // The same repair action covers missing engines and damaged weights.
-            PrimaryAction::Reinstall => "当前不可用",
+            PrimaryAction::Reinstall | PrimaryAction::ReadOnlyUnavailable => "当前不可用",
             PrimaryAction::Download => "未安装",
         }
     }
@@ -208,6 +231,96 @@ mod tests {
         };
         std::fs::create_dir(&paths.root).unwrap();
         (temp, paths)
+    }
+
+    #[test]
+    fn gguf_does_not_shadow_or_mutate_same_named_onnx() {
+        use crate::local_models::{GGUF_WHISPER, WHISPER};
+        let (temp, paths) = fixture();
+        let root = temp.path().join("orca");
+        let index = MODELS.iter().position(|d| d.id == GGUF_WHISPER).unwrap();
+        let d = &MODELS[index];
+        write_engine(&paths);
+        write_model(&root, &MODELS[1]);
+        let catalog = || Catalog::discover(&root, &paths.runtime(), GGUF_WHISPER, "aarch64");
+        let check = || {
+            let catalog = catalog();
+            let disk = LocalDisk::probe(&paths, Some(&root));
+            let row = disk.rows[index].view(&catalog, GGUF_WHISPER);
+            assert_eq!(row.primary, PrimaryAction::ReadOnlyUnavailable);
+            assert!(!row.owned() && !row.installed());
+            assert!(catalog.snapshot(GGUF_WHISPER).unwrap_err().contains("GGUF"));
+            assert!(
+                matches!(catalog.snapshot(WHISPER),Ok(SessionSource::Local(model)) if !model.kind.gguf())
+            );
+            assert!(!disk.catalog_differs(&catalog, GGUF_WHISPER));
+        };
+        check();
+        std::fs::write(root.join(d.directory).join(d.assets[0].name), b"GGUF").unwrap();
+        check();
+    }
+
+    #[test]
+    fn gguf_model_page_keeps_failed_open_until_session_retry_succeeds() {
+        use crate::local_runtime::gguf::fixture::{Fixture, fail_open};
+        let (_temp, paths) = fixture();
+        let model = Fixture::new();
+        let id = model.entry().id;
+        let index = MODELS.iter().position(|d| d.id == id).unwrap();
+        let mut catalog = Catalog {
+            entries: vec![model.entry()],
+        };
+        let probe = || LocalDisk::probe(&paths, Some(model.root.path()));
+        let reason = fail_open(&model.model);
+        assert!(probe().catalog_differs(&catalog, &id));
+        assert_eq!(catalog.snapshot(&id).unwrap_err(), reason);
+        assert_eq!(model.refresh(false).unwrap_err(), reason);
+        catalog.entries[0].source = Err(unavailable_reason(&id, reason));
+        for _ in 0..2 {
+            let disk = probe();
+            let view = disk.rows[index].view(&catalog, &id);
+            assert_eq!(view.primary, PrimaryAction::ReadOnlyUnavailable);
+            assert!(view.reason.contains(reason));
+            assert!(!disk.catalog_differs(&catalog, &id));
+        }
+        model.refresh(true).unwrap();
+        assert!(probe().catalog_differs(&catalog, &id));
+        catalog.entries[0] = model.entry();
+        let disk = probe();
+        assert!(!disk.catalog_differs(&catalog, &id));
+        assert_eq!(
+            disk.rows[index].view(&catalog, &id).primary,
+            PrimaryAction::Use
+        );
+        assert!(catalog.snapshot(&id).is_ok());
+    }
+
+    #[test]
+    fn gguf_unselected_replacement_requests_discovery_until_checked() {
+        use crate::local_models::{CHATGPT, GGUF_WHISPER};
+        let (temp, paths) = fixture();
+        let root = temp.path().join("orca");
+        let d = MODELS.iter().find(|d| d.id == GGUF_WHISPER).unwrap();
+        let directory = root.join(d.directory);
+        std::fs::create_dir_all(&directory).unwrap();
+        let catalog = || Catalog::discover(&root, &paths.runtime(), CHATGPT, "aarch64");
+        let probe = || LocalDisk::probe(&paths, Some(&root));
+        let empty = catalog();
+        assert!(!probe().catalog_differs(&empty, CHATGPT));
+        let replace = || {
+            let other = directory.join("other");
+            std::fs::File::create(&other)
+                .unwrap()
+                .set_len(d.bytes())
+                .unwrap();
+            std::fs::rename(other, directory.join(d.assets[0].name)).unwrap();
+        };
+        replace();
+        assert!(probe().catalog_differs(&empty, CHATGPT));
+        let checked = catalog();
+        assert!(!probe().catalog_differs(&checked, CHATGPT));
+        replace();
+        assert!(probe().catalog_differs(&checked, CHATGPT));
     }
 
     fn write_engine(paths: &Paths) {
@@ -361,7 +474,7 @@ mod tests {
         }
         if std::env::var_os(CHILD).is_none() {
             let (temp, paths) = fixture();
-            let status = Command::new(std::env::current_exe().unwrap())
+            let child = Command::new(std::env::current_exe().unwrap())
                 .args([
                     "app::model_manager::local_state::tests::selected_diagnosis_and_actions_converge_with_no_home",
                     "--exact",
@@ -371,14 +484,20 @@ mod tests {
                 .env("VOICEPORT_MODELS_PATH", &paths.root)
                 .env("VOICEPORT_SOURCES_PATH", temp.path().join("sources.json"))
                 .env(CHILD, "1")
-                .status()
+                .current_dir(temp.path())
+                .output()
                 .unwrap();
-            assert!(status.success(), "isolated subprocess exited {status}");
+            assert!(child.status.success(), "{child:?}");
+            assert!(String::from_utf8_lossy(&child.stdout).contains("1 passed"));
             return;
         }
 
         let paths = Paths::system().unwrap();
         let sources = default_path().unwrap();
+        let root = std::env::current_dir().unwrap();
+        assert!(root.starts_with(std::env::temp_dir().canonicalize().unwrap()));
+        assert_eq!(paths.root.canonicalize().unwrap(), root.join("voiceport"));
+        assert_eq!(sources.parent().unwrap().canonicalize().unwrap(), root);
         let orca_root = orca_model_root();
         assert!(orca_root.is_none());
         assert!(!sources.exists());
@@ -388,6 +507,28 @@ mod tests {
         let disk = || LocalDisk::probe(&paths, orca_root.as_deref());
         let initial = disk();
         assert!(!initial.catalog_differs(&catalog, id));
+        // A writable override still needs HOME to establish that no target
+        // overlaps Orca. The independent ONNX library remains readable.
+        use crate::model_library::{Job, Operation, protected_root};
+        let reason = protected_root(orca_root.as_deref()).unwrap_err();
+        assert!(reason.contains("HOME") && !reason.contains("GGUF"));
+        use super::super::page_notice;
+        assert!(page_notice(true, None).contains("保存配置"));
+        assert_eq!(page_notice(false, orca_root.as_deref()), reason);
+        assert!(page_notice(false, Some(&paths.root)).contains("安装后"));
+        for operation in [Operation::Engine, Operation::Download] {
+            assert_eq!(
+                paths.check_operation(definition, &operation).unwrap_err(),
+                reason
+            );
+        }
+        let import = Operation::Import(paths.root.join("synthetic"));
+        assert_eq!(
+            Job::start(paths.clone(), definition, import).err().unwrap(),
+            reason
+        );
+        assert!(!paths.root.join(".install.lock").exists());
+        assert_eq!(fs::read_dir(&paths.root).unwrap().count(), 0);
         let missing = catalog.snapshot(id).unwrap_err();
         assert!(missing.contains("HOME"));
         assert_eq!(

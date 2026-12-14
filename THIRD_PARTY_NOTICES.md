@@ -60,9 +60,118 @@ Other research references: [codex-asr](https://github.com/Wangnov/codex-asr/tree
 
 ## sherpa-onnx C interface
 
-The unmodified `sherpa-onnx/c-api/c-api.h` from [sherpa-onnx v1.12.37](https://github.com/k2-fsa/sherpa-onnx/blob/v1.12.37/sherpa-onnx/c-api/c-api.h) is retained under `crates/voiceport-macos/src/local_runtime/` with its full Apache-2.0 LICENSE and source provenance. Copyright (c) 2023 Xiaomi Corporation. VoicePort's own `bridge.cc` loads compatible 1.12.37 and 2.0.1 runtimes through this interface, using an explicit zero-default offline CTC/FST tail to match [2.0.1's configuration layout](https://github.com/k2-fsa/sherpa-onnx/blob/af2d8d81dbfa61c4cea4c568da78f3982edca005/sherpa-onnx/c-api/c-api.h). Online/model layouts used here are unchanged. The model library can explicitly download pinned `sherpa-onnx-darwin-arm64@2.0.1` from npm and ONNX int8 models from pinned Hugging Face revisions into VoicePort's user-data directory. No runtime binary or model weight is bundled in the app. Installation retains the full sherpa Apache-2.0 license, ONNX Runtime v1.28.2 MIT license and its ThirdPartyNotices.txt alongside the runtime. Compatible older 1.12.37 VoicePort and Orca installations remain optional read-only runtime sources for the models they support; Unified EN and Nemotron 3.5 require 2.0.1.
+The unmodified `sherpa-onnx/c-api/c-api.h` from [sherpa-onnx v1.12.37](https://github.com/k2-fsa/sherpa-onnx/blob/v1.12.37/sherpa-onnx/c-api/c-api.h) is retained under `crates/voiceport-macos/src/local_runtime/` with its full Apache-2.0 LICENSE and source provenance. Copyright (c) 2023 Xiaomi Corporation. VoicePort's own `bridge.cc` loads compatible 1.12.37 and 2.0.1 runtimes through this interface, using an explicit zero-default offline CTC/FST tail to match [2.0.1's configuration layout](https://github.com/k2-fsa/sherpa-onnx/blob/af2d8d81dbfa61c4cea4c568da78f3982edca005/sherpa-onnx/c-api/c-api.h). Online/model layouts used here are unchanged. The model library can explicitly download pinned `sherpa-onnx-darwin-arm64@2.0.1` from npm and ONNX int8 models from pinned Hugging Face revisions into VoicePort's user-data directory. The app omits sherpa-onnx binaries and model weights. Installation retains the full sherpa Apache-2.0 license, ONNX Runtime v1.28.2 MIT license and its ThirdPartyNotices.txt alongside the runtime. Compatible older 1.12.37 VoicePort and Orca installations remain optional read-only runtime sources for the models they support; Unified EN and Nemotron 3.5 require 2.0.1.
 
 The full Apache License 2.0 terms are also present in the shipped bundle at `Contents/Resources/third-party/crates/cfg-if-1.0.5/LICENSE-APACHE`. Downloaded or externally installed runtimes and models retain their own licenses: sherpa-onnx is Apache-2.0; ONNX Runtime is MIT; upstream Whisper code and weights are MIT; the pinned Paraformer conversion model card declares Apache-2.0. SenseVoiceSmall, by FunAudioLLM, uses the custom FunASR Model License v1.1 rather than MIT or Apache-2.0. Its installation retains the complete fixed MODEL_LICENSE.txt and an ATTRIBUTION.txt naming the model, authors and source. Whisper Tiny and Large v3 Turbo installations, including offline imports, retain the complete upstream MIT copyright and permission notice (Copyright (c) 2022 OpenAI) in MODEL_LICENSE.txt, plus an ATTRIBUTION.txt with pinned model and license sources. The fixed upstream license is embedded from `crates/voiceport-macos/src/model_library/WHISPER_LICENSE.txt`. NVIDIA Parakeet TDT v2/v3 weights use CC BY 4.0; Parakeet Unified EN uses the NVIDIA Open Model License Agreement (October 24, 2025); the exact multilingual `nvidia/nemotron-3.5-asr-streaming-0.6b` uses OpenMDW License Agreement v1.1. Their ONNX exports change format/precision, with original-model and conversion revisions identified in the installation's complete MODEL_LICENSE.txt and ATTRIBUTION.txt; Unified EN also retains Notice.txt. Full fixed texts are embedded from `CC_BY_4_LICENSE.txt`, `NVIDIA_OPEN_MODEL_LICENSE.txt`, and `OPENMDW_LICENSE.txt` under `crates/voiceport-macos/src/model_library/`. Conversion repositories and original model authors are identified in the model documentation. See [local model dependencies](docs/LOCAL_MODELS.md).
+
+## transcribe.cpp 0.4.1 and ggml
+
+The arm64 App and CLI embed the five engine libraries from [@transcribe-cpp/darwin-arm64-metal 0.4.1](https://registry.npmjs.org/@transcribe-cpp/darwin-arm64-metal/-/darwin-arm64-metal-0.4.1.tgz). The [public header](https://github.com/handy-computer/transcribe.cpp/blob/v0.4.1/include/transcribe.h) and engine are distributed with the following upstream notices. The separately owned GGUF weights remain outside VoicePort. The supported SenseVoice Small file declares FunASR Model License v1.1 and the Whisper Tiny file declares Apache-2.0.
+
+### LICENSE
+
+```text
+MIT License
+
+Copyright (c) 2026 The transcribe.cpp authors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+### LICENSE.ggml
+
+```text
+MIT License
+
+Copyright (c) 2023-2026 The ggml authors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+### LICENSE.miniz
+
+```text
+Copyright 2013-2014 RAD Game Tools and Valve Software
+Copyright 2010-2014 Rich Geldreich and Tenacious Software LLC
+
+All Rights Reserved.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+THE SOFTWARE.
+```
+
+### LICENSE.silero_vad
+
+```text
+MIT License
+
+Copyright (c) 2020-present Silero Team
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
 
 ## Rust dependencies
 

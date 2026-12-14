@@ -1,5 +1,17 @@
 # Versioned C interface
 
+## transcribe.cpp 0.4.1
+
+`transcribe/transcribe.h` is the unmodified [v0.4.1 C header](https://github.com/handy-computer/transcribe.cpp/blob/v0.4.1/include/transcribe.h), SHA-256 `6eeff40fa7d9d3b17eb021170fda4046b5f54794ddfe4295bcf62bbc6015f652`. The unmodified [@transcribe-cpp/darwin-arm64-metal 0.4.1 npm archive](https://registry.npmjs.org/@transcribe-cpp/darwin-arm64-metal/-/darwin-arm64-metal-0.4.1.tgz) reports library commit `4d7c1cc` and header contract `f99ad4169374b8f3`. Registry integrity is `sha512-Sg8obJiDeBxSWQvFcHxlVJoY5X+BzMFMNH+5LU5oVfj8iHJ0dj0uVlBUrNIN6D2xCBksoLVOEMCbasqUXv/DLw==`. See [bundled notices](../../../../THIRD_PARTY_NOTICES.md) for all four license texts.
+
+On arm64 macOS the offline build verifies the archive SHA-256, reads five regular library members by fixed name and embeds their bytes in the executables. No package scripts run. `libtranscribe` and `libggml` reference `libggml-base`, `libggml-cpu` and `libggml-metal` via `@loader_path`. Other dependencies are system frameworks and libraries. Metal is a link dependency even with the CPU-only backend mask. The process resolves the versioned API once with `RTLD_NOW` from a private temporary directory and removes the files after initialization. The App and CLI use their existing library-validation entitlements. No Orca application code, weights or VAD model are packaged.
+
+Each recognizer owns its own model and session. A synchronous run consumes mono 16 kHz Float32 samples. The bridge rejects partial status and truncated results, duplicates the returned UTF-8 text before the next run, and releases the session before freeing the model. Disabling memory mapping avoids file-backed reads after load if Orca later replaces or truncates the original.
+
+The 0.4.1 file loader [sniffs the format](https://github.com/handy-computer/transcribe.cpp/blob/4d7c1ccefd39e5a9ea36cca5f8fefc6dcc14b99b/src/transcribe.cpp#L1068-L1110), [reopens the header](https://github.com/handy-computer/transcribe.cpp/blob/4d7c1ccefd39e5a9ea36cca5f8fefc6dcc14b99b/src/transcribe-loader.cpp#L48-L52) and opens the file again for tensors. On Darwin, `/dev/fd` duplicates share the read offset. VoicePort keeps the verified file open and passes a temporary `/.vol/<device>/<inode>` reference to the loader so each open starts at byte zero. The reference must resolve to the verified identity before hashing and before accepting the native session. A volume without file-ID lookup produces an availability error. The catalog path is checked separately and remains the user-facing path. See [read-only GGUF sources](../../../../docs/LOCAL_MODELS.md#只读使用-orca-的-gguf).
+
+## sherpa-onnx
+
 `c-api.h` remains an unmodified copy of https://raw.githubusercontent.com/k2-fsa/sherpa-onnx/v1.12.37/sherpa-onnx/c-api/c-api.h (retrieved 2026-11-08).
 
 SHA-256: `437b1279047877167d8fadc74a60d47f3df514d703fdac1c1b6851da9bc2fdb4`.

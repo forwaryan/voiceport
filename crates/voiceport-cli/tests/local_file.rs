@@ -56,6 +56,25 @@ fn local_file_has_offline_help_and_never_accepts_app_or_cloud_options() {
         let help = invoke(binary, temp.path(), &["transcribe-local", "--help"], 0);
         let text = help["data"]["text"].as_str().unwrap();
         assert!(text.contains(MODEL));
+        for id in ["orca:gguf-whisper-tiny", "orca:gguf-sensevoice-small"] {
+            assert!(text.contains(id));
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            {
+                let result = invoke(
+                    binary,
+                    temp.path(),
+                    &["transcribe-local", "input.wav", "--model", id],
+                    1,
+                );
+                assert_eq!(result["error"]["code"], "source_unavailable");
+                assert!(
+                    result["error"]["message"]
+                        .as_str()
+                        .unwrap()
+                        .contains("GGUF")
+                );
+            }
+        }
         assert!(text.contains("WAV, M4A and MP3"));
         for args in [
             &["transcribe-local", "--help"][..],

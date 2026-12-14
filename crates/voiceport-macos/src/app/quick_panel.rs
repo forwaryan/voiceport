@@ -177,8 +177,8 @@ fn source_guidance(c: &Controller) -> Option<(Action, std::borrow::Cow<'_, str>)
     else {
         return Some((Action::Source, "已保存的来源不在当前列表中。".into()));
     };
-    match &entry.source {
-        Err(error) => Some((Action::Source, error.as_str().into())),
+    match entry.current() {
+        Err(error) => Some((Action::Source, error.into())),
         Ok(SessionSource::Local(model)) if !model.kind.supports_language(&c.language) => {
             let example = LANGUAGES
                 .iter()
@@ -1032,7 +1032,29 @@ impl QuickPanel {
         if !self.is_shown() {
             performance::count_hidden_refresh();
         }
-        let start_settings_changed = self.dictation.rendered(c, readiness);
+        // The file can disappear between readiness projection and binding the button.
+        let unavailable;
+        let (readiness, start_settings_changed) = match self.dictation.rendered(c, readiness) {
+            Ok(changed) => (readiness, changed),
+            Err(reason) => {
+                let rule = readiness.local_preset.is_some();
+                unavailable = Readiness {
+                    state: if rule {
+                        "应用规则来源不可用"
+                    } else {
+                        "当前来源不可用"
+                    },
+                    action: Some(if rule {
+                        Action::AppRule
+                    } else {
+                        Action::Source
+                    }),
+                    reason: Some(reason.into()),
+                    local_preset: readiness.local_preset,
+                };
+                (&unavailable, true)
+            }
+        };
         let controls_changed =
             self.set_readiness(d, readiness, snapshot.can_cancel, start_settings_changed);
         let device_enabled =
@@ -1213,7 +1235,7 @@ fn source_unavailable<'a>(
     entry: &'a crate::local_models::Entry,
     language: &str,
 ) -> Option<&'a str> {
-    match &entry.source {
+    match entry.current() {
         Err(error) => Some(error),
         Ok(source) if !source_page::supports_language(source, language) => {
             Some("不支持当前听写语言，请在设置中更改语言。")
@@ -1299,6 +1321,20 @@ mod tests {
             assert!(can_select(&c, crate::local_models::CHATGPT));
         }
         assert_eq!(language_name(""), "自动检测");
+    }
+
+    #[test]
+    fn gguf_removed_since_menu_open_is_not_selectable() {
+        let mut c = Controller::new();
+        let entry = crate::local_runtime::gguf::removed_entry();
+        let id = entry.id.clone();
+        assert!(
+            source_unavailable(&entry, &c.language)
+                .unwrap()
+                .contains("GGUF")
+        );
+        c.catalog.entries.push(entry);
+        assert!(!can_select(&c, &id));
     }
 
     #[test]

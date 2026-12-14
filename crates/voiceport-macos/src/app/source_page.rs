@@ -24,7 +24,7 @@ impl Choice {
         Some(Self {
             id: entry.id.clone(),
             title: entry.title.clone(),
-            source: entry.source.as_ref().ok()?.clone(),
+            source: entry.current().ok()?.clone(),
         })
     }
 
@@ -39,7 +39,7 @@ impl Choice {
             && controller.catalog.entries.iter().any(|entry| {
                 entry.id == self.id
                     && entry.title == self.title
-                    && entry.source.as_ref() == Ok(&self.source)
+                    && entry.current() == Ok(&self.source)
             })
     }
 
@@ -63,6 +63,28 @@ impl Choice {
         persist(controller, self.id);
         Ok(())
     }
+}
+
+#[test]
+fn gguf_stale_choice_cannot_replace_the_current_source() {
+    let mut c = Controller::new();
+    let entry = crate::local_runtime::gguf::removed_entry();
+    let choice = Choice {
+        id: entry.id.clone(),
+        title: entry.title.clone(),
+        source: entry.source.clone().unwrap(),
+    };
+    c.catalog.entries.push(entry);
+    let original = c.source_id.clone();
+    let language = c.language.clone();
+    assert!(Choice::resolve(&c.catalog, &choice.id).is_none());
+    assert_eq!(
+        choice.apply(&mut c, true, &original, &language, |_, _| panic!(
+            "stale selection"
+        )),
+        Err(SOURCE_CHANGED)
+    );
+    assert_eq!(c.source_id, original);
 }
 
 pub(super) fn supports_language(source: &SessionSource, language: &str) -> bool {

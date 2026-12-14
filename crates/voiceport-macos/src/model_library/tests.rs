@@ -142,6 +142,139 @@ fn partial_download_reports_scoped_bytes_and_cancels_while_waiting_for_more() {
     worker.join().unwrap();
 }
 
+#[test]
+fn gguf_overlapping_onnx_mutations_preserve_originals() {
+    use std::{os::unix::fs::symlink, process::Command};
+    const CHILD: &str = "VOICEPORT_GGUF_GUARD_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let fixture = tempfile::tempdir().unwrap();
+        let child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "model_library::tests::gguf_overlapping_onnx_mutations_preserve_originals",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("HOME", fixture.path())
+            .current_dir(fixture.path())
+            .output()
+            .unwrap();
+        assert!(child.status.success(), "{child:?}");
+        assert!(String::from_utf8_lossy(&child.stdout).contains("1 passed"));
+        return;
+    }
+    let home = std::env::current_dir().unwrap();
+    let orca = crate::local_models::orca_model_root().unwrap();
+    assert_eq!(
+        orca.ancestors().nth(4).unwrap().canonicalize().unwrap(),
+        home
+    );
+    assert!(home.starts_with(std::env::temp_dir().canonicalize().unwrap()));
+    fs::create_dir_all(&orca).unwrap();
+    let paths = Paths {
+        root: home.join("voiceport"),
+    };
+    let target = paths.model(&TEST_MODEL);
+    let staged = home.join("stage");
+    fs::create_dir_all(&target).unwrap();
+    fs::create_dir(&staged).unwrap();
+    fs::write(staged.join("new"), b"replacement").unwrap();
+    let identity = removal_identity(&paths, &TEST_MODEL).unwrap();
+    let alias = orca.join("whisper-tiny");
+    // The original is inside the replacement target. Re-validate even when the
+    // removal was confirmed before this directory became a borrowed source.
+    let nested = target.join("original");
+    fs::create_dir(&nested).unwrap();
+    symlink(&nested, &alias).unwrap();
+    let original = nested.join("whisper-tiny-Q8_0.gguf");
+    fs::write(&original, b"synthetic placeholder").unwrap();
+    let before = fs::metadata(&original).unwrap();
+    let root_mode = fs::metadata(&paths.root).unwrap().mode();
+    // Reproduce a borrowed model root that aliases the actual ONNX destination.
+    let saved_root = home.join("saved-synthetic-orca");
+    fs::rename(&orca, &saved_root).unwrap();
+    symlink(&target, &orca).unwrap();
+    assert!(Lock::acquire(&paths.root).is_err());
+    assert!(publish_model(&staged, &target).is_err());
+    assert!(remove(&paths, &TEST_MODEL, identity, &AtomicBool::new(false)).is_err());
+    assert_eq!(fs::read_link(&orca).unwrap(), target);
+    fs::remove_file(&orca).unwrap();
+    fs::rename(&saved_root, &orca).unwrap();
+    // A separate writable root can still have its runtime aliased into Orca.
+    let engine_paths = Paths {
+        root: home.join("engine-store"),
+    };
+    fs::create_dir(&engine_paths.root).unwrap();
+    symlink(&nested, engine_paths.runtime()).unwrap();
+    assert!(
+        engine_paths
+            .check_operation(&TEST_MODEL, &Operation::Engine)
+            .is_err()
+    );
+    assert!(
+        engine_paths
+            .check_operation(&TEST_MODEL, &Operation::Download)
+            .is_err()
+    );
+    assert!(!engine_paths.root.join(".install.lock").exists());
+    assert_eq!(fs::read_link(engine_paths.runtime()).unwrap(), nested);
+    for operation in [
+        Operation::Download,
+        Operation::Import(staged.clone()),
+        Operation::Remove { identity },
+    ] {
+        assert!(Job::start(paths.clone(), &TEST_MODEL, operation).is_err());
+    }
+    assert!(!paths.root.join(".install.lock").exists());
+    assert!(remove(&paths, &TEST_MODEL, identity, &AtomicBool::new(false)).is_err());
+    assert!(publish_model(&staged, &target).is_err());
+    assert!(publish_model(&staged, &nested).is_err());
+    assert!(check_destination(&nested.join("child")).is_err());
+    assert!(check_destination(&alias.join("new")).is_err());
+    assert!(check_destination(&orca).is_err());
+    assert_eq!(fs::read(&original).unwrap(), b"synthetic placeholder");
+    assert_eq!(fs::metadata(&original).unwrap().ino(), before.ino());
+    assert_eq!(fs::metadata(&original).unwrap().mode(), before.mode());
+    assert_eq!(fs::metadata(&paths.root).unwrap().mode(), root_mode);
+    assert_eq!(fs::read_link(&alias).unwrap(), nested);
+    assert_eq!(fs::read(staged.join("new")).unwrap(), b"replacement");
+    let other = home.join("independent");
+    fs::create_dir(&other).unwrap();
+    publish_model(&staged, &other).unwrap();
+    assert_eq!(fs::read(other.join("new")).unwrap(), b"replacement");
+    symlink(
+        home.join("missing"),
+        orca.join("sense-voice-zh-en-ja-ko-yue"),
+    )
+    .unwrap();
+    assert!(check_destination(&other).is_err());
+}
+
+#[test]
+fn gguf_is_read_only_even_through_install_root_aliases() {
+    let tmp = tempfile::tempdir().unwrap();
+    let orca = tmp.path().join("orca");
+    let alias = tmp.path().join("override");
+    fs::create_dir(&orca).unwrap();
+    std::os::unix::fs::symlink(&orca, &alias).unwrap();
+    for root in [&orca, &alias, &alias.join("nested")] {
+        assert_eq!(check_writable_root(root, &orca).unwrap_err(), READ_ONLY);
+    }
+    let paths = Paths { root: orca.clone() };
+    for d in GGUF_MODELS {
+        assert!(!MODELS.iter().any(|other| other.id == d.id));
+        assert_eq!(removal_identity(&paths, d).unwrap_err(), READ_ONLY);
+        for op in [
+            Operation::Download,
+            Operation::Import(alias.clone()),
+            Operation::Remove { identity: (0, 0) },
+        ] {
+            assert!(matches!(Job::start(paths.clone(),d,op),Err(e) if e == READ_ONLY));
+        }
+    }
+    assert_eq!(fs::read_dir(orca).unwrap().count(), 0);
+}
+
 const HASH: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
 static TEST_MODEL: Definition = Definition {
     id: "test:whisper",

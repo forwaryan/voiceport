@@ -12,14 +12,14 @@ use std::{
 use tempfile::TempDir;
 
 pub(crate) struct AppModelAssets {
-    _directory: TempDir,
+    _directory: Option<TempDir>,
     files: Vec<(PathBuf, Metadata)>,
 }
 
 impl AppModelAssets {
     #[cfg(test)]
     pub(crate) fn path(&self) -> &Path {
-        self._directory.path()
+        self._directory.as_ref().expect("staged ONNX model").path()
     }
 
     pub(crate) fn verify(&self) -> Result<(), String> {
@@ -32,18 +32,59 @@ impl AppModelAssets {
 
 // Identities of the opened files used for this private preparation.
 #[derive(Clone)]
-pub(crate) struct AppModelInputs(Vec<(PathBuf, Metadata)>);
+pub(crate) struct AppModelInputs {
+    files: Vec<(PathBuf, Metadata)>,
+    gguf_retry: Option<super::gguf::Retry>,
+}
 
 impl AppModelInputs {
-    pub(crate) fn unchanged(&self) -> bool {
+    fn unchanged(&self) -> bool {
         self.verify().is_ok()
     }
 
+    pub(crate) fn failure_applies(&self, model: &Model) -> bool {
+        self.unchanged()
+            && !self.gguf_retry.is_some_and(|retry| {
+                matches!(self.files.as_slice(), [(path, original)]
+                    if path == &model.encoder && retry.recovered(model, original))
+            })
+    }
+
     fn verify(&self) -> Result<(), String> {
-        for (path, original) in &self.0 {
+        for (path, original) in &self.files {
             verify_unchanged(path, original).map_err(|error| asset_error(path, error))?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn gguf_recovery_does_not_clear_an_unrelated_stage_failure() {
+    use super::gguf::fixture::{Fixture, Stage};
+    let fixture = Fixture::new();
+    let fail = |language| {
+        stage_app_model(&fixture.model, language)
+            .err()
+            .unwrap()
+            .inputs
+            .unwrap()
+    };
+    let unrelated = fail("unsupported");
+    let inputs = fixture.with_session(false, || fail("en"));
+    assert!(inputs.failure_applies(&fixture.model));
+    let read = fixture.with_stage(Stage::ReadError, || fail("en"));
+    assert!(fixture.refresh(false).is_err());
+    for failure in [&inputs, &read] {
+        assert!(failure.failure_applies(&fixture.model));
+    }
+    fixture.refresh(true).unwrap();
+    assert!(unrelated.failure_applies(&fixture.model));
+    for failure in [&inputs, &read] {
+        assert!(!failure.failure_applies(&fixture.model));
+        let mut other = fixture.model.clone();
+        other.kind = crate::local_models::ModelKind::GgufWhisper;
+        assert!(failure.failure_applies(&other));
     }
 }
 
@@ -103,6 +144,30 @@ pub(crate) fn stage_app_model(
     if let Some(replace) = BEFORE_FIXTURE_STAGE.take() {
         replace();
     }
+    if model.kind.gguf() {
+        // A directory can move away and back during preparation. Use the
+        // verified descriptor's identity for both the assets and any retry.
+        let checked = super::gguf::check_session(model, language).map_err(str::to_owned)?;
+        let mut inputs = AppModelInputs {
+            files: vec![(model.encoder.clone(), checked.metadata)],
+            gguf_retry: None,
+        };
+        if let Err(failure) = checked.result {
+            inputs.gguf_retry = failure.retry;
+            return Err(AppModelFailure {
+                message: failure.reason.into(),
+                inputs: inputs.unchanged().then_some(inputs),
+            });
+        }
+        inputs.verify()?;
+        return Ok((
+            model.clone(),
+            AppModelAssets {
+                _directory: None,
+                files: inputs.files,
+            },
+        ));
+    }
     let definition = model.managed.then(|| {
         MODELS
             .iter()
@@ -119,8 +184,8 @@ pub(crate) fn stage_app_model(
         .into_iter()
         .map(|name| open_input(model.runtime.join(name)))
         .collect::<Result<Vec<_>, _>>()?;
-    let inputs = AppModelInputs(
-        std::iter::once((manifest, metadata))
+    let inputs = AppModelInputs {
+        files: std::iter::once((manifest, metadata))
             .chain(
                 snapshots
                     .iter()
@@ -128,7 +193,8 @@ pub(crate) fn stage_app_model(
                     .map(|(path, _, metadata)| (path.clone(), metadata.clone())),
             )
             .collect(),
-    );
+        gguf_retry: None,
+    };
     inputs.verify()?;
     let attribute = |message| AppModelFailure {
         message,
@@ -191,7 +257,7 @@ pub(crate) fn stage_app_model(
     Ok((
         staged,
         AppModelAssets {
-            _directory: stage,
+            _directory: Some(stage),
             files,
         },
     ))
@@ -228,7 +294,7 @@ fn copy_bytes(input: &File, bytes: u64, target: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn verify_unchanged(path: &Path, original: &Metadata) -> io::Result<()> {
+pub(super) fn same_weight(current: &Metadata, original: &Metadata) -> bool {
     let identity = |metadata: &Metadata| {
         (
             metadata.dev(),
@@ -240,8 +306,12 @@ fn verify_unchanged(path: &Path, original: &Metadata) -> io::Result<()> {
             metadata.ctime_nsec(),
         )
     };
+    current.is_file() && identity(current) == identity(original)
+}
+
+pub(super) fn verify_unchanged(path: &Path, original: &Metadata) -> io::Result<()> {
     let current = fs::symlink_metadata(path)?;
-    if !current.is_file() || identity(&current) != identity(original) {
+    if !same_weight(&current, original) {
         return Err(io::Error::other("文件在准备期间发生变化，请重试"));
     }
     Ok(())

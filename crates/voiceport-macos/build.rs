@@ -11,6 +11,40 @@ fn main() {
         Ok("x86_64") => "x86_64",
         _ => panic!("unsupported macOS architecture"),
     };
+    if arch == "arm64" {
+        // Use only the five signed dylibs from the pinned upstream npm tarball.
+        // No package scripts, network requests, or archive-controlled output paths.
+        let archive = "src/local_runtime/transcribe/darwin-arm64-metal-0.4.1.tgz";
+        let digest = Command::new("/usr/bin/shasum")
+            .args(["-a", "256", archive])
+            .output()
+            .expect("shasum");
+        assert!(
+            digest.status.success()
+                && digest.stdout.starts_with(
+                    b"f2825eb53a28ffc1ab5c12ad4fd1108f2e17e2ad3c4bc2dcb1c1c391edba890a "
+                ),
+            "unexpected transcribe.cpp archive"
+        );
+        for name in [
+            "libtranscribe",
+            "libggml",
+            "libggml-base",
+            "libggml-cpu",
+            "libggml-metal",
+        ] {
+            let member = format!("{name}.dylib");
+            let result = Command::new("/usr/bin/tar")
+                .args(["-xOf", archive, &format!("package/{member}")])
+                .output()
+                .expect("tar");
+            assert!(
+                result.status.success() && !result.stdout.is_empty(),
+                "{member}"
+            );
+            std::fs::write(out.join(member), result.stdout).expect("stage transcribe.cpp");
+        }
+    }
     let object = out.join("local_runtime.o");
     assert!(
         Command::new("/usr/bin/clang++")

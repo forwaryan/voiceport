@@ -14,9 +14,10 @@ use std::{
 };
 use voiceport_core::CancellationToken;
 
-// Store::validate allows 128 configured sources; Catalog::discover can add
-// three built-in source entries and one unavailable saved-source entry.
-pub const MAX_ENTRIES: usize = 128 + 3 + 1;
+// Configured sources, every local format, ChatGPT, and a missing saved ID.
+// A configuration error replaces the configured sources rather than adding to them.
+pub const MAX_ENTRIES: usize =
+    crate::plugins::MAX_SOURCES + crate::model_library::ALL_MODELS.len() + 2;
 const BUDGET: Duration = Duration::from_secs(30);
 const CLEANUP_DETAIL: &str = "来源测试清理尚未确认；新测试和听写已暂停。再次点取消可检查一次。";
 
@@ -235,14 +236,14 @@ impl SourceTests {
         self.language = language;
         for entry in entries {
             let mut result = ProbeResult::pending();
-            match &entry.source {
+            match entry.current() {
                 Ok(source) => self.queue.push_back(Queued {
                     id: entry.id.clone(),
                     source: source.clone(),
                 }),
                 Err(error) => {
                     result.status = Status::Failed;
-                    result.detail = error.clone();
+                    result.detail = error.into();
                     result.completed_at = Some(SystemTime::now());
                 }
             }

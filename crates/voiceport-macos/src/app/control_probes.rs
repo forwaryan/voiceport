@@ -47,8 +47,9 @@ impl ProbeOperation {
         }
         if !accept_upload {
             let destinations: Vec<_> = entries.iter().map(|entry| {
-                let mut value = json!({"source":entry.id,"name":entry.title,"available":entry.source.is_ok()});
-                match &entry.source {
+                let current_source = entry.current();
+                let mut value = json!({"source":entry.id,"name":entry.title,"available":current_source.is_ok()});
+                match current_source {
                     Ok(SessionSource::ChatGpt) => { value["kind"] = json!("chatgpt"); }
                     Ok(SessionSource::Local(_)) => { value["kind"] = json!("local"); }
                     Ok(SessionSource::Plugin(p)) => {

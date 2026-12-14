@@ -34,7 +34,7 @@ impl FragmentPlan {
                 (snapshot.source.id.clone(), snapshot.source.name.clone())
             }
             SessionSource::Local(model) => {
-                let definition = crate::model_library::MODELS
+                let definition = crate::model_library::ALL_MODELS
                     .iter()
                     .find(|d| d.kind == model.kind)?;
                 (definition.id.into(), definition.name.into())

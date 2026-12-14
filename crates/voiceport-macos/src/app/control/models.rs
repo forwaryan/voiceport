@@ -206,6 +206,16 @@ fn proposal(c: &Controller, mutation: ModelMutation) -> Result<Receipt, Response
             "The App's model library path is unavailable.",
         )
     })?;
+    if let ModelMutation::Download { id }
+    | ModelMutation::Update { id }
+    | ModelMutation::Import { id, .. }
+    | ModelMutation::Remove { id } = &mutation
+        && model_library::GGUF_MODELS.iter().any(|d| d.id == id)
+    {
+        return Err(err("unsupported", model_library::READ_ONLY));
+    }
+    model_library::protected_root(crate::local_models::orca_model_root().as_deref())
+        .map_err(|reason| err("invalid_config", reason))?;
     let (kind, id, operation) = match mutation {
         ModelMutation::InstallEngine => ("install_engine", None, Operation::Engine),
         ModelMutation::Download { id } => ("download", Some(id), Operation::Download),
@@ -265,6 +275,12 @@ fn proposal(c: &Controller, mutation: ModelMutation) -> Result<Receipt, Response
             "This model is already available; use update for an installed VoicePort copy.",
         ));
     }
+    paths.check_operation(definition, &operation).map_err(|_| {
+        err(
+            "invalid_config",
+            "Cannot confirm a separate writable VoicePort library.",
+        )
+    })?;
     let target = json!({
         "kind":kind,"model":id,"may_download":kind != "remove",
         "model_bytes":id.as_ref().map(|_| definition.bytes()),"engine_bytes":model_library::runtime_bytes(),
@@ -308,6 +324,22 @@ fn recommendation(c: &Controller, language: Option<&str>, preview: ModelPreview)
 }
 
 fn details(c: &Controller, id: &str) -> Response {
+    if let Some(model) = model_library::GGUF_MODELS.iter().find(|m| m.id == id) {
+        let root = crate::local_models::orca_model_root();
+        use crate::local_runtime::gguf;
+        let reason = gguf::probe(root.as_deref(), model)
+            .and_then(|model| model.ok_or(gguf::PENDING))
+            .err()
+            .map(String::from)
+            .or_else(|| c.catalog.snapshot(id).err());
+        return Response::ok(json!({
+            "id":id, "name":model.name, "languages":model.languages, "bytes":model.bytes(),
+            "available":reason.is_none(), "selected":c.source_id == id,
+            "voiceport_installation":"missing", "read_only":true, "format":"gguf", "origin":"orca",
+            "engine":"transcribe.cpp 0.4.1", "quantization":"Q8_0", "reason":reason,
+            "file":model.assets[0].name, "sha256":model.assets[0].sha256,
+        }));
+    }
     let Some(model) = definition(id) else {
         return missing();
     };
@@ -331,6 +363,28 @@ mod tests {
     use super::*;
     use crate::local_models::{CHATGPT, Catalog, PARAFORMER, WHISPER};
     use std::fs;
+
+    #[test]
+    fn gguf_cli_mutations_never_offer_an_installation_or_removal() {
+        let mut c = Controller::new();
+        for d in model_library::GGUF_MODELS {
+            let id = || d.id.to_owned();
+            for mutation in [
+                ModelMutation::Download { id: id() },
+                ModelMutation::Update { id: id() },
+                ModelMutation::Import {
+                    id: id(),
+                    directory: "/invalid".into(),
+                },
+                ModelMutation::Remove { id: id() },
+            ] {
+                let mut control = ModelControl::default();
+                let reply = control.dispatch(&mut c, ModelsRequest::Plan { mutation }, false);
+                assert_eq!(reply.error.unwrap().code, "unsupported");
+                assert!(control.0.is_none());
+            }
+        }
+    }
 
     #[test]
     fn recommendation_is_read_only_with_missing_and_available_models() {
