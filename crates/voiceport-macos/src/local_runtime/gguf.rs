@@ -22,7 +22,7 @@ const MISSING: &str = "未找到可读的 Orca GGUF 原件。请在 Orca 中检�
 const INVALID: &str = "Orca GGUF 文件损坏或版本不兼容。需要指定的 GGUF v3 Q8_0 原件。";
 const CHANGED: &str = "Orca GGUF 文件在加载期间发生变化，请刷新后重试。";
 const ENGINE: &str = "无法加载内置 transcribe.cpp 0.4.1 CPU 引擎，请检查临时目录和应用完整性。";
-pub(super) const LOAD: &str =
+const LOAD: &str =
     "内置 CPU 引擎无法打开 Orca GGUF 模型或创建识别会话。请在 Orca 中检查原件，刷新模型后重试。";
 
 unsafe extern "C" {
@@ -95,7 +95,7 @@ fn candidate(root: Option<&Path>, d: &Definition) -> Result<Model, &'static str>
 pub(crate) fn discover(root: Option<&Path>, d: &Definition) -> Result<Model, &'static str> {
     let model = candidate(root, d)?;
     let mut weight = Weight::open(&model)?;
-    weight.verify(engine)?;
+    weight.verify(engine).map_err(|failure| failure.reason)?;
     weight.refresh(|| native_open(&model, "").map(drop))?;
     Ok(model)
 }
@@ -117,6 +117,9 @@ type Cache = Mutex<Option<Cached>>;
 struct Cached {
     metadata: Metadata,
     verdict: Verdict,
+    // Start of a successful check, or publication of a failure. An older
+    // in-flight success must not overwrite either kind of newer evidence.
+    checked_at: Instant,
     // A later read or engine error can change the diagnosis, but cannot
     // establish that this model and its session now open successfully.
     session: SessionCheck,
@@ -130,23 +133,50 @@ enum SessionCheck {
     Opened(Instant),
 }
 
-fn session_for(cached: &Option<Cached>, metadata: &Metadata) -> SessionCheck {
-    cached
-        .as_ref()
-        .filter(|old| same_weight(&old.metadata, metadata))
-        .map(|old| old.session)
-        .unwrap_or_default()
+#[derive(Clone, Copy, Debug)]
+pub(super) enum Retry {
+    Verification(Instant),
+    Session(Instant),
 }
 
-pub(super) fn reopened_after(model: &Model, failure: Instant) -> bool {
-    let Ok(weight) = Weight::open(model) else {
-        return false;
-    };
-    matches!(session_for(&weight.cache.lock().unwrap(), &weight.metadata),
-        SessionCheck::Opened(started) if started > failure)
+impl Retry {
+    pub(super) fn recovered(self, model: &Model, original: &Metadata) -> bool {
+        let Ok(weight) = Weight::open(model) else {
+            return false;
+        };
+        if !same_weight(&weight.metadata, original) {
+            return false;
+        }
+        let cache = weight.cache.lock().unwrap();
+        let Some(current) = weight.current(&cache).filter(|entry| entry.verdict.is_ok()) else {
+            return false;
+        };
+        match self {
+            Self::Verification(at) => current.checked_at > at,
+            Self::Session(at) => {
+                matches!(current.session, SessionCheck::Opened(started) if started > at)
+            }
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(super) struct CheckFailure {
+    pub reason: &'static str,
+    pub retry: Option<Retry>,
+}
+
+impl CheckFailure {
+    fn verification(reason: &'static str) -> Self {
+        Self {
+            reason,
+            retry: Some(Retry::Verification(Instant::now())),
+        }
+    }
 }
 
 struct Weight<'a> {
+    started: Instant,
     path: &'a Path,
     file: std::fs::File,
     metadata: Metadata,
@@ -172,12 +202,14 @@ impl<'a> Weight<'a> {
     }
 
     fn inspect(path: &'a Path, asset: &'a Asset, cache: &'a Cache) -> Result<Self, &'static str> {
+        let started = Instant::now();
         let file = model_file(path).map_err(|_| MISSING)?;
         let metadata = file.metadata().map_err(|_| MISSING)?;
         if metadata.len() != asset.bytes {
             return Err(INVALID);
         }
         Ok(Self {
+            started,
             path,
             file,
             metadata,
@@ -186,72 +218,111 @@ impl<'a> Weight<'a> {
         })
     }
 
+    fn current<'b>(&self, cache: &'b Option<Cached>) -> Option<&'b Cached> {
+        cache
+            .as_ref()
+            .filter(|old| same_weight(&self.metadata, &old.metadata))
+    }
+
     // AppKit polling never reads model bytes, waits for a digest, or starts the engine.
     fn cached(&self) -> Result<Option<()>, &'static str> {
         let verdict = self
-            .cache
-            .lock()
-            .unwrap()
-            .as_ref()
-            .filter(|old| same_weight(&self.metadata, &old.metadata))
+            .current(&self.cache.lock().unwrap())
             .map(|old| old.verdict);
         verify_unchanged(self.path, &self.metadata).map_err(|_| CHANGED)?;
         verdict.transpose()
     }
 
     // A good digest and engine do not clear a failed model/session open.
-    fn verify(&mut self, ready: impl FnOnce() -> Verdict) -> Verdict {
+    fn verify(&mut self, ready: impl FnOnce() -> Verdict) -> Result<(), CheckFailure> {
         let result = self.digest().and_then(|()| ready());
-        verify_unchanged(self.path, &self.metadata).map_err(|_| CHANGED)?;
-        if result.is_err() {
+        verify_unchanged(self.path, &self.metadata)
+            .map_err(|_| CheckFailure::verification(CHANGED))?;
+        if let Err(reason) = result {
             let mut cached = self.cache.lock().unwrap();
+            let at = Instant::now();
             *cached = Some(Cached {
-                session: session_for(&cached, &self.metadata),
+                session: self
+                    .current(&cached)
+                    .map(|old| old.session)
+                    .unwrap_or_default(),
                 metadata: self.metadata.clone(),
                 verdict: result,
+                checked_at: at,
+            });
+            return Err(CheckFailure {
+                reason,
+                retry: Some(Retry::Verification(at)),
             });
         }
-        result
+        Ok(())
     }
 
     // Only background discovery retries a failed open. Never hold the cache
     // lock while creating a session, or publish a provisional success.
     fn refresh(&self, retry: impl FnOnce() -> Verdict) -> Verdict {
         let mut cached = self.cache.lock().unwrap();
-        let session = session_for(&cached, &self.metadata);
+        let current = self.current(&cached);
+        if let Some(newer) = current.filter(|old| old.checked_at >= self.started) {
+            return newer.verdict;
+        }
+        let session = current.map(|old| old.session).unwrap_or_default();
         if matches!(session, SessionCheck::Failed(_)) {
             drop(cached);
-            return self.load(retry);
+            return self.load(retry).map_err(|failure| failure.reason);
         }
         *cached = Some(Cached {
             metadata: self.metadata.clone(),
             verdict: Ok(()),
+            checked_at: self.started,
             session,
         });
         Ok(())
     }
 
-    fn load<T>(&self, open: impl FnOnce() -> Result<T, &'static str>) -> Result<T, &'static str> {
+    fn load<T>(&self, open: impl FnOnce() -> Result<T, &'static str>) -> Result<T, CheckFailure> {
         let started = Instant::now();
         let result = open();
-        verify_unchanged(self.path, &self.metadata).map_err(|_| CHANGED)?;
+        verify_unchanged(self.path, &self.metadata)
+            .map_err(|_| CheckFailure::verification(CHANGED))?;
         let mut cached = self.cache.lock().unwrap();
-        // An older in-flight attempt cannot establish recovery from a newer failure.
-        match session_for(&cached, &self.metadata) {
-            SessionCheck::Failed(at) if at >= started => return Err(LOAD),
-            SessionCheck::Opened(at) if at > started && result.is_ok() => return result,
-            _ => {}
-        }
+        let (checked_at, session) = if result.is_err() {
+            let at = Instant::now();
+            (at, SessionCheck::Failed(at))
+        } else if let Some(old) = self.current(&cached) {
+            if let Err(reason) = old.verdict
+                && old.checked_at >= self.started
+            {
+                let retry = match old.session {
+                    SessionCheck::Failed(at) => Retry::Session(at),
+                    _ => Retry::Verification(old.checked_at),
+                };
+                return Err(CheckFailure {
+                    reason,
+                    retry: Some(retry),
+                });
+            }
+            let opened = match old.session {
+                SessionCheck::Opened(at) => started.max(at),
+                _ => started,
+            };
+            (
+                self.started.max(old.checked_at),
+                SessionCheck::Opened(opened),
+            )
+        } else {
+            (self.started, SessionCheck::Opened(started))
+        };
         *cached = Some(Cached {
             metadata: self.metadata.clone(),
             verdict: result.as_ref().map(|_| ()).map_err(|e| *e),
-            session: if result.is_ok() {
-                SessionCheck::Opened(started)
-            } else {
-                SessionCheck::Failed(Instant::now())
-            },
+            checked_at,
+            session,
         });
-        result
+        result.map_err(|reason| CheckFailure {
+            reason,
+            retry: Some(Retry::Session(checked_at)),
+        })
     }
 
     fn digest(&mut self) -> Verdict {
@@ -273,7 +344,11 @@ impl<'a> Weight<'a> {
 }
 
 pub(super) fn open(model: &Model, language: &str) -> Result<Native, &'static str> {
-    let mut weight = Weight::open(model)?;
+    checked_open(model, language).map_err(|failure| failure.reason)
+}
+
+fn checked_open(model: &Model, language: &str) -> Result<Native, CheckFailure> {
+    let mut weight = Weight::open(model).map_err(CheckFailure::verification)?;
     weight.verify(engine)?;
     weight.load(|| native_open(model, language))
 }
@@ -296,20 +371,32 @@ fn native_open(model: &Model, language: &str) -> Result<Native, &'static str> {
     NonNull::new(pointer).map(Native).ok_or(LOAD)
 }
 
-pub(super) fn check_session(model: &Model, language: &str) -> Verdict {
+pub(super) fn check_session(model: &Model, language: &str) -> Result<(), CheckFailure> {
     if !model.kind.supports_language(language) {
-        return Err("本地转写语言不受支持。");
+        return Err(CheckFailure {
+            reason: "本地转写语言不受支持。",
+            retry: None,
+        });
     }
     #[cfg(test)]
-    if let Some((path, verdict)) = fixture::STAGE.take() {
+    if let Some((path, stage)) = fixture::STAGE.take() {
         assert_eq!(path, model.encoder);
-        return Weight::open(model)?.load(|| verdict);
+        let mut weight = Weight::open(model).map_err(CheckFailure::verification)?;
+        return match stage {
+            fixture::Stage::ReadError => {
+                // read(2) on a directory fails without touching the pinned file.
+                weight.file = std::fs::File::open(&model.directory).unwrap();
+                weight.verify(|| panic!("unexpected engine init"))
+            }
+            fixture::Stage::Session(success) => {
+                weight.load(|| if success { Ok(()) } else { Err(LOAD) })
+            }
+        };
     }
-    open(model, language).map(drop)
+    checked_open(model, language).map(drop)
 }
 
-// Isolated sparse stand-ins for consumers of the last discovery/open verdict.
-// They never enter the production digest or native backend.
+// Isolated sparse stand-ins. They never initialize the native backend.
 #[cfg(any(test, debug_assertions))]
 pub(crate) mod fixture {
     use super::*;
@@ -357,17 +444,39 @@ pub(crate) mod fixture {
     }
 
     #[cfg(test)]
+    #[derive(Clone, Copy)]
+    pub(crate) enum Stage {
+        ReadError,
+        Session(bool),
+    }
+
+    #[cfg(test)]
     thread_local! {
-        pub(super) static STAGE: std::cell::Cell<Option<(PathBuf, Verdict)>> = const { std::cell::Cell::new(None) };
+        pub(super) static STAGE: std::cell::Cell<Option<(PathBuf, Stage)>> = const { std::cell::Cell::new(None) };
     }
 
     #[cfg(test)]
     impl Fixture {
+        pub fn recheck(&self) -> Verdict {
+            // Check every byte of the sparse zero file against its own pin.
+            let pin = Asset {
+                sha256: "8fefe22a723b010a2b574ac881c49229a5c7cc898fa0ae8fa6cf1dc089d3d358",
+                ..GGUF_MODELS[0].assets[0]
+            };
+            let mut weight = Weight::open(&self.model)?;
+            weight.asset = &pin;
+            weight.verify(|| Ok(())).map_err(|failure| failure.reason)?;
+            weight.refresh(|| panic!("unexpected session retry"))
+        }
+
         pub fn with_session<T>(&self, success: bool, route: impl FnOnce() -> T) -> T {
-            let verdict = if success { Ok(()) } else { Err(LOAD) };
+            self.with_stage(Stage::Session(success), route)
+        }
+
+        pub fn with_stage<T>(&self, stage: Stage, route: impl FnOnce() -> T) -> T {
             assert!(
                 STAGE
-                    .replace(Some((self.model.encoder.clone(), verdict)))
+                    .replace(Some((self.model.encoder.clone(), stage)))
                     .is_none()
             );
             let result = route();
@@ -382,6 +491,7 @@ pub(crate) mod fixture {
             .unwrap()
             .load(|| Err::<(), _>(LOAD))
             .unwrap_err()
+            .reason
     }
 }
 
@@ -439,34 +549,45 @@ mod tests {
         poll(Ok(Some(())));
         let mut old = inspect();
         replace(b"bad");
-        assert_eq!(old.verify(|| Ok(())).unwrap_err(), CHANGED);
+        assert_eq!(old.verify(|| Ok(())).unwrap_err().reason, CHANGED);
         poll(Ok(None));
-        assert_eq!(
-            inspect().verify(|| panic!("bad digest")).unwrap_err(),
-            INVALID
-        );
+        let reject_digest = || {
+            inspect()
+                .verify(|| panic!("bad digest"))
+                .unwrap_err()
+                .reason
+        };
+        assert_eq!(reject_digest(), INVALID);
         poll(Err(INVALID));
         // Even a stale positive result for this identity cannot bypass a physical load.
         cache.lock().unwrap().as_mut().unwrap().verdict = Ok(());
-        assert_eq!(
-            inspect().verify(|| panic!("bad digest")).unwrap_err(),
-            INVALID
-        );
+        assert_eq!(reject_digest(), INVALID);
         replace(b"abc");
         poll(Ok(None));
-        assert_eq!(inspect().verify(|| Err(ENGINE)).unwrap_err(), ENGINE);
+        let mut stale = inspect();
+        stale.verify(|| Ok(())).unwrap();
+        assert_eq!(inspect().verify(|| Err(ENGINE)).unwrap_err().reason, ENGINE);
+        assert_eq!(stale.refresh(|| panic!("stale retry")), Err(ENGINE));
+        assert_eq!(stale.load(|| Ok(())).unwrap_err().reason, ENGINE);
         poll(Err(ENGINE));
         refresh();
         poll(Ok(Some(())));
-        assert_eq!(inspect().load(|| Err::<(), _>(LOAD)), Err(LOAD));
+        let verified = cache.lock().unwrap().as_ref().unwrap().checked_at;
+        stale.refresh(|| panic!("stale retry")).unwrap();
+        assert_eq!(cache.lock().unwrap().as_ref().unwrap().checked_at, verified);
+        let fail_load = || inspect().load(|| Err::<(), _>(LOAD)).unwrap_err().reason;
+        assert_eq!(fail_load(), LOAD);
         for retry in [Err(LOAD), Ok(())] {
             poll(Err(LOAD));
             // Make read(2) fail on this synthetic descriptor without changing the file.
             let mut unreadable = inspect();
             unreadable.file = fs::OpenOptions::new().write(true).open(&path).unwrap();
             assert_eq!(
-                unreadable.verify(|| panic!("unexpected engine init")),
-                Err(MISSING)
+                unreadable
+                    .verify(|| panic!("unexpected engine init"))
+                    .unwrap_err()
+                    .reason,
+                MISSING
             );
             poll(Err(MISSING));
             let mut weight = inspect();
@@ -486,11 +607,14 @@ mod tests {
         poll(Ok(Some(())));
         // A late success from an earlier attempt cannot mask another failure.
         assert_eq!(
-            inspect().load(|| {
-                assert_eq!(inspect().load(|| Err::<(), _>(LOAD)), Err(LOAD));
-                Ok(())
-            }),
-            Err(LOAD)
+            inspect()
+                .load(|| {
+                    assert_eq!(fail_load(), LOAD);
+                    Ok(())
+                })
+                .unwrap_err()
+                .reason,
+            LOAD
         );
         poll(Err(LOAD));
         replace(b"abc");

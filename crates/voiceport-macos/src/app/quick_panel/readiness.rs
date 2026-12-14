@@ -32,6 +32,75 @@ impl Action {
     }
 }
 
+#[cfg(all(test, debug_assertions, target_arch = "aarch64"))]
+#[test]
+fn gguf_app_rule_rechecks_the_same_file_after_a_digest_read_error() {
+    use crate::{
+        audio::devices::fixture::Backend,
+        local_models::{CHATGPT, SessionSource},
+        local_runtime::gguf::fixture::{Fixture, Stage},
+        storage::{NAMESPACE, Storage},
+    };
+    let fixture = Fixture::new();
+    let mut c = Controller::new();
+    let backend = Backend::new(Storage::at(
+        fixture.root.path().canonicalize().unwrap().join(NAMESPACE),
+    ));
+    let asr = c.install_audio_fixture(backend.clone());
+    c.language = "en".into();
+    let target = c.bind_fixture_editor(&fixture.entry().id);
+    c.catalog.entries.push(fixture.entry());
+    let saved = serde_json::to_string(&c.workflows).unwrap();
+    let route = |c: &mut Controller| c.fixture_gui_route(Some(&target));
+    let action = |c: &Controller| {
+        let panel = Readiness::idle(c, true, || "authorized", || (false, Some(target.clone())));
+        let preset = panel.local_preset.unwrap();
+        assert_eq!(preset.source_id, fixture.entry().id);
+        assert_eq!(preset.language, "zh");
+        panel.action
+    };
+    let refresh = |c: &mut Controller| {
+        let revision = c.catalog_revision;
+        c.fixture_catalog_refresh().send(c.catalog.clone()).unwrap();
+        c.poll_with_capture(
+            |_| panic!("unexpected start"),
+            |_, _, _, _| panic!("unexpected capture"),
+        );
+        assert_eq!(c.catalog_revision, revision + 1);
+    };
+    // A session opened before the read error must not release the failed rule.
+    assert!(fixture.with_session(true, || route(&mut c)).is_some());
+    assert_eq!(action(&c), Some(Action::Start));
+    assert!(
+        fixture
+            .with_stage(Stage::ReadError, || route(&mut c))
+            .is_none()
+    );
+    let generation = c.state.generation();
+    let issue = c.app_source_issue().unwrap().1.to_owned();
+    assert!(issue.contains("未找到可读的 Orca GGUF"));
+    refresh(&mut c);
+    assert_eq!(action(&c), Some(Action::AppRule));
+    fixture.recheck().unwrap();
+    refresh(&mut c);
+    assert_eq!(action(&c), Some(Action::Start));
+    assert!(c.failed_app_rule().is_none());
+    assert_eq!(c.app_source_issue().unwrap().1, issue);
+    assert_eq!(c.state.generation(), generation);
+    assert_eq!(
+        fixture.with_session(true, || route(&mut c)),
+        Some((SessionSource::Local(fixture.model.clone()), "zh".into()))
+    );
+    assert_eq!(action(&c), Some(Action::Start));
+    assert_eq!(c.source_id, CHATGPT);
+    assert_eq!(c.language, "en");
+    assert_eq!(c.state.generation(), generation);
+    assert_eq!(serde_json::to_string(&c.workflows).unwrap(), saved);
+    assert!(!c.has_recent_dictations());
+    asr.assert_no_job();
+    assert_eq!(backend.counts(), (0, 0, 0, 0));
+}
+
 #[cfg(test)]
 #[test]
 fn gguf_app_rule_recovers_only_after_a_later_session_on_the_same_model() {

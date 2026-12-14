@@ -34,7 +34,7 @@ impl AppModelAssets {
 #[derive(Clone)]
 pub(crate) struct AppModelInputs {
     files: Vec<(PathBuf, Metadata)>,
-    failed_session: Option<std::time::Instant>,
+    gguf_retry: Option<super::gguf::Retry>,
 }
 
 impl AppModelInputs {
@@ -44,9 +44,10 @@ impl AppModelInputs {
 
     pub(crate) fn failure_applies(&self, model: &Model) -> bool {
         self.unchanged()
-            && !self
-                .failed_session
-                .is_some_and(|at| super::gguf::reopened_after(model, at))
+            && !self.gguf_retry.is_some_and(|retry| {
+                matches!(self.files.as_slice(), [(path, original)]
+                    if path == &model.encoder && retry.recovered(model, original))
+            })
     }
 
     fn verify(&self) -> Result<(), String> {
@@ -60,24 +61,31 @@ impl AppModelInputs {
 #[cfg(test)]
 #[test]
 fn gguf_recovery_does_not_clear_an_unrelated_stage_failure() {
-    use super::gguf::fixture::Fixture;
+    use super::gguf::fixture::{Fixture, Stage};
     let fixture = Fixture::new();
-    let failure = fixture
-        .with_session(false, || stage_app_model(&fixture.model, "en"))
-        .err()
-        .unwrap();
-    let inputs = failure.inputs.unwrap();
-    let mut unrelated = inputs.clone();
-    unrelated.failed_session = None;
+    let fail = |language| {
+        stage_app_model(&fixture.model, language)
+            .err()
+            .unwrap()
+            .inputs
+            .unwrap()
+    };
+    let unrelated = fail("unsupported");
+    let inputs = fixture.with_session(false, || fail("en"));
     assert!(inputs.failure_applies(&fixture.model));
+    let read = fixture.with_stage(Stage::ReadError, || fail("en"));
     assert!(fixture.refresh(false).is_err());
-    assert!(inputs.failure_applies(&fixture.model));
+    for failure in [&inputs, &read] {
+        assert!(failure.failure_applies(&fixture.model));
+    }
     fixture.refresh(true).unwrap();
-    assert!(!inputs.failure_applies(&fixture.model));
     assert!(unrelated.failure_applies(&fixture.model));
-    let mut other = fixture.model.clone();
-    other.kind = crate::local_models::ModelKind::GgufWhisper;
-    assert!(inputs.failure_applies(&other));
+    for failure in [&inputs, &read] {
+        assert!(!failure.failure_applies(&fixture.model));
+        let mut other = fixture.model.clone();
+        other.kind = crate::local_models::ModelKind::GgufWhisper;
+        assert!(failure.failure_applies(&other));
+    }
 }
 
 pub(crate) struct AppModelFailure {
@@ -142,17 +150,12 @@ pub(crate) fn stage_app_model(
         let (_, _file, metadata) = open_input(model.encoder.clone())?;
         let mut inputs = AppModelInputs {
             files: vec![(model.encoder.clone(), metadata)],
-            failed_session: None,
+            gguf_retry: None,
         };
-        // Take the marker before starting the attempt. A retry may finish on the
-        // discovery thread before this thread receives the failure.
-        let attempt = std::time::Instant::now();
-        if let Err(reason) = super::gguf::check_session(model, language) {
-            if reason == super::gguf::LOAD {
-                inputs.failed_session = Some(attempt);
-            }
+        if let Err(failure) = super::gguf::check_session(model, language) {
+            inputs.gguf_retry = failure.retry;
             return Err(AppModelFailure {
-                message: reason.into(),
+                message: failure.reason.into(),
                 inputs: inputs.unchanged().then_some(inputs),
             });
         }
@@ -190,7 +193,7 @@ pub(crate) fn stage_app_model(
                     .map(|(path, _, metadata)| (path.clone(), metadata.clone())),
             )
             .collect(),
-        failed_session: None,
+        gguf_retry: None,
     };
     inputs.verify()?;
     let attribute = |message| AppModelFailure {

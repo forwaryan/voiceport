@@ -900,8 +900,8 @@ impl Controller {
             {
                 match (&failed.preparation, preset.app_local_model(&self.catalog)) {
                     (FailedAppPreparation::Preflight, Err((_, issue))) => issue,
-                    // A matching file alone cannot prove recovery. A later successful
-                    // GGUF session supersedes only its own earlier open failure.
+                    // A matching file alone cannot prove recovery. GGUF requires a
+                    // later successful check of the stage that rejected this rule.
                     (FailedAppPreparation::Stage(previous, Some(inputs)), Ok(current))
                         if *previous == current && inputs.failure_applies(&current) =>
                     {
