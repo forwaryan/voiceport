@@ -29,6 +29,7 @@ pub struct ShortcutFocus {
     window: OnceCell<OwnedCf>,
     selection: Cell<Option<TextRange>>,
     writing: Cell<bool>,
+    window_only_paste: Cell<bool>,
     failure: Cell<Option<Failure>>,
     pid: Cell<i32>,
     last_checked: Cell<Option<Instant>>,
@@ -148,8 +149,19 @@ impl ShortcutFocus {
         )
     }
 
+    pub(super) fn bind_window_only_paste(&self) {
+        self.window_only_paste.set(true);
+    }
+
+    // ClipboardFocus::validate can no longer accept either a present field or
+    // a missing one once a field was seen on a fixed window-only route.
+    pub(crate) fn paste_unavailable(&self) -> bool {
+        self.window_only_paste.get() && self.pinned()
+    }
+
     pub(crate) fn invalidated(&self) -> bool {
-        self.failure.get().is_some()
+        self.paste_unavailable()
+            || self.failure.get().is_some()
             || self
                 .activity
                 .get()

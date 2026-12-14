@@ -281,6 +281,11 @@ impl ClipboardTarget {
             attempted: false,
         };
         target.validate()?;
+        if target.focus.element.is_none()
+            && let Some(pin) = &target.monitor.shortcut
+        {
+            pin.bind_window_only_paste();
+        }
         Ok(target)
     }
 

@@ -48,6 +48,7 @@ use model::{
 
 const RETAINED: &str = "无法确认原输入框支持安全写入，文字保留在面板。";
 const PASTE_REQUESTED: &str = "已请求原输入位置粘贴，请检查输入框；最终文字已复制。";
+pub(crate) const PASTE_RECORDING: &str = "兼容听写中，请保持原输入位置。";
 const PREPARING: &str = "正在准备原输入框，请保持当前输入位置。";
 
 pub(crate) const KEYBOARD_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(15);
@@ -495,10 +496,7 @@ impl Delivery {
                 self.failure_check = result.is_err().then(|| input.last_check());
                 (result, "实时预览保留在面板；停录后输入最终文字。")
             }
-            Some(Session::MenuPaste(paste)) => (
-                paste.verify(),
-                "原输入位置兼容听写：停录后复制最终文字并请求粘贴。",
-            ),
+            Some(Session::MenuPaste(paste)) => (paste.verify(), PASTE_RECORDING),
             None => return self.retained(),
         };
         self.result_message(result, success)
@@ -527,7 +525,7 @@ impl Delivery {
             Session::Keyboard(_) => "正在等待最终转写，完成后输入原光标。".into(),
             Session::MenuPaste(paste) => {
                 let result = paste.verify();
-                self.result_message(result, "正在等待最终文字，完成后复制并请求原输入位置粘贴。")
+                self.result_message(result, "正在等待最终文字，粘贴前还需复核原输入位置。")
             }
             Session::Terminal(terminal) if !terminal.allows_preview() => {
                 "正在等待最终转写，完成后输入原光标。".into()
@@ -711,7 +709,11 @@ impl Delivery {
                             self.preview(&text)
                         });
                     }
-                    return Some("原输入框已准备好。".to_owned());
+                    return Some(if self.uses_clipboard() {
+                        PASTE_RECORDING.to_owned()
+                    } else {
+                        "原输入框已准备好。".to_owned()
+                    });
                 }
                 Err(failure) => {
                     self.prepared_text = None;

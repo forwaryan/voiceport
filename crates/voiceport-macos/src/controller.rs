@@ -2664,11 +2664,12 @@ impl Controller {
         }
         if self.state.phase == Phase::Recording {
             self.message = if self.delivery.uses_clipboard() {
-                "兼容听写中；停止后会复制最终文字并粘贴到原输入位置。"
+                crate::delivery::PASTE_RECORDING
             } else {
                 "正在录音；结束后转写。"
             }
             .into();
+            self.update_paste_warning();
         }
         self.preview_status = if self.recorded_source.streaming() {
             "Paraformer 本地流式识别（模型在后台载入）"
@@ -3330,6 +3331,19 @@ impl Controller {
         }
     }
 
+    fn update_paste_warning(&mut self) {
+        if self.state.phase == Phase::Recording
+            && self.message == crate::delivery::PASTE_RECORDING
+            && self
+                .shortcut_focus
+                .upgrade()
+                .is_some_and(|pin| pin.paste_unavailable())
+        {
+            self.message = "正在录音，无法自动写入，结束后可从面板复制。".into();
+            self.delivery_status = self.message.clone();
+        }
+    }
+
     fn poll_delivery(&mut self) {
         // An idle terminal poll can release the last monitor before returning.
         let pin = self.shortcut_focus.upgrade();
@@ -3361,6 +3375,7 @@ impl Controller {
                 self.message = self.delivery_status.clone();
             }
         }
+        self.update_paste_warning();
         if self.state.phase == Phase::Delivering && !self.delivery.has_pending() {
             self.state.phase = self.delivery_settle.take().unwrap_or(Phase::Ready);
         }
@@ -4148,10 +4163,27 @@ pub(crate) mod stop_failure_regression {
                 let (text, posts, _) = fixture.readback();
                 assert_eq!((text.as_str(), posts, counts.get()), ("甲乙丙", 0, (0, 0)));
             }
-            // No field at key-down or in the bounded descendant scan. A window
-            // change immediately after that scan must not become a new target.
-            for delayed in [true, false] {
-                for switch in [true, false] {
+            // No field at key-down or in the bounded descendant scan. Switch
+            // immediately after W1, or reveal A before/after recording starts.
+            #[derive(Clone, Copy, PartialEq)]
+            enum Change {
+                Window,
+                None,
+                Field,
+                FieldThenGap,
+            }
+            for display in [false, true] {
+                for (delayed, change) in [
+                    (true, Change::Window),
+                    (false, Change::Window),
+                    (true, Change::Field),
+                    (false, Change::None),
+                    (false, Change::Field),
+                    (false, Change::FieldThenGap),
+                ] {
+                    let switch = change == Change::Window;
+                    let late = matches!(change, Change::Field | Change::FieldThenGap);
+                    let disappears = change == Change::FieldThenGap;
                     let fixture =
                         crate::delivery::AcceptanceFixture::missing_field(delayed, switch);
                     let counts = Rc::new(std::cell::Cell::new((0, 0)));
@@ -4166,22 +4198,48 @@ pub(crate) mod stop_failure_regression {
                         )
                         .unwrap();
                     let snapshot = c.overlay_snapshot();
-                    assert_eq!(
-                        snapshot.hint,
-                        Some(if switch {
-                            TargetHint::Unavailable
-                        } else {
-                            TargetHint::Unconfirmed
-                        })
-                    );
+                    let unavailable = Some(TargetHint::Unavailable);
+                    let uncertain = Some(TargetHint::Unconfirmed);
+                    assert_eq!(snapshot.hint, if switch { unavailable } else { uncertain });
                     assert_eq!(snapshot.focus.is_none(), switch);
                     assert_eq!(c.delivery.failure_stage(), switch.then_some("focus"));
-                    c.capture_started(generation, false, None, None);
-                    if delayed && !switch {
+                    assert_eq!(c.delivery.preparing_input(), delayed && !switch);
+                    assert_eq!(c.delivery.uses_clipboard(), !delayed && !switch);
+                    let now = Instant::now();
+                    if disappears {
                         fixture.show_field(true);
-                        c.poll_delivery();
-                        assert_eq!(c.overlay_snapshot().hint, Some(TargetHint::Field));
+                        c.observe_shortcut_at(now, || display);
+                        assert_eq!(c.overlay_snapshot().hint, unavailable);
                     }
+                    c.capture_started(generation, false, None, None);
+                    if late {
+                        fixture.show_field(!disappears);
+                    }
+                    c.observe_shortcut_at(now + Duration::from_millis(300), || display);
+                    if late {
+                        assert_eq!(
+                            c.overlay_snapshot().hint,
+                            if delayed { uncertain } else { unavailable }
+                        );
+                    }
+                    c.poll_delivery();
+                    let blocked = switch || (!delayed && late);
+                    let hint = if blocked {
+                        unavailable
+                    } else if delayed {
+                        Some(TargetHint::Field)
+                    } else {
+                        uncertain
+                    };
+                    assert_eq!(c.overlay_snapshot().hint, hint);
+                    if late && !delayed {
+                        assert!(
+                            c.message.contains("无法自动写入") && c.message.contains("面板复制")
+                        );
+                        assert!(!c.message.contains("粘贴"));
+                    }
+                    assert_eq!(counts.get(), (0, 0));
+                    assert_eq!(fixture.readback().1, 0);
                     assert!(c.state.transcribe());
                     c.active = Some(ActiveJob {
                         generation,
@@ -4192,15 +4250,16 @@ pub(crate) mod stop_failure_regression {
                     finish(&mut c, &outgoing, generation, "测");
                     c.poll_delivery();
                     assert_eq!(c.transcript, "测");
-                    let pasted = usize::from(!delayed && !switch);
+                    let pasted = usize::from(!delayed && !blocked);
                     assert_eq!(counts.get(), (pasted, pasted));
                     let (text, received, _) = fixture.readback();
-                    assert_eq!(received, usize::from(delayed && !switch));
+                    assert_eq!(received, usize::from(delayed && !blocked));
                     assert_eq!(text, if received == 1 { "测" } else { "" });
                     assert_eq!(
                         c.delivery.receipt().submitted_operations,
-                        usize::from(!switch)
+                        usize::from(!blocked)
                     );
+                    assert_eq!(c.delivery.receipt().confirmed_operations, received);
                     assert!(!c.delivery.has_pending());
                 }
             }
