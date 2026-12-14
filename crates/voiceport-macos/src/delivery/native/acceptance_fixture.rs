@@ -22,6 +22,7 @@ struct State {
     window: i64,
     focus: i64,
     missing_focus: i32,
+    focus_reads: Option<Vec<String>>,
     switch_after_window_reads: Option<usize>,
     window_script: std::collections::VecDeque<i64>,
     last_paste_reads: Vec<i64>,
@@ -71,6 +72,7 @@ impl Fixture {
                 window: WINDOW,
                 focus: COMPOSER,
                 missing_focus: AX_NO_VALUE,
+                focus_reads: None,
                 switch_after_window_reads: None,
                 window_script: Default::default(),
                 last_paste_reads: Vec::new(),
@@ -146,6 +148,16 @@ impl Fixture {
         let observed = input.first.get().unwrap();
         assert_eq!(observed.scope, MonitorScope::Local);
         assert_eq!(observed.kind, InputKind::PointerDown);
+    }
+
+    pub(crate) fn take_focus_reads(&self) -> Vec<String> {
+        STATE.with_borrow_mut(|slot| {
+            slot.as_mut()
+                .unwrap()
+                .focus_reads
+                .replace(Vec::new())
+                .unwrap_or_default()
+        })
     }
 
     pub(crate) fn change_focus(&self) {
@@ -316,6 +328,9 @@ pub(super) fn application_element(pid: i32, key: &str) -> Option<Result<OwnedCf,
     STATE.with_borrow_mut(|slot| {
         slot.as_mut().map(|state| {
             assert_eq!(pid, state.prefs.orca_pid);
+            if let Some(reads) = &mut state.focus_reads {
+                reads.push(key.into());
+            }
             let handle = match key {
                 "AXFocusedWindow" if !state.window_script.is_empty() => {
                     let value = state.window_script.pop_front().unwrap();
@@ -354,6 +369,9 @@ pub(super) fn application_element(pid: i32, key: &str) -> Option<Result<OwnedCf,
 pub(super) fn attribute(element: CFTypeRef, name: &str) -> Option<Result<OwnedCf, i32>> {
     STATE.with_borrow_mut(|slot| {
         let state = slot.as_mut()?;
+        if let Some(reads) = &mut state.focus_reads {
+            reads.push(name.into());
+        }
         if state.unreadable == Some(name) {
             return Some(Err(AX_NO_VALUE));
         }
@@ -361,12 +379,12 @@ pub(super) fn attribute(element: CFTypeRef, name: &str) -> Option<Result<OwnedCf
             (COMPOSER, "AXEditable") if state.read_only => {
                 owned(core_foundation::boolean::CFBoolean::false_value())
             }
-            (COMPOSER, "AXPosition") if state.field_bounds.is_some() => {
+            (COMPOSER | OTHER_COMPOSER, "AXPosition") if state.field_bounds.is_some() => {
                 let point = state.field_bounds.unwrap().origin;
                 OwnedCf::new(unsafe { AXValueCreate(1, std::ptr::from_ref(&point).cast()) })
                     .unwrap()
             }
-            (COMPOSER, "AXSize") if state.field_bounds.is_some() => {
+            (COMPOSER | OTHER_COMPOSER, "AXSize") if state.field_bounds.is_some() => {
                 let size = state.field_bounds.unwrap().size;
                 OwnedCf::new(unsafe { AXValueCreate(2, std::ptr::from_ref(&size).cast()) }).unwrap()
             }

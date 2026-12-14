@@ -333,17 +333,19 @@ impl DismissalWatch {
             self.lost.set(true);
             return;
         }
-        // A later window is trustworthy only alongside the same original field.
-        // A window-only refusal never takes ownership of a newly visible field.
-        if self.field.get().is_some()
-            && let Some(field) = field
-        {
-            if let Some(window) = window {
-                let _ = self.window.set(window);
+        let Some(field) = field else { return };
+        if self.field.get().is_none() {
+            // Without a pinned field, only a fresh match of the original window
+            // permits anonymous bounds. Never bind this field or read its range.
+            if self.window.get().is_none() || window.is_none() {
+                return;
             }
-            if display && let Some(rect) = focus::bounds_rect(|key| read(&field, key, deadline)) {
-                self.exclusion.set(Some(rect));
-            }
+        } else if let Some(window) = window {
+            // A later window is trustworthy alongside the same original field.
+            let _ = self.window.set(window);
+        }
+        if display && let Some(rect) = focus::bounds_rect(|key| read(&field, key, deadline)) {
+            self.exclusion.set(Some(rect));
         }
     }
 }

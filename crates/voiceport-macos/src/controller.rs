@@ -3988,6 +3988,112 @@ pub(crate) mod stop_failure_regression {
         assert!(watch.upgrade().is_none() && c.overlay_snapshot().stage.is_none());
     }
 
+    // Start with W1 alone. The first readable field can precede the first HUD
+    // frame or arrive one poll later, after recording has started.
+    pub(crate) fn window_refusal_refresh(mut layout: impl FnMut(crate::status_overlay::Snapshot)) {
+        use crate::status_overlay::{CaptureStage, Stage, TargetHint, Visibility};
+        use std::rc::Rc;
+        let app = ApplicationTarget {
+            pid: crate::acceptance::tests::preferences().orca_pid,
+            bundle: "com.example.Editor".into(),
+        };
+        let identity = ["AXFocusedUIElement", "AXFocusedWindow"];
+        for (delayed, enabled) in [(false, true), (true, true), (false, false)] {
+            let mut c = Controller::new();
+            c.automatic = true;
+            let fixture = crate::delivery::AcceptanceFixture::window_only_refusal();
+            let initial = fixture.readback();
+            let counts = Rc::new(std::cell::Cell::new((0, 0)));
+            assert!(fixture.take_focus_reads().is_empty());
+            c.start_gui_with(
+                GuiStartOrigin::Shortcut(Some(&app)),
+                |_| (true, true),
+                |delivery, _, original| fixture.begin_shortcut(delivery, original, counts.clone()),
+                |_, _, _| {},
+            );
+            assert_eq!(
+                fixture.take_focus_reads(),
+                ["AXFocusedWindow", "AXFocusedUIElement"]
+            );
+            assert!(c.delivery.capture_failed() && c.shortcut_focus.upgrade().is_none());
+            assert_eq!(c.delivery.failure_stage(), Some("focus"));
+            let watch = Rc::downgrade(c.shortcut_watch.as_ref().unwrap());
+            let generation = c.state.generation();
+            let mut visibility = Visibility::default();
+            let mut now = Instant::now();
+            if delayed {
+                c.observe_shortcut_at(now, || enabled);
+                let pending = c.overlay_snapshot();
+                assert_eq!(visibility.observe(pending, enabled), Some(Stage::Preparing));
+                assert!(pending.focus.unwrap().field.is_none());
+                assert_eq!(fixture.take_focus_reads(), identity);
+                now += Duration::from_millis(300);
+                c.capture_started(generation, false, None, None);
+            }
+            fixture.show_field(true);
+            fixture.field_bounds(520., 0., 400., 82.);
+            c.observe_shortcut_at(now, || enabled);
+            let snapshot = c.overlay_snapshot();
+            assert_eq!(snapshot.origin_pid, Some(app.pid));
+            assert_eq!(snapshot.generation, generation);
+            assert_eq!(snapshot.hint, Some(TargetHint::Unavailable));
+            let stage = if delayed {
+                Stage::Capture(CaptureStage::Recording)
+            } else {
+                Stage::Preparing
+            };
+            assert_eq!(
+                visibility.observe(snapshot, enabled),
+                enabled.then_some(stage)
+            );
+            if enabled {
+                assert_eq!(
+                    fixture.take_focus_reads(),
+                    [
+                        "AXFocusedUIElement",
+                        "AXFocusedWindow",
+                        "AXPosition",
+                        "AXSize"
+                    ]
+                );
+                layout(snapshot);
+            } else {
+                assert_eq!(fixture.take_focus_reads(), identity);
+                assert!(snapshot.focus.unwrap().field.is_none());
+                assert!(visibility.observe(snapshot, true).is_none());
+            }
+            fixture.change_focus();
+            fixture.field_bounds(0., 0., 180., 35.);
+            c.observe_shortcut_at(now + Duration::from_millis(299), || enabled);
+            assert!(fixture.take_focus_reads().is_empty());
+            if !delayed {
+                c.capture_started(generation, false, None, None);
+            }
+            c.observe_shortcut_at(now + Duration::from_millis(300), || enabled);
+            let next = c.overlay_snapshot();
+            assert_eq!(next.hint, Some(TargetHint::Unavailable));
+            assert_eq!(
+                next.focus.unwrap().field.map(|r| r.size.height),
+                enabled.then_some(35.)
+            );
+            assert_eq!(
+                snapshot.focus.unwrap().field.map(|r| r.size.height),
+                enabled.then_some(82.)
+            );
+            assert!(c.shortcut_focus.upgrade().is_none() && !c.delivery.has_pending());
+            c.delivery.deliver("测", true);
+            assert_eq!(c.delivery.receipt().submitted_operations, 0);
+            c.cancel();
+            let cancelled = c.overlay_snapshot();
+            assert!(
+                watch.upgrade().is_none() && cancelled.stage.is_none() && cancelled.focus.is_none()
+            );
+            assert!(visibility.observe(cancelled, enabled).is_none());
+            assert!(visibility.observe(snapshot, enabled).is_none());
+            assert_eq!((counts.get(), fixture.readback()), ((0, 0), initial));
+        }
+    }
+
     fn gui_delivery_without_devices() {
         use crate::delivery::model::{
             Failure as InputFailure, ReplacementFailure, Snapshot, Target, TextRange, byte_range,
@@ -4234,22 +4340,36 @@ pub(crate) mod stop_failure_regression {
                     observe(true, None); // W1 confirmed, AXCannotComplete for the field.
                     if gap {
                         fixture.show_field(true);
-                        fixture.field_bounds(0., 0., 400., 82.);
-                        observe(true, None);
+                        fixture.field_bounds(520., 0., 400., 82.);
+                        fixture.hide_window();
+                        observe(true, None); // No W1 match, no anonymous geometry.
+                        fixture.other_window(false);
+                        observe(true, Some(82.));
                         fixture.change_focus();
-                        observe(true, None); // Neither A nor B was the original field.
+                        fixture.field_bounds(0., 0., 180., 35.);
+                        observe(true, Some(35.)); // B replaces only the exclusion.
                     }
                 }
                 fixture.show_field(false);
                 if gap {
                     fixture.hide_window();
-                    observe(true, field_first.then_some(860.));
+                    observe(true, Some(if field_first { 860. } else { 35. }));
                 }
+                if gap && !field_first {
+                    fixture.show_field(true);
+                    fixture.field_bounds(0., 0., 900., 800.);
+                }
+                assert!(fixture.take_focus_reads().is_empty());
                 fixture.other_window(true);
                 observe(false, None);
+                assert_eq!(
+                    fixture.take_focus_reads(),
+                    ["AXFocusedUIElement", "AXFocusedWindow"]
+                );
                 fixture.other_window(false);
                 fixture.show_field(true);
                 observe(false, None);
+                assert!(fixture.take_focus_reads().is_empty());
                 assert!(c.state.transcribe());
                 c.active = Some(ActiveJob {
                     generation,

@@ -68,24 +68,43 @@ pub(crate) fn verify_read_only_refresh() {
         "gui-delivery: read-only edge, normal layout after resize, focus dismissal and release passed"
     );
 
-    let field = rect(520., 818., 400., 82.);
+    // With snapshot.focus present the anchor skips the unbound AX fallback.
+    // Start with empty bounds, just as on the first frame of a new generation.
+    let check_exclusion = |snapshot: Snapshot| {
+        let field = rect(520., 818., 400., 82.);
+        let geometry = snapshot.focus.unwrap();
+        assert!(!geometry.matched && geometry.caret.is_none() && geometry.window.is_none());
+        let mut bounds = Bounds::default();
+        let unsafe_frame = panel_frame(&screens, bounds, NSPoint::ZERO, snapshot.hint).unwrap();
+        assert_eq!(overlap(unsafe_frame, field), 19706.);
+        assert!(!bounds.refresh_geometry(geometry, |r| Some(convert_rect(900., r))));
+        assert_eq!(bounds.field, Some(field));
+        assert!(bounds.caret.is_none() && bounds.marker.is_none());
+        let frame = EdgeWarning::default()
+            .frame(
+                &screens,
+                bounds,
+                NSPoint::ZERO,
+                snapshot.stage.unwrap(),
+                snapshot.hint,
+                now,
+            )
+            .unwrap();
+        assert_eq!(frame, rect(1092., 827., 334., 59.));
+        assert_eq!(overlap(frame, field), 0.);
+    };
+    crate::controller::stop_failure_regression::window_refusal_refresh(check_exclusion);
+    println!(
+        "gui-delivery: window-only refusal avoided anonymous field on first and later frames, geometry only when enabled, cancel clean"
+    );
+
     let mut visibility = Visibility::default();
     let mut frames = 0;
     crate::controller::stop_failure_regression::refusal_refresh(true, |snapshot| {
         let stage = visibility.observe(snapshot, true);
         if frames < 2 {
             assert!(stage.is_some());
-            let geometry = snapshot.focus.unwrap();
-            assert!(!geometry.matched && geometry.caret.is_none());
-            // A fresh panel must avoid A even without a prior cached frame.
-            let mut bounds = Bounds::default();
-            let unsafe_frame = panel_frame(&screens, bounds, NSPoint::ZERO, snapshot.hint).unwrap();
-            assert!(overlap(unsafe_frame, field) > 0.);
-            assert!(!bounds.refresh_geometry(geometry, |r| Some(convert_rect(900., r))));
-            assert_eq!(bounds.field, Some(field));
-            assert!(bounds.caret.is_none() && bounds.marker.is_none());
-            let frame = panel_frame(&screens, bounds, NSPoint::ZERO, snapshot.hint).unwrap();
-            assert_eq!(overlap(frame, field), 0.);
+            check_exclusion(snapshot);
         } else {
             assert!(stage.is_none() && snapshot.focus.is_none());
         }
