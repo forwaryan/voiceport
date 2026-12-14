@@ -39,6 +39,8 @@ unsafe extern "C" {
     fn sqlite3_finalize(stmt: Handle) -> c_int;
     fn sqlite3_changes(db: Handle) -> c_int;
     fn sqlite3_extended_errcode(db: Handle) -> c_int;
+    #[cfg(test)]
+    fn sqlite3_db_cacheflush(db: Handle) -> c_int;
 }
 
 fn check(code: c_int) -> io::Result<()> {
@@ -79,6 +81,12 @@ impl Database {
             db.run(c"PRAGMA secure_delete=ON", &[])?;
         }
         Ok(db)
+    }
+
+    #[cfg(test)]
+    pub(super) fn flush_dirty_pages(&self) -> io::Result<()> {
+        // Write unused dirty pages without committing the open transaction.
+        check(unsafe { sqlite3_db_cacheflush(self.0) })
     }
 
     fn check(&self, code: c_int) -> io::Result<()> {

@@ -534,7 +534,7 @@ pub fn isolated_history_restart_regression(mtm: MainThreadMarker, cli: &Path, ph
             verify_clear_during_show(&fixture, root, long);
             for id in [short, long] {
                 assert_eq!(
-                    fixture.call(&["history", "show", id], 1)["error"]["code"],
+                    fixture.call(&["history", "show", id], 6)["error"]["code"],
                     "not_found"
                 );
             }
@@ -902,7 +902,7 @@ fn verify_clear_during_show(fixture: &Fixture<'_>, root: &Path, id: &str) {
     }
     let output = child.wait_with_output().unwrap();
     assert_eq!(requests, 3);
-    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(output.status.code(), Some(6));
     assert!(output.stderr.is_empty());
     let response: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(response["error"]["code"], "not_found");

@@ -242,26 +242,26 @@ fn empty_database_requires_explicit_clear_and_then_reopens() {
 #[test]
 fn hot_journal_recovers_before_load_begin_or_clear() {
     const CHILD: &str = "VOICEPORT_TEST_HISTORY_INTERRUPTED_PROFILE";
+    const ORIGINAL: &str = "committed fixture body";
+    const DIRTY: &str = "uncommitted change";
     if let Some(root) = std::env::var_os(CHILD) {
         let dir = PathBuf::from(root).join("interrupted");
         DirBuilder::new().mode(0o700).create(&dir).unwrap();
         let store = Store::for_sources(&dir.join("sources.json")).unwrap();
-        let a = entry(&store.begin_dictation().unwrap(), &"已提交".repeat(65536));
+        let a = entry(&store.begin_dictation().unwrap(), ORIGINAL);
         store.flush([&a].into_iter(), &[]).unwrap();
         let lock = store.open_directory().unwrap();
         lock.try_lock().unwrap();
         let db = store.database(true).unwrap();
         db.run(c"PRAGMA journal_mode=DELETE", &[]).unwrap();
-        db.run(c"PRAGMA cache_size=2", &[]).unwrap();
+        db.run(c"PRAGMA synchronous=FULL", &[]).unwrap();
         db.run(c"BEGIN IMMEDIATE", &[]).unwrap();
-        db.run(c"DELETE FROM entries", &[]).unwrap();
-        db.run(
-            c"UPDATE bodies SET body=replace(body,'已提交','未提交')",
-            &[],
-        )
-        .unwrap();
-        // Leave dirty pages and a real rollback journal, bypassing Drop.
-        std::process::exit(86);
+        assert_eq!(db.run(c"DELETE FROM entries", &[]).unwrap(), 1);
+        assert_eq!(db.run(c"UPDATE bodies SET body=?", &[DIRTY]).unwrap(), 1);
+        // Cache pressure alone does not guarantee a spill. Force it before
+        // simulating abrupt process death without any SQLite cleanup.
+        db.flush_dirty_pages().unwrap();
+        unsafe { libc::_exit(86) }
     }
     for first in ["load", "begin", "clear"] {
         let dir = tempfile::tempdir().unwrap();
@@ -277,8 +277,19 @@ fn hot_journal_recovers_before_load_begin_or_clear() {
         assert_eq!(status.code(), Some(86));
         let path = dir.path().join("interrupted/sources.json");
         let store = Store::for_sources(&path).unwrap();
+        // Inspect the files only after the writer exits, before any writable open.
+        let journal = store.parent.join(format!("{DATABASE}-journal"));
+        let log = fs::read(&journal).unwrap();
+        assert!(log.starts_with(b"\xd9\xd5\x05\xf9\x20\xa1\x63\xd7"));
+        assert!(
+            log.windows(ORIGINAL.len())
+                .any(|w| w == ORIGINAL.as_bytes())
+        );
+        let disk = fs::read(store.parent.join(DATABASE)).unwrap();
+        assert!(disk.windows(DIRTY.len()).any(|w| w == DIRTY.as_bytes()));
         let failure = store.database(false).and_then(|db| epoch(&db)).unwrap_err();
         assert_eq!(failure.kind(), io::ErrorKind::ReadOnlyFilesystem);
+        assert!(journal.exists());
         match first {
             "load" => {
                 assert_eq!(store.load().unwrap().entries.len(), 1);
@@ -290,16 +301,18 @@ fn hot_journal_recovers_before_load_begin_or_clear() {
                 assert_eq!(store.clear().unwrap(), 1);
             }
         }
+        // The first operation must finish recovery by itself. Check read-only
+        // before another load or append gets a chance to repair anything.
+        let recovered = store.database(false).and_then(|db| epoch(&db)).unwrap();
         let rows = store.load().unwrap().entries;
         if first == "clear" {
             assert!(rows.is_empty());
         } else {
-            assert_eq!(
-                store.text(&rows[0].metadata.id).unwrap(),
-                "已提交".repeat(65536)
-            );
+            assert_eq!(rows.len(), 1);
+            assert_eq!(store.text(&rows[0].metadata.id).unwrap(), ORIGINAL);
         }
-        let b = entry(&store.begin_dictation().unwrap(), "恢复后追加");
+        assert_eq!(store.begin_dictation().unwrap(), recovered);
+        let b = entry(&recovered, "恢复后追加");
         store.flush([&b].into_iter(), &[]).unwrap();
         let fresh = Store::for_sources(&path).unwrap();
         assert_eq!(fresh.load().unwrap().entries.len(), rows.len() + 1);
