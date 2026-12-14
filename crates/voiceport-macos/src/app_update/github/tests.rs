@@ -253,12 +253,14 @@ async fn fixture_with_progress(
                     // An empty fixture step resets TCP, unlike the ordinary EOF below.
                     if bytes.is_empty() {
                         stream.get_ref().set_zero_linger().unwrap();
-                        break;
+                        return;
                     }
                     if stream.get_mut().write_all(bytes.as_bytes()).await.is_err() {
-                        break;
+                        return;
                     }
                 }
+                // Send EOF even if a concurrent fork still holds the socket.
+                let _ = stream.get_mut().shutdown().await;
             });
         }
     });

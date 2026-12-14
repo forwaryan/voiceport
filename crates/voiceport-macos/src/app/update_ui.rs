@@ -172,6 +172,8 @@ enum State {
 enum RetainedResult {
     None,
     Text,
+    Raw,
+    TextAndRaw,
     Audio,
     TextAndAudio,
 }
@@ -204,19 +206,24 @@ impl RetainedResult {
             return Err("正在检查本地模型。请等检查完成。");
         }
         let text = c.has_unretrieved_dictation_text();
-        Ok(match (text, c.has_retained_recording()) {
-            (false, false) => Self::None,
-            (true, false) => Self::Text,
-            (false, true) => Self::Audio,
-            (true, true) => Self::TextAndAudio,
+        let raw = c.has_unretrieved_raw_transcript();
+        Ok(match (text, raw, c.has_retained_recording()) {
+            (false, false, false) => Self::None,
+            (true, false, false) => Self::Text,
+            (false, true, false) => Self::Raw,
+            (true, true, false) => Self::TextAndRaw,
+            (false, false, true) => Self::Audio,
+            (_, _, true) => Self::TextAndAudio,
         })
     }
 
     fn guidance(self) -> Option<&'static str> {
         match self {
             Self::None => None,
-            Self::Text => {
-                Some("本次退出会清除仍保留在 VoicePort 中的文字。请先查看并保存需要保留的文字。")
+            Self::Text => Some("请在「听写结果」复制本次原文或正文，避免退出时丢失文字。"),
+            Self::Raw => Some("退出会丢失原始转写。请在「听写结果」打开「查看原始转写」并复制。"),
+            Self::TextAndRaw => {
+                Some("请在「听写结果」复制并保存正文，再打开「查看原始转写」复制原始转写。")
             }
             Self::Audio => {
                 Some("本次退出会释放失败的录音，重启后无法再重试。可以先回到听写页面重试转写。")
@@ -975,17 +982,19 @@ impl Delegate {
 
     fn confirm_update_install(
         &self,
+        before: InstallSnapshot,
         version: &str,
         failure: Option<&str>,
         ask: impl FnOnce(MainThreadMarker, &str, &str, &[&str]) -> NSModalResponse,
     ) -> bool {
-        let before = match self.update_install_snapshot() {
-            Ok(snapshot) => snapshot,
-            Err(reason) => {
-                self.update_install_blocked(reason);
-                return false;
-            }
-        };
+        // The install button already authorizes a restart. Ask only when
+        // there is content the user would have to explicitly discard.
+        if before.retained == RetainedResult::None
+            && before.file_result.is_none()
+            && !before.cli_result
+        {
+            return true;
+        }
         let mut detail = "VoicePort 将退出并重新打开。会保留模型、设置和旧应用包。".to_owned();
         if let Some(reason) = failure {
             detail = format!(
@@ -1014,10 +1023,8 @@ impl Delegate {
         };
         let (buttons, confirm): (&[&str], _) = if let Some((title, _)) = review_page {
             (&[title, "稍后", "放弃并安装"], NSAlertThirdButtonReturn)
-        } else if before.cli_result {
-            (&["稍后", "放弃并安装"], NSAlertSecondButtonReturn)
         } else {
-            (&["安装并重启", "稍后"], NSAlertFirstButtonReturn)
+            (&["稍后", "放弃并安装"], NSAlertSecondButtonReturn)
         };
         let choice = ask(
             self.mtm(),
@@ -1084,14 +1091,6 @@ impl Delegate {
     }
 
     fn install_staged_update(&self, automatic: bool) {
-        #[cfg(debug_assertions)]
-        if !automatic && let Some(fixture) = &self.ivars().update.borrow().workbench_fixture {
-            // The regression records the actual action without opening the modal or installing.
-            fixture
-                .manual_installs
-                .set(fixture.manual_installs.get() + 1);
-            return;
-        }
         if automatic && let Err(reason) = self.automatic_install_allowed() {
             let mut update = self.ivars().update.borrow_mut();
             if let State::Ready(prepared) = &mut update.state
@@ -1128,9 +1127,27 @@ impl Delegate {
             )));
         }
         self.refresh_update_views();
-        if automatic
-            || self.confirm_update_install(&prepared.staged.version, prepared.refresh_error, ask)
-        {
+        let install = automatic
+            || match self.update_install_snapshot() {
+                Ok(before) => self.confirm_update_install(
+                    before,
+                    &prepared.staged.version,
+                    prepared.refresh_error,
+                    ask,
+                ),
+                Err(reason) => {
+                    // A busy app hasn't attempted handoff. Resume this explicit
+                    // install through the same cancellable gate as a fresh download.
+                    prepared.auto_install = true;
+                    prepared.install_error = Some(reason);
+                    self.ivars()
+                        .update
+                        .borrow()
+                        .record(UpdateEvent::WaitingForInstall);
+                    false
+                }
+            };
+        if install {
             let result = prepared
                 .staged
                 .handoff(&installed(), self.ivars().update.borrow().trace.as_deref());
@@ -1288,7 +1305,12 @@ mod tests {
             assert_eq!(RetainedResult::when_idle(&c), Ok(RetainedResult::Text));
             c.transcript.clear();
             c.raw_transcript = Some("synthetic original".into());
-            assert_eq!(RetainedResult::when_idle(&c), Ok(RetainedResult::Text));
+            assert_eq!(RetainedResult::when_idle(&c), Ok(RetainedResult::Raw));
+            c.transcript = "synthetic result".into();
+            assert_eq!(
+                RetainedResult::when_idle(&c),
+                Ok(RetainedResult::TextAndRaw)
+            );
         }
         for phase in [
             Phase::Permissions,

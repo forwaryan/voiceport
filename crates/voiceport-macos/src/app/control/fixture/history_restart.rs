@@ -87,7 +87,7 @@ pub fn isolated_history_restart_regression(mtm: MainThreadMarker, cli: &Path, ph
         PHASES.contains(&phase)
             || matches!(
                 phase,
-                "peer-add" | "peer-clear" | "peer-repaste" | "peer-newer"
+                "peer-add" | "peer-clear" | "peer-repaste" | "peer-newer" | "peer-availability"
             )
     );
     let sources = crate::plugins::default_path().unwrap();
@@ -232,7 +232,7 @@ pub fn isolated_history_restart_regression(mtm: MainThreadMarker, cli: &Path, ph
                 assert!(!bytes.contains(marker));
             }
             fs::write(snapshot, serde_json::to_vec(entries).unwrap()).unwrap();
-            let durable: Value = serde_json::from_str(&bytes).unwrap();
+            let mut durable: Value = serde_json::from_str(&bytes).unwrap();
             let mut seed = durable["entries"].as_array().unwrap()[..2].to_vec();
             for row in &mut seed {
                 row.as_object_mut().unwrap().remove("completionOrder");
@@ -243,6 +243,31 @@ pub fn isolated_history_restart_regression(mtm: MainThreadMarker, cli: &Path, ph
                 serde_json::to_vec(&seed).unwrap(),
             )
             .unwrap();
+
+            // Ordinary restore infers availability from the body. An automatic
+            // exit also needs the saved declaration to agree with this result.
+            let slot = fixture.owner.ivars().controller.borrow();
+            let controller = slot.as_ref().unwrap();
+            assert!(!controller.has_unretrieved_dictation_text());
+            let row = &mut durable["entries"][0];
+            assert_eq!(row["metadata"], entries[0]);
+            assert_eq!(row["metadata"]["textAvailable"], true);
+            assert_eq!(row["text"], CONFIRMED);
+            row["metadata"]["textAvailable"] = json!(false);
+            let conflict = serde_json::to_vec(&durable).unwrap();
+            fs::write(&history_file, &conflict).unwrap();
+            run_phase(cli, root, "peer-availability");
+            assert_eq!(fs::read(&history_file).unwrap(), conflict);
+            assert!(controller.has_unretrieved_dictation_text());
+            fs::write(&history_file, bytes).unwrap();
+            assert!(!controller.has_unretrieved_dictation_text());
+        }
+        "peer-availability" => {
+            let expected: Value = serde_json::from_slice(&fs::read(snapshot).unwrap()).unwrap();
+            assert_eq!(list(), expected);
+            let id = expected[0]["id"].as_str().unwrap();
+            let shown = fixture.call(&["history", "show", id], 0);
+            assert_eq!(shown["data"], json!({"id": id, "text": CONFIRMED}));
         }
         "restore-and-clear" => {
             let entries = list();

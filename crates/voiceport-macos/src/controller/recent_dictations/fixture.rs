@@ -302,3 +302,88 @@ impl SyntheticDictations {
             .poll_with_capture(|_| true, |_, _, _, _| panic!("unexpected capture"));
     }
 }
+
+#[cfg(test)]
+pub(in crate::controller) fn verify_update_result_protection() {
+    update_waits_for_confirmed_delivery_and_the_exact_saved_result();
+    update_protects_uncertain_unsaved_and_cleared_results();
+}
+
+#[cfg(test)]
+fn update_waits_for_confirmed_delivery_and_the_exact_saved_result() {
+    use super::{RecentDictations, Store};
+    let profile = tempfile::tempdir().unwrap();
+    let store = || Store::for_sources(&profile.path().join("sources.json")).unwrap();
+    let mut rig = SyntheticDictations::new();
+    rig.controller.recent_dictations = RecentDictations::open(store());
+    rig.set_focus_safe(true);
+    let (first, target) = rig.begin_in_application("com.example.Editor", true);
+    target.borrow_mut().confirm = false;
+    rig.finish(first, "same text");
+    assert!(rig.controller.has_unretrieved_dictation_text());
+    let directory = std::fs::File::open(profile.path()).unwrap();
+    directory.try_lock().unwrap();
+    target.borrow_mut().confirm = true;
+    rig.poll();
+    assert_eq!(target.borrow().writes, 1);
+    assert!(rig.controller.has_unretrieved_dictation_text());
+    drop(directory);
+    rig.poll();
+    assert!(!rig.controller.has_unretrieved_dictation_text());
+    let saved = store().load().unwrap().entries[0].metadata.id.clone();
+
+    let (next, _) = rig.begin_in_application("com.example.Editor", true);
+    rig.finish(next, "same text");
+    rig.poll();
+    assert!(!rig.controller.has_unretrieved_dictation_text());
+    store()
+        .edit(|snapshot| {
+            snapshot.entries.retain(|e| e.metadata.id == saved);
+            (true, ())
+        })
+        .unwrap();
+    assert!(rig.controller.has_unretrieved_dictation_text());
+    rig.controller.record_final_copy(next, "same text");
+    assert!(!rig.controller.has_unretrieved_dictation_text());
+}
+
+#[cfg(test)]
+fn update_protects_uncertain_unsaved_and_cleared_results() {
+    use super::{RecentDictations, Store};
+    let profile = tempfile::tempdir().unwrap();
+    let store = || Store::for_sources(&profile.path().join("sources.json")).unwrap();
+    let mut rig = SyntheticDictations::new();
+    let (g, _) = rig.begin_in_application("com.example.Editor", true);
+    rig.finish(g, "memory only");
+    assert!(rig.controller.has_unretrieved_dictation_text());
+    rig.controller.recent_dictations = RecentDictations::open(store());
+    rig.set_focus_safe(true);
+    let (g, _) = rig.begin_in_application("com.example.Editor", true);
+    rig.finish(g, "saved");
+    rig.poll();
+    let c = &mut rig.controller;
+    assert!(!c.has_unretrieved_dictation_text());
+    c.raw_transcript = Some("original".into());
+    assert!(c.has_unretrieved_raw_transcript());
+    c.record_raw_copy(g, "original");
+    assert!(!c.has_unretrieved_raw_transcript());
+    c.recent_dictations.entries[0].metadata.delivery.state =
+        voiceport_control::DeliveryState::Submitted;
+    c.recent_dictations.save_entry(0, super::SaveEntry::Update);
+    assert!(c.has_unretrieved_dictation_text());
+    c.recent_dictations.entries[0].metadata.delivery.state =
+        voiceport_control::DeliveryState::Confirmed;
+    c.recent_dictations.save_entry(0, super::SaveEntry::Update);
+    assert!(!c.has_unretrieved_dictation_text());
+    store()
+        .edit(|snapshot| {
+            snapshot.entries[0].text = Some("different text".into());
+            (true, ())
+        })
+        .unwrap();
+    assert!(c.has_unretrieved_dictation_text());
+    c.recent_dictations.save_entry(0, super::SaveEntry::Update);
+    assert!(!c.has_unretrieved_dictation_text());
+    store().clear().unwrap();
+    assert!(c.has_unretrieved_dictation_text());
+}
