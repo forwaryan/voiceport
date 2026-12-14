@@ -64,6 +64,10 @@ struct NativeTree {
 }
 impl NativeTree {
     fn attribute(&self, element: CFTypeRef, name: &str) -> Result<OwnedCf, i32> {
+        #[cfg(test)]
+        if let Some(result) = acceptance_fixture::attribute(element, name) {
+            return result;
+        }
         self.bounded_read(
             |timeout| unsafe { AXUIElementSetMessagingTimeout(element, timeout) },
             || attribute(element, name),
@@ -156,10 +160,25 @@ pub(super) struct Resolved {
     pub source: &'static str,
 }
 
-pub(super) fn resolve(pid: libc::pid_t) -> Result<Resolved, Failure> {
+pub(super) fn resolve(
+    pid: libc::pid_t,
+    shortcut: Option<&overlay_focus::ShortcutFocus>,
+) -> Result<Resolved, Failure> {
     let tree = NativeTree {
         started: Instant::now(),
     };
+    #[cfg(test)]
+    if let Some(direct) = acceptance_fixture::application_element(pid, "AXFocusedUIElement") {
+        return match direct {
+            Err(Failure::FocusRead(status)) if missing_application_focus(status) => {
+                resolve_window(&tree, || application_window(pid), status, shortcut)
+            }
+            other => other.map(|element| Resolved {
+                element,
+                source: "application",
+            }),
+        };
+    }
     let application =
         OwnedCf::new(unsafe { AXUIElementCreateApplication(pid) }).ok_or(Failure::Focus)?;
     let missing = match tree.attribute(application.0, "AXFocusedUIElement") {
@@ -175,11 +194,25 @@ pub(super) fn resolve(pid: libc::pid_t) -> Result<Resolved, Failure> {
         Err(status) if missing_application_focus(status) => status,
         Err(status) => return Err(Failure::FocusRead(status)),
     };
-    let original = tree.window(&application)?;
+    resolve_window(&tree, || tree.window(&application), missing, shortcut)
+}
+
+fn resolve_window(
+    tree: &NativeTree,
+    read_window: impl Fn() -> Result<OwnedCf, Failure>,
+    missing: i32,
+    shortcut: Option<&overlay_focus::ShortcutFocus>,
+) -> Result<Resolved, Failure> {
+    let original = read_window()?;
+    // A completed empty scan still fixes the window for preparation or paste.
+    // Retain it even if the second window read is temporarily unavailable.
+    if let Some(pin) = shortcut {
+        pin.bind_window(&original)?;
+    }
     unsafe { core_foundation::base::CFRetain(original.0) };
     let window = OwnedCf::new(original.0).ok_or(Failure::Focus)?;
-    let found = search(&tree, window)?;
-    let current = tree.window(&application)?;
+    let found = search(tree, window)?;
+    let current = read_window()?;
     if unsafe { CFEqual(original.0, current.0) == 0 } {
         return Err(Failure::FocusElementChanged);
     }

@@ -4062,6 +4062,62 @@ pub(crate) mod stop_failure_regression {
                     assert!(c.overlay_snapshot().stage.is_none());
                 }
             }
+            // No field at key-down or in the bounded descendant scan. A window
+            // change immediately after that scan must not become a new target.
+            for delayed in [true, false] {
+                for switch in [true, false] {
+                    let fixture =
+                        crate::delivery::AcceptanceFixture::missing_field(delayed, switch);
+                    let counts = Rc::new(std::cell::Cell::new((0, 0)));
+                    let (generation, _) = c
+                        .prepare_gui_start(
+                            GuiStartOrigin::Shortcut(Some(&app)),
+                            None,
+                            |delivery, _, original| {
+                                fixture.begin_shortcut(delivery, original, counts.clone())
+                            },
+                            |_| None,
+                        )
+                        .unwrap();
+                    let snapshot = c.overlay_snapshot();
+                    assert_eq!(
+                        snapshot.hint,
+                        Some(if switch {
+                            TargetHint::Unavailable
+                        } else {
+                            TargetHint::Unconfirmed
+                        })
+                    );
+                    assert_eq!(snapshot.focus.is_none(), switch);
+                    assert_eq!(c.delivery.failure_stage(), switch.then_some("focus"));
+                    c.capture_started(generation, false, None, None);
+                    if delayed && !switch {
+                        fixture.show_field(true);
+                        c.poll_delivery();
+                        assert_eq!(c.overlay_snapshot().hint, Some(TargetHint::Field));
+                    }
+                    assert!(c.state.transcribe());
+                    c.active = Some(ActiveJob {
+                        generation,
+                        cancel: CancellationToken::new(),
+                        custody: Custody::default(),
+                        _recording: None,
+                    });
+                    finish(&mut c, &outgoing, generation, "测");
+                    c.poll_delivery();
+                    assert_eq!(c.transcript, "测");
+                    let pasted = usize::from(!delayed && !switch);
+                    assert_eq!(counts.get(), (pasted, pasted));
+                    let (text, received, _) = fixture.readback();
+                    assert_eq!(received, usize::from(delayed && !switch));
+                    assert_eq!(text, if received == 1 { "测" } else { "" });
+                    assert_eq!(
+                        c.delivery.receipt().submitted_operations,
+                        usize::from(!switch)
+                    );
+                    assert!(!c.delivery.has_pending());
+                }
+            }
             for (round, index) in [0, 1, 0, 1, 0, 1, 0, 1].into_iter().enumerate() {
                 c.automatic = round != 5;
                 let field = &fields[index];

@@ -265,7 +265,7 @@ fn focused(pid: libc::pid_t) -> Result<OwnedCf, Failure> {
     if let Some(element) = acceptance_fixture::application_element(pid, "AXFocusedUIElement") {
         return element;
     }
-    focus::resolve(pid).map(|resolved| resolved.element)
+    focus::resolve(pid, None).map(|resolved| resolved.element)
 }
 
 fn history_role_safe(element: &OwnedCf) -> bool {
@@ -350,7 +350,7 @@ pub(super) fn diagnose_application(pid: libc::pid_t) -> serde_json::Value {
 }
 
 fn inspect_focus(pid: libc::pid_t, mut result: serde_json::Value) -> serde_json::Value {
-    let resolved = match focus::resolve(pid) {
+    let resolved = match focus::resolve(pid, None) {
         Ok(resolved) => resolved,
         Err(failure) => {
             if let Failure::FocusRead(status) = failure {
@@ -668,7 +668,26 @@ pub(super) fn capture(
             .filter(|name| !name.trim().is_empty())
             .or_else(|| (!bundle.is_empty()).then(|| bundle.clone()));
     }
-    let element = match focused(pid) {
+    capture_focus(
+        pid,
+        bundle,
+        monitor,
+        expected,
+        original_application,
+        menu_focus,
+    )
+}
+
+fn capture_focus(
+    pid: libc::pid_t,
+    bundle: String,
+    monitor: UserMonitor,
+    expected: Option<&model::ApplicationTarget>,
+    original_application: Option<&mut super::OriginalApplication>,
+    menu_focus: Option<&overlay_focus::MenuFocus>,
+) -> Result<Captured, Failure> {
+    let resolved = focus::resolve(pid, monitor.shortcut.as_deref());
+    let element = match resolved.map(|focus| focus.element) {
         Ok(element) if menu_focus.is_none_or(|focus| focus.matches(&element)) => element,
         Ok(_) => return Err(Failure::FocusElementChanged),
         Err(failure)

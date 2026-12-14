@@ -21,6 +21,8 @@ struct State {
     input: Option<Rc<InputActivity>>,
     window: i64,
     focus: i64,
+    missing_focus: i32,
+    switch_after_window_reads: Option<usize>,
     owner: i64,
     launch: f64,
     text: String,
@@ -62,6 +64,8 @@ impl Fixture {
                 input: None,
                 window: WINDOW,
                 focus: COMPOSER,
+                missing_focus: AX_NO_VALUE,
+                switch_after_window_reads: None,
                 owner: WINDOW,
                 launch: 1.0,
                 text: String::new(),
@@ -263,16 +267,28 @@ pub(super) fn owned_handle(element: CFTypeRef) -> bool {
 }
 
 pub(super) fn application_element(pid: i32, key: &str) -> Option<Result<OwnedCf, Failure>> {
-    STATE.with_borrow(|slot| {
-        slot.as_ref().map(|state| {
+    STATE.with_borrow_mut(|slot| {
+        slot.as_mut().map(|state| {
             assert_eq!(pid, state.prefs.orca_pid);
             let handle = match key {
                 "AXFocusedWindow" if state.window == 0 => {
                     return Err(Failure::FocusRead(AX_NO_VALUE));
                 }
-                "AXFocusedWindow" => state.window,
+                "AXFocusedWindow" => {
+                    let window = state.window;
+                    if let Some(remaining) = &mut state.switch_after_window_reads {
+                        *remaining -= 1;
+                        if *remaining == 0 {
+                            state.switch_after_window_reads = None;
+                            state.window = OTHER_WINDOW;
+                            state.owner = OTHER_WINDOW;
+                            state.focus = OTHER_COMPOSER;
+                        }
+                    }
+                    window
+                }
                 "AXFocusedUIElement" if state.focus == 0 => {
-                    return Err(Failure::FocusRead(AX_NO_VALUE));
+                    return Err(Failure::FocusRead(state.missing_focus));
                 }
                 "AXFocusedUIElement" => state.focus,
                 _ => panic!("unexpected application attribute {key}"),

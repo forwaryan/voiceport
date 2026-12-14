@@ -6,7 +6,71 @@ use voiceport_control::trace::{DeliveryCheck, DeliveryGuard, DeliveryProgress};
 
 mod observations;
 
+// Use the real clipboard receiver for validation. Count the two effects
+// locally instead of calling NSPasteboard or posting a system key.
+struct Paste(Box<dyn PasteTarget>, Rc<Cell<(usize, usize)>>);
+impl PasteTarget for Paste {
+    fn check(&mut self) -> Result<(), Failure> {
+        self.0.check()
+    }
+    fn prepare(&mut self, _: &str) -> Result<(), Failure> {
+        self.check()?;
+        let (copies, posts) = self.1.get();
+        self.1.set((copies + 1, posts));
+        Ok(())
+    }
+    fn ready(&mut self) -> Result<bool, Failure> {
+        self.check().map(|_| true)
+    }
+    fn paste(&mut self) -> Result<(), Failure> {
+        self.check()?;
+        let (copies, posts) = self.1.get();
+        self.1.set((copies, posts + 1));
+        Ok(())
+    }
+    fn abandon(&mut self) {}
+}
+
 impl Fixture {
+    pub(crate) fn missing_field(delayed: bool, switch: bool) -> Self {
+        let fixture = Self::field("编辑框", "AXTextArea", false, true);
+        STATE.with_borrow_mut(|slot| {
+            let state = slot.as_mut().unwrap();
+            state.bundle = "com.example.Editor";
+            state.focus = 0;
+            state.missing_focus = if delayed { AX_NO_VALUE } else { AX_UNSUPPORTED };
+            // Return W1 on both sides of the real empty descendant search.
+            state.switch_after_window_reads = switch.then_some(2);
+        });
+        fixture
+    }
+
+    pub(crate) fn show_field(&self, visible: bool) {
+        STATE.with_borrow_mut(|s| s.as_mut().unwrap().focus = if visible { COMPOSER } else { 0 });
+    }
+
+    pub(crate) fn begin_shortcut(
+        &self,
+        delivery: &mut Delivery,
+        original: &mut crate::delivery::OriginalApplication,
+        counts: Rc<Cell<(usize, usize)>>,
+    ) -> Result<(), String> {
+        let pin = Rc::new(overlay_focus::ShortcutFocus::default());
+        original.shortcut = Some(pin.clone());
+        delivery.begin_with_capture(|| {
+            let pid = pid().unwrap();
+            let mut monitor = UserMonitor::start(None, None)?;
+            pin.attach(pid, monitor.activity.clone())?;
+            monitor.shortcut = Some(pin);
+            match capture_focus(pid, bundle().into(), monitor, None, None, None)? {
+                Captured::ClipboardPaste(target) => {
+                    Ok(Captured::ClipboardPaste(Box::new(Paste(target, counts))))
+                }
+                other => Ok(other),
+            }
+        })
+    }
+
     fn field(label: &str, role: &'static str, web: bool, echo: bool) -> Self {
         let mut prefs = crate::acceptance::tests::preferences();
         prefs.orca_composer_description = label.into();
@@ -135,30 +199,6 @@ impl Fixture {
     }
 
     fn verify_shortcut_windows(display: bool) {
-        // Use the real clipboard receiver for validation. Count the two effects
-        // locally instead of calling NSPasteboard or posting a system key.
-        struct Paste(clipboard::ClipboardTarget, Rc<Cell<(usize, usize)>>);
-        impl PasteTarget for Paste {
-            fn check(&mut self) -> Result<(), Failure> {
-                self.0.check()
-            }
-            fn prepare(&mut self, _: &str) -> Result<(), Failure> {
-                self.check()?;
-                let (copies, posts) = self.1.get();
-                self.1.set((copies + 1, posts));
-                Ok(())
-            }
-            fn ready(&mut self) -> Result<bool, Failure> {
-                self.check().map(|_| true)
-            }
-            fn paste(&mut self) -> Result<(), Failure> {
-                self.check()?;
-                let (copies, posts) = self.1.get();
-                self.1.set((copies, posts + 1));
-                Ok(())
-            }
-            fn abandon(&mut self) {}
-        }
         let set_window = |id| STATE.with_borrow_mut(|s| s.as_mut().unwrap().window = id);
         for delayed in [false, true] {
             for change in ["known", "first", "return", "gap"] {
@@ -194,7 +234,10 @@ impl Fixture {
                                 monitor,
                                 None,
                             )?;
-                            Captured::ClipboardPaste(Box::new(Paste(target, counts.clone())))
+                            Captured::ClipboardPaste(Box::new(Paste(
+                                Box::new(target),
+                                counts.clone(),
+                            )))
                         })
                     })
                     .unwrap();
