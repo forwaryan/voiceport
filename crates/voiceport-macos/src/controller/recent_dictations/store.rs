@@ -143,7 +143,15 @@ impl Store {
         }
     }
 
+    pub(super) fn load_for_update(&self, id: &str) -> io::Result<Snapshot> {
+        Self::read_snapshot(&self.open_directory()?, Some(id))
+    }
+
     fn read(directory: &File) -> io::Result<Snapshot> {
+        Self::read_snapshot(directory, None)
+    }
+
+    fn read_snapshot(directory: &File, update_id: Option<&str>) -> io::Result<Snapshot> {
         let fd = unsafe {
             libc::openat(
                 directory.as_raw_fd(),
@@ -185,6 +193,16 @@ impl Store {
             .clear_id
             .as_deref()
             .is_some_and(|id| Uuid::parse_str(id).is_err())
+        {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        // Restore derives availability from the body. Before exiting for an
+        // update, require the original declaration for this ID as well.
+        if let Some(id) = update_id
+            && snapshot
+                .entries
+                .iter()
+                .any(|entry| entry.metadata.id == id && !entry.metadata.text_available)
         {
             return Err(io::ErrorKind::InvalidData.into());
         }

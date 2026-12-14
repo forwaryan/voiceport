@@ -438,7 +438,10 @@ impl Controller {
         };
         // A completed flush may have skipped an entry after a clear or evicted
         // it under the history limits. Check what a new process can restore.
-        let Some(snapshot) = history.store.as_ref().and_then(|store| store.load().ok()) else {
+        let Some(store) = &history.store else {
+            return false;
+        };
+        let Ok(snapshot) = store.load_for_update(&entry.metadata.id) else {
             return false;
         };
         entry.clear_id.as_ref() == Some(&snapshot.clear_id)
