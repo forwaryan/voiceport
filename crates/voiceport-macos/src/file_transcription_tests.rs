@@ -56,9 +56,9 @@ fn gguf_originals_long_queue_matches_file_including_tail() {
         let lower = queued.to_ascii_lowercase();
         let markers: Vec<_> = lower
             .split(|ch: char| !ch.is_alphabetic())
-            .filter(|word| matches!(*word, "london" | "fox" | "dreams"))
+            .filter(|word| matches!(*word, "london" | "fox" | "train" | "dreams"))
             .collect();
-        assert_eq!(markers, ["london", "fox", "dreams"]);
+        assert_eq!(markers, ["london", "fox", "train", "dreams"]);
     }
 }
 

@@ -104,10 +104,85 @@ fn gguf_scene_final_check_preserves_all_preferences_then_switches_together() {
     assert_eq!(c.catalog.snapshot(&c.source_id), Ok(SessionSource::ChatGpt));
     fixture.replace();
     fixture.refresh(true).unwrap();
+    // Fail only the first sync, after all three new values have been written.
+    let settings = c.workflows.clone();
+    let syncs = std::cell::Cell::new(0);
+    let error = Delegate::commit_preset_with_sync(
+        &mut c,
+        &local,
+        &confirmed,
+        settings,
+        &prefs.store,
+        || {
+            syncs.set(syncs.get() + 1);
+            if syncs.get() == 1 {
+                assert_eq!(
+                    prefs
+                        .store
+                        .stringForKey(ns_string!("transcriptionSource"))
+                        .unwrap()
+                        .to_string(),
+                    local.source_id
+                );
+                assert_eq!(
+                    prefs
+                        .store
+                        .stringForKey(ns_string!("language"))
+                        .unwrap()
+                        .to_string(),
+                    local.language
+                );
+                assert_ne!(
+                    prefs
+                        .store
+                        .stringForKey(ns_string!("dictationWorkflowsV1"))
+                        .unwrap()
+                        .to_string(),
+                    before
+                );
+                false
+            } else {
+                prefs.store.synchronize()
+            }
+        },
+    )
+    .unwrap_err();
+    assert_eq!(syncs.get(), 2);
+    assert!(error.contains("已恢复原设置"));
+    assert_eq!(c.message, error);
+    check(&c, &old);
+    let check_route = |mut restored: Controller, expected: SessionSource, language: &str| {
+        use crate::{
+            audio::devices::fixture::Backend,
+            storage::{NAMESPACE, Storage},
+        };
+        let backend = Backend::new(Storage::at(
+            fixture.root.path().canonicalize().unwrap().join(NAMESPACE),
+        ));
+        let asr = restored.install_audio_fixture(backend.clone());
+        restored.catalog.entries.push(fixture.entry());
+        assert_eq!(
+            restored.fixture_gui_route(None),
+            Some((expected, language.to_owned()))
+        );
+        asr.assert_no_job();
+        assert_eq!(backend.counts(), (0, 0, 0, 0));
+    };
+    check_route(
+        Delegate::load_controller_preferences(&prefs.store),
+        SessionSource::ChatGpt,
+        "en",
+    );
     apply(&mut c).unwrap();
     check(&c, &local);
     assert!(c.message.starts_with("已应用"));
-    assert_eq!(c.catalog.snapshot(&c.source_id), Ok(confirmed));
+    assert_eq!(c.catalog.snapshot(&c.source_id), Ok(confirmed.clone()));
+    check_route(
+        Delegate::load_controller_preferences(&prefs.store),
+        confirmed,
+        "zh",
+    );
+    println!("scene sync failed, rollback read back, prepared ChatGPT/en then GGUF/zh, ASR jobs=0");
 }
 
 impl Delegate {
@@ -587,8 +662,21 @@ impl Delegate {
         c: &mut Controller,
         preset: &Preset,
         confirmed: &crate::local_models::SessionSource,
+        preferences: Workflows,
+        defaults: &NSUserDefaults,
+    ) -> Result<(), String> {
+        Self::commit_preset_with_sync(c, preset, confirmed, preferences, defaults, || {
+            defaults.synchronize()
+        })
+    }
+
+    fn commit_preset_with_sync(
+        c: &mut Controller,
+        preset: &Preset,
+        confirmed: &crate::local_models::SessionSource,
         mut preferences: Workflows,
         defaults: &NSUserDefaults,
+        synchronize: impl Fn() -> bool,
     ) -> Result<(), String> {
         preferences.apply_preset_output(preset);
         let save = || -> Result<(), String> {
@@ -614,7 +702,7 @@ impl Delegate {
             for (key, value) in &changes {
                 unsafe { defaults.setObject_forKey(Some(value), key) };
             }
-            if !defaults.synchronize() {
+            if !synchronize() {
                 for ((key, _), old) in changes.iter().zip(previous) {
                     if let Some(value) = old {
                         unsafe { defaults.setObject_forKey(Some(&value), key) };
@@ -622,7 +710,7 @@ impl Delegate {
                         defaults.removeObjectForKey(key);
                     }
                 }
-                return Err(if defaults.synchronize() {
+                return Err(if synchronize() {
                     "无法保存听写设置，已恢复原设置。"
                 } else {
                     "无法同步听写设置，请在重启后核对来源和语言。"

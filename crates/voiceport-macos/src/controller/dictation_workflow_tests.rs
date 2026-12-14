@@ -167,6 +167,31 @@ fn set_local_rule(c: &mut Controller, source_id: &str, language: &str, validate:
     c.workflows.app_rules.enable_fixture();
 }
 
+impl Controller {
+    pub(crate) fn bind_fixture_editor(&mut self, id: &str) -> ApplicationTarget {
+        set_local_rule(self, id, "zh", false);
+        editor()
+    }
+
+    // Stop at the real GUI route, before asking for permissions or capturing audio.
+    pub(crate) fn fixture_gui_route(
+        &mut self,
+        target: Option<&ApplicationTarget>,
+    ) -> Option<(SessionSource, String)> {
+        let prepared = self.gui_profile(
+            target,
+            GuiTrigger {
+                origin: Origin::Menu,
+                automatic: false,
+            },
+        )?;
+        if let Some(assets) = prepared.app_assets {
+            assets.verify().unwrap();
+        }
+        Some((prepared.source, prepared.language))
+    }
+}
+
 fn editor() -> ApplicationTarget {
     ApplicationTarget {
         pid: 1,

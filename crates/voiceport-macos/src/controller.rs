@@ -896,10 +896,10 @@ impl Controller {
             {
                 match (&failed.preparation, preset.app_local_model(&self.catalog)) {
                     (FailedAppPreparation::Preflight, Err((_, issue))) => issue,
-                    // Preflight does not initialize the engine. Attribute the old
-                    // diagnosis only to the same model and unchanged original files.
+                    // A matching file alone cannot prove recovery. A later successful
+                    // GGUF session supersedes only its own earlier open failure.
                     (FailedAppPreparation::Stage(previous, Some(inputs)), Ok(current))
-                        if *previous == current && inputs.unchanged() =>
+                        if *previous == current && inputs.failure_applies(&current) =>
                     {
                         context.app_source_issue.clone()?
                     }

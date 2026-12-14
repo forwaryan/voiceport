@@ -24,7 +24,7 @@ voiceport --json transcribe-local ./sample.wav --model orca:gguf-sensevoice-smal
 voiceport --json transcribe-local ./sample.wav --model orca:gguf-whisper-tiny --language en
 ```
 
-只接受[目录](../crates/voiceport-macos/src/model_library/catalog.rs)中大小和 SHA-256 均匹配的 GGUF v3 Q8_0 版本。后台发现、明确刷新及每次实际加载都会重新计算摘要。窗口轮询只检查可读性、设备、inode、字节数和纳秒级修改及状态变更时间，并复用同一文件的成功或失败结果。身份变化后先停用旧条目，打开模型窗口可触发后台复查。若同一原件上次加载失败，后台复查还会重试打开模型、创建识别会话，成功后才恢复可用。也可以点「刷新」主动重试。
+只接受[目录](../crates/voiceport-macos/src/model_library/catalog.rs)中大小和 SHA-256 均匹配的 GGUF v3 Q8_0 版本。后台发现、明确刷新及每次实际加载都会重新计算摘要。窗口轮询只检查可读性、设备、inode、字节数和纳秒级修改及状态变更时间，并复用同一文件的成功或失败结果。身份变化后先停用旧条目，打开模型窗口可触发后台复查。若同一原件上次加载失败，后台复查还会重试打开模型、创建识别会话，成功后才恢复可用。期间即使遇到临时读取错误，下次校验通过后仍须成功打开识别会话。也可以点「刷新」主动重试。
 
 内置 [transcribe.cpp 0.4.1](../crates/voiceport-macos/src/local_runtime/SOURCE.md) 使用双线程 CPU，加载时检查模型架构和变体，加载前后核对文件身份。应用规则同样只读核验原件。缺少依赖、版本不匹配、加载期间文件变化或识别截断时报告错误，不会改用同名 ONNX 或云端。若单文件或批量任务无法打开 GGUF 原件或创建识别会话，返回 `source_unavailable`。同一模型仍不可用时，App 队列的后续文件和「只重试失败」会显示加载原因。请按提示在 Orca 中检查原件或检查内置引擎，再刷新模型。解码失败或结果截断返回 `transcription_error`，不会把该文件前几段的文字作为完整结果。
 

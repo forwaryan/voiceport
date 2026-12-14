@@ -32,19 +32,52 @@ impl AppModelAssets {
 
 // Identities of the opened files used for this private preparation.
 #[derive(Clone)]
-pub(crate) struct AppModelInputs(Vec<(PathBuf, Metadata)>);
+pub(crate) struct AppModelInputs {
+    files: Vec<(PathBuf, Metadata)>,
+    failed_session: Option<std::time::Instant>,
+}
 
 impl AppModelInputs {
-    pub(crate) fn unchanged(&self) -> bool {
+    fn unchanged(&self) -> bool {
         self.verify().is_ok()
     }
 
+    pub(crate) fn failure_applies(&self, model: &Model) -> bool {
+        self.unchanged()
+            && !self
+                .failed_session
+                .is_some_and(|at| super::gguf::reopened_after(model, at))
+    }
+
     fn verify(&self) -> Result<(), String> {
-        for (path, original) in &self.0 {
+        for (path, original) in &self.files {
             verify_unchanged(path, original).map_err(|error| asset_error(path, error))?;
         }
         Ok(())
     }
+}
+
+#[cfg(test)]
+#[test]
+fn gguf_recovery_does_not_clear_an_unrelated_stage_failure() {
+    use super::gguf::fixture::Fixture;
+    let fixture = Fixture::new();
+    let failure = fixture
+        .with_session(false, || stage_app_model(&fixture.model, "en"))
+        .err()
+        .unwrap();
+    let inputs = failure.inputs.unwrap();
+    let mut unrelated = inputs.clone();
+    unrelated.failed_session = None;
+    assert!(inputs.failure_applies(&fixture.model));
+    assert!(fixture.refresh(false).is_err());
+    assert!(inputs.failure_applies(&fixture.model));
+    fixture.refresh(true).unwrap();
+    assert!(!inputs.failure_applies(&fixture.model));
+    assert!(unrelated.failure_applies(&fixture.model));
+    let mut other = fixture.model.clone();
+    other.kind = crate::local_models::ModelKind::GgufWhisper;
+    assert!(inputs.failure_applies(&other));
 }
 
 pub(crate) struct AppModelFailure {
@@ -107,19 +140,28 @@ pub(crate) fn stage_app_model(
         // Never clone or stage borrowed weights. A change invalidates the
         // preparation and the actual recognizer independently rechecks the pin.
         let (_, _file, metadata) = open_input(model.encoder.clone())?;
-        let inputs = AppModelInputs(vec![(model.encoder.clone(), metadata)]);
-        drop(
-            Native::open(model, language, false).map_err(|message| AppModelFailure {
-                message,
-                inputs: inputs.unchanged().then(|| inputs.clone()),
-            })?,
-        );
+        let mut inputs = AppModelInputs {
+            files: vec![(model.encoder.clone(), metadata)],
+            failed_session: None,
+        };
+        // Take the marker before starting the attempt. A retry may finish on the
+        // discovery thread before this thread receives the failure.
+        let attempt = std::time::Instant::now();
+        if let Err(reason) = super::gguf::check_session(model, language) {
+            if reason == super::gguf::LOAD {
+                inputs.failed_session = Some(attempt);
+            }
+            return Err(AppModelFailure {
+                message: reason.into(),
+                inputs: inputs.unchanged().then_some(inputs),
+            });
+        }
         inputs.verify()?;
         return Ok((
             model.clone(),
             AppModelAssets {
                 _directory: None,
-                files: inputs.0,
+                files: inputs.files,
             },
         ));
     }
@@ -139,8 +181,8 @@ pub(crate) fn stage_app_model(
         .into_iter()
         .map(|name| open_input(model.runtime.join(name)))
         .collect::<Result<Vec<_>, _>>()?;
-    let inputs = AppModelInputs(
-        std::iter::once((manifest, metadata))
+    let inputs = AppModelInputs {
+        files: std::iter::once((manifest, metadata))
             .chain(
                 snapshots
                     .iter()
@@ -148,7 +190,8 @@ pub(crate) fn stage_app_model(
                     .map(|(path, _, metadata)| (path.clone(), metadata.clone())),
             )
             .collect(),
-    );
+        failed_session: None,
+    };
     inputs.verify()?;
     let attribute = |message| AppModelFailure {
         message,

@@ -32,6 +32,58 @@ impl Action {
     }
 }
 
+#[cfg(test)]
+#[test]
+fn gguf_app_rule_recovers_only_after_a_later_session_on_the_same_model() {
+    use crate::local_models::{CHATGPT, SessionSource};
+    use crate::local_runtime::gguf::fixture::{Fixture, fail_open};
+    let fixture = Fixture::new();
+    let mut c = Controller::new();
+    let entry = fixture.entry();
+    let target = c.bind_fixture_editor(&entry.id);
+    c.catalog.entries.push(entry);
+    let action = |c: &Controller| {
+        let panel = Readiness::idle(c, true, || "authorized", || (false, Some(target.clone())));
+        let preset = panel.local_preset.unwrap();
+        assert_eq!(preset.source_id, fixture.entry().id);
+        assert_eq!(preset.language, "zh");
+        panel.action
+    };
+    assert_eq!(action(&c), Some(Action::Start));
+    assert!(
+        fixture
+            .with_session(false, || c.fixture_gui_route(Some(&target)))
+            .is_none()
+    );
+    let generation = c.state.generation();
+    let issue = c.app_source_issue().unwrap().1.to_owned();
+    assert!(issue.contains("GGUF"));
+    assert_eq!(action(&c), Some(Action::AppRule));
+    // Rebuilding the list and retrying the same failed session do not count as recovery.
+    assert!(fixture.refresh(false).is_err());
+    *c.catalog
+        .entries
+        .iter_mut()
+        .find(|entry| entry.id == fixture.entry().id)
+        .unwrap() = fixture.entry();
+    assert_eq!(action(&c), Some(Action::AppRule));
+    assert_eq!(c.state.generation(), generation);
+    fixture.refresh(true).unwrap();
+    assert_eq!(action(&c), Some(Action::Start));
+    assert!(c.failed_app_rule().is_none());
+    assert_eq!(c.app_source_issue().unwrap().1, issue);
+    assert_eq!(c.state.generation(), generation);
+    let route = fixture.with_session(true, || c.fixture_gui_route(Some(&target)));
+    assert_eq!(
+        route,
+        Some((SessionSource::Local(fixture.model.clone()), "zh".into()))
+    );
+    assert_eq!(c.source_id, CHATGPT);
+    fail_open(&fixture.model);
+    assert_eq!(action(&c), Some(Action::AppRule));
+    assert_eq!(c.state.generation(), generation);
+}
+
 pub(super) struct Readiness<'a> {
     pub state: &'static str,
     pub action: Option<Action>,

@@ -15,6 +15,16 @@ use voiceport_control::ModelPreview;
 mod presentation;
 use presentation::ROW_HEIGHT;
 
+fn page_notice(cloud: bool, orca_root: Option<&std::path::Path>) -> &'static str {
+    if cloud {
+        return "保存配置不会发送音频。点击「使用」后切换来源。";
+    }
+    match crate::model_library::protected_root(orca_root) {
+        Ok(_) => "安装后点击「使用」切换识别来源。",
+        Err(reason) => reason,
+    }
+}
+
 struct Row {
     index: usize,
     definition: &'static Definition,
@@ -166,9 +176,11 @@ define_class!(
         }
         #[unsafe(method(modelPage:))]
         fn page_action(&self, _sender: Option<&AnyObject>) {
+            // A job may finish during refresh and publish its own result.
+            let idle = self.ivars().job.borrow().is_none();
             self.refresh();
-            if self.ivars().job.borrow().is_none() {
-                self.notice(if self.ivars().page_tabs.get().unwrap().selectedSegment() == 1 { "保存配置不会发送音频。点击「使用」后切换来源。" } else { "安装后点击「使用」切换识别来源。" });
+            if idle {
+                self.notice(page_notice(self.cloud_page(), self.ivars().orca_root.as_deref()));
             }
         }
         #[unsafe(method(modelCloudItem:))]

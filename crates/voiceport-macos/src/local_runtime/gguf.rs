@@ -15,13 +15,14 @@ use std::{
     path::{Path, PathBuf},
     ptr::NonNull,
     sync::Mutex,
+    time::Instant,
 };
 
 const MISSING: &str = "未找到可读的 Orca GGUF 原件。请在 Orca 中检查模型后刷新。";
 const INVALID: &str = "Orca GGUF 文件损坏或版本不兼容。需要指定的 GGUF v3 Q8_0 原件。";
 const CHANGED: &str = "Orca GGUF 文件在加载期间发生变化，请刷新后重试。";
 const ENGINE: &str = "无法加载内置 transcribe.cpp 0.4.1 CPU 引擎，请检查临时目录和应用完整性。";
-const LOAD: &str =
+pub(super) const LOAD: &str =
     "内置 CPU 引擎无法打开 Orca GGUF 模型或创建识别会话。请在 Orca 中检查原件，刷新模型后重试。";
 
 unsafe extern "C" {
@@ -111,7 +112,39 @@ pub(crate) fn available(model: &Model) -> Result<(), &'static str> {
 }
 
 type Verdict = Result<(), &'static str>;
-type Cache = Mutex<Option<(Metadata, Verdict)>>;
+type Cache = Mutex<Option<Cached>>;
+
+struct Cached {
+    metadata: Metadata,
+    verdict: Verdict,
+    // A later read or engine error can change the diagnosis, but cannot
+    // establish that this model and its session now open successfully.
+    session: SessionCheck,
+}
+
+#[derive(Clone, Copy, Default)]
+enum SessionCheck {
+    #[default]
+    Untried,
+    Failed(Instant),
+    Opened(Instant),
+}
+
+fn session_for(cached: &Option<Cached>, metadata: &Metadata) -> SessionCheck {
+    cached
+        .as_ref()
+        .filter(|old| same_weight(&old.metadata, metadata))
+        .map(|old| old.session)
+        .unwrap_or_default()
+}
+
+pub(super) fn reopened_after(model: &Model, failure: Instant) -> bool {
+    let Ok(weight) = Weight::open(model) else {
+        return false;
+    };
+    matches!(session_for(&weight.cache.lock().unwrap(), &weight.metadata),
+        SessionCheck::Opened(started) if started > failure)
+}
 
 struct Weight<'a> {
     path: &'a Path,
@@ -160,8 +193,8 @@ impl<'a> Weight<'a> {
             .lock()
             .unwrap()
             .as_ref()
-            .filter(|(old, _)| same_weight(&self.metadata, old))
-            .map(|(_, result)| *result);
+            .filter(|old| same_weight(&self.metadata, &old.metadata))
+            .map(|old| old.verdict);
         verify_unchanged(self.path, &self.metadata).map_err(|_| CHANGED)?;
         verdict.transpose()
     }
@@ -171,7 +204,12 @@ impl<'a> Weight<'a> {
         let result = self.digest().and_then(|()| ready());
         verify_unchanged(self.path, &self.metadata).map_err(|_| CHANGED)?;
         if result.is_err() {
-            *self.cache.lock().unwrap() = Some((self.metadata.clone(), result));
+            let mut cached = self.cache.lock().unwrap();
+            *cached = Some(Cached {
+                session: session_for(&cached, &self.metadata),
+                metadata: self.metadata.clone(),
+                verdict: result,
+            });
         }
         result
     }
@@ -180,24 +218,39 @@ impl<'a> Weight<'a> {
     // lock while creating a session, or publish a provisional success.
     fn refresh(&self, retry: impl FnOnce() -> Verdict) -> Verdict {
         let mut cached = self.cache.lock().unwrap();
-        if cached
-            .as_ref()
-            .is_some_and(|(old, result)| same_weight(&self.metadata, old) && *result == Err(LOAD))
-        {
+        let session = session_for(&cached, &self.metadata);
+        if matches!(session, SessionCheck::Failed(_)) {
             drop(cached);
             return self.load(retry);
         }
-        *cached = Some((self.metadata.clone(), Ok(())));
+        *cached = Some(Cached {
+            metadata: self.metadata.clone(),
+            verdict: Ok(()),
+            session,
+        });
         Ok(())
     }
 
     fn load<T>(&self, open: impl FnOnce() -> Result<T, &'static str>) -> Result<T, &'static str> {
+        let started = Instant::now();
         let result = open();
         verify_unchanged(self.path, &self.metadata).map_err(|_| CHANGED)?;
-        *self.cache.lock().unwrap() = Some((
-            self.metadata.clone(),
-            result.as_ref().map(|_| ()).map_err(|e| *e),
-        ));
+        let mut cached = self.cache.lock().unwrap();
+        // An older in-flight attempt cannot establish recovery from a newer failure.
+        match session_for(&cached, &self.metadata) {
+            SessionCheck::Failed(at) if at >= started => return Err(LOAD),
+            SessionCheck::Opened(at) if at > started && result.is_ok() => return result,
+            _ => {}
+        }
+        *cached = Some(Cached {
+            metadata: self.metadata.clone(),
+            verdict: result.as_ref().map(|_| ()).map_err(|e| *e),
+            session: if result.is_ok() {
+                SessionCheck::Opened(started)
+            } else {
+                SessionCheck::Failed(Instant::now())
+            },
+        });
         result
     }
 
@@ -243,9 +296,21 @@ fn native_open(model: &Model, language: &str) -> Result<Native, &'static str> {
     NonNull::new(pointer).map(Native).ok_or(LOAD)
 }
 
+pub(super) fn check_session(model: &Model, language: &str) -> Verdict {
+    if !model.kind.supports_language(language) {
+        return Err("本地转写语言不受支持。");
+    }
+    #[cfg(test)]
+    if let Some((path, verdict)) = fixture::STAGE.take() {
+        assert_eq!(path, model.encoder);
+        return Weight::open(model)?.load(|| verdict);
+    }
+    open(model, language).map(drop)
+}
+
 // Isolated sparse stand-ins for consumers of the last discovery/open verdict.
 // They never enter the production digest or native backend.
-#[cfg(test)]
+#[cfg(any(test, debug_assertions))]
 pub(crate) mod fixture {
     use super::*;
 
@@ -291,6 +356,27 @@ pub(crate) mod fixture {
         }
     }
 
+    #[cfg(test)]
+    thread_local! {
+        pub(super) static STAGE: std::cell::Cell<Option<(PathBuf, Verdict)>> = const { std::cell::Cell::new(None) };
+    }
+
+    #[cfg(test)]
+    impl Fixture {
+        pub fn with_session<T>(&self, success: bool, route: impl FnOnce() -> T) -> T {
+            let verdict = if success { Ok(()) } else { Err(LOAD) };
+            assert!(
+                STAGE
+                    .replace(Some((self.model.encoder.clone(), verdict)))
+                    .is_none()
+            );
+            let result = route();
+            assert!(STAGE.take().is_none(), "local model was not prepared");
+            result
+        }
+    }
+
+    #[cfg(test)]
     pub(crate) fn fail_open(model: &Model) -> &'static str {
         Weight::open(model)
             .unwrap()
@@ -361,7 +447,7 @@ mod tests {
         );
         poll(Err(INVALID));
         // Even a stale positive result for this identity cannot bypass a physical load.
-        cache.lock().unwrap().as_mut().unwrap().1 = Ok(());
+        cache.lock().unwrap().as_mut().unwrap().verdict = Ok(());
         assert_eq!(
             inspect().verify(|| panic!("bad digest")).unwrap_err(),
             INVALID
@@ -374,17 +460,42 @@ mod tests {
         poll(Ok(Some(())));
         assert_eq!(inspect().load(|| Err::<(), _>(LOAD)), Err(LOAD));
         for retry in [Err(LOAD), Ok(())] {
+            poll(Err(LOAD));
+            // Make read(2) fail on this synthetic descriptor without changing the file.
+            let mut unreadable = inspect();
+            unreadable.file = fs::OpenOptions::new().write(true).open(&path).unwrap();
+            assert_eq!(
+                unreadable.verify(|| panic!("unexpected engine init")),
+                Err(MISSING)
+            );
+            poll(Err(MISSING));
             let mut weight = inspect();
             weight.verify(|| Ok(())).unwrap();
-            poll(Err(LOAD));
+            poll(Err(MISSING));
+            let mut called = false;
             assert_eq!(
                 weight.refresh(|| {
-                    poll(Err(LOAD));
+                    called = true;
+                    poll(Err(MISSING));
                     retry
                 }),
                 retry
             );
+            assert!(called);
         }
+        poll(Ok(Some(())));
+        // A late success from an earlier attempt cannot mask another failure.
+        assert_eq!(
+            inspect().load(|| {
+                assert_eq!(inspect().load(|| Err::<(), _>(LOAD)), Err(LOAD));
+                Ok(())
+            }),
+            Err(LOAD)
+        );
+        poll(Err(LOAD));
+        replace(b"abc");
+        poll(Ok(None));
+        refresh();
         poll(Ok(Some(())));
     }
 

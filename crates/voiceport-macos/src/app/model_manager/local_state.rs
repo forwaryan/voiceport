@@ -512,6 +512,10 @@ mod tests {
         use crate::model_library::{Job, Operation, protected_root};
         let reason = protected_root(orca_root.as_deref()).unwrap_err();
         assert!(reason.contains("HOME") && !reason.contains("GGUF"));
+        use super::super::page_notice;
+        assert!(page_notice(true, None).contains("保存配置"));
+        assert_eq!(page_notice(false, orca_root.as_deref()), reason);
+        assert!(page_notice(false, Some(&paths.root)).contains("安装后"));
         for operation in [Operation::Engine, Operation::Download] {
             assert_eq!(
                 paths.check_operation(definition, &operation).unwrap_err(),

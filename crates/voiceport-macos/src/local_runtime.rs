@@ -361,6 +361,29 @@ impl FileError {
     }
 }
 
+// Keep every segment private until the complete recording succeeds. A failed or
+// cancelled tail must not publish the already decoded prefix, even within Session.
+fn offline_transcript(
+    samples: &[f32],
+    cancel: &CancellationToken,
+    mut decode: impl FnMut(&[f32], usize) -> Result<String, String>,
+) -> Result<Transcript, String> {
+    let mut transcript = Transcript::default();
+    let mut offset = 0;
+    while offset < samples.len() {
+        check_cancel(cancel)?;
+        let count = quiet_split(&samples[offset..]);
+        let segment = &samples[offset..offset + count];
+        if segment.iter().any(|s| s.abs() > 0.0001) {
+            let text = decode(segment, offset)?;
+            check_cancel(cancel)?;
+            transcript.commit(&text);
+        }
+        offset += count;
+    }
+    Ok(transcript)
+}
+
 struct Session {
     native: Native,
     kind: ModelKind,
@@ -516,36 +539,28 @@ impl Session {
             | ModelKind::SenseVoice
             | ModelKind::ParakeetTdtV3
             | ModelKind::ParakeetTdtV2 => {
-                let mut offset = 0;
-                while offset < self.offline.len() {
-                    check_cancel(cancel)?;
-                    let count = quiet_split(&self.offline[offset..]);
-                    let samples = &self.offline[offset..offset + count];
-                    if samples.iter().any(|s| s.abs() > 0.0001) {
-                        let result = self.native.offline(samples)?;
-                        let text = result.text()?;
-                        self.transcript.commit(text);
-                        if let (Some(recognizer), Some(cues)) = (timed, subtitles.as_mut())
-                            && !text.is_empty()
+                self.transcript = offline_transcript(&self.offline, cancel, |samples, offset| {
+                    let count = samples.len();
+                    let result = self.native.offline(samples)?;
+                    let text = result.text()?;
+                    if let (Some(recognizer), Some(cues)) = (timed, subtitles.as_mut())
+                        && !text.is_empty()
+                    {
+                        check_cancel(cancel)?;
+                        if recognizer
+                            .offline(samples)
+                            .ok()
+                            .and_then(|segments| segments.append_cues(cues, text, offset, count))
+                            .is_none()
                         {
-                            check_cancel(cancel)?;
-                            if recognizer
-                                .offline(samples)
-                                .ok()
-                                .and_then(|segments| {
-                                    segments.append_cues(cues, text, offset, count)
-                                })
-                                .is_none()
-                            {
-                                // Continue ordinary decoding, but do not spend any
-                                // more time on this file's already incomplete SRT.
-                                cues.clear();
-                                timed = None;
-                            }
+                            // Continue ordinary decoding, but do not spend any
+                            // more time on this file's already incomplete SRT.
+                            cues.clear();
+                            timed = None;
                         }
                     }
-                    offset += count;
-                }
+                    Ok(text.to_owned())
+                })?;
             }
         }
         check_cancel(cancel)?;
@@ -711,6 +726,34 @@ pub(crate) fn probe(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gguf_late_segment_failure_or_cancellation_discards_the_prefix() {
+        let samples = vec![0.25; 36 * RATE];
+        for outcome in ["error", "cancel", "ok"] {
+            let cancel = CancellationToken::new();
+            let mut offsets = Vec::new();
+            let result = offline_transcript(&samples, &cancel, |_, offset| {
+                offsets.push(offset);
+                if offset == 0 {
+                    return Ok("London fox".into());
+                }
+                match outcome {
+                    "error" => return Err("tail failed".into()),
+                    "cancel" => cancel.cancel(),
+                    _ => {}
+                }
+                Ok("train dreams".into())
+            })
+            .map(|text| text.current(""));
+            assert_eq!(offsets, [0, 25 * RATE + RATE / 20]);
+            match outcome {
+                "error" => assert_eq!(result, Err("tail failed".into())),
+                "cancel" => assert_eq!(result, Err(TRANSCRIPTION_CANCELLED.into())),
+                _ => assert_eq!(result.unwrap(), "London fox train dreams"),
+            }
+        }
+    }
 
     #[test]
     fn null_native_result_never_becomes_an_empty_success() {

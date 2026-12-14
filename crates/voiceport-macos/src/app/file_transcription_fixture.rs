@@ -339,8 +339,95 @@ fn wait_for_state(owner: &Delegate, page: &Page, state: State) {
     }
 }
 
+fn gguf_selection(app: &NSApplication) {
+    static REQUESTS: AtomicUsize = AtomicUsize::new(0);
+    let fixture = crate::local_runtime::gguf::fixture::Fixture::new();
+    let id = fixture.entry().id;
+    let owner = Delegate::new(app.mtm());
+    owner.ivars().controller.replace(Some(Controller::new()));
+    owner.with_controller(|c| {
+        c.language = "en".into();
+        c.catalog.entries.push(fixture.entry());
+        c.file_jobs.use_test_transcriber(|_, _, _, _| {
+            REQUESTS.fetch_add(1, Ordering::SeqCst);
+            panic!("unexpected file dispatch")
+        });
+    });
+    let owner = &*owner;
+    let page = owner.file_page_with_bounds(rect(0., 0., PAGE_WIDTH, PAGE_HEIGHT));
+    page.fixture.borrow_mut().replace(FixtureChoices::default());
+    let urls = ["first.wav", "second.wav"].map(|name| {
+        let path = fixture.root.path().join(name);
+        fs::write(&path, crate::plugin_runtime::sample()).unwrap();
+        NSURL::fileURLWithPath(&NSString::from_str(path.to_str().unwrap()))
+    });
+    let act = |control: &NSControl| {
+        assert!(unsafe {
+            app.sendAction_to_from(control.action().unwrap(), Some(owner), Some(control))
+        })
+    };
+    let choose = |items: &[&NSURL]| {
+        page.fixture.borrow_mut().as_mut().unwrap().open = Some(NSArray::from_slice(items));
+        act(&page.choose);
+    };
+    let select = || {
+        assert!(picker::select_id(&page.source, &id));
+        act(&page.source);
+        assert_eq!(page.local_plan().unwrap().target.source, id);
+    };
+    let blocked = || {
+        assert!(page.selection.borrow().is_some());
+        assert!(picker::selected_id(&page.source).is_none());
+        assert!(page.plan.borrow().is_none() && !page.start.isEnabled());
+        assert!(
+            page.destination
+                .stringValue()
+                .to_string()
+                .contains("重新选择")
+        );
+        assert!(page.operation.borrow().is_none());
+    };
+    owner.present_file_page();
+    assert_eq!(picker::selected_id(&page.source).as_deref(), Some(CHATGPT));
+    assert_eq!(page.plan.borrow().as_ref().unwrap().target.source, CHATGPT);
+    select();
+    fs::remove_file(&fixture.model.encoder).unwrap();
+    choose(&[&urls[0]]);
+    blocked();
+    owner.refresh_file_page();
+    blocked();
+    act(&page.start);
+    blocked();
+    fixture.replace();
+    fixture.refresh(true).unwrap();
+    page.source.removeAllItems(); // discovery clears the popup before replacing its rows
+    owner.with_controller(|c| page.refresh(c));
+    blocked();
+    choose(&[&urls[0]]);
+    blocked();
+    select();
+    assert!(page.start.isEnabled());
+    choose(&[&urls[0], &urls[1]]);
+    assert!(page.batch.borrow().is_some() && page.start.isEnabled());
+    assert!(page.view.window().is_none() && page.operation.borrow().is_none());
+    owner.with_controller(|c| {
+        assert_eq!(c.source_id, CHATGPT);
+        assert_eq!(c.language, "en");
+        assert!(!c.busy());
+    });
+    assert_eq!(REQUESTS.load(Ordering::SeqCst), 0);
+    println!("PASS GGUF chooser: reselect required, local batch preserved, requests=0");
+}
+
 pub fn isolated_file_transcription_regression(mtm: MainThreadMarker) {
     let app = NSApplication::sharedApplication(mtm);
+    gguf_selection(&app);
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == "--gguf-selection-only")
+    {
+        return;
+    }
     let owner = Delegate::new(mtm);
     owner
         .ivars()
@@ -861,7 +948,7 @@ fn local_batch(app: &NSApplication, owner: &Delegate, folder: &Path) {
                 }),
             }
         });
-        page.prepare_sources(c, None);
+        page.prepare_sources(c);
     });
     let act = |control: &NSControl| {
         assert!(unsafe {

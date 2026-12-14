@@ -34,6 +34,16 @@ struct Selection {
     attempted: bool,
 }
 
+// The menu can be empty during discovery. Only a page with no explicit choice
+// may inherit the global dictation source when its rows are rebuilt.
+#[derive(Default)]
+enum FileSourceChoice {
+    #[default]
+    Inherit,
+    Selected(String),
+    Reselect,
+}
+
 struct PageOperation {
     id: String,
     file_name: String,
@@ -46,6 +56,7 @@ pub(super) struct Page {
     queue: Retained<Queue>,
     queue_scroll: Retained<NSScrollView>,
     source: Retained<NSPopUpButton>,
+    source_choice: RefCell<FileSourceChoice>,
     destination: Retained<NSTextField>,
     start: Retained<NSButton>,
     cancel: Retained<NSButton>,
@@ -384,6 +395,7 @@ impl Page {
             queue,
             queue_scroll,
             source,
+            source_choice: RefCell::default(),
             destination,
             start,
             cancel,
@@ -471,14 +483,13 @@ impl Page {
                 self.queue.replace_files(std::iter::empty());
                 controller.file_jobs.clear_page_batch();
             }
-            let local = self.local_plan().map(|plan| plan.target.source);
-            self.prepare_sources(controller, local.as_deref());
+            self.prepare_sources(controller);
             self.refresh(controller);
         });
         true
     }
 
-    fn prepare_sources(&self, controller: &Controller, local: Option<&str>) {
+    fn prepare_sources(&self, controller: &Controller) {
         *self.language.borrow_mut() = controller.language.clone();
         let current_title = controller
             .catalog
@@ -495,8 +506,12 @@ impl Page {
         );
         disambiguate_source_titles(&mut rows);
         picker::set_rows(&self.source, &rows);
-        if let Some(index) = rows.iter().position(|(id, _)| Some(id.as_str()) == local) {
-            self.source.selectItemAtIndex(index as isize);
+        match &*self.source_choice.borrow() {
+            FileSourceChoice::Inherit => {}
+            FileSourceChoice::Selected(id) => {
+                picker::select_id(&self.source, id);
+            }
+            FileSourceChoice::Reselect => self.source.selectItem(None),
         }
         self.resolve_selected_source(controller);
     }
@@ -510,11 +525,25 @@ impl Page {
 
     fn select_source(&self, owner: &Delegate) {
         if self.source.isEnabled() {
+            self.source_choice.replace(
+                picker::selected_id(&self.source)
+                    .map_or(FileSourceChoice::Reselect, FileSourceChoice::Selected),
+            );
             owner.with_controller(|controller| {
                 self.resolve_selected_source(controller);
                 self.refresh(controller);
             });
         }
+    }
+
+    fn require_reselection(&self) {
+        self.source_choice.replace(FileSourceChoice::Reselect);
+        self.source.selectItem(None);
+        self.plan.borrow_mut().take();
+        let message = "所选来源不可用，请重新选择。";
+        set_label(&self.destination, message);
+        self.destination
+            .setToolTip(Some(&NSString::from_str(message)));
     }
 
     fn resolve_selected_source(&self, controller: &Controller) {
@@ -536,6 +565,9 @@ impl Page {
                 self.destination
                     .setToolTip(Some(&NSString::from_str(&detail)));
                 *self.plan.borrow_mut() = Some(plan);
+            }
+            Err(_) if !matches!(*self.source_choice.borrow(), FileSourceChoice::Inherit) => {
+                self.require_reselection();
             }
             Err(message) => {
                 set_label(&self.destination, message);
@@ -594,9 +626,9 @@ impl Page {
                 Err(error) => {
                     if error.code == "source_changed" {
                         self.selection.borrow_mut().take();
-                        self.plan.borrow_mut().take();
-                        set_label(&self.destination, "");
-                        self.destination.setToolTip(None);
+                        self.require_reselection();
+                    } else if error.code == "source_unavailable" {
+                        self.require_reselection();
                     }
                     set_label(&self.notice, error.message);
                 }
@@ -637,7 +669,8 @@ impl Page {
             return;
         }
         self.save_batch.setEnabled(false);
-        if self.selection.borrow().is_none() && self.panel.borrow().is_none() {
+        let reselect = matches!(*self.source_choice.borrow(), FileSourceChoice::Reselect);
+        if (self.selection.borrow().is_none() || reselect) && self.panel.borrow().is_none() {
             if controller.discovering() && self.source.numberOfItems() != 0 {
                 self.source.removeAllItems();
                 self.plan.borrow_mut().take();
@@ -647,8 +680,7 @@ impl Page {
                 && (self.source.numberOfItems() == 0
                     || *self.language.borrow() != controller.language)
             {
-                let local = picker::selected_id(&self.source);
-                self.prepare_sources(controller, local.as_deref());
+                self.prepare_sources(controller);
             }
         }
         let operation = self.operation.borrow();
@@ -680,6 +712,18 @@ impl Page {
         let selected = self.selection.borrow().is_some();
         let new_selection = selected && !attempted;
         let can_select = !pending && self.panel.borrow().is_none();
+        if can_select
+            && selected
+            && !controller.discovering()
+            && matches!(*self.source_choice.borrow(), FileSourceChoice::Selected(_))
+            && self
+                .plan
+                .borrow()
+                .as_ref()
+                .is_some_and(|p| p.verify_source(&controller.catalog).is_err())
+        {
+            self.require_reselection();
+        }
         self.choose.setEnabled(can_select);
         self.source
             .setEnabled(can_select && !controller.discovering());
