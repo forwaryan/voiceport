@@ -150,6 +150,40 @@ fn verify_workbench_actions(window: &NSWindow, page: &page::Page, idle: &UpdateV
 }
 
 impl Delegate {
+    pub(in crate::app) fn verify_saved_conflict(&self, restore: impl FnOnce()) {
+        {
+            let mut update = self.ivars().update.borrow_mut();
+            update.initialized = true;
+            update.fixture_handoffs = Some(0);
+            update.state = State::Ready(PreparedUpdate {
+                staged: Staged::fixture("0.3.38"),
+                download_id: None,
+                refresh_error: None,
+                install_error: None,
+                progress: DownloadSnapshot::default(),
+                auto_install: true,
+            });
+        }
+        for _ in 0..2 {
+            self.update_tick();
+            let view = self.update_view_snapshot();
+            assert_eq!(view.phase, UpdateViewPhase::Ready);
+            assert!(view.auto_install);
+            assert_eq!(view.reason, RetainedResult::Text.guidance());
+            assert_eq!(self.ivars().update.borrow().fixture_handoffs, Some(0));
+        }
+        restore();
+        // Reuse the original authorization. The empty fixture path rejects the
+        // single attempt, so later timer ticks must not start another one.
+        for _ in 0..3 {
+            self.update_tick();
+            assert_eq!(self.ivars().update.borrow().fixture_handoffs, Some(1));
+            assert!(!self.update_view_snapshot().auto_install);
+            assert!(self.ivars().update_commit.borrow().is_none());
+            assert!(!self.ivars().quitting.get());
+        }
+    }
+
     pub(in crate::app) fn click_fixture_update_check(&self) {
         let snapshot = self.update_view_snapshot();
         let check = {

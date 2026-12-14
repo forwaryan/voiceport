@@ -303,6 +303,35 @@ impl SyntheticDictations {
     }
 }
 
+// Only the isolated restart fixture uses this to change a single declaration
+// under a live controller, without rewriting the body or updating its cache.
+pub(crate) fn set_saved_availability(sources: &std::path::Path, id: &str, available: bool) {
+    let store = super::Store::for_sources(sources).unwrap();
+    store
+        .write(|db| {
+            let mut saved = None;
+            db.query(
+                c"SELECT info, id FROM entries WHERE id=?",
+                &[id],
+                |info, _| {
+                    saved = Some(serde_json::from_str::<super::Entry>(info).unwrap());
+                    Ok(())
+                },
+            )?;
+            let mut entry = saved.unwrap();
+            assert_eq!(entry.metadata.id, id);
+            assert_ne!(entry.metadata.text_available, available);
+            entry.metadata.text_available = available;
+            let info = serde_json::to_string(&entry).unwrap();
+            assert_eq!(
+                db.run(c"UPDATE entries SET info=? WHERE id=?", &[&info, id])?,
+                1
+            );
+            Ok(())
+        })
+        .unwrap();
+}
+
 #[cfg(test)]
 pub(in crate::controller) fn verify_update_result_protection() {
     update_waits_for_confirmed_delivery_and_the_exact_saved_result();
@@ -336,12 +365,16 @@ fn update_waits_for_confirmed_delivery_and_the_exact_saved_result() {
     rig.finish(next, "same text");
     rig.poll();
     assert!(!rig.controller.has_unretrieved_dictation_text());
+    let current = &rig.controller.recent_dictations.entries[0];
+    assert_eq!(current.generation, Some(next));
+    assert!(current.text.is_none());
     store()
-        .edit(|snapshot| {
-            snapshot.entries.retain(|e| e.metadata.id == saved);
-            (true, ())
-        })
+        .flush(
+            std::iter::empty(),
+            std::slice::from_ref(&current.metadata.id),
+        )
         .unwrap();
+    assert_eq!(store().text(&saved).unwrap(), "same text");
     assert!(rig.controller.has_unretrieved_dictation_text());
     rig.controller.record_final_copy(next, "same text");
     assert!(!rig.controller.has_unretrieved_dictation_text());
@@ -373,16 +406,31 @@ fn update_protects_uncertain_unsaved_and_cleared_results() {
     assert!(c.has_unretrieved_dictation_text());
     c.recent_dictations.entries[0].metadata.delivery.state =
         voiceport_control::DeliveryState::Confirmed;
+    let directory = std::fs::File::open(profile.path()).unwrap();
+    directory.try_lock().unwrap();
     c.recent_dictations.save_entry(0, super::SaveEntry::Update);
+    assert!(c.has_unretrieved_dictation_text());
+    drop(directory);
+    c.flush_recent_dictations();
     assert!(!c.has_unretrieved_dictation_text());
-    store()
-        .edit(|snapshot| {
-            snapshot.entries[0].text = Some("different text".into());
-            (true, ())
-        })
-        .unwrap();
+    let id = c.recent_dictations.entries[0].metadata.id.clone();
+    let replace_body = |body: &str| {
+        store()
+            .write(|db| {
+                assert_eq!(
+                    db.run(c"UPDATE bodies SET body=? WHERE id=?", &[body, &id])?,
+                    1
+                );
+                Ok(())
+            })
+            .unwrap();
+    };
+    replace_body("different text");
     assert!(c.has_unretrieved_dictation_text());
     c.recent_dictations.save_entry(0, super::SaveEntry::Update);
+    // A late receipt cannot repair a mismatched body.
+    assert!(c.has_unretrieved_dictation_text());
+    replace_body("saved");
     assert!(!c.has_unretrieved_dictation_text());
     store().clear().unwrap();
     assert!(c.has_unretrieved_dictation_text());

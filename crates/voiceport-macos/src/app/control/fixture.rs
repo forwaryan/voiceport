@@ -417,7 +417,7 @@ fn run_control(mtm: MainThreadMarker, cli: &Path, updates_only: bool) {
     assert_eq!(call(&["app", "update", "status"], 0), update_before_open);
     assert_eq!(
         call(&["history", "list"], 0)["data"],
-        json!({"enabled":true,"entries":[]})
+        json!({"enabled":true,"entries":[],"offset":0,"total":0})
     );
     latest_output::verify(&fixture, &mut rig);
     assert_eq!(call(&["history", "list"], 0)["data"]["entries"], json!([]));
@@ -458,7 +458,7 @@ fn run_control(mtm: MainThreadMarker, cli: &Path, updates_only: bool) {
     });
     assert_eq!(
         call(&["history", "list"], 0)["data"],
-        json!({"enabled":true,"entries":[]})
+        json!({"enabled":true,"entries":[],"offset":0,"total":0})
     );
     fixture.finish_gui(&mut rig, "expired");
     let oldest = call(&["history", "list"], 0)["data"]["entries"][0]["id"]
@@ -470,20 +470,20 @@ fn run_control(mtm: MainThreadMarker, cli: &Path, updates_only: bool) {
     }
     fixture.finish_gui_in_application(&mut rig, "com.example.Editor", "bounded entry 4 AS marker");
     assert_eq!(
-        call(&["history", "show", &oldest], 6)["error"]["code"],
-        "not_found"
+        call(&["history", "show", &oldest], 0)["data"]["text"],
+        "expired"
     );
     fixture.finish_gui(&mut rig, &"x".repeat(17 * 1024));
     let metadata = call(&["history", "list", "--limit", "1"], 0);
     let oversized = &metadata["data"]["entries"][0];
-    assert_eq!(oversized["textAvailable"], false);
+    assert_eq!(oversized["textAvailable"], true);
     assert_eq!(
-        call(&["history", "show", oversized["id"].as_str().unwrap()], 1)["error"]["code"],
-        "text_unavailable"
+        call(&["history", "show", oversized["id"].as_str().unwrap()], 0)["data"]["text"],
+        "x".repeat(17 * 1024)
     );
     assert_eq!(fixture.finish_gui(&mut rig, HISTORY_TEXT), 1);
     let history = call(&["history", "list"], 0);
-    assert_eq!(history["data"]["entries"].as_array().unwrap().len(), 5);
+    assert_eq!(history["data"]["entries"].as_array().unwrap().len(), 8);
     assert!(!history.to_string().contains(HISTORY_TEXT));
     let entry = &history["data"]["entries"][0];
     assert_eq!(entry["applicationBundleId"], "com.example.VoicePortFixture");
@@ -514,7 +514,7 @@ fn run_control(mtm: MainThreadMarker, cli: &Path, updates_only: bool) {
         );
         assert_eq!(
             filtered["data"],
-            json!({"enabled":true,"entries":[history["data"]["entries"][0].clone()]}),
+            json!({"enabled":true,"entries":[history["data"]["entries"][0].clone()],"offset":0,"total":1}),
             "query: {query:?}"
         );
         assert!(!filtered.to_string().contains(HISTORY_TEXT));
@@ -522,11 +522,11 @@ fn run_control(mtm: MainThreadMarker, cli: &Path, updates_only: bool) {
     for words in [
         ["history", "list", "--delivery", "failed"],
         ["history", "list", "--delivery", "not-sent"],
-        ["history", "list", "--query", "xxxx"],
+        ["history", "list", "--query", "not present"],
     ] {
         assert_eq!(
             call(&words, 0)["data"],
-            json!({"enabled":true,"entries":[]})
+            json!({"enabled":true,"entries":[],"offset":0,"total":0})
         );
     }
     for (bundle, expected) in [
@@ -551,7 +551,10 @@ fn run_control(mtm: MainThreadMarker, cli: &Path, updates_only: bool) {
             ],
             0,
         );
-        assert_eq!(filtered["data"], json!({"enabled":true,"entries":expected}));
+        assert_eq!(
+            filtered["data"],
+            json!({"enabled":true,"entries":expected,"offset":0,"total":expected.len()})
+        );
         assert!(!filtered.to_string().contains("AS marker"));
     }
     for query in ["bounded", "as"] {
@@ -752,7 +755,7 @@ fn run_control(mtm: MainThreadMarker, cli: &Path, updates_only: bool) {
     assert_eq!(dictation_state(), before);
     assert_eq!(
         call(&["history", "clear", "--confirm"], 0)["data"]["removed"],
-        5
+        8
     );
     assert_eq!(
         call(&["history", "show", id], 6)["error"]["code"],
@@ -776,6 +779,6 @@ fn run_control(mtm: MainThreadMarker, cli: &Path, updates_only: bool) {
     });
     assert!(!fixture.socket.exists());
     println!(
-        "PASS real CLI -> same-UID socket -> Delegate/Controller: history always-on/legacy settings/metadata/explicit text/eviction/clear/quit; production loopback WAV/M4A/MP3, source change, pre-consent silence, lost start reply, export no-clobber, cancel release, GUI/history/input unchanged"
+        "PASS real CLI -> same-UID socket -> Delegate/Controller: history always-on/legacy settings/metadata/explicit text/full retention/clear/quit; production loopback WAV/M4A/MP3, source change, pre-consent silence, lost start reply, export no-clobber, cancel release, GUI/history/input unchanged"
     );
 }
