@@ -55,6 +55,7 @@ pub fn isolated_history_restart_regression(mtm: MainThreadMarker, cli: &Path, ph
         "write",
         "restore-and-clear",
         "empty",
+        "saved-conflict",
         "fault",
         "migration-retry",
         "migration-diverged",
@@ -107,7 +108,7 @@ pub fn isolated_history_restart_regression(mtm: MainThreadMarker, cli: &Path, ph
         PHASES.contains(&phase)
             || matches!(
                 phase,
-                "peer-add" | "peer-clear" | "peer-repaste" | "peer-newer"
+                "peer-add" | "peer-clear" | "peer-repaste" | "peer-newer" | "peer-availability"
             )
     );
     let sources = crate::plugins::default_path().unwrap();
@@ -299,6 +300,54 @@ pub fn isolated_history_restart_regression(mtm: MainThreadMarker, cli: &Path, ph
                 serde_json::to_vec(&seed).unwrap(),
             )
             .unwrap();
+        }
+        "saved-conflict" => {
+            use crate::controller::recent_dictations::fixture::set_saved_availability;
+            assert_eq!(list(), json!([]));
+            for _ in 0..2 {
+                assert_eq!(fixture.finish_gui(&mut rig, CONFIRMED), 1);
+                with_rig(&fixture, &mut rig, |rig| rig.poll());
+            }
+            let entries = list();
+            assert_eq!(entries.as_array().unwrap().len(), 2);
+            assert_ne!(entries[0]["id"], entries[1]["id"]);
+            assert_eq!(entries[0]["delivery"]["state"], "confirmed");
+            let id = entries[0]["id"].as_str().unwrap();
+            fs::write(snapshot, serde_json::to_vec(&entries).unwrap()).unwrap();
+            let protected = || {
+                let slot = fixture.owner.ivars().controller.borrow();
+                let c = slot.as_ref().unwrap();
+                assert_eq!(c.transcript, CONFIRMED);
+                c.has_unretrieved_dictation_text()
+            };
+            assert!(!protected());
+            let displaced = root.join("saved-conflict.sqlite3");
+            fs::rename(&history_file, &displaced).unwrap();
+            assert!(protected());
+            assert!(!history_file.exists());
+            fs::rename(displaced, &history_file).unwrap();
+            assert!(!protected());
+            set_saved_availability(&sources, id, false);
+            let conflict = fs::read(&history_file).unwrap();
+            run_phase(cli, root, "peer-availability");
+            assert!(protected());
+            fixture.owner.verify_saved_conflict(|| {
+                assert_eq!(fs::read(&history_file).unwrap(), conflict);
+                set_saved_availability(&sources, id, true);
+            });
+            assert!(!protected());
+            run_phase(cli, root, "peer-clear");
+            assert!(protected());
+            println!(
+                "PASS saved-conflict: peer read intact, protected while unavailable, one isolated handoff after restore, protected after peer clear"
+            );
+        }
+        "peer-availability" => {
+            let expected: Value = serde_json::from_slice(&fs::read(snapshot).unwrap()).unwrap();
+            assert_eq!(list(), expected);
+            let id = expected[0]["id"].as_str().unwrap();
+            let shown = fixture.call(&["history", "show", id], 0);
+            assert_eq!(shown["data"], json!({"id": id, "text": CONFIRMED}));
         }
         "restore-and-clear" => {
             let entries = list();

@@ -4827,7 +4827,10 @@ pub(crate) mod stop_failure_regression {
                 gui_delivery_without_devices();
                 menu_terminal_stop();
                 #[cfg(debug_assertions)]
-                super::dictation_workflow_tests::verify_manual_scene_history_and_repaste(true);
+                {
+                    super::recent_dictations::fixture::verify_update_result_protection();
+                    super::dictation_workflow_tests::verify_manual_scene_history_and_repaste(true);
+                }
                 #[cfg(all(debug_assertions, target_arch = "aarch64"))]
                 super::dictation_workflow_tests::verify_app_local_delivery_and_retry();
             }

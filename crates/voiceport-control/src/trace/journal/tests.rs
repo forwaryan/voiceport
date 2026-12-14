@@ -22,6 +22,30 @@ fn trigger(trace: &Trace) {
 }
 
 #[test]
+fn inherited_descriptors_do_not_extend_a_completed_journal_operation() {
+    let (_dir, socket) = scope();
+    let journal = Journal::sidecar(&socket, ".update");
+    journal.append(1u8).unwrap();
+    // A duplicate shares the same open file description as an inherited fd.
+    let writer = JournalLock::writer(&journal.lock).unwrap();
+    let _writer_copy = writer.0.try_clone().unwrap();
+    let read = || journal.rows(|_: &u8| true);
+    assert_eq!(read().unwrap_err().exit_code(), 4);
+    drop(writer);
+    assert_eq!(read().unwrap(), [1]);
+
+    let reader = JournalLock::reader(&journal.lock).unwrap().unwrap();
+    let _reader_copy = reader.0.try_clone().unwrap();
+    assert_eq!(
+        journal.append(2u8).unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+    drop(reader);
+    journal.append(2u8).unwrap();
+    assert_eq!(read().unwrap(), [1, 2]);
+}
+
+#[test]
 fn persisted_capture_and_operation_records_keep_their_original_generation() {
     let (_dir, socket) = scope();
     let journal = Journal::for_socket(&socket);

@@ -516,6 +516,28 @@ impl Controller {
             .find(|entry| entry.metadata.id == id)
     }
 
+    pub(super) fn confirmed_dictation_saved(&self, generation: u64) -> bool {
+        let history = &self.recent_dictations;
+        let Some(store) = &history.store else {
+            return false;
+        };
+        // A successful flush releases the in-memory body. A peer may have
+        // cleared the record since then, even while this result is visible.
+        history
+            .entries
+            .iter()
+            .find(|entry| entry.generation == Some(generation))
+            .is_some_and(|entry| {
+                !entry.awaiting_delivery
+                    && entry.pending_save.is_none()
+                    && entry.clear_id.is_some()
+                    && entry.metadata.delivery_filter() == HistoryDelivery::Confirmed
+                    && store
+                        .matches_for_update(entry, &self.transcript)
+                        .unwrap_or(false)
+            })
+    }
+
     pub(super) fn flush_recent_dictations(&mut self) {
         self.recent_dictations.flush();
     }

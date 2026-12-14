@@ -77,7 +77,7 @@ CSV 使用 UTF-8，标题为 `input,output`，按顺序记录原词和替换文�
 
 复跑离屏原生控件夹具时，先在独占目录新建空的 PNG 输出目录，再执行 `cargo run --locked --offline -j 2 -p voiceport-macos --bin voiceport-macos -- --history-fixture <输出目录>`。夹具走 Controller 的最终结果与投递轮询，使用合成输入目标和内存复制接收器。它检查 AppKit 的可达性属性及本地键路，VoiceOver 实际播报需另行验证。
 
-跨进程留存可用 `cargo run --locked --offline -j 2 -p voiceport-macos --example control_product_fixture -- <CLI绝对路径> --history-restart` 复跑。夹具用同一私有配置启动独立的离屏进程，逐页比较工作台与实际 CLI 的列表和长正文，并验证并发清空、迟到回执、重贴防重复及存储故障。
+跨进程留存可用 `cargo run --locked --offline -j 2 -p voiceport-macos --example control_product_fixture -- <CLI绝对路径> --history-restart` 复跑。请使用同一源码构建的示例程序和 CLI。夹具用同一私有配置启动独立的离屏进程，逐页比较工作台与实际 CLI 的列表和长正文，并验证并发清空、迟到回执、重贴防重复及存储故障。`saved-conflict` 阶段只改当前记录的正文可用标记，核对另一进程仍能读回正文、[自动更新](MACOS_UPDATES.md#检查与安装更新)等待、恢复后仅尝试交接一次，以及另一进程清空后原结果仍受保护。该阶段使用空安装路径，不启动更新助手。
 
 ### 复制或重贴最近听写
 

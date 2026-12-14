@@ -72,6 +72,87 @@ fn metadata_index_omits_bodies_and_identical_times_are_stable() {
 }
 
 #[test]
+fn update_checks_the_committed_epoch_raw_metadata_and_entire_body() {
+    let (_profile, store) = profile();
+    let clear_id = store.begin_dictation().unwrap();
+    let prefix = "听写🙂\0\n".repeat(30_000);
+    let text = format!("{prefix}尾 ");
+    let mut row = entry(&clear_id, &text);
+    row.metadata.delivery = voiceport_control::DeliveryReceipt {
+        state: voiceport_control::DeliveryState::Confirmed,
+        submitted_operations: 1,
+        confirmed_operations: 1,
+        stopped: false,
+    };
+    let check = || store.matches_for_update(&row, &text).unwrap();
+    store
+        .write(|db| {
+            save(db, &row, SaveEntry::Insert)?;
+            assert!(!check(), "another connection cannot see the pending insert");
+            Ok(())
+        })
+        .unwrap();
+    assert!(check());
+    assert!(
+        !store
+            .matches_for_update(&row, &format!("{prefix}尾"))
+            .unwrap()
+    );
+    let id = &row.metadata.id;
+    let set_info = |info: &str| {
+        store
+            .write(|db| {
+                assert_eq!(
+                    db.run(c"UPDATE entries SET info=? WHERE id=?", &[info, id])?,
+                    1
+                );
+                Ok(())
+            })
+            .unwrap();
+    };
+    let original = serde_json::to_value(&row).unwrap();
+    let mut changed = original.clone();
+    changed["metadata"]["textAvailable"] = false.into();
+    set_info(&changed.to_string());
+    assert!(store.load().unwrap().entries[0].metadata.text_available);
+    assert!(!check());
+    changed["metadata"]
+        .as_object_mut()
+        .unwrap()
+        .remove("textAvailable");
+    set_info(&changed.to_string());
+    assert!(store.matches_for_update(&row, &text).is_err());
+    let mut changed = row.clone();
+    changed.metadata.id = new_id();
+    set_info(&serde_json::to_string(&changed).unwrap());
+    assert!(!check());
+    changed.metadata.id.clone_from(id);
+    changed.metadata.delivery.confirmed_operations = 0;
+    set_info(&serde_json::to_string(&changed).unwrap());
+    assert!(!check());
+    set_info(&original.to_string());
+    assert!(check());
+    store
+        .write(|db| {
+            db.run(c"UPDATE state SET clear_id=?", &[&new_id()])?;
+            Ok(())
+        })
+        .unwrap();
+    assert!(!check());
+    store
+        .write(|db| {
+            db.run(c"UPDATE state SET clear_id=?", &[&clear_id])?;
+            db.run(c"DELETE FROM bodies WHERE id=?", &[id])?;
+            Ok(())
+        })
+        .unwrap();
+    assert!(!check());
+    fs::remove_file(store.parent.join(DATABASE)).unwrap();
+    assert!(store.matches_for_update(&row, &text).is_err());
+    assert!(!store.parent.join(DATABASE).exists());
+}
+
+#[test]
 fn rollback_late_receipt_and_peer_reservation() {
     let (_profile, store) = profile();
     let epoch = store.begin_dictation().unwrap();

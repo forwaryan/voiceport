@@ -289,6 +289,19 @@ impl Store {
             |info, repasted| {
                 let mut entry: Entry =
                     serde_json::from_str(info).map_err(|_| io::ErrorKind::InvalidData)?;
+                // Ordinary restore can recover a readable body despite an old
+                // negative declaration. Never rewrite the stored declaration.
+                entry.text = None;
+                if !entry.metadata.text_available {
+                    db.query(
+                        c"SELECT id, 1 FROM bodies WHERE id=?",
+                        &[&entry.metadata.id],
+                        |_, _| {
+                            entry.metadata.text_available = true;
+                            Ok(())
+                        },
+                    )?;
+                }
                 entry.repasted = repasted == "1";
                 entry.clear_id = Some(id.clone());
                 entries.push_back(entry);
@@ -322,6 +335,37 @@ impl Store {
             }
             result => result.map(|(_, id)| id),
         }
+    }
+
+    // Automatic exit needs the original declaration and the actual body from
+    // one committed snapshot. Do not import, repair or consult the UI index.
+    pub(super) fn matches_for_update(&self, entry: &Entry, text: &str) -> io::Result<bool> {
+        let db = self.database(false)?;
+        db.run(c"BEGIN", &[])?;
+        if entry.clear_id.as_ref() != Some(&epoch(&db)?) {
+            return Ok(false);
+        }
+        let mut matches = None;
+        db.query(
+            c"SELECT info, body FROM entries JOIN bodies USING(id) WHERE entries.id=?",
+            &[&entry.metadata.id],
+            |info, body| {
+                if matches.is_some() {
+                    return Err(io::ErrorKind::InvalidData.into());
+                }
+                let saved: Entry =
+                    serde_json::from_str(info).map_err(|_| io::ErrorKind::InvalidData)?;
+                matches = Some(
+                    saved.metadata.text_available
+                        && saved.metadata == entry.metadata
+                        && body == text,
+                );
+                Ok(())
+            },
+        )?;
+        self.open_directory()?;
+        db.run(c"COMMIT", &[])?;
+        Ok(matches == Some(true))
     }
 
     pub(super) fn text(&self, id: &str) -> io::Result<String> {
@@ -361,7 +405,10 @@ impl Store {
             .query(c"SELECT id, body FROM bodies", &[], row)
     }
 
-    fn write<T>(&self, action: impl FnOnce(&Database) -> io::Result<T>) -> io::Result<T> {
+    pub(super) fn write<T>(
+        &self,
+        action: impl FnOnce(&Database) -> io::Result<T>,
+    ) -> io::Result<T> {
         let dir = self.open_directory()?;
         dir.try_lock()?;
         self.write_locked(&dir, action)
