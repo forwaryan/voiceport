@@ -38,6 +38,9 @@ jobs:
           # Later unauthenticated fetches may be unavailable in private repos.
           fetch-depth: 2
 
+      - name: Record the checkout commit, parents and tree
+        run: git show --no-patch --format='checkout=%H%nparents=%P%ntree=%T' HEAD
+
       - name: Determine validation scope
         id: scope
         run: python3 -I scripts/ci_scope.py >> "$GITHUB_OUTPUT"
@@ -53,7 +56,8 @@ jobs:
           CI_BASE: ${{ steps.scope.outputs.base }}
         run: |
           git diff --check "$CI_BASE" HEAD --
-          printf '%s\n' 'Documentation-only PR: diff and CI scope tests passed. Rust and packaging checks run on code changes and every main push.' >> "$GITHUB_STEP_SUMMARY"
+          python3 -I scripts/ci_scope.py --check-links "$CI_BASE"
+          printf '%s\n' 'Documentation-only PR passed scope tests, diff and applicable Loop link checks. macOS Rust and packaging run on other changes and every main push.' >> "$GITHUB_STEP_SUMMARY"
 
       - name: Install Node.js 22 for QQ offline tests
         if: steps.scope.outputs.full != 'false'
