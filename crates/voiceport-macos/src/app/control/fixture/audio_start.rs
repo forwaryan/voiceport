@@ -82,6 +82,7 @@ fn binding_retry(
     let press = || {
         edges
             .send(HotKeyEvent::Press(KeyPress {
+                binding: None,
                 stroke,
                 at: Instant::now(),
                 application: None,
@@ -241,6 +242,7 @@ fn operation_trace_failures(
     let press = |sequence| {
         edges
             .send(HotKeyEvent::Press(KeyPress {
+                binding: None,
                 stroke: Stroke::fixture_stroke(sequence),
                 at: Instant::now(),
                 application: None,
@@ -759,18 +761,18 @@ pub fn isolated_audio_start_regression(
     owner.ivars().shortcut_mode.set(ShortcutMode::Hold);
     let (edges, incoming) = std::sync::mpsc::channel();
     owner.ivars().hotkey_rx.replace(Some(incoming));
+    let listener = owner.dictation_hotkey(edges, |_| panic!("panel-only fixture cannot capture"));
     let stroke = Stroke::fixture_stroke(1);
     owner.ivars().audio_fixture_stroke.set(Some(Some(stroke)));
     let first = backend.counts();
     let resume = backend.block_next_open();
-    edges
-        .send(HotKeyEvent::Press(KeyPress {
-            stroke,
-            at: Instant::now(),
-            application: None,
-            target: None,
-        }))
-        .unwrap();
+    listener.fixture_press(KeyPress {
+        binding: None,
+        stroke,
+        at: Instant::now(),
+        application: None,
+        target: None,
+    });
     until(|| backend.counts().0 > first.0);
     let mut visibility = Visibility::default();
     let mut opening = None;
@@ -782,7 +784,7 @@ pub fn isolated_audio_start_regression(
         opening = Some(snapshot);
     });
     owner.ivars().audio_fixture_stroke.set(Some(None));
-    edges.send(HotKeyEvent::Release(stroke)).unwrap();
+    listener.fixture_release(stroke);
     phase(&fixture, Phase::Idle);
     owner.with_controller(|c| {
         assert_eq!(visibility.observe(c.overlay_snapshot(), true), None);
@@ -806,16 +808,17 @@ pub fn isolated_audio_start_regression(
     let first = backend.counts();
     let resume = backend.block_next_open();
     let toggle = || {
-        HotKeyEvent::Press(KeyPress {
+        listener.fixture_press(KeyPress {
+            binding: None,
             stroke,
             at: Instant::now(),
             application: None,
             target: None,
         })
     };
-    edges.send(toggle()).unwrap();
+    toggle();
     until(|| backend.counts().0 > first.0);
-    edges.send(toggle()).unwrap();
+    toggle();
     phase(&fixture, Phase::Idle);
     resume.send(true).unwrap();
     released(&fixture);
@@ -828,7 +831,7 @@ pub fn isolated_audio_start_regression(
     use crate::audio::capture_trace::Stage as AudioStage;
     let first = backend.counts();
     let resume = backend.block_next_open();
-    edges.send(toggle()).unwrap();
+    toggle();
     until(|| backend.counts().0 > first.0);
     let opening = fixture.call(&["status"], 0);
     assert_eq!(opening["data"]["audio_capture"]["stage"], "input_node");
@@ -876,19 +879,31 @@ pub fn isolated_audio_start_regression(
         assert!(c.audio_release_notice().is_some());
         assert_eq!(c.transcript, "Previous result");
     });
-    edges.send(toggle()).unwrap();
+    toggle();
     until(|| {
         let mut refused = false;
         owner.with_controller(|c| refused = c.message == crate::audio::worker::AUDIO_BUSY);
         refused
     });
     assert_eq!(backend.counts().0, first.0 + 1);
+    // Keep the real receiver off the tick until the audio worker releases.
+    let mut released_generation = 0;
+    owner.with_controller(|c| released_generation = c.state.generation());
+    let parked = owner.ivars().hotkey_rx.take().unwrap();
+    toggle();
     assert_eq!(
         fixture.call(&["microphone", "list"], 4)["error"]["code"],
         "busy"
     );
     resume.send(true).unwrap();
     released(&fixture);
+    owner.ivars().hotkey_rx.replace(Some(parked));
+    owner.poll_toggle_shortcut();
+    owner.with_controller(|c| {
+        assert_eq!(c.state.phase, Phase::Failed);
+        assert_eq!(c.state.generation(), released_generation);
+    });
+    assert_eq!(backend.counts().0, first.0 + 1);
     let released_status = fixture.call(&["status"], 0);
     let released_capture = &released_status["data"]["audio_capture"];
     assert_eq!(released_capture["attempt"], attempt);
@@ -907,8 +922,19 @@ pub fn isolated_audio_start_regression(
     asr.assert_no_job();
     println!("audio-start diagnosed input-node stall and late release; attempt={attempt}");
 
+    // Only a new post-release edge may start a fresh attempt.
+    let resume = backend.block_next_open();
+    toggle();
+    until(|| backend.counts().0 == first.0 + 2);
+    owner.with_controller(|c| assert!(c.state.generation() > released_generation));
+    toggle();
+    phase(&fixture, Phase::Idle);
+    resume.send(true).unwrap();
+    released(&fixture);
+    asr.assert_no_job();
+
     backend.set_authorized(false);
-    edges.send(toggle()).unwrap();
+    toggle();
     until(|| {
         let mut denied = false;
         owner.with_controller(|c| {
@@ -925,7 +951,7 @@ pub fn isolated_audio_start_regression(
     );
     assert_eq!(denied["data"]["audio_input_busy"], false);
     assert_ne!(denied["data"]["audio_capture"]["attempt"], attempt);
-    assert_eq!(backend.counts().0, first.0 + 1);
+    assert_eq!(backend.counts().0, first.0 + 2);
     backend.set_authorized(true);
 
     hold_reconfiguration::regression(&fixture, &backend, &asr);

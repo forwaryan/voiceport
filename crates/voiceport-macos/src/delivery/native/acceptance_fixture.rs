@@ -15,9 +15,21 @@ const OTHER_COMPOSER: i64 = 101;
 
 struct State {
     prefs: &'static Preferences,
+    bundle: &'static str,
+    range_error: Option<i32>,
+    move_after_range: Option<TextRange>,
     input: Option<Rc<InputActivity>>,
     window: i64,
     focus: i64,
+    missing_focus: i32,
+    focus_reads: Option<Vec<String>>,
+    switch_after_window_reads: Option<usize>,
+    window_script: std::collections::VecDeque<i64>,
+    last_paste_reads: Vec<i64>,
+    empty_scans: usize,
+    read_only: bool,
+    field_bounds: Option<core_graphics::geometry::CGRect>,
+    paste_counts: Option<Rc<Cell<(usize, usize)>>>,
     owner: i64,
     launch: f64,
     text: String,
@@ -31,7 +43,6 @@ struct State {
     echo: bool,
     delayed_echo: Option<Snapshot>,
     focus_error: Option<i32>,
-    focus_reads: Option<Vec<String>>,
     drop_post: Option<usize>,
     move_window_after_read: Option<usize>,
     posts: usize,
@@ -56,9 +67,21 @@ impl Fixture {
             assert!(slot.is_none());
             *slot = Some(State {
                 prefs,
+                bundle: ORCA,
+                range_error: None,
+                move_after_range: None,
                 input: None,
                 window: WINDOW,
                 focus: COMPOSER,
+                missing_focus: AX_NO_VALUE,
+                focus_reads: None,
+                switch_after_window_reads: None,
+                window_script: Default::default(),
+                last_paste_reads: Vec::new(),
+                empty_scans: 0,
+                read_only: false,
+                field_bounds: None,
+                paste_counts: None,
                 owner: WINDOW,
                 launch: 1.0,
                 text: String::new(),
@@ -75,7 +98,6 @@ impl Fixture {
                 echo: true,
                 delayed_echo: None,
                 focus_error: None,
-                focus_reads: None,
                 drop_post: None,
                 move_window_after_read: None,
                 posts: 0,
@@ -132,6 +154,16 @@ impl Fixture {
         assert_eq!(observed.kind, InputKind::PointerDown);
     }
 
+    pub(crate) fn take_focus_reads(&self) -> Vec<String> {
+        STATE.with_borrow_mut(|slot| {
+            slot.as_mut()
+                .unwrap()
+                .focus_reads
+                .replace(Vec::new())
+                .unwrap_or_default()
+        })
+    }
+
     pub(crate) fn change_focus(&self) {
         STATE.with_borrow_mut(|slot| slot.as_mut().unwrap().focus = OTHER_COMPOSER);
     }
@@ -173,6 +205,10 @@ impl Drop for Fixture {
     }
 }
 
+pub(super) fn bundle() -> &'static str {
+    STATE.with_borrow(|slot| slot.as_ref().unwrap().bundle)
+}
+
 pub(super) fn pid() -> Option<i32> {
     STATE.with_borrow(|slot| slot.as_ref().map(|s| s.prefs.orca_pid))
 }
@@ -184,6 +220,40 @@ pub(super) fn web_content(element: CFTypeRef) -> Option<bool> {
             state.web
         })
     })
+}
+
+pub(super) fn record_copy() {
+    STATE.with_borrow(|s| {
+        let counts = s
+            .as_ref()
+            .unwrap()
+            .paste_counts
+            .as_ref()
+            .expect("unexpected synthetic clipboard write");
+        let (copies, posts) = counts.get();
+        counts.set((copies + 1, posts));
+    });
+}
+
+pub(super) fn before_paste() {
+    STATE.with_borrow_mut(|s| {
+        let state = s.as_mut().unwrap();
+        assert!(state.window_script.is_empty());
+        state.window_script = std::mem::take(&mut state.last_paste_reads).into();
+    });
+}
+
+pub(super) fn record_paste() {
+    STATE.with_borrow(|s| {
+        let counts = s
+            .as_ref()
+            .unwrap()
+            .paste_counts
+            .as_ref()
+            .expect("unexpected synthetic paste request");
+        let (copies, posts) = counts.get();
+        counts.set((copies, posts + 1));
+    });
 }
 
 pub(super) fn active() -> bool {
@@ -272,7 +342,32 @@ pub(super) fn application_element(pid: i32, key: &str) -> Option<Result<OwnedCf,
                 return Err(application_attribute_error(key, status));
             }
             let handle = match key {
-                "AXFocusedWindow" => state.window,
+                "AXFocusedWindow" if !state.window_script.is_empty() => {
+                    let value = state.window_script.pop_front().unwrap();
+                    if value == 0 {
+                        return Err(Failure::FocusRead(AX_NO_VALUE));
+                    }
+                    value
+                }
+                "AXFocusedWindow" if state.window == 0 => {
+                    return Err(Failure::FocusRead(AX_NO_VALUE));
+                }
+                "AXFocusedWindow" => {
+                    let window = state.window;
+                    if let Some(remaining) = &mut state.switch_after_window_reads {
+                        *remaining -= 1;
+                        if *remaining == 0 {
+                            state.switch_after_window_reads = None;
+                            state.window = OTHER_WINDOW;
+                            state.owner = OTHER_WINDOW;
+                            state.focus = OTHER_COMPOSER;
+                        }
+                    }
+                    window
+                }
+                "AXFocusedUIElement" if state.focus == 0 => {
+                    return Err(Failure::FocusRead(state.missing_focus));
+                }
                 "AXFocusedUIElement" => state.focus,
                 _ => panic!("unexpected application attribute {key}"),
             };
@@ -284,10 +379,29 @@ pub(super) fn application_element(pid: i32, key: &str) -> Option<Result<OwnedCf,
 pub(super) fn attribute(element: CFTypeRef, name: &str) -> Option<Result<OwnedCf, i32>> {
     STATE.with_borrow_mut(|slot| {
         let state = slot.as_mut()?;
+        if let Some(reads) = &mut state.focus_reads {
+            reads.push(name.into());
+        }
         if state.unreadable == Some(name) {
             return Some(Err(AX_NO_VALUE));
         }
         let value = match (handle(element), name) {
+            (COMPOSER, "AXEditable") if state.read_only => {
+                owned(core_foundation::boolean::CFBoolean::false_value())
+            }
+            (COMPOSER | OTHER_COMPOSER, "AXPosition") if state.field_bounds.is_some() => {
+                let point = state.field_bounds.unwrap().origin;
+                OwnedCf::new(unsafe { AXValueCreate(1, std::ptr::from_ref(&point).cast()) })
+                    .unwrap()
+            }
+            (COMPOSER | OTHER_COMPOSER, "AXSize") if state.field_bounds.is_some() => {
+                let size = state.field_bounds.unwrap().size;
+                OwnedCf::new(unsafe { AXValueCreate(2, std::ptr::from_ref(&size).cast()) }).unwrap()
+            }
+            (WINDOW | OTHER_WINDOW, "AXChildren") => {
+                state.empty_scans += 1;
+                return Some(Err(AX_UNSUPPORTED));
+            }
             (WINDOW | OTHER_WINDOW, "AXTitle") => string(&state.prefs.orca_window_title),
             (WINDOW, "AXIdentifier") => string(&format!(
                 "voiceport-acceptance-{}-window",
@@ -333,6 +447,9 @@ pub(super) fn attribute(element: CFTypeRef, name: &str) -> Option<Result<OwnedCf
                 .unwrap()
             }
             (COMPOSER | OTHER_COMPOSER, "AXSelectedTextRange") => {
+                if let Some(error) = state.range_error {
+                    return Some(Err(error));
+                }
                 if state.move_window_after_read == Some(state.body_reads) {
                     state.window = OTHER_WINDOW;
                     state.owner = OTHER_WINDOW;
@@ -341,12 +458,28 @@ pub(super) fn attribute(element: CFTypeRef, name: &str) -> Option<Result<OwnedCf
                     .delayed_echo
                     .as_ref()
                     .map_or(state.selection, |s| s.selection);
+                if let Some(next) = state.move_after_range.take() {
+                    state.selection = next;
+                }
                 NativeTarget::selection_value(selection).unwrap()
             }
             _ => return Some(Err(AX_UNSUPPORTED)),
         };
         Some(Ok(value))
     })
+}
+
+pub(super) fn set(element: CFTypeRef, name: &str, value: &OwnedCf) -> Result<(), Failure> {
+    assert_eq!(handle(element), COMPOSER);
+    match name {
+        "AXSelectedTextRange" => {
+            let selection = selection_range(value)?;
+            STATE.with_borrow_mut(|slot| slot.as_mut().unwrap().selection = selection);
+            Ok(())
+        }
+        "AXSelectedText" => post(pid().unwrap(), &value.string(100).unwrap()),
+        _ => panic!("unexpected synthetic setter"),
+    }
 }
 
 pub(super) fn post(pid: i32, text: &str) -> Result<(), Failure> {

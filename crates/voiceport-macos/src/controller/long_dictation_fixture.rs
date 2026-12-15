@@ -1,7 +1,10 @@
 // OS main thread, production GUI result handling and Orca routing. Only the
 // completion, AX target, input activity and keyboard receiver are synthetic.
 fn long_dictation() {
-    use crate::delivery::{AcceptanceFixture, model::TextRange};
+    use crate::{
+        delivery::{AcceptanceFixture, model::TextRange},
+        status_overlay::{CaptureStage, Stage, Visibility},
+    };
     use std::os::unix::fs::PermissionsExt;
     use voiceport_control::{
         DeliveryState,
@@ -32,13 +35,47 @@ fn long_dictation() {
         c.language = "zh".into();
         c.gui_traces.bind(journal.clone());
         c.use_keyboard_delivery_timer();
-        let (generation, _) = c
-            .prepare_start_with(StartProfile::gui(None), true, |delivery| {
+        let shortcut = case.starts_with("shortcut-");
+        let paste_counts = std::rc::Rc::new(std::cell::Cell::new((0, 0)));
+        let (generation, _) = if shortcut {
+            let app = ApplicationTarget {
+                pid: crate::acceptance::tests::preferences().orca_pid,
+                bundle: crate::acceptance::ORCA.into(),
+            };
+            receiver.field_bounds(100., 100., 400., 60.);
+            c.prepare_gui_start(
+                GuiStartOrigin::Shortcut(Some(&app)),
+                None,
+                |delivery, _, original| {
+                    receiver.begin_shortcut(delivery, original, paste_counts.clone())
+                },
+                |_| None,
+            )
+        } else {
+            c.prepare_start_with(StartProfile::gui(None), true, |delivery| {
                 receiver.capture_into(delivery)
             })
-            .unwrap();
+        }
+        .unwrap();
         let trace = c.trace_id(generation).unwrap();
         c.capture_started(generation, false, None, None);
+        let first_sample = Instant::now();
+        let observation_interval = Duration::from_millis(300);
+        let mut visibility = Visibility::default();
+        let recording = shortcut.then(|| {
+            c.observe_shortcut_at(first_sample, || true);
+            let snapshot = c.overlay_snapshot();
+            assert!(
+                snapshot
+                    .focus
+                    .is_some_and(|g| g.matched && g.field.is_some())
+            );
+            assert_eq!(
+                visibility.observe(snapshot, true),
+                Some(Stage::Capture(CaptureStage::Recording))
+            );
+            snapshot
+        });
         assert!(c.state.transcribe());
         c.active = Some(ActiveJob {
             generation,
@@ -79,25 +116,72 @@ fn long_dictation() {
             let received = at - usize::from(case == "dropped");
             let prefix: String = text.chars().take(received).collect();
             assert!(receiver.readback().0 == format!("左🙂{prefix}右"));
+            assert_eq!(
+                receiver.selection(),
+                TextRange {
+                    location: selected.location + prefix.encode_utf16().count(),
+                    length: 0,
+                }
+            );
+            let focus_query = ["AXFocusedUIElement"];
             let status = match case {
                 "denied" => -25211,
                 "invalid" => -25202,
                 _ => -25204,
             };
-            receiver.fail_focus_read(status, || {
-                c.poll_keyboard_delivery();
-            });
-            assert_eq!(receiver.readback().1, at);
-            assert_eq!(c.delivery.receipt().confirmed_operations, at - 1);
-            if c.keyboard_delivery_pending() {
-                assert_eq!(c.delivery.receipt(), receipt);
-                assert_eq!(
-                    c.delivery.trace_observation().progress.unwrap().comparison,
-                    None
+            if case == "shortcut-hud-first" {
+                // An observer due before the timer sees the one-shot fault.
+                receiver.fail_focus_read(
+                    status,
+                    &["AXFocusedUIElement", "AXFocusedWindow", "AXPosition"],
+                    || c.observe_shortcut_at(first_sample + observation_interval, || true),
                 );
+                assert_eq!(c.delivery.receipt(), receipt);
+                c.poll_keyboard_delivery();
+                assert_eq!(
+                    (
+                        c.delivery.receipt().submitted_operations,
+                        c.delivery.receipt().confirmed_operations,
+                        receiver.readback().1,
+                    ),
+                    (at + 1, at, at + 1)
+                );
+            } else {
+                receiver.fail_focus_read(status, &focus_query, || {
+                    c.poll_keyboard_delivery();
+                });
+                assert_eq!(receiver.readback().1, at);
+                assert_eq!(c.delivery.receipt().confirmed_operations, at - 1);
+                if c.keyboard_delivery_pending() {
+                    assert_eq!(c.delivery.receipt(), receipt);
+                    assert_eq!(
+                        c.delivery.trace_observation().progress.unwrap().comparison,
+                        None
+                    );
+                }
             }
             match case {
                 "switched" => receiver.change_focus(),
+                "shortcut-switched" => {
+                    let delivering = c.overlay_snapshot();
+                    assert_eq!(
+                        visibility.observe(delivering, true),
+                        Some(Stage::Delivering)
+                    );
+                    let at_a = (receiver.readback(), receiver.selection());
+                    receiver.change_focus();
+                    c.observe_shortcut_at(first_sample + observation_interval, || true);
+                    assert!(c.shortcut_focus.upgrade().unwrap().lost_focus());
+                    assert!(visibility.observe(c.overlay_snapshot(), true).is_none());
+                    assert_eq!(c.delivery.receipt(), receipt);
+                    assert_eq!((receiver.readback(), receiver.selection()), at_a);
+                    receiver.show_field(true);
+                    c.observe_shortcut_at(first_sample + 2 * observation_interval, || true);
+                    assert!(c.overlay_snapshot().stage.is_none());
+                    assert!(visibility.observe(delivering, true).is_none());
+                    assert!(visibility.observe(recording.unwrap(), true).is_none());
+                    assert!(c.keyboard_delivery_pending());
+                }
                 "activity" => receiver.observe_local_click(),
                 "prefix" => receiver.edit(
                     &format!("左🙂改{}右", &prefix['一'.len_utf8()..]),
@@ -109,7 +193,7 @@ fn long_dictation() {
                 "unreadable" => {
                     // A second failed read must not restart the original 800 ms.
                     std::thread::sleep(Duration::from_millis(400));
-                    receiver.fail_focus_read(status, || {
+                    receiver.fail_focus_read(status, &focus_query, || {
                         c.poll_keyboard_delivery();
                     });
                     assert_eq!(c.delivery.receipt(), receipt);
@@ -160,9 +244,10 @@ fn long_dictation() {
         }
         assert!(!c.delivery.has_pending(), "{case}");
         let observation = c.delivery.trace_observation();
-        if case == "switched" {
+        if matches!(case, "switched" | "shortcut-switched") {
             assert!(c.delivery.original_focus_unavailable());
         }
+        assert_eq!(paste_counts.get(), (0, 0));
         let receipt = observation.receipt;
         let after = receiver.readback();
         assert_eq!(after.2, clipboard);
@@ -286,8 +371,12 @@ fn long_dictation() {
         assert_eq!(stopped.progress.unwrap().comparison, Some(comparison));
     }
     let missing = run("dropped", &long, 122);
-    let received = run("resume", &long, 122);
-    assert_eq!(received.receipt.state, DeliveryState::Confirmed);
+    for case in ["resume", "shortcut-resume", "shortcut-hud-first"] {
+        assert_eq!(
+            run(case, &long, 122).receipt.state,
+            DeliveryState::Confirmed
+        );
+    }
     assert_eq!(missing.guard, Some(DeliveryGuard::Readback));
     assert_eq!(
         missing.progress.unwrap().comparison,
@@ -299,6 +388,7 @@ fn long_dictation() {
     );
     for (case, guard) in [
         ("switched", DeliveryGuard::FocusElementChanged),
+        ("shortcut-switched", DeliveryGuard::FocusElementChanged),
         ("activity", DeliveryGuard::UserInput),
         ("prefix", DeliveryGuard::Ownership),
         ("left", DeliveryGuard::Ownership),

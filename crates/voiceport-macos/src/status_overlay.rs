@@ -41,6 +41,7 @@ pub(crate) enum Stage {
     Transcribing,
     Delivering,
     CaptureFailed(capture_trace::Stage),
+    StartRejected,
 }
 
 impl Stage {
@@ -52,8 +53,47 @@ impl Stage {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TargetHint {
+    Field,
+    Unconfirmed,
+    Unavailable,
+    Protected,
+    PanelOnly,
+    Permission,
+    NoTarget,
+}
+
+impl TargetHint {
+    pub(crate) fn text(self) -> &'static str {
+        match self {
+            Self::Field => "已定位当前输入框，请保持光标位置",
+            Self::Unconfirmed => "未能确认输入位置，文字可能无法自动写入",
+            Self::Unavailable => "无法自动写入，请从面板复制或点好输入框后重试",
+            Self::Protected => "安全输入受保护，文字仅保留在面板",
+            Self::PanelOnly => "仅转写，文字保留在面板",
+            Self::Permission => "请在系统设置中允许 VoicePort 使用辅助功能",
+            Self::NoTarget => "未能确认目标应用，请点好输入框后重试",
+        }
+    }
+
+    pub(crate) fn compact(self) -> &'static str {
+        match self {
+            Self::Field => "已定位当前输入框",
+            Self::Unconfirmed => "位置未确认，可能写不进",
+            Self::Unavailable => "无法自动写入，可复制结果",
+            Self::Protected => "安全输入，仅保留结果",
+            Self::PanelOnly => "仅转写，结果保留在面板",
+            Self::Permission => "请授权辅助功能",
+            Self::NoTarget => "目标未确认，请重新定位",
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
 pub(crate) struct Snapshot {
+    pub hint: Option<TargetHint>,
+    pub focus: Option<crate::delivery::Geometry>,
     pub generation: u64,
     pub stage: Option<Stage>,
     pub origin_pid: Option<i32>,
@@ -89,6 +129,8 @@ impl Snapshot {
             generation,
             stage,
             origin_pid,
+            hint: None,
+            focus: None,
         }
     }
 }

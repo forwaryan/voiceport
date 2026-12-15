@@ -7,6 +7,95 @@ use voiceport_control::trace::{DeliveryCheck, DeliveryGuard, DeliveryProgress};
 mod observations;
 
 impl Fixture {
+    pub(crate) fn shortcut_terminal() -> Self {
+        let fixture = Self::field("Terminal input", "AXTextField", true, true);
+        STATE.with_borrow_mut(|slot| {
+            let state = slot.as_mut().unwrap();
+            state.text = "甲乙丙".into();
+            state.character_count = Some(3);
+        });
+        fixture
+    }
+
+    pub(crate) fn missing_field(delayed: bool, switch: bool) -> Self {
+        let fixture = Self::field("编辑框", "AXTextArea", false, true);
+        STATE.with_borrow_mut(|slot| {
+            let state = slot.as_mut().unwrap();
+            state.bundle = "com.example.Editor";
+            state.focus = 0;
+            state.missing_focus = if delayed { AX_NO_VALUE } else { AX_UNSUPPORTED };
+            // Return W1 on both sides of the real empty descendant search.
+            state.switch_after_window_reads = switch.then_some(2);
+        });
+        fixture
+    }
+
+    pub(crate) fn read_only(height: f64) -> Self {
+        let fixture = Self::missing_field(false, false);
+        fixture.show_field(true);
+        STATE.with_borrow_mut(|s| s.as_mut().unwrap().read_only = true);
+        fixture.resize_read_only(height);
+        fixture
+    }
+
+    pub(crate) fn resize_read_only(&self, height: f64) {
+        self.field_bounds(0., 900. - height, 1440., height);
+    }
+
+    pub(crate) fn field_bounds(&self, x: f64, y: f64, width: f64, height: f64) {
+        use core_graphics::geometry::{CGPoint, CGRect, CGSize};
+        let rect = CGRect::new(&CGPoint::new(x, y), &CGSize::new(width, height));
+        STATE.with_borrow_mut(|s| s.as_mut().unwrap().field_bounds = Some(rect));
+    }
+
+    pub(crate) fn hide_window(&self) {
+        STATE.with_borrow_mut(|s| s.as_mut().unwrap().window = 0);
+    }
+
+    pub(crate) fn window_only_refusal() -> Self {
+        let fixture = Self::missing_field(false, false);
+        STATE.with_borrow_mut(|s| s.as_mut().unwrap().missing_focus = -25204);
+        fixture
+    }
+
+    pub(crate) fn other_window(&self, changed: bool) {
+        STATE.with_borrow_mut(|slot| {
+            let state = slot.as_mut().unwrap();
+            state.window = if changed { OTHER_WINDOW } else { WINDOW };
+            state.owner = state.window;
+        });
+    }
+
+    pub(crate) fn show_field(&self, visible: bool) {
+        STATE.with_borrow_mut(|s| s.as_mut().unwrap().focus = if visible { COMPOSER } else { 0 });
+    }
+
+    pub(crate) fn begin_shortcut(
+        &self,
+        delivery: &mut Delivery,
+        original: &mut crate::delivery::OriginalApplication,
+        counts: Rc<Cell<(usize, usize)>>,
+    ) -> Result<(), String> {
+        let pin = Rc::new(overlay_focus::ShortcutFocus::default());
+        STATE.with_borrow(|slot| {
+            let state = slot.as_ref().unwrap();
+            if state.read_only && state.window == 0 {
+                pin.bind(&number(state.focus)).unwrap();
+            } else if state.bundle == ORCA || state.read_only || state.missing_focus == -25204 {
+                pin.bind_window(&number(state.window)).unwrap();
+            }
+        });
+        original.shortcut = Some(pin.clone());
+        delivery.begin_with_capture(|| {
+            let pid = pid().unwrap();
+            let mut monitor = UserMonitor::start(None, None)?;
+            pin.attach(pid, monitor.activity.clone())?;
+            monitor.shortcut = Some(pin);
+            STATE.with_borrow_mut(|s| s.as_mut().unwrap().paste_counts = Some(counts));
+            capture_focus(pid, bundle().into(), monitor, None, None, None)
+        })
+    }
+
     fn field(label: &str, role: &'static str, web: bool, echo: bool) -> Self {
         let mut prefs = crate::acceptance::tests::preferences();
         prefs.orca_composer_description = label.into();
@@ -124,7 +213,489 @@ impl Fixture {
         }
     }
 
+    fn pinned(&self, pin: &Rc<overlay_focus::ShortcutFocus>) -> Result<Captured, Failure> {
+        let pid = pid().unwrap();
+        let mut monitor = UserMonitor::start(None, None)?;
+        pin.attach(pid, monitor.activity.clone())?;
+        monitor.shortcut = Some(pin.clone());
+        let field = focused(pid, Some(pin), None)?;
+        pin.bind(&field)?;
+        captured_target(pid, bundle().into(), field, monitor, false, None)
+    }
+
+    fn verify_shortcut_windows(display: bool) {
+        let set_window = |id| STATE.with_borrow_mut(|s| s.as_mut().unwrap().window = id);
+        for delayed in [false, true] {
+            for change in ["known", "first", "return", "gap"] {
+                let fixture = Self::field("编辑框", "AXTextArea", false, true);
+                let pid = pid().unwrap();
+                let pin = Rc::new(overlay_focus::ShortcutFocus::default());
+                let mut monitor = UserMonitor::start(None, None).unwrap();
+                if change == "known" {
+                    pin.bind_window(&number(WINDOW)).unwrap();
+                }
+                pin.attach(pid, monitor.activity.clone()).unwrap();
+                monitor.shortcut = Some(pin.clone());
+                STATE.with_borrow_mut(|slot| {
+                    let state = slot.as_mut().unwrap();
+                    state.bundle = "com.example.Editor";
+                    state.focus = 0;
+                });
+                let counts = Rc::new(Cell::new((0, 0)));
+                let mut delivery = Delivery::new();
+                delivery
+                    .begin_with_capture(|| {
+                        Ok(if delayed {
+                            Captured::Preparing(Box::new(FocusPreparation::start(
+                                pid,
+                                bundle().into(),
+                                monitor,
+                            )?))
+                        } else {
+                            let target = clipboard::ClipboardTarget::capture(
+                                pid,
+                                bundle().into(),
+                                None,
+                                monitor,
+                                None,
+                            )?;
+                            STATE.with_borrow_mut(|s| {
+                                s.as_mut().unwrap().paste_counts = Some(counts.clone())
+                            });
+                            Captured::ClipboardPaste(Box::new(target))
+                        })
+                    })
+                    .unwrap();
+                delivery.finish_preview();
+                let now = Instant::now();
+                if matches!(change, "return" | "gap") {
+                    pin.observe(now, display, false);
+                }
+                let allowed = change == "gap";
+                set_window(if allowed { 0 } else { OTHER_WINDOW });
+                pin.observe(now + Duration::from_millis(300), display, false);
+                assert_eq!(
+                    pin.check(),
+                    if allowed {
+                        Ok(())
+                    } else {
+                        Err(Failure::FocusElementChanged)
+                    },
+                    "{change}"
+                );
+                set_window(WINDOW);
+                pin.observe(now + Duration::from_millis(600), display, false);
+                if delayed {
+                    STATE.with_borrow_mut(|slot| slot.as_mut().unwrap().focus = COMPOSER);
+                    delivery.poll();
+                }
+                delivery.deliver("测", true);
+                delivery.poll();
+                let copied = usize::from(!delayed && allowed);
+                assert_eq!(
+                    counts.get(),
+                    (copied, copied),
+                    "copies and paste requests for {change}"
+                );
+                assert_eq!(fixture.readback().1, usize::from(delayed && allowed));
+                assert_eq!(
+                    delivery.receipt().submitted_operations,
+                    usize::from(allowed)
+                );
+                assert_eq!(delivery.failure_stage(), (!allowed).then_some("focus"));
+                assert!(!delivery.has_pending());
+            }
+        }
+    }
+
+    fn verify_window_rechecks() {
+        // W1 from the route's precheck, then the two reads bracketing an
+        // empty tree scan. Mismatches on entry can stop before the scan.
+        for delayed in [true, false] {
+            for (reads, changed) in [
+                (vec![WINDOW, OTHER_WINDOW], true),
+                (vec![WINDOW, WINDOW, OTHER_WINDOW], true),
+                (vec![WINDOW, WINDOW, WINDOW], false),
+            ] {
+                let fixture = Self::missing_field(delayed, false);
+                let mut delivery = Delivery::new();
+                let counts = Rc::new(Cell::new((0, 0)));
+                fixture
+                    .begin_shortcut(&mut delivery, &mut Default::default(), counts.clone())
+                    .unwrap();
+                let scans = STATE.with_borrow(|s| s.as_ref().unwrap().empty_scans);
+                let full_scan = reads.len() == 3;
+                if delayed {
+                    STATE.with_borrow_mut(|s| s.as_mut().unwrap().window_script = reads.into());
+                    delivery.poll();
+                    // Even a return to W1 with a valid field cannot undo W2.
+                    fixture.show_field(true);
+                    delivery.poll();
+                    delivery.deliver("测", true);
+                } else {
+                    STATE.with_borrow_mut(|s| s.as_mut().unwrap().last_paste_reads = reads);
+                    delivery.deliver("测", true);
+                    assert_eq!(counts.get(), (1, 0));
+                    delivery.poll();
+                }
+                STATE.with_borrow(|s| {
+                    let state = s.as_ref().unwrap();
+                    assert!(state.window_script.is_empty() && state.last_paste_reads.is_empty());
+                    assert!(state.empty_scans >= scans + usize::from(full_scan));
+                });
+                assert_eq!(delivery.original_focus_unavailable(), changed);
+                assert_eq!(
+                    counts.get(),
+                    (usize::from(!delayed), usize::from(!delayed && !changed))
+                );
+                assert_eq!(
+                    delivery.receipt().submitted_operations,
+                    usize::from(!changed)
+                );
+                assert_eq!(fixture.readback().1, usize::from(delayed && !changed));
+                assert!(!delivery.has_pending());
+            }
+        }
+        {
+            let fixture = Self::missing_field(false, false);
+            let mut delivery = Delivery::new();
+            let counts = Rc::new(Cell::new((0, 0)));
+            fixture
+                .begin_shortcut(&mut delivery, &mut Default::default(), counts.clone())
+                .unwrap();
+            STATE.with_borrow_mut(|s| {
+                s.as_mut().unwrap().window_script = [WINDOW, OTHER_WINDOW].into()
+            });
+            delivery.deliver("测", true);
+            delivery.poll();
+            assert!(delivery.original_focus_unavailable());
+            assert_eq!(counts.get(), (0, 0));
+            assert_eq!(
+                (
+                    delivery.receipt().submitted_operations,
+                    fixture.readback().1
+                ),
+                (0, 0)
+            );
+        }
+        let fixture = Self::missing_field(true, false);
+        let mut delivery = Delivery::new();
+        let counts = Rc::new(Cell::new((0, 0)));
+        fixture
+            .begin_shortcut(&mut delivery, &mut Default::default(), counts.clone())
+            .unwrap();
+        STATE.with_borrow_mut(|s| s.as_mut().unwrap().window_script = [WINDOW, WINDOW, 0].into());
+        delivery.poll();
+        assert!(delivery.preparing_input() && !delivery.original_focus_unavailable());
+        fixture.show_field(true);
+        delivery.poll();
+        delivery.deliver("测", true);
+        assert_eq!(counts.get(), (0, 0));
+        assert_eq!(fixture.readback().1, 1);
+        println!(
+            "window rechecks: changed before copy 0/0, changed after copy 1/0, same window 1/1"
+        );
+    }
+
     pub(crate) fn verify_orca_routes() {
+        Self::verify_window_rechecks();
+        for display in [false, true] {
+            Self::verify_shortcut_windows(display);
+        }
+        // The native range editor may move the caret only after the write
+        // state machine confirms it. No real AX setter or key is used here.
+        for moved in [false, true] {
+            let fixture = Self::field("编辑框", "AXTextArea", false, true);
+            let pin = Rc::new(overlay_focus::ShortcutFocus::default());
+            let pid = pid().unwrap();
+            pin.bind(&number(COMPOSER)).unwrap();
+            let mut monitor = UserMonitor::start(None, None).unwrap();
+            pin.attach(pid, monitor.activity.clone()).unwrap();
+            monitor.shortcut = Some(pin.clone());
+            let mut delivery = Delivery::new();
+            delivery
+                .begin_fixture(Box::new(NativeTarget {
+                    pid,
+                    bundle: ORCA.into(),
+                    element: number(COMPOSER),
+                    field: OrcaField::Editor,
+                    monitor: Some(monitor),
+                    acceptance: None,
+                    pending: None,
+                    _main_only: std::marker::PhantomData,
+                }))
+                .unwrap();
+            delivery.preview("预览");
+            assert_eq!(
+                pin.selection(),
+                Some(TextRange {
+                    location: 2,
+                    length: 0
+                })
+            );
+            if moved {
+                Self::select_first_character();
+            }
+            pin.observe(Instant::now(), true, true);
+            assert_eq!(pin.geometry().matched, !moved);
+            delivery.deliver("完成了", true);
+            delivery.poll();
+            let (text, writes, _) = fixture.readback();
+            assert_eq!(
+                (text.as_str(), writes),
+                if moved {
+                    ("预览", 1)
+                } else {
+                    ("完成了", 2)
+                }
+            );
+            assert_eq!(delivery.failure_stage(), moved.then_some("selection"));
+        }
+        // The first valid generic range comes from capability discovery, before
+        // NativeTarget reads its initial snapshot. Both ranges are valid UTF-16.
+        for moved in [false, true] {
+            let fixture = Self::field("输入框", "AXTextField", false, true);
+            STATE.with_borrow_mut(|slot| {
+                let state = slot.as_mut().unwrap();
+                state.bundle = "com.example.Editor";
+                state.text = "甲乙丙".into();
+                state.selection = TextRange {
+                    location: 1,
+                    length: 0,
+                };
+                state.move_after_range = moved.then_some(TextRange {
+                    location: 2,
+                    length: 1,
+                });
+            });
+            let pin = Rc::new(overlay_focus::ShortcutFocus::default());
+            let mut delivery = Delivery::new();
+            assert_eq!(
+                delivery
+                    .begin_with_capture(|| fixture.pinned(&pin))
+                    .is_err(),
+                moved
+            );
+            assert_eq!(
+                pin.selection(),
+                Some(TextRange {
+                    location: 1,
+                    length: 0
+                })
+            );
+            assert_eq!(
+                delivery.target_hint(),
+                if moved {
+                    crate::status_overlay::TargetHint::Unavailable
+                } else {
+                    crate::status_overlay::TargetHint::Field
+                }
+            );
+            delivery.deliver("测", true);
+            delivery.poll();
+            let (text, posts, _) = fixture.readback();
+            assert_eq!(
+                (text.as_str(), posts),
+                if moved {
+                    ("甲乙丙", 0)
+                } else {
+                    ("甲测乙丙", 1)
+                }
+            );
+            assert_eq!(delivery.failure_stage(), moved.then_some("selection"));
+        }
+        // Formal clipboard capture and validation, without creating a pasteboard
+        // or submitting a key. A transient communication error cannot opt out.
+        for error in [Some(AX_UNSUPPORTED), Some(AX_NO_VALUE), Some(-25204), None] {
+            let fixture = Self::field("兼容框", "AXGroup", false, true);
+            STATE.with_borrow_mut(|slot| {
+                let state = slot.as_mut().unwrap();
+                state.bundle = "com.example.Editor";
+                state.text = "甲乙丙".into();
+                state.range_error = error;
+            });
+            let pin = Rc::new(overlay_focus::ShortcutFocus::default());
+            let capture = fixture.pinned(&pin);
+            if error == Some(-25204) {
+                assert!(matches!(capture, Err(Failure::FocusRead(-25204))));
+            } else {
+                let Captured::ClipboardPaste(mut paste) = capture.unwrap() else {
+                    unreachable!()
+                };
+                assert!(paste.check().is_ok());
+                STATE.with_borrow_mut(|slot| slot.as_mut().unwrap().range_error = None);
+                paste.check().unwrap();
+                assert!(pin.selection().is_some());
+                STATE
+                    .with_borrow_mut(|slot| slot.as_mut().unwrap().range_error = Some(AX_NO_VALUE));
+                assert_eq!(paste.check(), Err(Failure::Selection));
+                STATE.with_borrow_mut(|slot| slot.as_mut().unwrap().range_error = None);
+                paste.check().unwrap();
+                Self::select_first_character();
+                assert_eq!(paste.check(), Err(Failure::Selection));
+            }
+            assert_eq!(fixture.readback().1, 0);
+        }
+        // Start with no field, sample A while preparation is suspended at Stop,
+        // then exercise the actual preparation poll with a transient gap or B.
+        for change in ["same", "gap", "field", "range"] {
+            let fixture = Self::field("编辑框", "AXTextArea", true, true);
+            STATE.with_borrow_mut(|slot| {
+                let state = slot.as_mut().unwrap();
+                state.text = "甲乙丙".into();
+                state.character_count = Some(3);
+                state.focus = 0;
+            });
+            let pin = Rc::new(overlay_focus::ShortcutFocus::default());
+            let pid = pid().unwrap();
+            let mut monitor = UserMonitor::start(None, None).unwrap();
+            pin.attach(pid, monitor.activity.clone()).unwrap();
+            monitor.shortcut = Some(pin.clone());
+            let mut delivery = Delivery::new();
+            delivery
+                .begin_with_capture(|| {
+                    Ok(Captured::Preparing(Box::new(FocusPreparation::start(
+                        pid,
+                        ORCA.into(),
+                        monitor,
+                    )?)))
+                })
+                .unwrap();
+            delivery.poll();
+            assert!(delivery.preparing_input());
+            delivery.finish_preview();
+            STATE.with_borrow_mut(|slot| slot.as_mut().unwrap().focus = COMPOSER);
+            let now = Instant::now();
+            pin.observe(now, false, false);
+            assert!(pin.pinned() && pin.selection().is_some());
+            if change == "field" {
+                fixture.change_focus();
+            }
+            if change == "range" {
+                Self::select_first_character();
+            }
+            if change == "gap" {
+                STATE.with_borrow_mut(|slot| slot.as_mut().unwrap().focus = 0);
+                pin.observe(now + Duration::from_millis(300), false, false);
+                delivery.poll();
+                assert!(delivery.preparing_input() && pin.check().is_ok());
+                STATE.with_borrow_mut(|slot| slot.as_mut().unwrap().focus = COMPOSER);
+            }
+            delivery.poll();
+            let expected = matches!(change, "same" | "gap");
+            assert!(!delivery.preparing_input());
+            assert_eq!(delivery.failure_stage().is_none(), expected, "{change}");
+            assert_eq!(
+                delivery.target_hint(),
+                if expected {
+                    crate::status_overlay::TargetHint::Field
+                } else {
+                    crate::status_overlay::TargetHint::Unavailable
+                }
+            );
+            delivery.deliver("测", true);
+            delivery.poll();
+            assert_eq!(fixture.readback().1, usize::from(expected));
+        }
+        // Switch before capture, between initial read and acquisition of the
+        // actual keyboard span, or after Stop. Nothing may rebase onto B.
+        for display in [false, true] {
+            for change in [
+                "none",
+                "before",
+                "baseline",
+                "field",
+                "selection",
+                "selection_then_field",
+                "none",
+            ] {
+                let fixture = Self::field("编辑框", "AXTextArea", true, true);
+                STATE.with_borrow_mut(|slot| {
+                    let state = slot.as_mut().unwrap();
+                    state.text = "甲乙丙".into();
+                    state.character_count = Some(3);
+                });
+                let pin = Rc::new(overlay_focus::ShortcutFocus::default());
+                pin.bind(&number(COMPOSER)).unwrap();
+                pin.check_selection(TextRange {
+                    location: 0,
+                    length: 0,
+                })
+                .unwrap();
+                if change == "before" {
+                    fixture.change_focus();
+                }
+                let mut delivery = Delivery::new();
+                let start = delivery.begin_with_capture(|| {
+                    let captured = fixture.pinned(&pin)?;
+                    if change == "baseline" {
+                        Self::select_first_character();
+                    }
+                    Ok(captured)
+                });
+                assert_eq!(start.is_err(), matches!(change, "before" | "baseline"));
+                delivery.finish_preview();
+                let now = Instant::now();
+                pin.observe(now, display, false);
+                if change == "field" {
+                    fixture.change_focus();
+                }
+                if matches!(change, "selection" | "selection_then_field") {
+                    Self::select_first_character();
+                }
+                pin.observe(now + Duration::from_millis(300), display, false);
+                if matches!(change, "selection" | "selection_then_field") {
+                    assert_eq!(pin.check(), Err(Failure::Selection));
+                    assert!(pin.invalidated() && !pin.lost_focus() && !pin.geometry().matched);
+                    STATE.with_borrow_mut(|slot| slot.as_mut().unwrap().focus = 0);
+                    pin.observe(now + Duration::from_millis(600), display, true);
+                    assert_eq!(pin.check(), Err(Failure::Selection));
+                    if change == "selection_then_field" {
+                        fixture.change_focus();
+                        pin.observe(now + Duration::from_millis(900), display, true);
+                    }
+                }
+                if matches!(change, "field" | "selection_then_field") {
+                    assert!(pin.lost_focus());
+                }
+                STATE.with_borrow_mut(|slot| {
+                    let state = slot.as_mut().unwrap();
+                    state.focus = COMPOSER;
+                    state.selection = TextRange {
+                        location: 0,
+                        length: 0,
+                    };
+                });
+                pin.observe(now + Duration::from_millis(1200), display, true);
+                if change == "selection_then_field" {
+                    assert!(pin.lost_focus() && !pin.geometry().matched);
+                }
+                let weak = Rc::downgrade(&pin);
+                drop(pin);
+                delivery.deliver("测", true);
+                delivery.poll();
+                let posts = usize::from(change == "none");
+                assert_eq!(fixture.readback().1, posts, "{change}");
+                assert_eq!(
+                    fixture.readback().0,
+                    if posts == 1 {
+                        "测甲乙丙"
+                    } else {
+                        "甲乙丙"
+                    }
+                );
+                assert_eq!(delivery.receipt().submitted_operations, posts);
+                assert_eq!(
+                    delivery.failure_stage(),
+                    match change {
+                        "none" => None,
+                        "field" | "before" | "selection_then_field" => Some("focus"),
+                        _ => Some("selection"),
+                    }
+                );
+                assert!(weak.upgrade().is_none());
+            }
+        }
         // Distinct characters catch dropped, duplicated and reordered chunks.
         let long: String = ('一'..).take(100).collect();
         Self::verify_orca_previews(&long);
@@ -154,6 +725,15 @@ impl Fixture {
                 let fixture = Self::field(label, role, true, !terminal);
                 let (_, _, initial_clipboard) = fixture.readback();
                 let mut delivery = fixture.begin();
+                use crate::status_overlay::TargetHint;
+                assert_eq!(
+                    delivery.target_hint(),
+                    if terminal {
+                        TargetHint::Unconfirmed
+                    } else {
+                        TargetHint::Field
+                    }
+                );
                 let count = if role == "AXTextArea" {
                     expected.chars().count()
                 } else {
@@ -375,7 +955,12 @@ impl Fixture {
         delivery.begin_with_capture(|| self.capture(false))
     }
 
-    pub(crate) fn fail_focus_read(&self, status: i32, poll: impl FnOnce()) {
+    pub(crate) fn fail_focus_read(
+        &self,
+        status: i32,
+        expected_reads: &[&str],
+        read: impl FnOnce(),
+    ) {
         STATE.with_borrow_mut(|s| {
             let state = s.as_mut().unwrap();
             assert_eq!(
@@ -385,14 +970,18 @@ impl Fixture {
             assert!(state.focus_error.replace(status).is_none());
             assert!(state.focus_reads.replace(Vec::new()).is_none());
         });
-        poll();
+        read();
         STATE.with_borrow_mut(|s| {
             let state = s.as_mut().unwrap();
             assert!(state.focus_error.take().is_none());
             let reads = state.focus_reads.take().unwrap();
-            if status == -25204 {
-                assert_eq!(reads, ["AXFocusedUIElement"]);
-            }
+            assert!(
+                reads
+                    .iter()
+                    .map(String::as_str)
+                    .eq(expected_reads.iter().copied()),
+                "unexpected focus reads: {reads:?}"
+            );
         });
     }
 

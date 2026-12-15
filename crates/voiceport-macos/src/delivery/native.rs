@@ -153,6 +153,23 @@ pub(super) fn copy(text: &str, pasteboard: impl FnOnce() -> Retained<NSPasteboar
     unsafe { board.setString_forType(&NSString::from_str(text), NSPasteboardTypeString) }
 }
 
+fn check_input_access() -> Result<(), Failure> {
+    if !main_thread() {
+        return Err(Failure::MainThread);
+    }
+    #[cfg(test)]
+    let fixture = acceptance_fixture::active();
+    #[cfg(not(test))]
+    let fixture = false;
+    if !fixture && !trusted() {
+        return Err(Failure::Accessibility);
+    }
+    if !fixture && secure_input() {
+        return Err(Failure::SecureInput);
+    }
+    Ok(())
+}
+
 fn frontmost_application() -> Result<Retained<NSRunningApplication>, Failure> {
     let app = NSWorkspace::sharedWorkspace()
         .frontmostApplication()
@@ -176,7 +193,7 @@ fn bundle_identifier(app: &NSRunningApplication) -> String {
 fn frontmost() -> Result<(libc::pid_t, String), Failure> {
     #[cfg(test)]
     if let Some(pid) = acceptance_fixture::pid() {
-        return Ok((pid, ORCA.into()));
+        return Ok((pid, acceptance_fixture::bundle().into()));
     }
     let app = frontmost_application()?;
     Ok((app.processIdentifier(), bundle_identifier(&app)))
@@ -230,6 +247,11 @@ fn enabled_result(status: i32, enabled: Option<bool>) -> Result<(), Failure> {
 }
 
 fn set(element: CFTypeRef, name: &str, value: CFTypeRef) -> Result<(), Failure> {
+    #[cfg(test)]
+    if acceptance_fixture::active() {
+        let value = OwnedCf(unsafe { core_foundation::base::CFRetain(value) });
+        return acceptance_fixture::set(element, name, &value);
+    }
     let key = CFString::new(name);
     if unsafe { AXUIElementSetAttributeValue(element, key.as_CFTypeRef(), value) } == 0 {
         Ok(())
@@ -238,12 +260,12 @@ fn set(element: CFTypeRef, name: &str, value: CFTypeRef) -> Result<(), Failure> 
     }
 }
 
-fn focused(pid: libc::pid_t) -> Result<OwnedCf, Failure> {
-    #[cfg(test)]
-    if let Some(element) = acceptance_fixture::application_element(pid, "AXFocusedUIElement") {
-        return element;
-    }
-    focus::resolve(pid).map(|resolved| resolved.element)
+fn focused(
+    pid: libc::pid_t,
+    shortcut: Option<&overlay_focus::ShortcutFocus>,
+    window: Option<&OwnedCf>,
+) -> Result<OwnedCf, Failure> {
+    focus::resolve(pid, shortcut, window).map(|resolved| resolved.element)
 }
 
 fn history_role_safe(element: &OwnedCf) -> bool {
@@ -286,7 +308,9 @@ pub(super) fn history_focus(
     let pid = app.processIdentifier();
     let bundle = bundle_identifier(&app);
     let safe = pid == unsafe { libc::getpid() }
-        || (pid > 0 && trusted() && focused(pid).is_ok_and(|element| history_role_safe(&element)));
+        || (pid > 0
+            && trusted()
+            && focused(pid, None, None).is_ok_and(|element| history_role_safe(&element)));
     history_observation(expected, pid, &bundle, safe)
 }
 
@@ -328,7 +352,7 @@ pub(super) fn diagnose_application(pid: libc::pid_t) -> serde_json::Value {
 }
 
 fn inspect_focus(pid: libc::pid_t, mut result: serde_json::Value) -> serde_json::Value {
-    let resolved = match focus::resolve(pid) {
+    let resolved = match focus::resolve(pid, None, None) {
         Ok(resolved) => resolved,
         Err(failure) => {
             if let Some(status) = failure.focus_status() {
@@ -384,7 +408,7 @@ pub(super) fn self_test_fixture_focused() -> bool {
     if bundle != "io.github.forwaryan.voiceport.input-fixture" {
         return false;
     }
-    let Ok(element) = focused(pid) else {
+    let Ok(element) = focused(pid, None, None) else {
         return false;
     };
     attribute(element.0, "AXIdentifier")
@@ -459,6 +483,9 @@ fn application_element(pid: libc::pid_t, key: &str) -> Result<OwnedCf, Failure> 
 impl FocusPreparation {
     fn start(pid: libc::pid_t, bundle: String, monitor: UserMonitor) -> Result<Self, Failure> {
         let window = application_window(pid)?;
+        if let Some(pin) = &monitor.shortcut {
+            pin.bind_window(&window)?;
+        }
         let preparation = Self {
             pid,
             bundle,
@@ -468,6 +495,11 @@ impl FocusPreparation {
             _main_only: std::marker::PhantomData,
         };
         preparation.check()?;
+        #[cfg(test)]
+        if acceptance_fixture::active() {
+            // Synthetic receivers need no Electron AX activation.
+            return Ok(preparation);
+        }
         let app =
             OwnedCf::new(unsafe { AXUIElementCreateApplication(pid) }).ok_or(Failure::Focus)?;
         // A standard read, not AXManualAccessibility / AXEnhancedUserInterface
@@ -486,15 +518,7 @@ impl FocusPreparation {
     }
 
     fn check(&self) -> Result<(), Failure> {
-        if !main_thread() {
-            return Err(Failure::MainThread);
-        }
-        if !trusted() {
-            return Err(Failure::Accessibility);
-        }
-        if secure_input() {
-            return Err(Failure::SecureInput);
-        }
+        check_input_access()?;
         self.monitor
             .as_ref()
             .ok_or(Failure::Monitor)?
@@ -524,10 +548,14 @@ fn waiting_for_focus(failure: Failure, elapsed: Duration) -> bool {
 impl Preparation for FocusPreparation {
     fn poll(&mut self) -> Result<Option<Captured>, Failure> {
         self.check()?;
-        let element = match focused(self.pid) {
+        let shortcut = self.monitor.as_ref().and_then(|m| m.shortcut.as_deref());
+        let element = match focused(self.pid, shortcut, Some(&self.window)) {
             Ok(element) => element,
             Err(failure) if waiting_for_focus(failure, self.started.elapsed()) => {
                 return Ok(None);
+            }
+            Err(failure) if shortcut.is_some_and(|pin| pin.pinned()) => {
+                return Err(failure);
             }
             Err(failure)
                 if generic_clipboard_fallback(&self.bundle)
@@ -547,6 +575,9 @@ impl Preparation for FocusPreparation {
         };
         self.check()?;
         let monitor = self.monitor.take().ok_or(Failure::Monitor)?;
+        if let Some(focus) = &monitor.shortcut {
+            focus.bind(&element)?;
+        }
         captured_target(self.pid, self.bundle.clone(), element, monitor, false, None).map(Some)
     }
 }
@@ -630,18 +661,48 @@ pub(super) fn capture(
     model::verify_application(expected, pid, &bundle)?;
     // One monitor owns the session's immutable stop chord across capability
     // discovery, delayed focus and all clipboard fallback targets.
-    let monitor = UserMonitor::start(stop_shortcut, menu.map(|(_, controls)| controls))?;
+    let mut monitor = UserMonitor::start(stop_shortcut, menu.map(|(_, controls)| controls))?;
     if let Some(original_application) = original_application.as_deref_mut() {
+        if let Some(focus) = &original_application.shortcut {
+            focus.attach(pid, monitor.activity.clone())?;
+            monitor.shortcut = Some(focus.clone());
+        }
         original_application.name = app
             .localizedName()
             .map(|name| name.to_string())
             .filter(|name| !name.trim().is_empty())
             .or_else(|| (!bundle.is_empty()).then(|| bundle.clone()));
     }
-    let element = match focused(pid) {
+    capture_focus(
+        pid,
+        bundle,
+        monitor,
+        expected,
+        original_application,
+        menu_focus,
+    )
+}
+
+fn capture_focus(
+    pid: libc::pid_t,
+    bundle: String,
+    monitor: UserMonitor,
+    expected: Option<&model::ApplicationTarget>,
+    original_application: Option<&mut super::OriginalApplication>,
+    menu_focus: Option<&overlay_focus::MenuFocus>,
+) -> Result<Captured, Failure> {
+    let element = match focused(pid, monitor.shortcut.as_deref(), None) {
         Ok(element) if menu_focus.is_none_or(|focus| focus.matches(&element)) => element,
         Ok(_) => return Err(Failure::FocusElementChanged),
-        Err(failure) if menu_focus.is_some() => return Err(failure),
+        Err(failure)
+            if menu_focus.is_some()
+                || monitor
+                    .shortcut
+                    .as_ref()
+                    .is_some_and(|focus| focus.pinned()) =>
+        {
+            return Err(failure);
+        }
         Err(failure) if wechat_window_fallback(&bundle, failure) => {
             return clipboard::ClipboardTarget::capture(pid, bundle, None, monitor, None)
                 .map(|target| Captured::ClipboardPaste(Box::new(target)));
@@ -658,6 +719,9 @@ pub(super) fn capture(
         }
         Err(failure) => return Err(failure),
     };
+    if let Some(focus) = &monitor.shortcut {
+        focus.bind(&element)?;
+    }
     if let Some(application) = original_application {
         application.history_focus =
             history_observation(expected, pid, &bundle, history_role_safe(&element));
@@ -682,7 +746,7 @@ pub(super) fn capture_repaste(expected: &model::ApplicationTarget) -> Result<Cap
         return Err(Failure::FocusApplicationChanged);
     }
     let monitor = UserMonitor::start(None, None)?;
-    let element = focused(pid)?;
+    let element = focused(pid, None, None)?;
     captured_target(pid, bundle, element, monitor, true, None)
 }
 
@@ -765,7 +829,9 @@ fn captured_target(
     }
     // Fix the generic route before mutation, but never replace Orca's dedicated
     // keyboard/terminal validation with a less specific clipboard target.
-    if !repaste && generic_clipboard_fallback(&bundle) && clipboard::needs_compatibility(&element)?
+    if !repaste
+        && generic_clipboard_fallback(&bundle)
+        && clipboard::needs_compatibility(&element, monitor.shortcut.as_deref())?
     {
         return clipboard::ClipboardTarget::capture(
             pid,
@@ -999,6 +1065,9 @@ impl Target for KeyboardTarget {
         };
         // No AX text setter, clipboard, Delete or Return is used for Orca.
         self.post(text, expected).map_err(BeforeWrite)?;
+        if let Some(pin) = self.inner.shortcut() {
+            pin.submitted();
+        }
         if let Some(binding) = &mut self.inner.acceptance {
             binding.needs_empty = false;
         }
@@ -1060,7 +1129,12 @@ impl Target for KeyboardTarget {
             }
         })?;
         match action {
-            ConfirmationAction::Done => Ok(true),
+            ConfirmationAction::Done => {
+                if let Some(pin) = self.inner.shortcut() {
+                    pin.confirmed(expected.selection);
+                }
+                Ok(true)
+            }
             ConfirmationAction::Wait | ConfirmationAction::SetCaret => {
                 self.comparison = Some(if action == ConfirmationAction::Wait {
                     SnapshotComparison::Unchanged
@@ -1154,6 +1228,10 @@ impl PendingWrite {
 }
 
 impl NativeTarget {
+    fn shortcut(&self) -> Option<&overlay_focus::ShortcutFocus> {
+        self.monitor.as_ref()?.shortcut.as_deref()
+    }
+
     fn check_field(&self) -> Result<(), Failure> {
         if self.bundle == ORCA {
             let description = attribute(self.element.0, "AXDescription")
@@ -1168,19 +1246,7 @@ impl NativeTarget {
     }
 
     fn validate(&self) -> Result<(), Failure> {
-        if !main_thread() {
-            return Err(Failure::MainThread);
-        }
-        #[cfg(test)]
-        let fixture = acceptance_fixture::active();
-        #[cfg(not(test))]
-        let fixture = false;
-        if !fixture && !trusted() {
-            return Err(Failure::Accessibility);
-        }
-        if !fixture && secure_input() {
-            return Err(Failure::SecureInput);
-        }
+        check_input_access()?;
         if let Some(monitor) = &self.monitor {
             monitor.check("focusedField")?;
         }
@@ -1191,7 +1257,7 @@ impl NativeTarget {
             if pid != self.pid || bundle != self.bundle {
                 return Err(Failure::FocusApplicationChanged);
             }
-            let current = focused(pid)?;
+            let current = focused(pid, self.shortcut(), None)?;
             if unsafe { CFEqual(current.0, self.element.0) } == 0 {
                 return Err(Failure::FocusElementChanged);
             }
@@ -1280,6 +1346,9 @@ impl NativeTarget {
         let value =
             attribute(self.element.0, "AXSelectedTextRange").map_err(|_| Failure::Selection)?;
         let selection = selection_range(&value)?;
+        if let Some(pin) = self.shortcut() {
+            pin.check_selection(selection)?;
+        }
         if require_empty && (!text.is_empty() || selection.location != 0 || selection.length != 0) {
             return Err(Failure::AcceptanceEmpty);
         }
@@ -1329,6 +1398,9 @@ impl Target for NativeTarget {
                 return Err(BeforeWrite(Failure::Ownership));
             }
             set(self.element.0, "AXSelectedTextRange", selection.0).map_err(Uncertain)?;
+            if let Some(pin) = self.shortcut() {
+                pin.submitted();
+            }
             self.pending = Some(PendingWrite {
                 step: WriteStep::Selection {
                     before: expected.clone(),
@@ -1353,6 +1425,9 @@ impl Target for NativeTarget {
             return Err(BeforeWrite(Failure::Ownership));
         }
         set(self.element.0, attribute, value.as_CFTypeRef()).map_err(Uncertain)?;
+        if let Some(pin) = self.shortcut() {
+            pin.submitted();
+        }
         self.pending = Some(PendingWrite {
             step: WriteStep::Text {
                 before: expected.clone(),
@@ -1378,7 +1453,12 @@ impl Target for NativeTarget {
         // repeated text submission or silent acceptance of unrelated changes.
         let current = self.read()?;
         match pending.observe(&current, Instant::now())? {
-            ConfirmationAction::Done => return Ok(true),
+            ConfirmationAction::Done => {
+                if let Some(pin) = self.shortcut() {
+                    pin.confirmed(expected.selection);
+                }
+                return Ok(true);
+            }
             ConfirmationAction::Wait => {}
             ConfirmationAction::SubmitText => {
                 let WriteStep::Selection { text, .. } = &pending.step else {
@@ -1517,6 +1597,10 @@ impl TerminalTarget for OrcaTerminal {
     fn post(&mut self, raw: &str) -> Result<(), Failure> {
         self.current()?;
         self.post_events(raw)?;
+        // Terminal transport has no readback guarantee. Keep its own echo checks.
+        if let Some(pin) = self.target.shortcut() {
+            pin.submitted();
+        }
         if !self.allows_preview() {
             self.sent.push_str(raw);
         }
@@ -1681,6 +1765,7 @@ impl InputActivity {
 /// Both AppKit callbacks run on the main thread. The global monitor excludes
 /// this process; the local pass-through monitor covers events in VoicePort.
 struct UserMonitor {
+    shortcut: Option<Rc<overlay_focus::ShortcutFocus>>,
     handles: Option<(Retained<AnyObject>, Retained<AnyObject>)>,
     activity: Rc<InputActivity>,
 }
@@ -1712,6 +1797,7 @@ impl UserMonitor {
         #[cfg(test)]
         if acceptance_fixture::install_input_activity(activity.clone()) {
             return Ok(Self {
+                shortcut: None,
                 handles: None,
                 activity,
             });
@@ -1737,12 +1823,16 @@ impl UserMonitor {
             return Err(Failure::Monitor);
         };
         Ok(Self {
+            shortcut: None,
             handles: Some((global, local)),
             activity,
         })
     }
 
     fn check(&self, guard: &'static str) -> Result<(), Failure> {
+        if let Some(focus) = &self.shortcut {
+            focus.check()?;
+        }
         self.activity.check(guard)
     }
 }

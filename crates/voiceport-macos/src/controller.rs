@@ -317,6 +317,15 @@ enum GuiStartOrigin<'a> {
     },
 }
 
+// This is the initial shortcut decision. A delayed capture error must not
+// turn a recording that already started into a pre-recording refusal.
+#[derive(Clone, Copy)]
+enum ShortcutStart {
+    Accepted,
+    WithoutInput,
+    Refused(crate::status_overlay::TargetHint),
+}
+
 #[derive(Clone, Copy)]
 struct GuiTrigger {
     origin: Origin,
@@ -426,6 +435,9 @@ pub struct Controller {
     latest_output: LatestOutput,
     gui_owns_delivery: bool,
     overlay_origin_pid: Option<i32>,
+    shortcut_focus: std::rc::Weak<crate::delivery::ShortcutFocus>,
+    shortcut_watch: Option<std::rc::Rc<crate::delivery::DismissalWatch>>,
+    shortcut_start: Option<(u64, ShortcutStart)>,
     gui_diagnostics: GuiDiagnostics,
     stop_failure: Option<String>,
     testing: bool,
@@ -627,6 +639,9 @@ impl Controller {
             latest_output: LatestOutput::default(),
             gui_owns_delivery: false,
             overlay_origin_pid: None,
+            shortcut_focus: std::rc::Weak::new(),
+            shortcut_watch: None,
+            shortcut_start: None,
             gui_diagnostics: GuiDiagnostics::default(),
             stop_failure: None,
             testing: false,
@@ -751,11 +766,42 @@ impl Controller {
         None
     }
 
+    pub(crate) fn observe_shortcut(&self, display: impl FnOnce() -> bool) {
+        self.observe_shortcut_at(Instant::now(), display);
+    }
+
+    fn observe_shortcut_at(&self, now: Instant, display: impl FnOnce() -> bool) {
+        if let Some(pin) = self.shortcut_focus.upgrade() {
+            let mark = matches!(self.state.phase, Phase::Permissions | Phase::Recording)
+                && self.delivery.target_hint() == crate::status_overlay::TargetHint::Field;
+            pin.observe(now, display(), mark);
+        } else if let Some(watch) = &self.shortcut_watch {
+            watch.observe(now, display());
+        }
+    }
+
     pub(crate) fn overlay_snapshot(&self) -> crate::status_overlay::Snapshot {
-        let attempt = self
-            .gui_receipt
+        use crate::status_overlay::{Stage, TargetHint};
+        let start = self
+            .shortcut_start
+            .filter(|(generation, _)| self.state.accepts(*generation))
+            .map(|(_, start)| start);
+        let rejected = matches!(start, Some(ShortcutStart::WithoutInput));
+        let pin = self
+            .shortcut_focus
+            .upgrade()
+            .filter(|_| matches!(start, Some(ShortcutStart::Accepted)) && self.gui_owns_delivery);
+        let watch = self
+            .shortcut_watch
             .as_ref()
-            .filter(|_| !self.gui_owns_delivery || !self.delivery.original_focus_unavailable());
+            .filter(|_| start.is_some() && self.gui_owns_delivery);
+        let attempt = self.gui_receipt.as_ref().filter(|_| {
+            !watch.is_some_and(|watch| watch.lost_focus())
+                && (rejected
+                    || !self.gui_owns_delivery
+                    || (!self.delivery.original_focus_unavailable()
+                        && !pin.as_ref().is_some_and(|pin| pin.lost_focus())))
+        });
         let mut snapshot = crate::status_overlay::Snapshot::project(
             &self.state,
             attempt.map(|receipt| (receipt.generation, receipt.transcription)),
@@ -771,6 +817,32 @@ impl Controller {
             && let Some(fault) = self.audio_capture_fault()
         {
             snapshot.stage = Some(crate::status_overlay::Stage::CaptureFailed(fault.stage));
+        } else if let Some(ShortcutStart::Refused(hint)) = start
+            && self.state.phase == Phase::Failed
+            && attempt
+                .is_some_and(|receipt| receipt.transcription == TranscriptionState::NotStarted)
+            && self
+                .capture_failure_until
+                .is_some_and(|until| Instant::now() < until)
+        {
+            snapshot.stage = Some(Stage::StartRejected);
+            snapshot.hint = Some(hint);
+        } else if start.is_some() && snapshot.stage.is_some() {
+            // Copy only coordinates and match state. No controller borrow or AX
+            // handle escapes with a snapshot retained by a delayed callback.
+            snapshot.focus = pin
+                .as_ref()
+                .map(|pin| pin.geometry())
+                .or_else(|| watch.map(|watch| watch.geometry()));
+            if matches!(self.state.phase, Phase::Permissions | Phase::Recording) {
+                snapshot.hint = Some(if !self.gui_owns_delivery {
+                    TargetHint::PanelOnly
+                } else if pin.as_ref().is_some_and(|pin| pin.invalidated()) {
+                    TargetHint::Unavailable
+                } else {
+                    self.delivery.target_hint()
+                });
+            }
         }
         snapshot
     }
@@ -1009,6 +1081,16 @@ impl Controller {
             .unwrap();
     }
 
+    pub(crate) fn shortcut_can_stop(&self) -> bool {
+        self.state.phase == Phase::Recording
+            || self.opening_microphone()
+            || (self.state.phase == Phase::Permissions
+                && self
+                    .gui_receipt
+                    .as_ref()
+                    .is_some_and(|receipt| self.state.accepts(receipt.generation)))
+    }
+
     pub(crate) fn opening_microphone(&self) -> bool {
         self.state.phase == Phase::Permissions && self.capture.is_some()
     }
@@ -1090,12 +1172,14 @@ impl Controller {
         self.audio_lane.input_snapshot()
     }
     fn detach_gui_delivery(&mut self) {
+        self.shortcut_watch = None;
         if self.gui_owns_delivery {
             self.gui_receipt = self.gui_dictation_receipt();
             self.gui_owns_delivery = false;
         }
     }
     fn begin_gui_receipt(&mut self, generation: u64, automatic: bool) {
+        self.shortcut_watch = None;
         let context = std::mem::take(&mut self.gui_result_context);
         if let Some(receipt) = self.gui_dictation_receipt()
             && self
@@ -1141,6 +1225,7 @@ impl Controller {
             }
             let generation = receipt.generation;
             let reason = receipt.block_reason;
+            self.shortcut_watch = None;
             self.gui_traces.record(
                 generation,
                 TraceEvent::Transcription {
@@ -1162,6 +1247,20 @@ impl Controller {
             }
         }
     }
+    pub(crate) fn reject_shortcut_target(&mut self, message: &str) {
+        let previous = self.state.generation();
+        self.reject_start(message);
+        if self.state.generation() != previous {
+            self.show_shortcut_refusal(crate::status_overlay::TargetHint::NoTarget, None);
+        }
+    }
+
+    fn show_shortcut_refusal(&mut self, hint: crate::status_overlay::TargetHint, pid: Option<i32>) {
+        self.shortcut_start = Some((self.state.generation(), ShortcutStart::Refused(hint)));
+        self.overlay_origin_pid = pid;
+        self.capture_failure_until = Some(Instant::now() + audio::WAIT);
+    }
+
     pub(crate) fn reject_start(&mut self, message: &str) {
         self.reject_gui_start(
             message,
@@ -1252,7 +1351,23 @@ impl Controller {
         });
     }
 
+    pub(crate) fn start_from_press(
+        &mut self,
+        target: &ApplicationTarget,
+        focus: Option<std::rc::Rc<crate::delivery::ShortcutFocus>>,
+    ) {
+        self.start_gui_bound(GuiStartOrigin::Shortcut(Some(target)), focus);
+    }
+
     fn start_gui(&mut self, start: GuiStartOrigin<'_>) {
+        self.start_gui_bound(start, None);
+    }
+
+    fn start_gui_bound(
+        &mut self,
+        start: GuiStartOrigin<'_>,
+        focus: Option<std::rc::Rc<crate::delivery::ShortcutFocus>>,
+    ) {
         let acceptance = self.acceptance;
         let menu = match start {
             GuiStartOrigin::Menu {
@@ -1273,6 +1388,7 @@ impl Controller {
                     delivery.begin_from_menu(expected, original, focus, controls)
                 }
                 None => {
+                    original.shortcut = focus;
                     delivery.begin_in_application_reporting(expected, Some(original), acceptance)
                 }
             },
@@ -1661,6 +1777,7 @@ impl Controller {
             }
         };
         let mut original = crate::delivery::OriginalApplication::default();
+        let previous = self.state.generation();
         let prepared = self.prepare_start_with(
             StartProfile::Gui(rule_target, start.trace_origin()),
             self.automatic,
@@ -1669,7 +1786,41 @@ impl Controller {
         if let Some(name) = original.name {
             self.gui_result_context.target = Some(name);
         }
+        if let GuiStartOrigin::Shortcut(target) = start
+            && self.state.generation() != previous
+        {
+            use crate::status_overlay::TargetHint;
+            let rejected = self.gui_owns_delivery && self.delivery.capture_failed();
+            if prepared.is_some() {
+                // Preserve identities before any preview, stop flush or idle
+                // check can synchronously release the delivery monitor.
+                if self.gui_owns_delivery && !self.delivery.original_focus_unavailable() {
+                    self.shortcut_watch = original
+                        .shortcut
+                        .as_ref()
+                        .and_then(|pin| pin.dismissal_watch(rejected));
+                }
+                let start = if rejected {
+                    ShortcutStart::WithoutInput
+                } else {
+                    ShortcutStart::Accepted
+                };
+                self.shortcut_start = Some((self.state.generation(), start));
+            } else if rejected {
+                match self.delivery.failure_stage() {
+                    Some("accessibility") => self
+                        .show_shortcut_refusal(TargetHint::Permission, target.map(|app| app.pid)),
+                    Some("application") => self.show_shortcut_refusal(TargetHint::NoTarget, None),
+                    _ => {}
+                }
+            }
+        }
         let (generation, _) = prepared?;
+        self.shortcut_focus = original
+            .shortcut
+            .as_ref()
+            .map(std::rc::Rc::downgrade)
+            .unwrap_or_default();
         let focus = match start {
             GuiStartOrigin::Shortcut(None) | GuiStartOrigin::Menu { target: None, .. } => None,
             _ if self.automatic => original.history_focus,
@@ -2529,11 +2680,12 @@ impl Controller {
         }
         if self.state.phase == Phase::Recording {
             self.message = if self.delivery.uses_clipboard() {
-                "兼容听写中；停止后会复制最终文字并粘贴到原输入位置。"
+                crate::delivery::PASTE_RECORDING
             } else {
                 "正在录音；结束后转写。"
             }
             .into();
+            self.update_paste_warning();
         }
         self.preview_status = if self.recorded_source.streaming() {
             "Paraformer 本地流式识别（模型在后台载入）"
@@ -3196,6 +3348,20 @@ impl Controller {
         }
     }
 
+    fn update_paste_warning(&mut self) {
+        if self.state.phase == Phase::Recording
+            && self.message == crate::delivery::PASTE_RECORDING
+            && (self.delivery.target_hint() == crate::status_overlay::TargetHint::Unavailable
+                || self
+                    .shortcut_focus
+                    .upgrade()
+                    .is_some_and(|pin| pin.paste_unavailable()))
+        {
+            self.message = "正在录音，无法自动写入，结束后可从面板复制。".into();
+            self.delivery_status = self.message.clone();
+        }
+    }
+
     fn poll_delivery(&mut self) {
         let status = if self.capture_suspends_preview() && !self.opening_microphone() {
             None
@@ -3217,6 +3383,7 @@ impl Controller {
                 self.message = self.delivery_status.clone();
             }
         }
+        self.update_paste_warning();
         if self.state.phase == Phase::Delivering && !self.delivery.has_pending() {
             self.state.phase = self.delivery_settle.take().unwrap_or(Phase::Ready);
         }
@@ -3752,17 +3919,198 @@ pub(crate) mod stop_failure_regression {
         assert_eq!(c.language, "en");
         worker.thread.join().unwrap();
     }
+    // Called on the OS main thread by stop_failure. Feed the live controller
+    // snapshots to the normal display policy without opening a native window.
+    pub(crate) fn refusal_refresh(
+        partial: bool,
+        mut refresh: impl FnMut(crate::status_overlay::Snapshot),
+    ) {
+        use crate::delivery::AcceptanceFixture;
+        use crate::status_overlay::TargetHint;
+        use std::rc::Rc;
+        let mut c = Controller::new();
+        c.automatic = true;
+        let app = ApplicationTarget {
+            pid: 42,
+            bundle: "test.editor".into(),
+        };
+        let fixture = if partial {
+            AcceptanceFixture::missing_field(false, false)
+        } else {
+            AcceptanceFixture::read_only(900.)
+        };
+        let counts = Rc::new(std::cell::Cell::new((0, 0)));
+        let (generation, _) = c
+            .prepare_gui_start(
+                GuiStartOrigin::Shortcut(Some(&app)),
+                None,
+                |delivery, _, original| fixture.begin_shortcut(delivery, original, counts.clone()),
+                |_| None,
+            )
+            .unwrap();
+        let watch = Rc::downgrade(c.shortcut_watch.as_ref().unwrap());
+        c.capture_started(generation, false, None, None);
+        let now = Instant::now();
+        if partial {
+            assert_eq!(c.delivery.method(), Some("clipboard_final"));
+            assert_eq!(c.shortcut_focus.strong_count(), 1);
+            fixture.show_field(true);
+            fixture.field_bounds(520., 0., 400., 82.);
+            // poll_dictation samples before processing this preview. No panel
+            // has seen the bounds when the paste failure releases the monitor.
+            c.observe_shortcut_at(now, || true);
+            assert!(c.overlay_snapshot().focus.unwrap().field.is_some());
+            c.events_tx
+                .send((generation, AudioEvent::Partial("预览".into())))
+                .unwrap();
+            c.poll();
+            assert_eq!(c.transcript, "预览");
+            assert_eq!(c.delivery.failure_stage(), Some("focus"));
+            fixture.show_field(false);
+        } else {
+            assert!(c.delivery.capture_failed());
+        }
+        assert!(c.shortcut_focus.upgrade().is_none() && !c.delivery.has_pending());
+        for tick in 0..4 {
+            match tick {
+                1 if !partial => fixture.resize_read_only(860.),
+                2 => fixture.change_focus(),
+                3 => fixture.show_field(true),
+                _ => {}
+            }
+            if !partial || tick > 0 {
+                c.poll();
+            }
+            let interval = if partial { 300 } else { 3000 };
+            c.observe_shortcut_at(now + Duration::from_millis(tick * interval), || true);
+            let snapshot = c.overlay_snapshot();
+            assert_eq!(snapshot.hint, (tick < 2).then_some(TargetHint::Unavailable));
+            refresh(snapshot);
+        }
+        c.delivery.deliver("测", true);
+        assert_eq!(c.delivery.receipt().submitted_operations, 0);
+        assert_eq!((counts.get(), fixture.readback().1), ((0, 0), 0));
+        c.cancel();
+        assert!(watch.upgrade().is_none() && c.overlay_snapshot().stage.is_none());
+    }
+
+    // Start with W1 alone. The first readable field can precede the first HUD
+    // frame or arrive one poll later, after recording has started.
+    pub(crate) fn window_refusal_refresh(mut layout: impl FnMut(crate::status_overlay::Snapshot)) {
+        use crate::status_overlay::{CaptureStage, Stage, TargetHint, Visibility};
+        use std::rc::Rc;
+        let app = ApplicationTarget {
+            pid: crate::acceptance::tests::preferences().orca_pid,
+            bundle: "com.example.Editor".into(),
+        };
+        let identity = ["AXFocusedUIElement", "AXFocusedWindow"];
+        for (delayed, enabled) in [(false, true), (true, true), (false, false)] {
+            let mut c = Controller::new();
+            c.automatic = true;
+            let fixture = crate::delivery::AcceptanceFixture::window_only_refusal();
+            let initial = fixture.readback();
+            let counts = Rc::new(std::cell::Cell::new((0, 0)));
+            assert!(fixture.take_focus_reads().is_empty());
+            c.start_gui_with(
+                GuiStartOrigin::Shortcut(Some(&app)),
+                |_| (true, true),
+                |delivery, _, original| fixture.begin_shortcut(delivery, original, counts.clone()),
+                |_, _, _| {},
+            );
+            assert_eq!(
+                fixture.take_focus_reads(),
+                ["AXFocusedWindow", "AXFocusedUIElement"]
+            );
+            assert!(c.delivery.capture_failed() && c.shortcut_focus.upgrade().is_none());
+            assert_eq!(c.delivery.failure_stage(), Some("focus"));
+            let watch = Rc::downgrade(c.shortcut_watch.as_ref().unwrap());
+            let generation = c.state.generation();
+            let mut visibility = Visibility::default();
+            let mut now = Instant::now();
+            if delayed {
+                c.observe_shortcut_at(now, || enabled);
+                let pending = c.overlay_snapshot();
+                assert_eq!(visibility.observe(pending, enabled), Some(Stage::Preparing));
+                assert!(pending.focus.unwrap().field.is_none());
+                assert_eq!(fixture.take_focus_reads(), identity);
+                now += Duration::from_millis(300);
+                c.capture_started(generation, false, None, None);
+            }
+            fixture.show_field(true);
+            fixture.field_bounds(520., 0., 400., 82.);
+            c.observe_shortcut_at(now, || enabled);
+            let snapshot = c.overlay_snapshot();
+            assert_eq!(snapshot.origin_pid, Some(app.pid));
+            assert_eq!(snapshot.generation, generation);
+            assert_eq!(snapshot.hint, Some(TargetHint::Unavailable));
+            let stage = if delayed {
+                Stage::Capture(CaptureStage::Recording)
+            } else {
+                Stage::Preparing
+            };
+            assert_eq!(
+                visibility.observe(snapshot, enabled),
+                enabled.then_some(stage)
+            );
+            if enabled {
+                assert_eq!(
+                    fixture.take_focus_reads(),
+                    [
+                        "AXFocusedUIElement",
+                        "AXFocusedWindow",
+                        "AXPosition",
+                        "AXSize"
+                    ]
+                );
+                layout(snapshot);
+            } else {
+                assert_eq!(fixture.take_focus_reads(), identity);
+                assert!(snapshot.focus.unwrap().field.is_none());
+                assert!(visibility.observe(snapshot, true).is_none());
+            }
+            fixture.change_focus();
+            fixture.field_bounds(0., 0., 180., 35.);
+            c.observe_shortcut_at(now + Duration::from_millis(299), || enabled);
+            assert!(fixture.take_focus_reads().is_empty());
+            if !delayed {
+                c.capture_started(generation, false, None, None);
+            }
+            c.observe_shortcut_at(now + Duration::from_millis(300), || enabled);
+            let next = c.overlay_snapshot();
+            assert_eq!(next.hint, Some(TargetHint::Unavailable));
+            assert_eq!(
+                next.focus.unwrap().field.map(|r| r.size.height),
+                enabled.then_some(35.)
+            );
+            assert_eq!(
+                snapshot.focus.unwrap().field.map(|r| r.size.height),
+                enabled.then_some(82.)
+            );
+            assert!(c.shortcut_focus.upgrade().is_none() && !c.delivery.has_pending());
+            c.delivery.deliver("测", true);
+            assert_eq!(c.delivery.receipt().submitted_operations, 0);
+            c.cancel();
+            let cancelled = c.overlay_snapshot();
+            assert!(
+                watch.upgrade().is_none() && cancelled.stage.is_none() && cancelled.focus.is_none()
+            );
+            assert!(visibility.observe(cancelled, enabled).is_none());
+            assert!(visibility.observe(snapshot, enabled).is_none());
+            assert_eq!((counts.get(), fixture.readback()), ((0, 0), initial));
+        }
+    }
+
     fn gui_delivery_without_devices() {
         use crate::delivery::model::{
             Failure as InputFailure, ReplacementFailure, Snapshot, Target, TextRange, byte_range,
         };
-        use crate::status_overlay::{CaptureStage, Stage};
+        use crate::status_overlay::{CaptureStage, Stage, TargetHint};
         use std::{cell::RefCell, rc::Rc};
         use voiceport_control::DeliveryState;
 
         struct ReceiverState {
             snapshot: Snapshot,
-            focused: bool,
+            failure: Option<InputFailure>,
             write_error: bool,
             writes: usize,
         }
@@ -3770,8 +4118,8 @@ pub(crate) mod stop_failure_regression {
         impl Target for Receiver {
             fn read(&mut self) -> Result<Snapshot, InputFailure> {
                 let receiver = self.0.borrow();
-                if !receiver.focused {
-                    return Err(InputFailure::FocusElementChanged);
+                if let Some(failure) = receiver.failure {
+                    return Err(failure);
                 }
                 Ok(receiver.snapshot.clone())
             }
@@ -3808,7 +4156,7 @@ pub(crate) mod stop_failure_regression {
                         length: 1,
                     },
                 },
-                focused: true,
+                failure: None,
                 write_error: false,
                 writes: 0,
             }))
@@ -3848,6 +4196,553 @@ pub(crate) mod stop_failure_regression {
             c.poll();
         }
 
+        // Same app and two otherwise identical receivers. Only the original
+        // capture for this generation may receive a final, never a stale callback.
+        {
+            let mut c = Controller::new();
+            c.language = "zh".into();
+            let (outgoing, results) = mpsc::channel();
+            let (jobs, incoming) = mpsc::sync_channel(1);
+            c.worker = Some(Worker { jobs, results });
+            let app = ApplicationTarget {
+                pid: 42,
+                bundle: "test.editor".into(),
+            };
+            let fields = [receiver(), receiver()];
+            c.automatic = true;
+            c.transcript = "原结果".into();
+            fields[0].borrow_mut().failure = Some(InputFailure::Accessibility);
+            assert!(
+                c.prepare_gui_start(
+                    GuiStartOrigin::Shortcut(Some(&app)),
+                    None,
+                    |delivery, _, _| delivery.begin_fixture(Box::new(Receiver(fields[0].clone()))),
+                    |_| None
+                )
+                .is_none()
+            );
+            assert_eq!(c.state.phase, Phase::Failed);
+            assert_eq!(c.transcript, "原结果");
+            assert_eq!(c.overlay_snapshot().stage, Some(Stage::StartRejected));
+            assert_eq!(c.overlay_snapshot().hint, Some(TargetHint::Permission));
+            c.capture_failure_until = Some(Instant::now());
+            assert!(c.overlay_snapshot().stage.is_none());
+            for failure in [
+                InputFailure::FocusElementChanged,
+                InputFailure::Accessibility,
+            ] {
+                let (generation, _) = c
+                    .prepare_gui_start(
+                        GuiStartOrigin::Shortcut(Some(&app)),
+                        None,
+                        |delivery, _, _| delivery.begin_delayed_fixture(failure),
+                        |_| None,
+                    )
+                    .unwrap();
+                let mut visibility = crate::status_overlay::Visibility::default();
+                let initial = c.overlay_snapshot();
+                assert_eq!(initial.hint, Some(TargetHint::Unconfirmed));
+                assert_eq!(visibility.observe(initial, true), Some(Stage::Preparing));
+                c.capture_trace = Some(AudioTrace::new(generation, Origin::Shortcut, None));
+                c.capture_started(generation, false, None, None);
+                assert_eq!(
+                    visibility.observe(c.overlay_snapshot(), true),
+                    Some(Stage::Capture(CaptureStage::Recording))
+                );
+                c.poll_delivery();
+                assert!(c.delivery.capture_failed());
+                if failure == InputFailure::FocusElementChanged {
+                    assert!(c.overlay_snapshot().stage.is_none());
+                    assert!(visibility.observe(c.overlay_snapshot(), true).is_none());
+                    assert!(visibility.observe(initial, true).is_none());
+                    assert!(c.state.transcribe());
+                    c.active = Some(ActiveJob {
+                        generation,
+                        cancel: CancellationToken::new(),
+                        custody: Custody::default(),
+                        _recording: None,
+                    });
+                    finish(&mut c, &outgoing, generation, "保留换窗结果");
+                    assert_eq!(c.transcript, "保留换窗结果");
+                    assert_eq!(c.delivery.receipt().submitted_operations, 0);
+                } else {
+                    assert!(!c.recorded_source.is_local());
+                    assert_eq!(c.overlay_snapshot().hint, Some(TargetHint::Unavailable));
+                    c.events_tx
+                        .send((generation, AudioEvent::Partial("保留预览".into())))
+                        .unwrap();
+                    c.events_tx
+                        .send((generation, AudioEvent::Failed("合成采集故障".into())))
+                        .unwrap();
+                    c.poll();
+                    assert_eq!(c.state.phase, Phase::Failed);
+                    assert_eq!(c.transcript, "保留预览");
+                    assert_eq!(
+                        c.gui_dictation_receipt().unwrap().transcription,
+                        TranscriptionState::Failed
+                    );
+                    assert_eq!(c.delivery.failure_stage(), Some("accessibility"));
+                    assert_eq!(c.overlay_snapshot().hint, None);
+                    assert_eq!(
+                        visibility.observe(c.overlay_snapshot(), true),
+                        Some(Stage::CaptureFailed(AudioStage::Recording))
+                    );
+                    c.capture_failure_until = Some(Instant::now());
+                    assert!(c.overlay_snapshot().stage.is_none());
+                }
+            }
+            // Key-down can return just A or just W1. After refusal, only a
+            // fresh match of A may establish the missing window identity.
+            for (field_first, gap) in [(true, false), (true, true), (false, false), (false, true)] {
+                let fixture = if field_first {
+                    let field = crate::delivery::AcceptanceFixture::read_only(900.);
+                    field.hide_window();
+                    field
+                } else {
+                    crate::delivery::AcceptanceFixture::window_only_refusal()
+                };
+                let counts = Rc::new(std::cell::Cell::new((0, 0)));
+                let (generation, _) = c
+                    .prepare_gui_start(
+                        GuiStartOrigin::Shortcut(Some(&app)),
+                        None,
+                        |delivery, _, original| {
+                            fixture.begin_shortcut(delivery, original, counts.clone())
+                        },
+                        |_| None,
+                    )
+                    .unwrap();
+                assert!(c.delivery.capture_failed() && c.shortcut_focus.upgrade().is_none());
+                let watch = Rc::downgrade(c.shortcut_watch.as_ref().unwrap());
+                let mut visibility = crate::status_overlay::Visibility::default();
+                c.capture_started(generation, false, None, None);
+                let mut now = Instant::now();
+                let mut observe = |visible: bool, height: Option<f64>| {
+                    c.observe_shortcut_at(now, || true);
+                    now += Duration::from_millis(300);
+                    let snapshot = c.overlay_snapshot();
+                    assert_eq!(visibility.observe(snapshot, true).is_some(), visible);
+                    assert_eq!(snapshot.hint, visible.then_some(TargetHint::Unavailable));
+                    assert_eq!(snapshot.focus.is_some(), visible);
+                    if let Some(geometry) = snapshot.focus {
+                        assert!(!geometry.matched && geometry.caret.is_none());
+                        assert_eq!(geometry.field.map(|r| r.size.height), height);
+                    }
+                };
+                if field_first {
+                    if gap {
+                        fixture.show_field(false);
+                        fixture.other_window(true);
+                        observe(true, None); // Unrelated W2 must not be claimed.
+                        fixture.show_field(true);
+                    }
+                    fixture.other_window(false);
+                    observe(true, Some(900.));
+                    if gap {
+                        fixture.resize_read_only(860.);
+                        observe(true, Some(860.));
+                    }
+                } else {
+                    observe(true, None); // W1 confirmed, AXCannotComplete for the field.
+                    if gap {
+                        fixture.show_field(true);
+                        fixture.field_bounds(520., 0., 400., 82.);
+                        fixture.hide_window();
+                        observe(true, None); // No W1 match, no anonymous geometry.
+                        fixture.other_window(false);
+                        observe(true, Some(82.));
+                        fixture.change_focus();
+                        fixture.field_bounds(0., 0., 180., 35.);
+                        observe(true, Some(35.)); // B replaces only the exclusion.
+                    }
+                }
+                fixture.show_field(false);
+                if gap {
+                    fixture.hide_window();
+                    observe(true, Some(if field_first { 860. } else { 35. }));
+                }
+                if gap && !field_first {
+                    fixture.show_field(true);
+                    fixture.field_bounds(0., 0., 900., 800.);
+                }
+                assert!(fixture.take_focus_reads().is_empty());
+                fixture.other_window(true);
+                observe(false, None);
+                assert_eq!(
+                    fixture.take_focus_reads(),
+                    ["AXFocusedUIElement", "AXFocusedWindow"]
+                );
+                fixture.other_window(false);
+                fixture.show_field(true);
+                observe(false, None);
+                assert!(fixture.take_focus_reads().is_empty());
+                assert!(c.state.transcribe());
+                c.active = Some(ActiveJob {
+                    generation,
+                    cancel: CancellationToken::new(),
+                    custody: Custody::default(),
+                    _recording: None,
+                });
+                finish(&mut c, &outgoing, generation, "保留结果");
+                assert_eq!(c.transcript, "保留结果");
+                assert!(watch.upgrade().is_none() && c.overlay_snapshot().stage.is_none());
+                assert_eq!(c.delivery.receipt().submitted_operations, 0);
+                assert_eq!((counts.get(), fixture.readback().1), ((0, 0), 0));
+            }
+            println!(
+                "gui-delivery: field-first and window-only refusals dismissed on window change, no adoption or writes, result retained"
+            );
+            // The delivery monitor is the only long-lived owner of the pin.
+            // Test each first failure before the next HUD refresh, including
+            // Partial and the synchronous stop flush that run before idle().
+            #[derive(Clone, Copy, PartialEq)]
+            enum Exit {
+                Idle,
+                Partial,
+                Stop,
+            }
+            #[derive(Clone, Copy, PartialEq)]
+            enum Move {
+                Stay,
+                Field,
+                Window,
+                DuringTranscription,
+            }
+            let temp = tempfile::tempdir().unwrap();
+            let store = Storage::at(temp.path().canonicalize().unwrap().join(NAMESPACE));
+            for (terminal, exit) in [
+                (true, Exit::Idle),
+                (true, Exit::Partial),
+                (true, Exit::Stop),
+                (false, Exit::Partial),
+                (false, Exit::Stop),
+            ] {
+                for movement in [
+                    Move::Stay,
+                    Move::Field,
+                    Move::Window,
+                    Move::DuringTranscription,
+                ] {
+                    let fixture = if terminal {
+                        crate::delivery::AcceptanceFixture::shortcut_terminal()
+                    } else {
+                        crate::delivery::AcceptanceFixture::missing_field(false, false)
+                    };
+                    let counts = Rc::new(std::cell::Cell::new((0, 0)));
+                    let (generation, _) = c
+                        .prepare_gui_start(
+                            GuiStartOrigin::Shortcut(Some(&app)),
+                            None,
+                            |delivery, _, original| {
+                                fixture.begin_shortcut(delivery, original, counts.clone())
+                            },
+                            |_| None,
+                        )
+                        .unwrap();
+                    c.capture_started(generation, false, None, None);
+                    assert!(c.recorded_output.is_identity() && c.recorded_menu.is_none());
+                    assert_eq!(
+                        c.delivery.method(),
+                        Some(if terminal {
+                            "terminal"
+                        } else {
+                            "clipboard_final"
+                        })
+                    );
+                    let weak = c.shortcut_focus.clone();
+                    let watch = Rc::downgrade(c.shortcut_watch.as_ref().unwrap());
+                    assert_eq!(weak.strong_count(), 1);
+                    let mut visibility = crate::status_overlay::Visibility::default();
+                    let recording = Stage::Capture(CaptureStage::Recording);
+                    let initial = c.overlay_snapshot();
+                    assert_eq!(visibility.observe(initial, true), Some(recording));
+                    let mut now = Instant::now();
+                    if terminal {
+                        crate::delivery::AcceptanceFixture::select_first_character();
+                    } else {
+                        fixture.show_field(true);
+                    }
+                    // poll_dictation observes first. One Partial also arrives
+                    // during the 300 ms gap and discovers A in verify() itself.
+                    if !(exit == Exit::Partial && movement == Move::Stay) {
+                        c.observe_shortcut_at(now, || true);
+                        assert_eq!(c.overlay_snapshot().hint, Some(TargetHint::Unavailable));
+                    }
+                    match exit {
+                        Exit::Idle => c.poll_delivery(),
+                        Exit::Partial => {
+                            c.events_tx
+                                .send((generation, AudioEvent::Partial("预览".into())))
+                                .unwrap();
+                            c.poll();
+                            assert_eq!(c.transcript, "预览");
+                        }
+                        Exit::Stop => {
+                            let (recorder, _, _) = stop_failure_fixture::recorder(
+                                &store,
+                                generation,
+                                c.events_tx.clone(),
+                                Input::Valid,
+                            );
+                            c.recorder = recorder;
+                            c.stop();
+                            assert_eq!(c.state.phase, Phase::Transcribing);
+                            assert_eq!(incoming.try_recv().unwrap().generation, generation);
+                        }
+                    }
+                    assert_eq!(
+                        c.delivery.failure_stage(),
+                        Some(if terminal { "selection" } else { "focus" })
+                    );
+                    assert!(!c.delivery.original_focus_unavailable());
+                    assert!(weak.upgrade().is_none() && !c.delivery.has_pending());
+                    assert!(watch.upgrade().is_some());
+                    c.observe_shortcut_at(now, || true);
+                    let refused = c.overlay_snapshot();
+                    let current = if exit == Exit::Stop {
+                        Stage::Transcribing
+                    } else {
+                        recording
+                    };
+                    assert_eq!(visibility.observe(refused, true), Some(current));
+                    assert_eq!(
+                        refused.hint,
+                        (exit != Exit::Stop).then_some(TargetHint::Unavailable)
+                    );
+                    assert!(refused.focus.is_some_and(|geometry| !geometry.matched));
+                    let mut lost = false;
+                    for stage in [recording, Stage::Transcribing] {
+                        if exit == Exit::Stop && stage == recording {
+                            continue;
+                        }
+                        if stage == Stage::Transcribing && exit != Exit::Stop {
+                            assert!(c.state.transcribe());
+                        }
+                        let switch = match movement {
+                            Move::Stay => false,
+                            Move::DuringTranscription => stage == Stage::Transcribing,
+                            Move::Field | Move::Window => stage == current,
+                        };
+                        if switch {
+                            if movement == Move::Window {
+                                fixture.other_window(true);
+                            } else {
+                                fixture.change_focus();
+                            }
+                            lost = true;
+                        } else {
+                            fixture.show_field(false);
+                        }
+                        for restore in [false, true] {
+                            if restore {
+                                fixture.other_window(false);
+                                fixture.show_field(true);
+                            }
+                            now += Duration::from_millis(300);
+                            c.observe_shortcut_at(now, || true);
+                            c.poll();
+                            c.observe_shortcut_at(now, || true);
+                            let snapshot = c.overlay_snapshot();
+                            assert_eq!(snapshot.stage, (!lost).then_some(stage));
+                            assert_eq!(
+                                visibility.observe(snapshot, true),
+                                (!lost).then_some(stage)
+                            );
+                            if lost {
+                                assert!(visibility.observe(initial, true).is_none());
+                            }
+                        }
+                    }
+                    if exit != Exit::Stop {
+                        c.active = Some(ActiveJob {
+                            generation,
+                            cancel: CancellationToken::new(),
+                            custody: Custody::default(),
+                            _recording: None,
+                        });
+                    }
+                    finish(&mut c, &outgoing, generation, "保留结果");
+                    assert_eq!(c.transcript, "保留结果");
+                    assert!(watch.upgrade().is_none() && c.overlay_snapshot().stage.is_none());
+                    assert_eq!(c.delivery.receipt().submitted_operations, 0);
+                    let (text, posts, _) = fixture.readback();
+                    assert_eq!(
+                        (text.as_str(), posts, counts.get()),
+                        (if terminal { "甲乙丙" } else { "" }, 0, (0, 0))
+                    );
+                }
+            }
+            println!(
+                "gui-delivery: idle, Partial and stop flush released delivery before refresh, no retarget or revival"
+            );
+            // No field at key-down or in the bounded descendant scan. Switch
+            // immediately after W1, or reveal A before/after recording starts.
+            #[derive(Clone, Copy, PartialEq)]
+            enum Change {
+                Window,
+                None,
+                Field,
+                FieldThenGap,
+            }
+            for display in [false, true] {
+                for (delayed, change) in [
+                    (true, Change::Window),
+                    (false, Change::Window),
+                    (true, Change::Field),
+                    (false, Change::None),
+                    (false, Change::Field),
+                    (false, Change::FieldThenGap),
+                ] {
+                    let switch = change == Change::Window;
+                    let late = matches!(change, Change::Field | Change::FieldThenGap);
+                    let disappears = change == Change::FieldThenGap;
+                    let fixture =
+                        crate::delivery::AcceptanceFixture::missing_field(delayed, switch);
+                    let counts = Rc::new(std::cell::Cell::new((0, 0)));
+                    let (generation, _) = c
+                        .prepare_gui_start(
+                            GuiStartOrigin::Shortcut(Some(&app)),
+                            None,
+                            |delivery, _, original| {
+                                fixture.begin_shortcut(delivery, original, counts.clone())
+                            },
+                            |_| None,
+                        )
+                        .unwrap();
+                    let snapshot = c.overlay_snapshot();
+                    let unavailable = Some(TargetHint::Unavailable);
+                    let uncertain = Some(TargetHint::Unconfirmed);
+                    assert_eq!(snapshot.hint, if switch { unavailable } else { uncertain });
+                    assert_eq!(snapshot.focus.is_none(), switch);
+                    assert_eq!(c.delivery.failure_stage(), switch.then_some("focus"));
+                    assert_eq!(c.delivery.preparing_input(), delayed && !switch);
+                    assert_eq!(c.delivery.uses_clipboard(), !delayed && !switch);
+                    let now = Instant::now();
+                    if disappears {
+                        fixture.show_field(true);
+                        c.observe_shortcut_at(now, || display);
+                        assert_eq!(c.overlay_snapshot().hint, unavailable);
+                    }
+                    c.capture_started(generation, false, None, None);
+                    if late {
+                        fixture.show_field(!disappears);
+                    }
+                    c.observe_shortcut_at(now + Duration::from_millis(300), || display);
+                    if late {
+                        assert_eq!(
+                            c.overlay_snapshot().hint,
+                            if delayed { uncertain } else { unavailable }
+                        );
+                    }
+                    c.poll_delivery();
+                    let blocked = switch || (!delayed && late);
+                    let hint = if blocked {
+                        unavailable
+                    } else if delayed {
+                        Some(TargetHint::Field)
+                    } else {
+                        uncertain
+                    };
+                    assert_eq!(c.overlay_snapshot().hint, hint);
+                    if late && !delayed {
+                        assert!(
+                            c.message.contains("无法自动写入") && c.message.contains("面板复制")
+                        );
+                        assert!(!c.message.contains("粘贴"));
+                    }
+                    assert_eq!(counts.get(), (0, 0));
+                    assert_eq!(fixture.readback().1, 0);
+                    assert!(c.state.transcribe());
+                    c.active = Some(ActiveJob {
+                        generation,
+                        cancel: CancellationToken::new(),
+                        custody: Custody::default(),
+                        _recording: None,
+                    });
+                    finish(&mut c, &outgoing, generation, "测");
+                    c.poll_delivery();
+                    assert_eq!(c.transcript, "测");
+                    let pasted = usize::from(!delayed && !blocked);
+                    assert_eq!(counts.get(), (pasted, pasted));
+                    let (text, received, _) = fixture.readback();
+                    assert_eq!(received, usize::from(delayed && !blocked));
+                    assert_eq!(text, if received == 1 { "测" } else { "" });
+                    assert_eq!(
+                        c.delivery.receipt().submitted_operations,
+                        usize::from(!blocked)
+                    );
+                    assert_eq!(c.delivery.receipt().confirmed_operations, received);
+                    assert!(!c.delivery.has_pending());
+                }
+            }
+            for (round, index) in [0, 1, 0, 1, 0, 1, 0, 1].into_iter().enumerate() {
+                c.automatic = round != 5;
+                let field = &fields[index];
+                let pin = Rc::new(crate::delivery::ShortcutFocus::default());
+                let (generation, _) = c
+                    .prepare_gui_start(
+                        GuiStartOrigin::Shortcut(Some(&app)),
+                        None,
+                        |delivery, expected, original| {
+                            original.shortcut = Some(pin.clone());
+                            assert_eq!(expected, Some(&app));
+                            assert_ne!(round, 5);
+                            field.borrow_mut().failure = match round {
+                                2 => Some(InputFailure::Disabled),
+                                6 => Some(InputFailure::FocusElementChanged), // key-down A, capture B
+                                _ => None,
+                            };
+                            delivery.begin_fixture(Box::new(Receiver(field.clone())))
+                        },
+                        |_| None,
+                    )
+                    .unwrap();
+                let hint = match round {
+                    2 | 6 => Some(TargetHint::Unavailable),
+                    5 => Some(TargetHint::PanelOnly),
+                    _ => Some(TargetHint::Field),
+                };
+                assert_eq!(c.overlay_snapshot().hint, hint);
+                assert_eq!(c.overlay_snapshot().stage, Some(Stage::Preparing));
+                assert_eq!(c.overlay_snapshot().generation, generation);
+                assert_eq!(
+                    c.overlay_snapshot().focus.is_some(),
+                    !matches!(round, 2 | 5 | 6)
+                );
+                c.capture_started(generation, false, None, None);
+                if round == 3 {
+                    field.borrow_mut().failure = Some(InputFailure::FocusElementChanged);
+                }
+                if matches!(round, 4 | 5) {
+                    c.cancel();
+                } else {
+                    assert!(c.state.transcribe());
+                    assert_eq!(c.overlay_snapshot().hint, None);
+                    if !matches!(round, 2 | 6) {
+                        assert!(c.overlay_snapshot().focus.is_some());
+                        assert!(c.shortcut_focus.ptr_eq(&Rc::downgrade(&pin)));
+                    }
+                    c.active = Some(ActiveJob {
+                        generation,
+                        cancel: CancellationToken::new(),
+                        custody: Custody::default(),
+                        _recording: None,
+                    });
+                    finish(&mut c, &outgoing, generation, "合成");
+                    assert_eq!(c.transcript, "合成");
+                }
+                assert!(c.overlay_snapshot().hint.is_none());
+                field.borrow_mut().failure = None;
+                assert_eq!(fields[0].borrow().writes, 1);
+                assert_eq!(
+                    fields[1].borrow().writes,
+                    usize::from(round >= 1) + usize::from(round == 7)
+                );
+            }
+            println!(
+                "gui-delivery: shortcut hint generations, two fields, lost focus, cancel and panel-only passed"
+            );
+        }
         let mut c = Controller::new();
         let (outgoing, results) = mpsc::channel();
         let (jobs, _incoming) = mpsc::sync_channel(1);
@@ -3936,7 +4831,9 @@ pub(crate) mod stop_failure_regression {
                 "menu-target-lost" => c
                     .delivery
                     .block_menu_delivery(crate::delivery::model::Failure::FocusApplicationChanged),
-                "focus-change" => receiver.borrow_mut().focused = false,
+                "focus-change" => {
+                    receiver.borrow_mut().failure = Some(InputFailure::FocusElementChanged)
+                }
                 "user-edit" => receiver.borrow_mut().snapshot.text = "A用户B".into(),
                 "unknown-write" => receiver.borrow_mut().write_error = true,
                 _ => {}
@@ -4180,7 +5077,7 @@ pub(crate) mod stop_failure_regression {
                         length: 1,
                     },
                 },
-                focused: true,
+                failure: None,
                 write_error: false,
                 writes: 0,
             }));
@@ -4835,6 +5732,7 @@ pub(crate) mod stop_failure_regression {
                 menu_terminal_stop();
                 #[cfg(debug_assertions)]
                 {
+                    super::recent_dictations::fixture::verify_refused_shortcut_history();
                     super::recent_dictations::fixture::verify_update_result_protection();
                     super::dictation_workflow_tests::verify_manual_scene_history_and_repaste(true);
                 }

@@ -55,14 +55,27 @@ impl Delegate {
 
     /// Consume releases before the controller polls permissions or the app
     /// retries a foreground handoff. Neither may begin after an observed up.
-    pub(super) fn poll_shortcut(&self) {
-        if self.ivars().shortcut_mode.get() != ShortcutMode::Hold {
+    pub(super) fn poll_shortcut(&self) -> bool {
+        if self.ivars().shortcut_mode.get() == ShortcutMode::Hold {
+            self.poll_held_events(self.active_shortcut_stroke());
+            return true;
+        }
+        // A Toggle cancellation must run before either a foreground retry or
+        // an already queued permission success can start the microphone.
+        let pending = self.ivars().pending_hotkey.borrow().is_some();
+        let preparing = self
+            .ivars()
+            .controller
+            .borrow()
+            .as_ref()
+            .is_some_and(|c| c.state.phase == Phase::Permissions);
+        if pending || preparing {
+            self.poll_toggle_shortcut();
             if let Some(press) = self.ivars().pending_hotkey.take() {
                 self.route_hotkey(press, false, false);
             }
-            return;
         }
-        self.poll_held_events(self.active_shortcut_stroke());
+        pending || preparing
     }
 
     fn active_shortcut_stroke(&self) -> Option<Stroke> {
@@ -99,6 +112,7 @@ impl Delegate {
 
     pub(super) fn poll_dictation(&self, controller: &mut Controller) {
         self.sync_first_run_practice(controller);
+        controller.observe_shortcut(status_overlay::enabled);
         controller.poll_with_start_gate(|generation| {
             self.hold_start_allowed(generation, || self.active_shortcut_stroke())
         });
@@ -170,6 +184,9 @@ impl Delegate {
         if let Some(hotkey) = self.ivars().hotkey.borrow().as_ref() {
             hotkey.active_stroke(self.ivars().shortcut_binding.get());
         }
+        // Two distinct toggles can both arrive while the controller is still
+        // idle. Cancel that pending pair before either can request permissions.
+        let mut pending: Option<KeyPress> = None;
         loop {
             let event = self
                 .ivars()
@@ -177,18 +194,59 @@ impl Delegate {
                 .borrow()
                 .as_ref()
                 .and_then(|rx| rx.try_recv().ok());
-            match event {
-                Some(HotKeyEvent::Press(press)) => {
-                    self.handle_press(press, false);
-                    break;
+            let Some(event) = event else {
+                break;
+            };
+            let HotKeyEvent::Press(press) = event else {
+                continue;
+            };
+            if let Some(first) = pending.take() {
+                if first.stroke != press.stroke
+                    && first
+                        .binding
+                        .as_ref()
+                        .zip(press.binding.as_ref())
+                        .is_some_and(|(a, b)| {
+                            a.start
+                                && b.start
+                                && a.generation == b.generation
+                                && a.automatic == b.automatic
+                        })
+                {
+                    continue;
                 }
-                Some(HotKeyEvent::Release(_)) => {} // Toggle has no key-up action.
-                None => break,
+                self.handle_press(first, false);
             }
+            if self.ivars().pending_hotkey.borrow().is_some() {
+                self.handle_press(press, false);
+            } else {
+                pending = Some(press);
+            }
+        }
+        if let Some(press) = pending {
+            self.handle_press(press, false);
         }
     }
 
+    fn press_current(&self, event: &KeyPress) -> bool {
+        event.binding.as_ref().is_none_or(|binding| {
+            self.ivars().controller.try_borrow().is_ok_and(|slot| {
+                slot.as_ref().is_some_and(|c| {
+                    c.state.accepts(binding.generation)
+                        && if binding.start {
+                            !c.busy() && c.automatic == binding.automatic
+                        } else {
+                            c.shortcut_can_stop()
+                        }
+                })
+            })
+        })
+    }
+
     fn handle_press(&self, event: KeyPress, held_mode: bool) {
+        if !self.press_current(&event) {
+            return;
+        }
         if self.ivars().quitting.get()
             || self.settings_locked()
             || self.ivars().permission_rx.borrow().is_some()
@@ -206,9 +264,13 @@ impl Delegate {
         let mut start = false;
         let mut automatic = false;
         self.with_controller(|c| {
-            if c.state.phase == Phase::Recording || c.opening_microphone() {
+            if c.shortcut_can_stop() {
                 if !held_mode {
-                    c.stop();
+                    if c.state.phase == Phase::Permissions && !c.opening_microphone() {
+                        c.cancel();
+                    } else {
+                        c.stop();
+                    }
                 }
             } else {
                 start = !c.busy();
@@ -329,10 +391,26 @@ impl Delegate {
         if let Some(trace) = self.ivars().last_start_trace.borrow_mut().as_mut() {
             trace["outcome"] = code.into();
         }
-        self.start_with_trace(c, |c| c.reject_start(message));
+        self.start_with_trace(c, |c| {
+            if matches!(
+                code,
+                "missing_keypress_target"
+                    | "target_exited"
+                    | "focus_changed_after_keypress"
+                    | "activation_denied"
+                    | "self_at_keypress"
+            ) {
+                c.reject_shortcut_target(message);
+            } else {
+                c.reject_start(message);
+            }
+        });
     }
 
     fn route_hotkey(&self, event: KeyPress, first: bool, held_mode: bool) {
+        if !first && !self.press_current(&event) {
+            return;
+        }
         if self.ivars().quitting.get()
             || self.settings_locked()
             || self.ivars().permission_rx.borrow().is_some()
@@ -367,7 +445,10 @@ impl Delegate {
                 if let Some(target) = event.target {
                     self.with_controller(|c| {
                         self.start_from_press(c, event.stroke, held_mode, |c| {
-                            c.start_from_shortcut(Some(&target))
+                            c.start_from_press(
+                                &target,
+                                event.binding.and_then(|binding| binding.focus),
+                            )
                         });
                     });
                 }
@@ -435,11 +516,125 @@ pub(super) fn isolated_event_regression(mtm: MainThreadMarker) {
     let stroke = Stroke::fixture_stroke(1);
     let old_stroke = Stroke::fixture_stroke(0);
     let press = || KeyPress {
+        binding: None,
         stroke,
         at: std::time::Instant::now(),
         application: None,
         target: None,
     };
+    #[cfg(debug_assertions)]
+    {
+        use std::rc::Rc;
+        // Exercise the registered listener before queue consumption, without
+        // registering a system shortcut or touching a foreground application.
+        let (sender, events) = std::sync::mpsc::channel();
+        let pin = Rc::new(crate::delivery::ShortcutFocus::default());
+        let observed = pin.clone();
+        let hotkey = delegate.dictation_hotkey(sender, move |pid| {
+            assert_eq!(pid, 42);
+            Some(observed.clone())
+        });
+        for automatic in [true, false] {
+            delegate.with_controller(|c| c.automatic = automatic);
+            let mut down = press();
+            down.target = Some(ApplicationTarget {
+                pid: 42,
+                bundle: "test.editor".into(),
+            });
+            hotkey.fixture_press(down);
+            let HotKeyEvent::Press(queued) = events.try_recv().unwrap() else {
+                unreachable!()
+            };
+            assert_eq!(
+                queued
+                    .binding
+                    .unwrap()
+                    .focus
+                    .is_some_and(|focus| Rc::ptr_eq(&focus, &pin)),
+                automatic
+            );
+        }
+        delegate.with_controller(|c| c.automatic = true);
+        let guard = Delegate::new(mtm);
+        let mut c = Controller::new();
+        c.automatic = true;
+        let generation = c.state.begin().unwrap();
+        assert!(c.state.permissions(generation, true));
+        guard.ivars().controller.replace(Some(c));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let listener = guard.dictation_hotkey(tx, |_| panic!("busy press must not capture"));
+        listener.fixture_press(press());
+        let HotKeyEvent::Press(stop) = rx.try_recv().unwrap() else {
+            unreachable!()
+        };
+        assert!(guard.press_current(&stop));
+        guard.with_controller(|c| assert!(c.state.transcribe()));
+        listener.fixture_press(press());
+        guard.with_controller(|c| assert!(c.state.complete(generation, true, false)));
+        assert!(rx.try_recv().is_err()); // A busy press cannot turn into a new start.
+        assert!(!guard.press_current(&stop));
+        guard.with_controller(|c| {
+            let new = c.state.begin().unwrap();
+            assert!(c.state.permissions(new, true));
+        });
+        guard.handle_press(stop, false);
+        guard.with_controller(|c| assert_eq!(c.state.phase, Phase::Recording));
+        guard.with_controller(|c| c.state.cancel(true));
+        listener.fixture_press(press());
+        assert!(rx.try_recv().is_err());
+        guard.with_controller(|c| c.state.cancel(false));
+        listener.fixture_press(press());
+        let HotKeyEvent::Press(fresh) = rx.try_recv().unwrap() else {
+            unreachable!()
+        };
+        assert!(guard.press_current(&fresh));
+        guard.with_controller(|c| {
+            assert!(c.state.begin().is_some());
+        });
+        guard.handle_press(fresh, false);
+        guard.with_controller(|c| assert_eq!(c.state.phase, Phase::Permissions));
+        guard.ivars().shortcut_mode.set(ShortcutMode::Toggle);
+        guard.ivars().hotkey_rx.replace(Some(rx));
+        guard.with_controller(|c| {
+            c.state.cancel(false);
+            c.automatic = false;
+            c.language = "zh".into();
+        });
+        let toggle = |id| {
+            let mut edge = press();
+            edge.stroke = Stroke::fixture_stroke(id);
+            listener.fixture_press(edge);
+            listener.fixture_release(Stroke::fixture_stroke(id));
+        };
+        toggle(10);
+        toggle(11);
+        guard.poll_toggle_shortcut();
+        guard.with_controller(|c| {
+            assert_eq!(c.state.phase, Phase::Idle);
+            assert!(c.gui_dictation_receipt().is_none());
+            assert!(!c.audio_input_busy());
+            c.automatic = true;
+            c.transcript = "已有结果".into();
+        });
+        // An unbound press cannot start capture, even with the panel closed.
+        toggle(12);
+        guard.poll_toggle_shortcut();
+        guard.with_controller(|c| {
+            use crate::status_overlay::{Stage, TargetHint, Visibility};
+            assert_eq!(c.state.phase, Phase::Failed);
+            assert!(!c.audio_input_busy());
+            assert_eq!(c.transcript, "已有结果");
+            let snapshot = c.overlay_snapshot();
+            assert_eq!(snapshot.stage, Some(Stage::StartRejected));
+            assert_eq!(snapshot.hint, Some(TargetHint::NoTarget));
+            assert!(snapshot.focus.is_none() && snapshot.origin_pid.is_none());
+            assert!(Visibility::default().observe(snapshot, false).is_none());
+            assert_eq!(
+                Visibility::default().observe(snapshot, true),
+                snapshot.stage
+            );
+        });
+    }
     let promised = |c: &mut Controller| {
         assert!(c.state.begin().is_some());
     };
@@ -689,13 +884,60 @@ fn app_local_toggle_regression(mtm: MainThreadMarker) {
         delegate.ivars().controller.replace(Some(controller));
         let (tx, rx) = std::sync::mpsc::channel();
         delegate.ivars().hotkey_rx.replace(Some(rx));
-        tx.send(HotKeyEvent::Press(KeyPress {
+        let listener = delegate.dictation_hotkey(tx, |_| panic!("panel-only must not capture"));
+        if target.is_none() {
+            let toggle = |id| {
+                let stroke = Stroke::fixture_stroke(id);
+                listener.fixture_press(KeyPress {
+                    binding: None,
+                    stroke,
+                    at: Instant::now(),
+                    application: None,
+                    target: None,
+                });
+                listener.fixture_release(stroke);
+            };
+            toggle(5);
+            delegate.poll_toggle_shortcut();
+            let mut cancelled = 0;
+            delegate.with_controller(|c| {
+                assert_eq!(c.state.phase, Phase::Permissions);
+                cancelled = c.state.generation();
+            });
+            toggle(6);
+            assert!(delegate.poll_shortcut());
+            delegate.with_controller(|c| {
+                c.poll_with_capture(
+                    |_| true,
+                    |_, _, _, _| panic!("cancelled permission opened audio"),
+                );
+                assert_eq!(c.state.phase, Phase::Idle);
+                assert!(!c.audio_input_busy() && !c.busy());
+                assert!(!c.state.permissions(cancelled, true));
+            });
+            toggle(7);
+            delegate.poll_toggle_shortcut();
+            delegate.with_controller(|c| {
+                assert!(!c.state.permissions(cancelled, true));
+                c.poll_with_capture(|_| true, |_, _, _, _| Ok(false));
+                assert_eq!(c.state.phase, Phase::Recording);
+            });
+            toggle(8);
+            delegate.poll_toggle_shortcut();
+            delegate.with_controller(|c| {
+                assert_ne!(c.state.phase, Phase::Recording);
+                assert!(!c.audio_input_busy());
+            });
+            assert_eq!(backend.counts(), (0, 0, 0, 0));
+            asr.assert_no_job();
+        }
+        listener.fixture_press(KeyPress {
+            binding: None,
             at: Instant::now() - age,
             stroke: Stroke::fixture_stroke(1),
             application: application.cloned(),
             target: target.cloned(),
-        }))
-        .unwrap();
+        });
         delegate.poll_toggle_shortcut();
         delegate.with_controller(|c| match expected {
             Err(code) => {
