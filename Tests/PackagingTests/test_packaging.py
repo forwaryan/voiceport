@@ -219,6 +219,14 @@ class RealBundleTests(unittest.TestCase):
             if result.returncode:
                 raise AssertionError(f'package fixture failed (exit {result.returncode}):\n{result.stdout}\n{result.stderr}')
 
+    def test_both_release_executables_embed_all_pinned_gguf_libraries(self):
+        import preview_macos as preview
+        libraries = preview.pinned_gguf_libraries(ROOT)
+        for name in ('voiceport-app', 'voiceport'):
+            with self.subTest(name=name):
+                body = (self.app / 'Contents/MacOS' / name).read_bytes()
+                self.assertEqual(len(preview.gguf_path_spans(body, libraries)), 25)
+
     def test_actual_rust_test_package_routes_offline_cli_and_blocks_apply(self):
         # The owning verification entry point already holds the shared lock.
         run = subprocess.run
