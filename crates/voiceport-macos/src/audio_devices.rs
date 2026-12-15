@@ -1117,6 +1117,15 @@ enum InputEngine {
     Synthetic(fixture::Input),
 }
 
+pub(super) enum InputHealth {
+    TapInvalid,
+    InitialFrameExpired,
+    EngineStopped,
+    DeviceDisconnected,
+    DeviceUnverified,
+    FormatChanged,
+}
+
 fn validate_initial(format: &AVAudioFormat) -> Result<(), String> {
     super::validate_format(format).map_err(str::to_owned)
 }
@@ -1125,14 +1134,8 @@ impl OpenInput {
     pub fn select(
         preferred: Option<&str>,
         check: &impl Fn() -> Result<(), String>,
-    ) -> Result<InitialInput, String> {
-        Ok(Self::select_prepared(
-            preferred,
-            false,
-            check,
-            validate_initial,
-            || true,
-        )?)
+    ) -> Result<InitialInput, OpenError> {
+        Self::select_prepared(preferred, false, check, validate_initial, || true)
     }
 
     pub fn select_prepared<T>(
@@ -1452,18 +1455,33 @@ impl OpenInput {
     }
 
     fn matches(&self, device: &Device) -> bool {
+        self.input_health(device).is_ok()
+    }
+
+    fn input_health(&self, device: &Device) -> Result<(), InputHealth> {
         match &self.native {
             InputEngine::Native(input) => {
-                (unsafe { input.engine.isRunning() })
-                    && unit_device(&input.node).is_ok_and(|id| {
-                        id == device.id
-                            && alive(id) == Ok(true)
-                            && identity(id).as_ref() == Ok(&device.uid)
-                    })
-                    && unsafe { input.node.outputFormatForBus(0) } == self.format
+                if !unsafe { input.engine.isRunning() } {
+                    return Err(InputHealth::EngineStopped);
+                }
+                if unit_device(&input.node).ok() != Some(device.id) {
+                    return Err(InputHealth::DeviceUnverified);
+                }
+                match alive(device.id) {
+                    Ok(true) => {}
+                    Ok(false) => return Err(InputHealth::DeviceDisconnected),
+                    Err(_) => return Err(InputHealth::DeviceUnverified),
+                }
+                if identity(device.id).as_ref() != Ok(&device.uid) {
+                    return Err(InputHealth::DeviceUnverified);
+                }
+                if unsafe { input.node.outputFormatForBus(0) } != self.format {
+                    return Err(InputHealth::FormatChanged);
+                }
+                Ok(())
             }
             #[cfg(debug_assertions)]
-            InputEngine::Synthetic(input) => input.matches(),
+            InputEngine::Synthetic(input) => input.input_health(),
         }
     }
 
@@ -1519,9 +1537,10 @@ impl OpenInput {
     pub fn revoke_and_confirm_loss(&self, route: &Route) -> bool {
         let invalidated = !self.gate.is_valid();
         self.gate.close();
-        if invalidated {
-            return true;
-        }
+        invalidated || self.device_loss_observed(route)
+    }
+
+    pub(super) fn device_loss_observed(&self, route: &Route) -> bool {
         match &self.native {
             InputEngine::Native(_) => {
                 alive(route.device.id) == Ok(false)
@@ -1535,20 +1554,36 @@ impl OpenInput {
     }
 
     pub fn healthy(&mut self, route: &Route, force: bool) -> bool {
-        if !self.gate.is_valid() {
+        match self.check_health(route, force) {
+            Ok(()) => true,
             // First-frame expiry is a failed attempt, not an input disconnect.
-            return !force && self.gate.initial_expired();
+            Err(InputHealth::InitialFrameExpired) => !force,
+            Err(_) => false,
         }
+    }
+
+    pub(super) fn check_health(&mut self, route: &Route, force: bool) -> Result<(), InputHealth> {
+        self.check_tap()?;
         #[cfg(debug_assertions)]
         if let InputEngine::Synthetic(input) = &self.native {
             input.pulse(&self.gate, &self.format);
         }
         let now = Instant::now();
         if !force && now < self.next_check {
-            return true;
+            return Ok(());
         }
         self.next_check = now + Duration::from_millis(350);
-        self.matches(&route.device)
+        self.input_health(&route.device)
+    }
+
+    pub(super) fn check_tap(&self) -> Result<(), InputHealth> {
+        if self.gate.is_valid() {
+            Ok(())
+        } else if self.gate.initial_expired() {
+            Err(InputHealth::InitialFrameExpired)
+        } else {
+            Err(InputHealth::TapInvalid)
+        }
     }
 }
 
@@ -1615,7 +1650,8 @@ mod tests {
                     }
                     let initial = OpenInput::select(preferred, &|| Ok(()));
                     fixture::set_current(None);
-                    let initial = initial.unwrap_or_else(|error| panic!("{preferred:?}: {error}"));
+                    let initial = initial
+                        .unwrap_or_else(|error| panic!("{preferred:?}: {}", error.message()));
                     assert_eq!(initial.route.device.uid, preferred.unwrap_or("fixture-1"));
                     assert_eq!(initial.route.follows_default, preferred.is_none());
                     let failed_engine = u32::from(!binding);

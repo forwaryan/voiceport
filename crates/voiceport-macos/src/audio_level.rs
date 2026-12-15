@@ -2,7 +2,7 @@
 //! credentials, or transcription. Native input belongs to the audio worker.
 use super::{
     MAXIMUM_TAP_FRAMES, Recorder,
-    devices::{OpenInput, Route},
+    devices::{InputHealth, OpenError, OpenInput, Route},
     pcm_samples,
     worker::{Lane, WAIT},
 };
@@ -54,69 +54,194 @@ impl Level {
     }
 }
 
+#[derive(Clone, Copy, Debug, serde::Serialize)]
+pub(crate) struct Fault {
+    stage: &'static str,
+    reason: &'static str,
+}
+
+#[derive(Debug)]
+pub(crate) struct End {
+    pub detail: String,
+    pub fault: Option<Fault>,
+}
+
+impl End {
+    fn fault(stage: &'static str, reason: &'static str, detail: impl Into<String>) -> Self {
+        Self {
+            detail: detail.into(),
+            fault: Some(Fault { stage, reason }),
+        }
+    }
+
+    fn startup(stage: &'static str, error: OpenError, deadline: Instant) -> Self {
+        let reason = if Recorder::check_microphone().is_err() {
+            "permission_denied"
+        } else if Instant::now() >= deadline {
+            "timeout"
+        } else if matches!(error, OpenError::Reconfigured) {
+            "reconfigured"
+        } else {
+            "input_unavailable"
+        };
+        Self::fault(stage, reason, error.message())
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct Reading {
+    pub detail: String,
+    pub startup_revalidated: bool,
+}
+
 struct LevelTest {
     input: OpenInput,
     route: Route,
     level: Arc<Mutex<Level>>,
     until: Instant,
+    startup_deadline: Instant,
+    startup_revalidated: bool,
+    cancelled: Arc<AtomicBool>,
 }
 
 impl LevelTest {
     fn start(
         preferred: Option<&str>,
         cancelled: Arc<AtomicBool>,
-        check: &impl Fn() -> Result<(), String>,
-    ) -> Result<Self, String> {
+        startup_deadline: Instant,
+    ) -> Result<Self, End> {
         if Recorder::check_microphone().is_err() {
-            return Err("请先使用设置中的「检查麦克风与语音权限」，再测试输入电平。".into());
+            return Err(End::fault(
+                "opening",
+                "permission_denied",
+                "请先使用设置中的「检查麦克风与语音权限」，再测试输入电平。",
+            ));
         }
-        let initial = OpenInput::select(preferred, check)?;
+        let check = || check_startup(&cancelled, startup_deadline);
+        let initial = OpenInput::select(preferred, &check)
+            .map_err(|error| End::startup("opening", error, startup_deadline))?;
         let level = Arc::new(Mutex::new(Level::default()));
-        let (route, input, ()) = initial.admit(check, |route, input| {
-            let output = level.clone();
-            let cancelled = cancelled.clone();
-            input.attach(
-                route,
-                &|| {
-                    Recorder::check_microphone()?;
-                    check()
-                },
-                move || !cancelled.load(Ordering::Acquire),
-                move |buffer| {
-                    if let Ok(mut level) = output.try_lock() {
-                        level.observe(buffer, Instant::now());
-                    }
-                },
-            )
-        })?;
+        let verify = || {
+            Recorder::check_microphone()?;
+            check()
+        };
+        let (route, input, ()) = initial
+            .admit(&verify, |route, input| {
+                let output = level.clone();
+                let cancelled = cancelled.clone();
+                input.attach(
+                    route,
+                    &verify,
+                    move || !cancelled.load(Ordering::Acquire),
+                    move |buffer| {
+                        if let Ok(mut level) = output.try_lock() {
+                            level.observe(buffer, Instant::now());
+                        }
+                    },
+                )
+            })
+            .map_err(|error| End::startup("admitting", error, startup_deadline))?;
         Ok(Self {
             input,
             route,
             level,
             until: Instant::now() + DURATION,
+            startup_deadline,
+            startup_revalidated: false,
+            cancelled,
         })
     }
 
-    fn status(&mut self, now: Instant) -> Result<String, &'static str> {
+    fn status(&mut self, now: Instant) -> Result<Reading, End> {
         if now >= self.until {
-            return Err("电平测试已结束。");
+            return Err(End {
+                detail: "电平测试已结束。".into(),
+                fault: None,
+            });
         }
-        if !self.input.healthy(&self.route, false) {
-            return Err("测试期间输入设备已断开，测试已停止。");
+        let check_permission = || {
+            Recorder::check_microphone().map_err(|_| {
+                End::fault(
+                    "checking_input",
+                    "permission_denied",
+                    "麦克风权限已撤回，电平测试已停止。",
+                )
+            })
+        };
+        check_permission()?;
+        let health = self.input.check_health(&self.route, false);
+        // The configuration notice can arrive after attach, or while the first
+        // input readback blocks. Try the same one-shot startup revalidation
+        // used before attach, with the original opening deadline.
+        let health = if self.input.check_tap().is_err() {
+            let check = || check_startup(&self.cancelled, self.startup_deadline);
+            if check().is_ok()
+                && self
+                    .input
+                    .resume_startup(&self.route, &check, || check().is_ok())
+                    .map_err(|error| End::startup("checking_input", error, self.startup_deadline))?
+            {
+                self.startup_revalidated = true;
+            }
+            self.input.check_tap()
+        } else {
+            health
+        };
+        check_permission()?;
+        if let Err(failure) = health {
+            let failure = match failure {
+                InputHealth::TapInvalid | InputHealth::EngineStopped
+                    if self.input.device_loss_observed(&self.route) =>
+                {
+                    InputHealth::DeviceDisconnected
+                }
+                failure => failure,
+            };
+            check_permission()?;
+            let (reason, detail) = match failure {
+                InputHealth::DeviceDisconnected => {
+                    ("disconnected", "测试期间输入设备已断开，测试已停止。")
+                }
+                InputHealth::TapInvalid | InputHealth::InitialFrameExpired => {
+                    ("reconfigured", "系统音频已重新配置，电平测试已停止。")
+                }
+                InputHealth::EngineStopped => {
+                    ("engine_stopped", "音频引擎已停止，电平测试已结束。")
+                }
+                InputHealth::FormatChanged => {
+                    ("format_changed", "输入格式已变化，电平测试已停止。")
+                }
+                InputHealth::DeviceUnverified => (
+                    "input_unverified",
+                    "无法确认测试所用的输入设备，电平测试已停止。",
+                ),
+            };
+            return Err(End::fault("checking_input", reason, detail));
         }
         let text = self
             .level
             .lock()
             .map_or_else(|_| "峰值：不可用".into(), |level| level.text(now));
-        Ok(format!("{} · {text}", self.route.summary()))
+        Ok(Reading {
+            detail: format!("{} · {text}", self.route.summary()),
+            startup_revalidated: self.startup_revalidated,
+        })
+    }
+}
+
+fn check_startup(cancelled: &AtomicBool, deadline: Instant) -> Result<(), String> {
+    if cancelled.load(Ordering::Acquire) || Instant::now() >= deadline {
+        Err("麦克风测试准备已取消或超时。".into())
+    } else {
+        Ok(())
     }
 }
 
 pub(crate) struct Job {
     pub id: String,
     cancel: Arc<AtomicBool>,
-    status: Arc<Mutex<Option<(Instant, String)>>>,
-    result: Receiver<String>,
+    status: Arc<Mutex<Option<(Instant, Reading)>>>,
+    result: Receiver<End>,
     deadline: Instant,
     last_update: Option<Instant>,
 }
@@ -130,28 +255,20 @@ impl Job {
         let cancel = cancelled.clone();
         let deadline = Instant::now() + WAIT;
         lane.spawn(move || {
-            let check = || {
-                if cancel.load(Ordering::Acquire) || Instant::now() >= deadline {
-                    Err("麦克风测试准备已取消或超时。".into())
-                } else {
-                    Ok(())
-                }
-            };
             let run = || {
-                let mut input = LevelTest::start(preferred.as_deref(), cancel.clone(), &check)?;
+                let mut input = LevelTest::start(preferred.as_deref(), cancel.clone(), deadline)?;
                 while !cancel.load(Ordering::Acquire) {
                     let now = Instant::now();
-                    let text =
-                        objc2::rc::autoreleasepool(|_| input.status(now)).map_err(str::to_owned)?;
+                    let reading = objc2::rc::autoreleasepool(|_| input.status(now))?;
                     if let Ok(mut slot) = snapshot.lock() {
-                        *slot = Some((now, text));
+                        *slot = Some((now, reading));
                     }
                     std::thread::sleep(Duration::from_millis(100));
                 }
                 Ok(())
             };
-            if let Err(message) = run() {
-                let _ = done.send(message);
+            if let Err(end) = run() {
+                let _ = done.send(end);
             }
         })?;
         Ok(Self {
@@ -173,10 +290,20 @@ impl Job {
             .is_some_and(|updated| now.saturating_duration_since(updated) > STALE)
     }
 
-    pub fn status(&mut self, now: Instant) -> Result<Option<String>, String> {
+    pub fn status(&mut self, now: Instant) -> Result<Option<Reading>, End> {
         match self.result.try_recv() {
-            Ok(message) => return Err(message),
-            Err(TryRecvError::Disconnected) => return Err("麦克风测试已结束。".into()),
+            Ok(end) => return Err(end),
+            Err(TryRecvError::Disconnected) => {
+                return Err(End::fault(
+                    if self.measuring() {
+                        "checking_input"
+                    } else {
+                        "opening"
+                    },
+                    "worker_ended",
+                    "麦克风测试已结束。",
+                ));
+            }
             Err(TryRecvError::Empty) => {}
         }
         if let Ok(slot) = self.status.try_lock()
@@ -189,7 +316,15 @@ impl Job {
             }
         }
         if now >= self.deadline {
-            return Err("等待麦克风测试超时。".into());
+            return Err(End::fault(
+                if self.measuring() {
+                    "checking_input"
+                } else {
+                    "opening"
+                },
+                "timeout",
+                "等待麦克风测试超时。",
+            ));
         }
         Ok(None)
     }
@@ -204,8 +339,97 @@ impl Drop for Job {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn first_status_keeps_a_reconfigured_input_when_the_route_is_still_valid() {
+        use super::*;
+        use crate::{audio::devices::fixture, storage::Storage};
+
+        for preferred in [None, Some("fixture-1")] {
+            let root = tempfile::tempdir().unwrap();
+            let backend = fixture::Backend::new(Storage::at(root.path()));
+            fixture::set_current(Some(backend.clone()));
+            let mut test = LevelTest::start(
+                preferred,
+                Arc::new(AtomicBool::new(false)),
+                Instant::now() + WAIT,
+            )
+            .unwrap();
+            assert_eq!(backend.counts(), (1, 1, 1, 0));
+            if preferred.is_some() {
+                backend.set_default(2);
+            }
+            backend.notify_engine_configuration();
+
+            let first_status = test.status(Instant::now());
+            assert!(first_status.is_ok(), "{preferred:?}: {first_status:?}");
+            let reading = test.status(Instant::now()).unwrap();
+            assert!(reading.startup_revalidated);
+            assert!(reading.detail.contains("-18 dBFS"), "{reading:?}");
+            let finished = test.status(test.until).unwrap_err();
+            assert!(finished.fault.is_none());
+            assert_eq!(finished.detail, "电平测试已结束。");
+            drop(test);
+            assert_eq!(backend.counts(), (1, 1, 1, 1));
+            fixture::set_current(None);
+        }
+    }
+
+    #[test]
+    fn level_faults_distinguish_loss_permission_and_unverified_input() {
+        use super::*;
+        use crate::{audio::devices::fixture, storage::Storage};
+
+        for (case, reason) in [
+            ("disconnect", "disconnected"),
+            ("disconnect_and_notice", "disconnected"),
+            ("permission_and_notice", "permission_denied"),
+            ("reused_uid", "input_unverified"),
+            ("new_default", "reconfigured"),
+            ("default_notice", "reconfigured"),
+            ("new_format", "reconfigured"),
+            ("repeated_notice", "reconfigured"),
+            ("after_first_frame", "reconfigured"),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let backend = fixture::Backend::new(Storage::at(root.path()));
+            fixture::set_current(Some(backend.clone()));
+            let mut test = LevelTest::start(
+                None,
+                Arc::new(AtomicBool::new(false)),
+                Instant::now() + WAIT,
+            )
+            .unwrap();
+            match case {
+                "disconnect" | "disconnect_and_notice" => backend.disconnect(1),
+                "permission_and_notice" => backend.set_authorized(false),
+                "reused_uid" => backend.replace_device_uid(1),
+                "new_default" => backend.set_default(2),
+                "default_notice" => assert!(backend.notify_default_changed()),
+                "new_format" => backend.set_first_input_rate(24_000),
+                "repeated_notice" => backend.notify_engine_configuration(),
+                "after_first_frame" => {
+                    let reading = test.status(Instant::now()).unwrap();
+                    assert!(reading.detail.contains("-18 dBFS"));
+                }
+                _ => unreachable!(),
+            }
+            if !matches!(case, "disconnect" | "reused_uid") {
+                backend.notify_engine_configuration();
+            }
+            let end = test.status(Instant::now()).unwrap_err();
+            let fault = end.fault.unwrap();
+            assert_eq!(fault.stage, "checking_input", "{case}");
+            assert_eq!(fault.reason, reason, "{case}");
+            assert_eq!(end.detail.contains("设备已断开"), reason == "disconnected");
+            drop(test);
+            assert_eq!(backend.counts(), (1, 1, 1, 1));
+            fixture::set_current(None);
+        }
+    }
+
+    #[test]
     fn reports_direct_peak_distinguishing_silence_no_frames_and_stale_readings() {
         use super::*;
+
         let now = Instant::now();
         let (_, buffer) = super::super::tests::synthetic_buffer(48_000., 2, 8);
         let mut level = Level::default();

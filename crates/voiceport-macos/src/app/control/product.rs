@@ -685,12 +685,16 @@ pub(super) struct MicrophoneInventory {
 fn microphone_status(c: &Controller, operation: Option<&str>) -> Response {
     let running = c.microphone_test_measuring();
     let owned = c.microphone_test_running() && c.microphone_test_id() == operation;
+    let observed = c.last_microphone_test_id();
     Response::ok(json!({
         "preferred_uid":c.microphone_uid, "active_route":c.microphone_route(),
         "permission":c.capture_permission_status().0,
         "test":{
             "operation":operation, "running":owned && running, "pending":owned && !running, "device_in_test":running,
-            "detail":c.microphone_test_detail(operation),
+            "observed_operation":observed,
+            "detail":c.microphone_test_detail(observed),
+            "fault":c.microphone_test_fault(observed),
+            "startup_revalidated":c.microphone_test_revalidated(observed),
             "recorded":false,"uploaded":false
         },
     }))
