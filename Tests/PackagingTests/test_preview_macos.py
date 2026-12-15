@@ -6,6 +6,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -133,6 +134,78 @@ class PreviewTests(unittest.TestCase):
             (directory / preview.INSTALL).write_text(str(directory))
             with self.assertRaisesRegex(ValueError, 'host path'):
                 preview.scan_attachments(directory, data, [directory])
+
+    def test_only_original_gguf_paths_in_the_two_executables_are_upstream(self):
+        directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        archive = Path('crates/voiceport-macos/src/local_runtime/transcribe/darwin-arm64-metal-0.4.1.tgz')
+        with tarfile.open(ROOT / archive, 'r:gz') as source:
+            libraries = [source.extractfile(f'package/{name}.dylib').read() for name in
+                         ('libggml-base', 'libggml-cpu', 'libggml-metal', 'libggml', 'libtranscribe')]
+        self.assertEqual([len(preview.HOST_PATH.findall(lib)) for lib in libraries], [9, 7, 7, 1, 1])
+        upstream = preview.HOST_PATH.search(libraries[0]).group()
+        app, cli = ('VoicePort.app/Contents/MacOS/' + name for name in ('voiceport-app', 'voiceport'))
+        body = b'header\0' + b'\0'.join(libraries) + b'\0tail'
+        preview.make_attachments(directory, 'VoicePort-v1.2.3-macos-arm64.zip', 'a' * 64, '1.2.3')
+
+        def package(mode=zipfile.ZIP_STORED, main=body, extra=None, comment=b'', metadata=b'ok'):
+            stream = io.BytesIO()
+            with zipfile.ZipFile(stream, 'w', compression=mode) as output:
+                member = zipfile.ZipInfo(app)
+                member.comment = comment
+                member.extra = b'\xff\xff' + len(metadata).to_bytes(2, 'little') + metadata
+                output.writestr(member, main, compress_type=mode)
+                output.writestr(cli, b'cli\0' + body)
+                if extra:
+                    output.writestr(*extra)
+            return stream.getvalue()
+
+        def scan(data, paths=(), source=ROOT):
+            return preview.scan_attachments(directory, data, paths, source=source)
+
+        for mode, raw_hits in ((zipfile.ZIP_DEFLATED, 0), (zipfile.ZIP_STORED, 50)):
+            with self.subTest(mode=mode):
+                data = package(mode)
+                self.assertEqual(len(preview.HOST_PATH.findall(data)), raw_hits)
+                self.assertEqual(scan(data), {app: 25, cli: 25})
+                with self.assertRaisesRegex(ValueError, 'host path'):
+                    scan(package(mode, main=body + b'/Users/person/project'))
+
+        data = package()
+        with self.assertRaisesRegex(ValueError, 'host path'):
+            preview.scan_attachments(directory, data, [])  # no frozen provenance
+        with self.assertRaisesRegex(ValueError, 'host path'):
+            scan(data, source=directory)  # a live checkout cannot supply missing frozen bytes
+        wrong = directory / archive
+        wrong.parent.mkdir(parents=True)
+        wrong.write_bytes((ROOT / archive).read_bytes() + b'changed')
+        with self.assertRaisesRegex(ValueError, 'archive SHA-256'):
+            scan(data, source=directory)
+        for lib in libraries:
+            # Change a byte outside the path strings, preserving every scanner hit.
+            changed = body.replace(lib, bytes([lib[0] ^ 1]) + lib[1:])
+            with self.subTest(library=len(lib)), self.assertRaisesRegex(ValueError, 'embedded GGUF'):
+                scan(package(main=changed))
+        for case, unsafe in (
+                ('extra upstream string', lambda: package(main=body + upstream)),
+                ('wrong carrier', lambda: package(extra=(app + '.copy', body))),
+                ('other file', lambda: package(extra=('VoicePort.app/Contents/note', upstream))),
+                ('filename', lambda: package(extra=('VoicePort.app/Users/person/file', b'clean'))),
+                ('member comment', lambda: package(comment=upstream)),
+                ('extra field', lambda: package(metadata=upstream)),
+                ('raw ZIP only', lambda: data + upstream)):
+            with self.subTest(case=case), self.assertRaisesRegex(ValueError, 'host path'):
+                scan(unsafe())
+        with self.assertRaisesRegex(ValueError, 'host path'):
+            scan(data, [upstream.decode()])  # an explicit private path always wins
+        for encoding in ('utf-8', 'utf-16-le', 'utf-16-be'):
+            with self.subTest(encoding=encoding), self.assertRaisesRegex(ValueError, 'host path'):
+                scan(package(main=body + str(directory).encode(encoding)), [directory])
+        for name in (preview.INSTALL, preview.SUMS):
+            original = (directory / name).read_bytes()
+            (directory / name).write_bytes(upstream)
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, 'host path'):
+                scan(data)
+            (directory / name).write_bytes(original)
 
     def test_both_zip_checks_use_frozen_verifier_and_adjacent_dependency(self):
         with tempfile.TemporaryDirectory() as temp:

@@ -295,6 +295,14 @@
 
 独立观察：1 次（2026-11-27）。
 
+## 拆分后核对原 PR 的收尾（2026-11-27）
+
+- **规则**　按[PR 拆分与收尾流程](LOOP_METHODS.md#pr-范围与规模)逐项核对替代行为和合入证据，确认全部覆盖并合入后，经授权关闭原 PR 并读回状态。撤销监听前和结案前各核对一次完整的开放 PR 清单。
+- **原因**　两个替代 PR 都已合入时，原打包 PR 仍开放。只跟踪替代 PR 的合并进度会漏掉原 PR 的收尾。
+- **证据**　[原 PR #76](https://github.com/forwaryan/voiceport/pull/76) 的[首轮 CI](https://github.com/forwaryan/voiceport/actions/runs/45933729140/attempts/1) 失败。当天（UTC），[PR #80](https://github.com/forwaryan/voiceport/pull/80) 的发布 ZIP 和附件校验于 04:18 合入 `main`（`a7c4696`），[PR #82](https://github.com/forwaryan/voiceport/pull/82) 的隔离 VoicePort Test 包于 05:12 合入 `main`（`dbf18ba`）。#76 到 09:39 才单独关闭，未合并。
+
+独立观察 1 次（2026-11-27）。
+
 ## 新增签名权利须覆盖旧包与实际加载对象（2026-11-27）
 
 - **规则：** 变更签名权利时复跑历史包校验、已签候选恢复、新包严格校验。放宽库验证后，在进入原生 loader 前校验即将加载的文件，并用真实发行库和不可执行反例核对。
