@@ -9,6 +9,7 @@ from pathlib import Path
 import platform
 import plistlib
 import re
+import struct
 import subprocess
 import sys
 import tarfile
@@ -132,22 +133,65 @@ def verify_zip(directory, archive, attachment_names, info, identity, check, name
     return json.loads(output)
 
 
-def scan_attachments(directory, data, private_paths):
-    def scan(body):
-        require(not HOST_PATH.search(body) and not any(path in body for path in literals),
+def pinned_gguf_libraries(source):
+    # Same original transcribe.cpp distribution and five members as voiceport-macos/build.rs.
+    path = source / 'crates/voiceport-macos/src/local_runtime/transcribe/darwin-arm64-metal-0.4.1.tgz'
+    if not os.path.lexists(path):  # Earlier frozen releases have no GGUF engine. Scan every path.
+        return []
+    data = artifacts.read_file(path, artifacts.MAX_ZIP)
+    require(artifacts.sha256(data) == 'f2825eb53a28ffc1ab5c12ad4fd1108f2e17e2ad3c4bc2dcb1c1c391edba890a',
+            'unexpected GGUF archive SHA-256')
+    with tarfile.open(fileobj=io.BytesIO(data), mode='r:gz') as archive:
+        return [archive.extractfile(f'package/{name}.dylib').read() for name in
+                ('libggml-base', 'libggml-cpu', 'libggml-metal', 'libggml', 'libtranscribe')]
+
+
+def gguf_path_spans(body, libraries):
+    # Attribute only the original matches at their exact offsets within each complete library.
+    spans = set()
+    for library in libraries:
+        start = body.find(library)
+        require(start >= 0, 'missing or modified embedded GGUF library')
+        spans.update((start + match.start(), start + match.end()) for match in HOST_PATH.finditer(library))
+    return spans
+
+
+def scan_attachments(directory, data, private_paths, *, source=None):
+    def scan(body, upstream=()):
+        require(not any(path in body for path in literals)
+                and all(match.span() in upstream for match in HOST_PATH.finditer(body)),
                 'host path found in preview attachment')
 
     literals = [str(path).encode(encoding) for path in private_paths
                 for encoding in ('utf-8', 'utf-16-le', 'utf-16-be')]
-    scan(data)
+    libraries = pinned_gguf_libraries(source) if source is not None else []
+    executables = {f'{APP}/Contents/MacOS/{name}' for name in ('voiceport-app', 'voiceport')}
+    counts = {}
+    raw_spans = set()
     with zipfile.ZipFile(io.BytesIO(data)) as archive:
         require(not archive.comment, 'unexpected ZIP comment')
         for member in archive.infolist():
             require(not member.filename.startswith('__MACOSX/'), 'unexpected ZIP metadata sidecar')
-            for body in (member.filename.encode(), member.comment, member.extra, archive.read(member)):
+            for field in (member.orig_filename.encode(), member.comment, member.extra):
+                scan(field)
+            body = archive.read(member)
+            if member.orig_filename not in executables or not libraries:
                 scan(body)
+                continue
+            spans = gguf_path_spans(body, libraries)
+            scan(body, spans)
+            counts[member.filename] = len(spans)
+            if member.compress_type == zipfile.ZIP_STORED:
+                # Stored payloads also appear verbatim in the raw ZIP. Use local header lengths,
+                # which can differ from the central directory, and verify the entire payload.
+                name_len, extra_len = struct.unpack_from('<HH', data, member.header_offset + 26)
+                offset = member.header_offset + 30 + name_len + extra_len
+                require(data.startswith(body, offset), 'stored ZIP payload mismatch')
+                raw_spans.update((offset + start, offset + end) for start, end in spans)
+    scan(data, raw_spans)
     for name in (INSTALL, SUMS):
         scan((directory / name).read_bytes())
+    return counts
 
 
 def make_attachments(directory, archive, archive_sha256, version):
@@ -278,7 +322,8 @@ def prepare(args):
                 verified = verify_zip(attachments, archive, [INSTALL, SUMS], release, identity, check, 'verify-preview', env,
                                       source=source, source_pin=release, extract_to=final_app)
                 require(verified['files'][archive]['sha256'] == candidate_sha, 'ZIP differs from the verified archive')
-                scan_attachments(attachments, data, (ROOT, login_home, stage, output, rust_bin, registry))
+                receipt['upstream_host_path_counts'] = scan_attachments(
+                    attachments, data, (ROOT, login_home, stage, output, rust_bin, registry), source=source)
                 for name, key in [('voiceport-app', 'main_sha256'), ('voiceport', 'cli_sha256')]:
                     require(artifacts.read_file(final_app / 'Contents/MacOS' / name)['sha256']
                             == receipt['package_correspondence'][key], 'archived executable differs from the checked package')
