@@ -2,6 +2,7 @@
 """Select the CI scope from a complete local Git diff, defaulting to full checks."""
 
 from functools import lru_cache
+from html.parser import HTMLParser
 import json
 import os
 from pathlib import Path, PurePosixPath
@@ -73,18 +74,64 @@ def scope(event_name, event, repo=ROOT):
         return True, '', 'scope could not be established'
 
 
-def markdown_lines(text):
-    """Skip fenced examples when resolving inline links and ATX headings."""
-    fence = ''
-    for line in text.splitlines():
-        marker = re.match(r' {0,3}(`{3,}|~{3,})', line)
-        if fence:
-            if line.strip().startswith(fence) and not line.strip().strip(fence[0]):
-                fence = ''
-        elif marker:
-            fence = marker[1]
-        else:
-            yield line
+def render_markdown(data):
+    """Use the macOS runner's CommonMark parser offline, with raw HTML disabled."""
+    # Scope selection and non-documentation checks do not need the native parser.
+    import ctypes
+    from ctypes.util import find_library
+
+    library = find_library('cmark-gfm')
+    if not library:
+        sys.exit('Markdown validation requires libcmark-gfm')
+    render = ctypes.CDLL(library).cmark_markdown_to_html
+    render.argtypes = [ctypes.c_char_p, ctypes.c_size_t, ctypes.c_int]
+    # Keep the original pointer so we can release the caller-owned buffer.
+    render.restype = ctypes.c_void_p
+    free = ctypes.CDLL(None).free
+    free.argtypes = [ctypes.c_void_p]
+    free.restype = None
+    result = render(data, len(data), 0)
+    if not result:
+        sys.exit('Could not render Markdown')
+    try:
+        return ctypes.string_at(result).decode()
+    finally:
+        free(result)
+
+
+class MarkdownDocument(HTMLParser):
+    """Collect destinations and heading text from rendered Markdown, never code examples."""
+
+    def __init__(self, data):
+        super().__init__()
+        self.links = []
+        self.anchors = set()
+        self.heading = None
+        self.feed(render_markdown(data))
+        self.close()
+
+    def handle_starttag(self, tag, attrs):
+        if tag in ('a', 'img'):
+            self.links.append(dict(attrs)['href' if tag == 'a' else 'src'])
+        elif re.fullmatch('h[1-6]', tag):
+            self.heading = []
+
+    def handle_data(self, data):
+        if self.heading is not None:
+            self.heading.append(data)
+
+    def handle_endtag(self, tag):
+        if self.heading is None or not re.fullmatch('h[1-6]', tag):
+            return
+        text = ''.join(self.heading).strip().lower()
+        self.heading = None
+        slug = re.sub(r'[^\w -]', '', text).replace(' ', '-')
+        anchor = slug
+        index = 0
+        while anchor in self.anchors:
+            index += 1
+            anchor = f'{slug}-{index}'
+        self.anchors.add(anchor)
 
 
 def check_process_links(repo, base):
@@ -102,42 +149,26 @@ def check_process_links(repo, base):
             files.add(os.fsdecode(entry.split(b'\t', 1)[1]))
 
     @lru_cache(maxsize=None)
-    def lines(path):
-        return list(markdown_lines(git(repo, 'cat-file', 'blob', 'HEAD:' + path).decode()))
-
-    @lru_cache(maxsize=None)
-    def anchors(path):
-        result = set()
-        for line in lines(path):
-            heading = re.match(r' {0,3}#{1,6}\s+(.+)', line)
-            if heading:
-                slug = re.sub(r'[^\w -]', '', heading[1].strip().lower()).replace(' ', '-')
-                anchor = slug
-                index = 0
-                while anchor in result:
-                    index += 1
-                    anchor = f'{slug}-{index}'
-                result.add(anchor)
-        return result
+    def document(path):
+        return MarkdownDocument(git(repo, 'cat-file', 'blob', 'HEAD:' + path))
 
     # The two documents reference each other. An unchanged link can break
     # when a PR only renames the heading in its destination.
     for source in sorted(PROCESS_DOCS):
-        if not anchors(source):
+        current = document(source)
+        if not current.anchors:
             sys.exit(f'{source}: missing Markdown heading')
         count = 0
-        for line in lines(source):
-            prose = re.sub(r'`[^`]*`', '', line)
-            for link in re.findall(r'\]\(\s*<?([^\s)>]+)', prose):
-                url = urlsplit(link)
-                if url.scheme or url.netloc:
-                    continue
-                target = posixpath.normpath(posixpath.join('docs', unquote(url.path))) if url.path else source
-                if target not in files:
-                    sys.exit(f'{source}: missing local file {link!r}')
-                if url.fragment and target.endswith('.md') and unquote(url.fragment) not in anchors(target):
-                    sys.exit(f'{source}: missing Markdown anchor {link!r}')
-                count += 1
+        for link in current.links:
+            url = urlsplit(link)
+            if url.scheme or url.netloc:
+                continue
+            target = posixpath.normpath(posixpath.join('docs', unquote(url.path))) if url.path else source
+            if target not in files:
+                sys.exit(f'{source}: missing local file {unquote(link)!r}')
+            if url.fragment and target.endswith('.md') and unquote(url.fragment) not in document(target).anchors:
+                sys.exit(f'{source}: missing Markdown anchor {unquote(link)!r}')
+            count += 1
         print(f'{source}: checked {count} local links')
 
 

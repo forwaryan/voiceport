@@ -28,6 +28,7 @@ class ScopeTests(unittest.TestCase):
             self.write(name)
         self.write(METHODS, '# 3.1. 一个 PR，多个任务\n[复盘](LOOP_LESSONS.md#复盘)\n')
         self.write(LESSONS, '# 复盘\n[任务](LOOP_METHODS.md#31-一个-pr多个任务)\n')
+        self.write('docs/附 录.md', '# 说明\n')
         self.base = self.commit()
         self.event = {'pull_request': {'base': {'sha': self.base}}}
 
@@ -254,6 +255,61 @@ class ScopeTests(unittest.TestCase):
         result = self.process_check('# 复盘\n[错误](#missing)\n')
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('missing Markdown anchor', result.stderr)
+
+    def test_complete_destinations_in_angle_brackets_and_across_lines(self):
+        for link, error in [
+            ('[原文](<LOOP_METHODS.md 副本.md>)', 'missing local file.*副本'),
+            ('[规则](<LOOP_METHODS.md #31-一个-pr多个任务>)', 'missing local file.*md #31'),
+            ('[规则](\n  no-such-file.md)', 'missing local file.*no-such-file'),
+            ('[跳转](\n  #no-such-anchor)', 'missing Markdown anchor.*no-such-anchor'),
+        ]:
+            with self.subTest(link=link):
+                self.write(LESSONS, f'# 复盘\n\n{link}\n')
+                self.commit()
+                with self.assertRaisesRegex(SystemExit, error):
+                    ci_scope.check_process_links(self.repo, self.base)
+        result = self.process_check('# 复盘\n\n[跳转](\n  <附 录.md#说明> "标题")\n')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(f'{LESSONS}: checked 1 local links', result.stdout)
+
+    def test_commonmark_code_examples_and_list_continuations(self):
+        result = self.process_check(
+            '# 复盘\n\n    [示例](missing.md)\n\n``[示例](missing.md)``\n\n'
+            '> ```md\n> [示例](missing.md)\n> ```\n\n- 列表\n\n      [示例](missing.md)\n')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(f'{LESSONS}: checked 0 local links', result.stdout)
+
+    def test_four_spaces_after_list_item_still_render_a_live_link(self):
+        result = self.process_check('# 复盘\n\n- 列表\n\n    [链接](missing.md)\n')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('missing local file', result.stderr)
+
+    def test_visible_heading_text_resolves_same_page_and_unchanged_peer_links(self):
+        # METHODS still links to #复盘. Link markup and closing hashes are invisible.
+        result = self.process_check(
+            '# [复盘](LOOP_METHODS.md)\n\n## [规则](LOOP_METHODS.md)\n\n[规则](#规则)\n\n'
+            '## 条目 ##\n\n[目录](#条目)\n')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(f'{LESSONS}: checked 4 local links', result.stdout)
+
+    def test_missing_parser_fails_validation_but_does_not_affect_scope(self):
+        self.write(LESSONS, '# 复盘\n')
+        self.commit()
+        with patch('ctypes.util.find_library', return_value=None) as lookup:
+            self.assertFalse(self.full())
+            self.assertTrue(self.full('push'))
+            self.write('crates/core.rs', 'changed\n')
+            self.commit()
+            self.assertTrue(self.full())
+            lookup.assert_not_called()
+            with self.assertRaisesRegex(SystemExit, 'libcmark-gfm'):
+                ci_scope.render_markdown(b'# Title')
+
+    def test_parser_failure_cannot_be_treated_as_zero_links(self):
+        with patch('ctypes.CDLL') as library:
+            library.return_value.cmark_markdown_to_html.return_value = None
+            with self.assertRaisesRegex(SystemExit, 'Could not render Markdown'):
+                ci_scope.render_markdown(b'# Title')
 
     def test_missing_event_file_emits_full_scope(self):
         result = subprocess.run(

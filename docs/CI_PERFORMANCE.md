@@ -18,7 +18,7 @@
 
 ## 已实施方案
 
-1. **macOS 文档 PR 快速路径。** 仅允许修改 `docs/LOOP_METHODS.md`、`docs/LOOP_LESSONS.md`，以及新增或修改 `README.md`、`docs/images/` 内的 Markdown 和常见图片，允许组合。`Rust and packaging` 仍执行范围回归和 `git diff --check`。涉及任一流程文档时，另检查两份文档的行内相对链接和 Markdown 标题锚点，包括互相引用和页内跳转，跳过代码示例和外链。任一检查失败都会使作业失败。两份流程文档计入[输入完整性清单](PACKAGING.md#product-inputs-and-licence-materials)，未参与编译或包内容生成。其他文档默认全量，例如 CLI 用 `include_str!` 嵌入 `docs/TRANSCRIPTION_PLUGINS.md`。
+1. **macOS 文档 PR 快速路径。** 仅允许修改 `docs/LOOP_METHODS.md`、`docs/LOOP_LESSONS.md`，以及新增或修改 `README.md`、`docs/images/` 内的 Markdown 和常见图片，允许组合。`Rust and packaging` 仍执行范围回归和 `git diff --check`。涉及任一流程文档时，用 macOS 自带的 `libcmark-gfm` 离线解析两份文档，核对实际渲染的相对链接和按可见标题文字生成的锚点，包括互相引用和页内跳转，跳过代码示例和外链。范围判定无需解析库，专项检查和对应回归在缺库或解析失败时会报错。两份流程文档计入[输入完整性清单](PACKAGING.md#product-inputs-and-licence-materials)，未参与编译或包内容生成。其他文档默认全量，例如 CLI 用 `include_str!` 嵌入 `docs/TRANSCRIPTION_PLUGINS.md`。
 2. **完整检查的触发范围。** 删除、改名、文件类型或模式变化、非普通文件、混入代码或工作流等其他路径、空差异和范围不明均执行全量。每次 `main` 推送保留双端全量验证。[Windows 原生 CI](WINDOWS.md#native-windows-ci) 在每个 PR 仍执行构建、链接、冒烟、特性检查和离线测试。macOS 文档快径通过只证明专项检查通过。
 3. **核对实际测试树。** 双端记录检出提交、父提交与树。`scripts/ci_scope.py` 比较事件中的 base SHA 与实际 checkout HEAD，后者通常是 GitHub 合成的 PR merge commit。checkout 深度为 2，若仍缺少 base，只尝试获取精确 base，无法核实则全量。使用 NUL 分隔的 Git 原始差异，关闭改名检测，显式包含子模块，按状态和前后模式核对 `100644` 普通文件。
 4. **精简 Rust 缓存。** 使用固定提交的 `Swatinem/rust-cache` 2.9.3。缓存键包含编译器、Cargo manifests/lockfiles 和相关环境，保存前清除工作区产物、增量数据与过时依赖。不缓存 Cargo bin，不跳过 `cargo fetch --locked`。依赖预取之后所有原有 Rust/打包检查继续离线执行。该 action 自动设置 `CARGO_INCREMENTAL=0`；仍会编译本工作区源码。
