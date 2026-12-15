@@ -228,7 +228,7 @@ impl Recorder {
         check: &impl Fn() -> Result<(), String>,
     ) -> Result<InitialInput, String> {
         Self::check_microphone()?;
-        OpenInput::select(preferred_uid, check)
+        Ok(OpenInput::select(preferred_uid, check)?)
     }
 
     fn start_prepared(

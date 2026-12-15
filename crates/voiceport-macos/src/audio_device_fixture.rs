@@ -476,9 +476,16 @@ impl Input {
             .is_some_and(|current| current.same_input(&self.device))
     }
 
-    pub(super) fn matches(&self) -> bool {
+    pub(super) fn input_health(&self) -> Result<(), InputHealth> {
         pause_query(&self.backend.0.matches_gate);
-        self.healthy()
+        let current = self
+            .backend
+            .device(self.device.id)
+            .ok_or(InputHealth::DeviceDisconnected)?;
+        if !current.same_input(&self.device) {
+            return Err(InputHealth::DeviceUnverified);
+        }
+        Ok(())
     }
 
     pub(super) fn format_unchanged(&self) -> bool {

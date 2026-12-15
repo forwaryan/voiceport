@@ -1904,12 +1904,88 @@ pub fn isolated_audio_start_regression(
         (first.0 + 2, first.1 + 2, first.2 + 1, first.3 + 1)
     );
     let stopped = fixture.call(&["microphone", "test-stop", operation], 0);
-    assert_eq!(stopped["data"]["test"]["running"], false);
+    let test = &stopped["data"]["test"];
+    assert_eq!(test["running"], false);
+    assert_eq!(test["operation"], operation);
+    assert_eq!(test["observed_operation"], operation);
+    assert_eq!(test["detail"], "电平测试已停止。");
+    assert_eq!(test["observed_detail"], test["detail"]);
     released(&fixture);
     assert_eq!(backend.counts().3, first.3 + 2);
     assert_eq!(cache_count(), 1);
     asr.assert_no_job();
     println!("audio-start level test: two opens, one measured input, no cache or ASR");
+
+    prepare();
+    let first = backend.counts();
+    let (resume, entered) = backend.block_next_samples();
+    fixture.owner.with_controller(|c| c.start_microphone_test());
+    until(|| entered.try_recv().is_ok());
+    let pending = fixture.call(&["microphone", "status"], 0);
+    let test = &pending["data"]["test"];
+    let observed = test["observed_operation"].as_str().unwrap();
+    assert_eq!(test["operation"], operation);
+    assert_ne!(observed, operation);
+    assert!(test["detail"].is_null());
+    assert!(test["observed_detail"].is_string());
+    assert_eq!(test["device_in_test"], false);
+    assert_eq!(
+        backend.counts(),
+        (first.0 + 1, first.1 + 1, first.2 + 1, first.3)
+    );
+    backend.notify_engine_configuration();
+    resume.send(()).unwrap();
+    until(|| {
+        let status = fixture.call(&["microphone", "status"], 0);
+        let test = &status["data"]["test"];
+        assert!(test["fault"].is_null(), "{test}");
+        assert_eq!(test["operation"], operation);
+        assert_eq!(test["observed_operation"], observed);
+        assert!(test["detail"].is_null());
+        assert_eq!(test["running"], false);
+        assert_eq!(test["pending"], false);
+        assert_eq!(test["recorded"], false);
+        assert_eq!(test["uploaded"], false);
+        test["device_in_test"] == true
+            && test["startup_revalidated"] == true
+            && test["observed_detail"]
+                .as_str()
+                .is_some_and(|detail| detail.contains("-18 dBFS"))
+    });
+    let repeated_stop = fixture.call(&["microphone", "test-stop", operation], 0);
+    let test = &repeated_stop["data"]["test"];
+    assert_eq!(test["operation"], operation);
+    assert!(test["detail"].is_null());
+    assert_eq!(test["running"], false);
+    assert_eq!(test["pending"], false);
+    assert_eq!(test["observed_operation"], observed);
+    assert_eq!(test["device_in_test"], true);
+    assert!(
+        test["observed_detail"]
+            .as_str()
+            .is_some_and(|detail| detail.contains("-18 dBFS"))
+    );
+    let stop = fixture.call(&["microphone", "test-stop", observed], 6);
+    assert_eq!(stop["error"]["code"], "not_found");
+    backend.set_authorized(false);
+    until(|| {
+        let status = fixture.call(&["microphone", "status"], 0);
+        let test = &status["data"]["test"];
+        test["device_in_test"] == false
+            && test["fault"]["stage"] == "checking_input"
+            && test["fault"]["reason"] == "permission_denied"
+            && test["startup_revalidated"] == true
+    });
+    released(&fixture);
+    assert_eq!(
+        backend.counts(),
+        (first.0 + 1, first.1 + 1, first.2 + 1, first.3 + 1)
+    );
+    assert_eq!(cache_count(), 1);
+    asr.assert_no_job();
+    println!(
+        "audio-start level test after attachment: same engine, read-only GUI observation, permission loss and release"
+    );
 
     prepare();
     backend.set_samples(0, 0.);

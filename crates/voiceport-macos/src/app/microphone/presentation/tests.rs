@@ -183,6 +183,49 @@ fn reports_open_recovery_and_release_only_from_controller_receipts() {
 }
 
 #[test]
+fn level_test_retains_revalidation_when_stopped_before_reading() {
+    for explicit_stop in [false, true] {
+        let (_root, mut c, backend, asr) = rig();
+        c.microphone_uid = None;
+        let (resume_first, entered_first) = backend.block_next_samples();
+        c.start_microphone_test();
+        let operation = c.last_microphone_test_id().unwrap().to_owned();
+        entered_first.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert!(!c.microphone_test_revalidated(Some(&operation)));
+
+        // Reaching the second pulse proves the worker resumed the same tap and
+        // completed a status pass while the controller was not polling.
+        let (resume_second, entered_second) = backend.block_next_samples();
+        backend.notify_engine_configuration();
+        resume_first.send(()).unwrap();
+        entered_second.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert!(!c.microphone_test_measuring());
+
+        if explicit_stop {
+            c.stop_microphone_test();
+            assert_eq!(c.microphone_test_status(), "电平测试已停止。");
+            resume_second.send(()).unwrap();
+            until(|| !c.audio_input_busy());
+        } else {
+            backend.set_authorized(false);
+            resume_second.send(()).unwrap();
+            // The worker has queued its terminal result when it releases the
+            // lane. Only then let the controller receive a status update.
+            until(|| !c.audio_input_busy());
+            c.poll();
+            assert!(c.microphone_test_status().contains("权限已撤回"));
+        }
+        assert!(!c.microphone_test_running());
+        assert!(
+            c.microphone_test_revalidated(Some(&operation)),
+            "explicit_stop={explicit_stop}"
+        );
+        assert_eq!(backend.counts(), (1, 1, 1, 1));
+        asr.assert_no_job();
+    }
+}
+
+#[test]
 fn level_test_ignores_cached_permission_and_opens_the_current_system_route() {
     let (root, mut c, backend, asr) = rig();
     let mut catalog = Catalog::default();
