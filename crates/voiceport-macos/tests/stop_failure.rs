@@ -148,6 +148,7 @@ fn main() {
             "acceptance-other-window",
             "acceptance-window-changed",
             "orca-input-routes",
+            "orca-long-dictation",
             "acceptance-start-stop",
             "gui-delivery",
             "final-delivery-fast",

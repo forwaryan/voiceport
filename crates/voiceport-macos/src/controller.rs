@@ -3404,6 +3404,7 @@ pub(crate) mod stop_failure_regression {
     };
 
     include!("controller/keyboard_timer_fixture.rs");
+    include!("controller/long_dictation_fixture.rs");
 
     const STOP_ERROR: &str = "无法写入完整录音，请重新录音。";
     const WRITE_ERROR: &str = "录音写入失败，请重新录音：录音文件已关闭。";
@@ -5706,6 +5707,7 @@ pub(crate) mod stop_failure_regression {
             "local-stop-failure" => local_stop_failure_waits_for_worker(),
             "cli-session" => cli_start_stop_uses_pinned_policy_without_devices(),
             "orca-input-routes" => crate::delivery::AcceptanceFixture::verify_orca_routes(),
+            "orca-long-dictation" => long_dictation(),
             "acceptance-start-stop" => {
                 for case in [
                     "stop-and-feedback",

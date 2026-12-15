@@ -18,6 +18,8 @@ pub enum Failure {
     Application,
     Focus,
     FocusRead(i32),
+    /// Only a direct AXFocusedUIElement query returned kAXErrorCannotComplete.
+    FocusedElementUnresponsive,
     FocusApplicationChanged,
     MenuRestoreExpired,
     FocusElementChanged,
@@ -53,6 +55,7 @@ impl Failure {
             Self::Application => "application",
             Self::Focus
             | Self::FocusRead(_)
+            | Self::FocusedElementUnresponsive
             | Self::FocusApplicationChanged
             | Self::MenuRestoreExpired
             | Self::FocusElementChanged => "focus",
@@ -84,8 +87,16 @@ impl Failure {
         matches!(self, Self::Accessibility | Self::Application)
     }
 
+    pub(super) fn focus_status(self) -> Option<i32> {
+        match self {
+            Self::FocusRead(status) => Some(status),
+            Self::FocusedElementUnresponsive => Some(-25204),
+            _ => None,
+        }
+    }
+
     pub fn message(self) -> String {
-        if let Self::FocusRead(status) = self {
+        if let Some(status) = self.focus_status() {
             let reason = match status {
                 -25212 => {
                     "系统未返回目标输入框；光标已在输入框内时，可能是目标应用的输入接口未就绪"

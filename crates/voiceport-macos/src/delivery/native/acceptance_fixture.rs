@@ -42,6 +42,8 @@ struct State {
     unreadable: Option<&'static str>,
     echo: bool,
     delayed_echo: Option<Snapshot>,
+    focus_error: Option<i32>,
+    drop_post: Option<usize>,
     move_window_after_read: Option<usize>,
     posts: usize,
     after_first_post: Option<fn()>,
@@ -95,6 +97,8 @@ impl Fixture {
                 unreadable: None,
                 echo: true,
                 delayed_echo: None,
+                focus_error: None,
+                drop_post: None,
                 move_window_after_read: None,
                 posts: 0,
                 after_first_post: None,
@@ -331,6 +335,12 @@ pub(super) fn application_element(pid: i32, key: &str) -> Option<Result<OwnedCf,
             if let Some(reads) = &mut state.focus_reads {
                 reads.push(key.into());
             }
+            if key == "AXFocusedUIElement"
+                && state.focus == COMPOSER
+                && let Some(status) = state.focus_error.take()
+            {
+                return Err(application_attribute_error(key, status));
+            }
             let handle = match key {
                 "AXFocusedWindow" if !state.window_script.is_empty() => {
                     let value = state.window_script.pop_front().unwrap();
@@ -480,6 +490,11 @@ pub(super) fn post(pid: i32, text: &str) -> Result<(), Failure> {
             (state.window, state.focus, state.owner),
             (WINDOW, COMPOSER, WINDOW)
         );
+        // Submission can succeed without the editor receiving the event.
+        if state.drop_post == Some(state.posts + 1) {
+            state.posts += 1;
+            return Ok(None);
+        }
         let range = model::byte_range(&state.text, state.selection).ok_or(Failure::Selection)?;
         state.text.replace_range(range, text);
         state.selection.location += text.encode_utf16().count();

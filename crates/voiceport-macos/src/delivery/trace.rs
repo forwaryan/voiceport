@@ -31,7 +31,9 @@ fn guard(failure: Failure) -> DeliveryGuard {
         Failure::Focus => DeliveryGuard::FocusUnknown,
         // kAXErrorCannotComplete identifies what the query returned. The
         // triggering cause of the AX failure is still unknown.
-        Failure::FocusRead(-25204) => DeliveryGuard::FocusReadCannotComplete,
+        Failure::FocusedElementUnresponsive | Failure::FocusRead(-25204) => {
+            DeliveryGuard::FocusReadCannotComplete
+        }
         Failure::FocusRead(_) => DeliveryGuard::FocusRead,
         Failure::FocusApplicationChanged => DeliveryGuard::FocusApplicationChanged,
         Failure::MenuRestoreExpired => DeliveryGuard::MenuRestoreExpired,

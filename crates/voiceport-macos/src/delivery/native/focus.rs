@@ -97,10 +97,24 @@ impl NativeTree {
         }
         result
     }
+    fn application_attribute<T>(
+        &self,
+        key: &str,
+        set_timeout: impl Fn(f32) -> i32,
+        read: impl FnOnce(&str) -> Result<T, i32>,
+    ) -> Result<T, Failure> {
+        // Local budget and timeout setup/reset failures also report -25204.
+        // Only classify an actual AX reply after the bounded read succeeds.
+        self.bounded_read(set_timeout, || Ok(read(key)))
+            .map_err(Failure::FocusRead)?
+            .map_err(|status| application_attribute_error(key, status))
+    }
     fn window(&self, application: &OwnedCf) -> Result<OwnedCf, Failure> {
-        let window = self
-            .attribute(application.0, "AXFocusedWindow")
-            .map_err(Failure::FocusRead)?;
+        let window = self.application_attribute(
+            "AXFocusedWindow",
+            |timeout| unsafe { AXUIElementSetMessagingTimeout(application.0, timeout) },
+            |key| attribute(application.0, key),
+        )?;
         if unsafe { CFGetTypeID(window.0) != AXUIElementGetTypeID() } {
             return Err(Failure::Focus);
         }
@@ -186,7 +200,11 @@ pub(super) fn resolve(
     }
     let application =
         OwnedCf::new(unsafe { AXUIElementCreateApplication(pid) }).ok_or(Failure::Focus)?;
-    let missing = match tree.attribute(application.0, "AXFocusedUIElement") {
+    let missing = match tree.application_attribute(
+        "AXFocusedUIElement",
+        |timeout| unsafe { AXUIElementSetMessagingTimeout(application.0, timeout) },
+        |key| attribute(application.0, key),
+    ) {
         Ok(element) => {
             if unsafe { CFGetTypeID(element.0) != AXUIElementGetTypeID() } {
                 return Err(Failure::Focus);
@@ -196,8 +214,8 @@ pub(super) fn resolve(
                 source: "application",
             });
         }
-        Err(status) if missing_application_focus(status) => status,
-        Err(status) => return Err(Failure::FocusRead(status)),
+        Err(Failure::FocusRead(status)) if missing_application_focus(status) => status,
+        Err(error) => return Err(error),
     };
     resolve_window(
         &tree,
@@ -530,6 +548,39 @@ mod tests {
             Err(-25204)
         ));
     }
+    #[test]
+    fn only_a_direct_focused_element_reply_identifies_a_transient_read() {
+        let tree = NativeTree {
+            started: Instant::now(),
+        };
+        let element = "AXFocusedUIElement";
+        let reply = |_: &str| Err::<(), _>(-25204);
+        let other: Result<(), Failure> = Err(Failure::FocusRead(-25204));
+        assert_eq!(
+            tree.application_attribute(element, |_| 0, reply),
+            Err(Failure::FocusedElementUnresponsive)
+        );
+        assert_eq!(
+            tree.application_attribute("AXFocusedWindow", |_| 0, reply),
+            other
+        );
+        assert_eq!(
+            tree.application_attribute(element, |_| -25202, |_| panic!("setup failed")),
+            other
+        );
+        assert_eq!(
+            tree.application_attribute(element, |t| if t == 0.0 { -25202 } else { 0 }, reply),
+            other
+        );
+        let expired = NativeTree {
+            started: Instant::now() - SEARCH_BUDGET,
+        };
+        assert_eq!(
+            expired.application_attribute(element, |_| 0, |_| panic!("expired")),
+            other
+        );
+    }
+
     #[test]
     fn permission_and_transport_errors_never_trigger_tree_search() {
         for status in [-25204, -25211, -25202, 0] {
