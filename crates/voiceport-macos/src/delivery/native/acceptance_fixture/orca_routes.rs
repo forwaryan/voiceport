@@ -362,4 +362,58 @@ impl Fixture {
             assert_eq!(fixture.readback(), before_stop);
         }
     }
+
+    pub(crate) fn orca_receiver(terminal: bool) -> Self {
+        if terminal {
+            Self::field("Terminal input", "AXTextField", true, false)
+        } else {
+            Self::field("PRIVATE_BOT", "AXTextArea", true, true)
+        }
+    }
+
+    pub(crate) fn capture_into(&self, delivery: &mut Delivery) -> Result<(), String> {
+        delivery.begin_with_capture(|| self.capture(false))
+    }
+
+    pub(crate) fn fail_focus_read(&self, status: i32, poll: impl FnOnce()) {
+        STATE.with_borrow_mut(|s| {
+            let state = s.as_mut().unwrap();
+            assert_eq!(
+                (state.focus, state.window, state.owner),
+                (COMPOSER, WINDOW, WINDOW)
+            );
+            assert!(state.focus_error.replace(status).is_none());
+            assert!(state.focus_reads.replace(Vec::new()).is_none());
+        });
+        poll();
+        STATE.with_borrow_mut(|s| {
+            let state = s.as_mut().unwrap();
+            assert!(state.focus_error.take().is_none());
+            let reads = state.focus_reads.take().unwrap();
+            if status == -25204 {
+                assert_eq!(reads, ["AXFocusedUIElement"]);
+            }
+        });
+    }
+
+    pub(crate) fn delay_echo(&self, snapshot: Option<Snapshot>) {
+        STATE.with_borrow_mut(|s| s.as_mut().unwrap().delayed_echo = snapshot);
+    }
+
+    pub(crate) fn drop_post(&self, operation: usize) {
+        STATE.with_borrow_mut(|s| s.as_mut().unwrap().drop_post = Some(operation));
+    }
+
+    pub(crate) fn edit(&self, text: &str, selection: TextRange) {
+        STATE.with_borrow_mut(|s| {
+            let state = s.as_mut().unwrap();
+            state.text = text.into();
+            state.character_count = Some(text.encode_utf16().count() as i64);
+            state.selection = selection;
+        });
+    }
+
+    pub(crate) fn selection(&self) -> TextRange {
+        STATE.with_borrow(|s| s.as_ref().unwrap().selection)
+    }
 }
