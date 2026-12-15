@@ -251,6 +251,9 @@ watch 没有 `--attempt` 参数，结束后必须用 run view/API 重新核对�
 - 按实际 `base...head` 统计规模。在 PR 正文记录完整 base/head SHA，以及 `git diff --numstat <base>...<head>` 的新增行数、删除行数、两者之和及变更文件数。生成文件、锁文件和批量迁移的规模在总数下另列，二进制文件单独标记。
 - 新增与删除合计超过 400 行时，先检查能否拆成可独立验收并安全合入的 PR。原子迁移或必须一起交付的端到端路径可以保留。保留时在 PR 正文注明规模、保留理由、评审顺序、实际验证结果和未测项。
 - 有前置 PR 时写明依赖及合入顺序。相互独立且资源允许的目标按[分派与依赖规则](#31-一个逻辑问题多个独立归属的工作任务)并行。head 或 base 变化后重新核对规模和依赖，按影响复核差异与验证，并执行下述精确版本门槛。
+- 拆分当轮，在私有交付记录中登记原 PR、负责收尾的会话和各替代 PR 的覆盖范围。按原 PR 的预期行为逐项核对替代实现和验收证据。记录各替代 PR 的合入提交和目标分支的最新 SHA，核实这些提交均已进入该分支，且该版本保留了全部预期行为。
+- 确认完全覆盖且全部合入后，经授权关闭原 PR，再读回原 PR 的状态，确认已关闭且未合并。保留原分支和既有 CI 记录。见[拆分后核对原 PR 的收尾](LOOP_LESSONS.md#拆分后核对原-pr-的收尾2026-11-27)。
+- 撤销监听前和结案前，分别从第一页到末页读完目标仓库的开放 PR 清单，对照交付记录核对原 PR、替代 PR 和其他相关 PR。缺页、覆盖不全或状态未确认时保留未结项，记录负责人和下一步。
 
 Magpie 的评审和提交规范分别要求单 PR 单目标、无关测试或重构另开，以及单提交单目标、正文记录实测。其历史复盘记载，当时超过 400 行的提交都附有实际运行记录。VoicePort/LoopAnyThing 将 400 行用作人工拆分参考线，按上述条件判断 PR 交付边界。[Magpie PR 评审](https://github.com/yetone/magpie/blob/da02781fa7586dac9c6e31a44edcb26a9cf65961/docs/code-standards.md#reviewing-a-pr) · [Magpie 提交规范](https://github.com/yetone/magpie/blob/da02781fa7586dac9c6e31a44edcb26a9cf65961/docs/code-standards.md#commits) · [Magpie 历史复盘](https://github.com/yetone/magpie/blob/da02781fa7586dac9c6e31a44edcb26a9cf65961/LESSONS.md#L25-L31)
 
