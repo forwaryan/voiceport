@@ -73,6 +73,8 @@ class DeliveryTests(unittest.TestCase):
         method, path = argv[6:8]
         if method != 'GET':
             self.writes.append(method)
+            self.assertIn('Content-Type: application/json', argv)
+            self.assertIn(f'Content-Length: {len(data)}', argv)
             fields = json.loads(data)
             if method == 'POST':
                 self.assertEqual(path, pr.PULLS)
@@ -80,7 +82,7 @@ class DeliveryTests(unittest.TestCase):
                 self.assertEqual((fields['head'], fields['base']), ('test/work', 'main'))
             else:
                 self.assertEqual((method, path), ('PATCH', pr.PULLS + '/7'))
-                self.assertIn('If-Match: W/"current"', argv)
+                self.assertFalse(any(arg.startswith('If-Match:') for arg in argv))
                 self.assertEqual(set(fields), {'body'})
             self.body = fields['body']
         if path == 'repos/' + pr.REPO:
@@ -237,6 +239,29 @@ class DeliveryTests(unittest.TestCase):
             self.body = body
             self.invoke(*self.pull, '--push', ok=False)
             self.assertFalse(self.writes)
+
+    def test_gh_failure_reports_stage_without_echoing_body_or_headers(self):
+        failed = subprocess.CompletedProcess([], 1, b'HTTP/2.0 412 Precondition Failed\r\nprivate', b'private')
+        with mock.patch.object(subprocess, 'run', return_value=failed):
+            with self.assertRaisesRegex(ValueError, '^gh api PATCH HTTP 412 退出码 1$'):
+                self.run_real('gh', 'api', '--method', 'PATCH', pr.PULLS, data=b'private')
+
+    def test_local_writer_and_changed_etag_block_writes(self):
+        with Path('.git/voiceport-delivery.lock').open('a') as writer:
+            pr.fcntl.flock(writer, pr.fcntl.LOCK_EX)
+            self.invoke(*self.draft, '--push', ok=False)
+            self.assertFalse(self.writes)
+        self.invoke(*self.draft, '--push')
+
+        def change_tag(*argv, data=None):
+            response = self.command(*argv, data=data)
+            if argv[0] == 'gh' and self.reads == 2:
+                return response.replace(b'W/"current"', b'W/"changed"')
+            return response
+
+        with mock.patch.object(pr, 'run', change_tag):
+            self.invoke(*self.pull, '--sync', '--base', self.base, '--scope', '通过', ok=False)
+        self.assertFalse(self.writes)
 
     def test_concurrent_edit_before_patch(self):
         self.invoke(*self.draft, '--push')

@@ -23,6 +23,6 @@ python3 -I scripts/deliver_pr.py --branch BRANCH --head HEAD_SHA --pr NUMBER --s
 - `--push` 只普通推送同名工作分支。已在远端的提交跳过推送。草稿按工作分支查重，后续更新明确指定 `--pr`。`--sync` 只同步已有 PR 的受管段。
 - 不带写入选项仅核对。非零退出表示未确认，可能已写入。保留原始回执，先去掉写入选项按原参数读回。引用一致、仅正文待同步时再用 `--pr NUMBER --sync`。正文或标记冲突交作者处理，勿盲重发。
 - 工具记录 source HEAD 的 Git tree，按 `base...head` 统计。`--scope` 是人工提供的单行公开证据摘要，须同时给 `--base`。base 或 head 变化后默认待验证。Actions 实际检出和独评另核，不从源树推断。
-- 只改唯一完整的受管段，写前复核正文与 ETag，带 `If-Match` 更新并逐字读回。GitHub 未保证 PR 更新具有原子条件写入语义，仍须避免其他写者同时编辑。
+- 只改唯一完整的受管段。同一 Git 仓库的各 worktree 用 `flock` 互斥写入（需 macOS 或 Linux）。写前再读正文与 ETag，任一变化即停，写后逐字读回。GitHub 的 PR 更新接口拒绝 `If-Match`，最后一次读取和写入之间仍需避免网页、另一份克隆等外部写者同时编辑。
 
 离线测试用 `python3 -I -m unittest discover -s Tests/LoopTests -p test_deliver_pr.py -v`。

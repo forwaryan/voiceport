@@ -2,6 +2,7 @@
 """Verify one VoicePort source branch and synchronize its opted-in PR description."""
 
 import argparse
+import fcntl
 import hashlib
 import json
 from pathlib import Path
@@ -28,7 +29,12 @@ def require(condition, message):
 def run(*argv, data=None):
     result = subprocess.run(argv, input=data, capture_output=True, timeout=90)
     if result.returncode:
-        raise ValueError(f'{argv[0]} {argv[1]} 退出码 {result.returncode}')
+        command = ' '.join(argv[:2])
+        if argv[0] == 'gh':
+            status = re.match(rb'HTTP/\S+ (\d{3})', result.stdout)
+            command += ' ' + argv[argv.index('--method') + 1]
+            command += ' HTTP ' + (status[1].decode() if status else '未知')
+        raise ValueError(f'{command} 退出码 {result.returncode}')
     return result.stdout
 
 
@@ -56,14 +62,13 @@ def remote(args):
     return refs[MAIN], refs.get(args.ref)
 
 
-def api(path, method='GET', etag=None, **fields):
+def api(path, method='GET', **fields):
     argv = ['gh', 'api', '--hostname', 'github.com', '--include', '--method', method, path]
-    if etag:
-        argv.extend(['-H', f'If-Match: {etag}'])
     data = None
     if fields:
-        argv.extend(['--input', '-'])
-        data = json.dumps(fields).encode()
+        data = json.dumps(fields, ensure_ascii=False).encode()
+        argv.extend(['--input', '-', '-H', 'Content-Type: application/json',
+                     '-H', f'Content-Length: {len(data)}'])
     raw = run(*argv, data=data).decode().replace('\r\n', '\n')
     headers, payload = raw.split('\n\n', 1)
     require(headers.split()[1] in ('200', '201'), 'GitHub 响应状态异常')
@@ -177,8 +182,9 @@ def deliver(args):
     elif desired != existing:
         require(args.push or args.sync, '引用已核对，正文待同步')
         require(remote(args)[1] == args.head, '写入前工作分支变更')
+        # GitHub rejects If-Match on PATCH /pulls. Compare fresh snapshots under the writer lock.
         require(tag and pull(args, args.head) == (existing, tag), 'PR 已变更或缺少 ETag')
-        api(f'{PULLS}/{args.pr}', 'PATCH', tag, body=desired)
+        api(f'{PULLS}/{args.pr}', 'PATCH', body=desired)
     require(pull(args, args.head)[0] == desired, 'PR 正文读回不一致')
     require(remote(args)[1] == args.head, '远端工作分支在交付时变化')
     print(f'https://github.com/{REPO}/pull/{args.pr} base={args.base} head={args.head} 正文已核对')
@@ -201,7 +207,13 @@ def main():
     if bool(args.draft) != bool(args.body_file) or not (args.draft or (args.pr or 0) > 0):
         parser.error('须提供 --pr 正整数或同时提供 --draft 和 --body-file')
     try:
-        deliver(args)
+        if args.push or args.sync:
+            lock = Path(git('rev-parse', '--git-common-dir')) / 'voiceport-delivery.lock'
+            with lock.open('a') as writer:
+                fcntl.flock(writer, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                deliver(args)
+        else:
+            deliver(args)
     except (ValueError, OSError, KeyError, TypeError, IndexError, AttributeError, subprocess.TimeoutExpired) as error:
         print(f'交付未确认（{error}）。勿重复写入，先去掉 --push/--sync 只读核对。', file=sys.stderr)
         return 1
