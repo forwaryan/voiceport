@@ -2165,20 +2165,22 @@ impl Controller {
         }
     }
     pub(crate) fn microphone_test_revalidated(&self, operation: Option<&str>) -> bool {
-        self.is_last_microphone_test(operation) && self.microphone_test_revalidated
+        self.is_last_microphone_test(operation)
+            && self.microphone_test.as_ref().map_or(
+                self.microphone_test_revalidated,
+                crate::audio::level::Job::startup_revalidated,
+            )
     }
     pub(crate) fn stop_microphone_test(&mut self) {
-        if self.microphone_test.take().is_some() {
+        if let Some(test) = self.microphone_test.take() {
+            self.microphone_test_revalidated = test.cancel();
             self.microphone_test_status = "电平测试已停止。".into();
         }
     }
     fn poll_microphone_test(&mut self) {
         if let Some(test) = self.microphone_test.as_mut() {
             match test.status(Instant::now()) {
-                Ok(Some(reading)) => {
-                    self.microphone_test_status = reading.detail;
-                    self.microphone_test_revalidated = reading.startup_revalidated;
-                }
+                Ok(Some(detail)) => self.microphone_test_status = detail,
                 Ok(None) => {}
                 Err(end) => {
                     self.stop_microphone_test();

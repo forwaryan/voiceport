@@ -691,8 +691,9 @@ fn microphone_status(c: &Controller, operation: Option<&str>) -> Response {
         "permission":c.capture_permission_status().0,
         "test":{
             "operation":operation, "running":owned && running, "pending":owned && !running, "device_in_test":running,
+            "detail":c.microphone_test_detail(operation),
             "observed_operation":observed,
-            "detail":c.microphone_test_detail(observed),
+            "observed_detail":c.microphone_test_detail(observed),
             "fault":c.microphone_test_fault(observed),
             "startup_revalidated":c.microphone_test_revalidated(observed),
             "recorded":false,"uploaded":false

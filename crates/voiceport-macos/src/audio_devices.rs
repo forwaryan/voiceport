@@ -1126,6 +1126,11 @@ pub(super) enum InputHealth {
     FormatChanged,
 }
 
+pub(super) enum StartupRevalidation {
+    Resumed,
+    Rejected(InputHealth),
+}
+
 fn validate_initial(format: &AVAudioFormat) -> Result<(), String> {
     super::validate_format(format).map_err(str::to_owned)
 }
@@ -1491,19 +1496,36 @@ impl OpenInput {
         check: &impl Fn() -> Result<(), String>,
         accepting: impl FnOnce() -> bool,
     ) -> Result<bool, OpenError> {
+        self.revalidate_startup(route, check, accepting)
+            .map(|result| matches!(result, StartupRevalidation::Resumed))
+    }
+
+    pub(super) fn revalidate_startup(
+        &self,
+        route: &Route,
+        check: &impl Fn() -> Result<(), String>,
+        accepting: impl FnOnce() -> bool,
+    ) -> Result<StartupRevalidation, OpenError> {
+        use StartupRevalidation::{Rejected, Resumed};
+
         if !self.gate.suspended() {
-            return Ok(false);
+            return Ok(Rejected(InputHealth::TapInvalid));
         }
         check()?;
         super::Recorder::check_microphone()?;
         // The transport read can block. Read it before the engine's identity
         // and formats. These ordered reads are not an atomic HAL snapshot.
-        let same_input = verify_acceptance_input(&route.device).is_ok()
-            && self.matches(&route.device)
-            && self.input_format_unchanged();
+        let input_health = verify_acceptance_input(&route.device)
+            .map_err(|_| InputHealth::DeviceUnverified)
+            .and_then(|()| self.input_health(&route.device))
+            .and_then(|()| {
+                self.input_format_unchanged()
+                    .then_some(())
+                    .ok_or(InputHealth::FormatChanged)
+            });
         check()?;
-        if !same_input {
-            return Ok(false);
+        if let Err(failure) = input_health {
+            return Ok(Rejected(failure));
         }
         // HAL notification delivery can lag a default change during the
         // device/format queries. Read the numeric default last.
@@ -1513,13 +1535,18 @@ impl OpenInput {
             .is_none_or(|watch| with_inventory(|inventory| inventory.default_id()) == Ok(watch.id));
         super::Recorder::check_microphone()?;
         check()?;
-        Ok(same_default
+        if same_default
             && accepting()
             && self
                 .default_watch
                 .as_ref()
                 .is_none_or(|watch| watch.admission.pending())
-            && self.gate.resume(audio_host_time(), tap_now()))
+            && self.gate.resume(audio_host_time(), tap_now())
+        {
+            Ok(Resumed)
+        } else {
+            Ok(Rejected(InputHealth::TapInvalid))
+        }
     }
 
     fn input_format_unchanged(&self) -> bool {

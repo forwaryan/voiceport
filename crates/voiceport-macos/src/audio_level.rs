@@ -2,7 +2,7 @@
 //! credentials, or transcription. Native input belongs to the audio worker.
 use super::{
     MAXIMUM_TAP_FRAMES, Recorder,
-    devices::{InputHealth, OpenError, OpenInput, Route},
+    devices::{InputHealth, OpenError, OpenInput, Route, StartupRevalidation},
     pcm_samples,
     worker::{Lane, WAIT},
 };
@@ -10,7 +10,7 @@ use objc2_avf_audio::AVAudioPCMBuffer;
 use std::{
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicU8, Ordering},
         mpsc::{self, Receiver, TryRecvError},
     },
     time::{Duration, Instant},
@@ -88,10 +88,32 @@ impl End {
     }
 }
 
-#[derive(Clone, Debug)]
-pub(crate) struct Reading {
-    pub detail: String,
-    pub startup_revalidated: bool,
+const CANCELLED: u8 = 1;
+const REVALIDATED: u8 = 2;
+
+#[derive(Default)]
+struct JobState(AtomicU8);
+
+impl JobState {
+    fn cancelled(&self) -> bool {
+        self.0.load(Ordering::Acquire) & CANCELLED != 0
+    }
+
+    fn revalidated(&self) -> bool {
+        self.0.load(Ordering::Acquire) & REVALIDATED != 0
+    }
+
+    fn mark_revalidated(&self) {
+        // Publish success and cancel through the same atomic so that stopping
+        // a job can take a final snapshot without racing a later publication.
+        let _ = self
+            .0
+            .compare_exchange(0, REVALIDATED, Ordering::AcqRel, Ordering::Acquire);
+    }
+
+    fn cancel(&self) -> bool {
+        self.0.fetch_or(CANCELLED, Ordering::AcqRel) & REVALIDATED != 0
+    }
 }
 
 struct LevelTest {
@@ -100,14 +122,13 @@ struct LevelTest {
     level: Arc<Mutex<Level>>,
     until: Instant,
     startup_deadline: Instant,
-    startup_revalidated: bool,
-    cancelled: Arc<AtomicBool>,
+    state: Arc<JobState>,
 }
 
 impl LevelTest {
     fn start(
         preferred: Option<&str>,
-        cancelled: Arc<AtomicBool>,
+        state: Arc<JobState>,
         startup_deadline: Instant,
     ) -> Result<Self, End> {
         if Recorder::check_microphone().is_err() {
@@ -117,7 +138,7 @@ impl LevelTest {
                 "请先使用设置中的「检查麦克风与语音权限」，再测试输入电平。",
             ));
         }
-        let check = || check_startup(&cancelled, startup_deadline);
+        let check = || check_startup(&state, startup_deadline);
         let initial = OpenInput::select(preferred, &check)
             .map_err(|error| End::startup("opening", error, startup_deadline))?;
         let level = Arc::new(Mutex::new(Level::default()));
@@ -128,11 +149,11 @@ impl LevelTest {
         let (route, input, ()) = initial
             .admit(&verify, |route, input| {
                 let output = level.clone();
-                let cancelled = cancelled.clone();
+                let state = state.clone();
                 input.attach(
                     route,
                     &verify,
-                    move || !cancelled.load(Ordering::Acquire),
+                    move || !state.cancelled(),
                     move |buffer| {
                         if let Ok(mut level) = output.try_lock() {
                             level.observe(buffer, Instant::now());
@@ -147,12 +168,11 @@ impl LevelTest {
             level,
             until: Instant::now() + DURATION,
             startup_deadline,
-            startup_revalidated: false,
-            cancelled,
+            state,
         })
     }
 
-    fn status(&mut self, now: Instant) -> Result<Reading, End> {
+    fn status(&mut self, now: Instant) -> Result<String, End> {
         if now >= self.until {
             return Err(End {
                 detail: "电平测试已结束。".into(),
@@ -173,17 +193,23 @@ impl LevelTest {
         // The configuration notice can arrive after attach, or while the first
         // input readback blocks. Try the same one-shot startup revalidation
         // used before attach, with the original opening deadline.
-        let health = if self.input.check_tap().is_err() {
-            let check = || check_startup(&self.cancelled, self.startup_deadline);
-            if check().is_ok()
-                && self
+        let health = if let Err(tap_failure) = self.input.check_tap() {
+            let check = || check_startup(&self.state, self.startup_deadline);
+            if check().is_ok() {
+                match self
                     .input
-                    .resume_startup(&self.route, &check, || check().is_ok())
+                    .revalidate_startup(&self.route, &check, || check().is_ok())
                     .map_err(|error| End::startup("checking_input", error, self.startup_deadline))?
-            {
-                self.startup_revalidated = true;
+                {
+                    StartupRevalidation::Resumed => {
+                        self.state.mark_revalidated();
+                        self.input.check_tap()
+                    }
+                    StartupRevalidation::Rejected(failure) => Err(failure),
+                }
+            } else {
+                Err(tap_failure)
             }
-            self.input.check_tap()
         } else {
             health
         };
@@ -222,15 +248,12 @@ impl LevelTest {
             .level
             .lock()
             .map_or_else(|_| "峰值：不可用".into(), |level| level.text(now));
-        Ok(Reading {
-            detail: format!("{} · {text}", self.route.summary()),
-            startup_revalidated: self.startup_revalidated,
-        })
+        Ok(format!("{} · {text}", self.route.summary()))
     }
 }
 
-fn check_startup(cancelled: &AtomicBool, deadline: Instant) -> Result<(), String> {
-    if cancelled.load(Ordering::Acquire) || Instant::now() >= deadline {
+fn check_startup(state: &JobState, deadline: Instant) -> Result<(), String> {
+    if state.cancelled() || Instant::now() >= deadline {
         Err("麦克风测试准备已取消或超时。".into())
     } else {
         Ok(())
@@ -239,8 +262,8 @@ fn check_startup(cancelled: &AtomicBool, deadline: Instant) -> Result<(), String
 
 pub(crate) struct Job {
     pub id: String,
-    cancel: Arc<AtomicBool>,
-    status: Arc<Mutex<Option<(Instant, Reading)>>>,
+    state: Arc<JobState>,
+    status: Arc<Mutex<Option<(Instant, String)>>>,
     result: Receiver<End>,
     deadline: Instant,
     last_update: Option<Instant>,
@@ -249,15 +272,16 @@ pub(crate) struct Job {
 impl Job {
     pub fn start(lane: &Lane, preferred: Option<String>) -> Result<Self, String> {
         let (done, result) = mpsc::sync_channel(1);
-        let cancelled = Arc::new(AtomicBool::new(false));
+        let state = Arc::new(JobState::default());
         let status = Arc::new(Mutex::new(None));
         let snapshot = status.clone();
-        let cancel = cancelled.clone();
+        let worker_state = state.clone();
         let deadline = Instant::now() + WAIT;
         lane.spawn(move || {
             let run = || {
-                let mut input = LevelTest::start(preferred.as_deref(), cancel.clone(), deadline)?;
-                while !cancel.load(Ordering::Acquire) {
+                let mut input =
+                    LevelTest::start(preferred.as_deref(), worker_state.clone(), deadline)?;
+                while !worker_state.cancelled() {
                     let now = Instant::now();
                     let reading = objc2::rc::autoreleasepool(|_| input.status(now))?;
                     if let Ok(mut slot) = snapshot.lock() {
@@ -273,12 +297,20 @@ impl Job {
         })?;
         Ok(Self {
             id: uuid::Uuid::new_v4().to_string(),
-            cancel: cancelled,
+            state,
             status,
             result,
             deadline,
             last_update: None,
         })
+    }
+
+    pub fn startup_revalidated(&self) -> bool {
+        self.state.revalidated()
+    }
+
+    pub fn cancel(&self) -> bool {
+        self.state.cancel()
     }
 
     pub fn measuring(&self) -> bool {
@@ -290,7 +322,7 @@ impl Job {
             .is_some_and(|updated| now.saturating_duration_since(updated) > STALE)
     }
 
-    pub fn status(&mut self, now: Instant) -> Result<Option<Reading>, End> {
+    pub fn status(&mut self, now: Instant) -> Result<Option<String>, End> {
         match self.result.try_recv() {
             Ok(end) => return Err(end),
             Err(TryRecvError::Disconnected) => {
@@ -332,7 +364,7 @@ impl Job {
 
 impl Drop for Job {
     fn drop(&mut self) {
-        self.cancel.store(true, Ordering::Release);
+        self.cancel();
     }
 }
 
@@ -349,7 +381,7 @@ mod tests {
             fixture::set_current(Some(backend.clone()));
             let mut test = LevelTest::start(
                 preferred,
-                Arc::new(AtomicBool::new(false)),
+                Arc::new(JobState::default()),
                 Instant::now() + WAIT,
             )
             .unwrap();
@@ -362,8 +394,8 @@ mod tests {
             let first_status = test.status(Instant::now());
             assert!(first_status.is_ok(), "{preferred:?}: {first_status:?}");
             let reading = test.status(Instant::now()).unwrap();
-            assert!(reading.startup_revalidated);
-            assert!(reading.detail.contains("-18 dBFS"), "{reading:?}");
+            assert!(test.state.revalidated());
+            assert!(reading.contains("-18 dBFS"), "{reading:?}");
             let finished = test.status(test.until).unwrap_err();
             assert!(finished.fault.is_none());
             assert_eq!(finished.detail, "电平测试已结束。");
@@ -383,32 +415,30 @@ mod tests {
             ("disconnect_and_notice", "disconnected"),
             ("permission_and_notice", "permission_denied"),
             ("reused_uid", "input_unverified"),
+            ("reused_uid_and_notice", "input_unverified"),
             ("new_default", "reconfigured"),
             ("default_notice", "reconfigured"),
-            ("new_format", "reconfigured"),
+            ("new_format", "format_changed"),
             ("repeated_notice", "reconfigured"),
             ("after_first_frame", "reconfigured"),
         ] {
             let root = tempfile::tempdir().unwrap();
             let backend = fixture::Backend::new(Storage::at(root.path()));
             fixture::set_current(Some(backend.clone()));
-            let mut test = LevelTest::start(
-                None,
-                Arc::new(AtomicBool::new(false)),
-                Instant::now() + WAIT,
-            )
-            .unwrap();
+            let mut test =
+                LevelTest::start(None, Arc::new(JobState::default()), Instant::now() + WAIT)
+                    .unwrap();
             match case {
                 "disconnect" | "disconnect_and_notice" => backend.disconnect(1),
                 "permission_and_notice" => backend.set_authorized(false),
-                "reused_uid" => backend.replace_device_uid(1),
+                "reused_uid" | "reused_uid_and_notice" => backend.replace_device_uid(1),
                 "new_default" => backend.set_default(2),
                 "default_notice" => assert!(backend.notify_default_changed()),
                 "new_format" => backend.set_first_input_rate(24_000),
                 "repeated_notice" => backend.notify_engine_configuration(),
                 "after_first_frame" => {
                     let reading = test.status(Instant::now()).unwrap();
-                    assert!(reading.detail.contains("-18 dBFS"));
+                    assert!(reading.contains("-18 dBFS"));
                 }
                 _ => unreachable!(),
             }
