@@ -6,7 +6,10 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
+METHODS = 'docs/LOOP_METHODS.md'
+LESSONS = 'docs/LOOP_LESSONS.md'
 ROOT = Path(__file__).resolve().parents[2]
 SPEC = importlib.util.spec_from_file_location('ci_scope', ROOT / 'scripts/ci_scope.py')
 ci_scope = importlib.util.module_from_spec(SPEC)
@@ -23,6 +26,8 @@ class ScopeTests(unittest.TestCase):
         self.git('config', 'user.name', 'CI test')
         for name in ['README.md', 'docs/images/README.md', 'docs/TRANSCRIPTION_PLUGINS.md', 'crates/core.rs']:
             self.write(name)
+        self.write(METHODS, '# 3.1. 一个 PR，多个任务\n[复盘](LOOP_LESSONS.md#复盘)\n')
+        self.write(LESSONS, '# 复盘\n[任务](LOOP_METHODS.md#31-一个-pr多个任务)\n')
         self.base = self.commit()
         self.event = {'pull_request': {'base': {'sha': self.base}}}
 
@@ -76,10 +81,68 @@ class ScopeTests(unittest.TestCase):
         self.commit()
         self.assertTrue(self.full())
 
-    def test_gallery_docs_deletion_takes_fast_path(self):
+    def test_process_documents_alone_and_together_take_fast_path_only_on_pr(self):
+        for paths in [(METHODS,), (LESSONS,), (METHODS, LESSONS), (LESSONS, 'README.md')]:
+            with self.subTest(paths=paths):
+                self.git('reset', '--hard', self.base)
+                for path in paths:
+                    self.write(path, (self.repo / path).read_text() + 'changed\n')
+                self.commit()
+                self.assertFalse(self.full())
+                self.assertTrue(self.full('push'))
+
+    def test_process_document_mixed_with_other_inputs_runs_full_checks(self):
+        for path in ['docs/LOOP_EXECUTION.md', 'docs/LOOP_METHODS_copy.md', 'docs/TRANSCRIPTION_PLUGINS.md',
+                     '.github/workflows/windows-ci.yml', 'scripts/ci_scope.py', 'crates/core.rs']:
+            with self.subTest(path=path):
+                self.git('reset', '--hard', self.base)
+                self.write(LESSONS, 'changed\n')
+                self.write(path, 'changed\n')
+                self.commit()
+                self.assertTrue(self.full())
+
+    def test_deletion_and_rename_even_between_allowed_paths_run_full_checks(self):
         (self.repo / 'docs/images/README.md').unlink()
         self.commit()
-        self.assertFalse(self.full())
+        self.assertTrue(self.full())
+        self.git('reset', '--hard', self.base)
+        self.git('mv', METHODS, 'docs/images/moved.md')
+        self.commit()
+        self.assertTrue(self.full())
+
+    def test_mode_and_type_changes_and_new_symlinks_run_full_checks(self):
+        (self.repo / METHODS).chmod(0o755)
+        self.commit()
+        self.assertTrue(self.full())
+        for path in [LESSONS, 'docs/images/new.md']:
+            with self.subTest(path=path):
+                self.git('reset', '--hard', self.base)
+                link = self.repo / path
+                link.unlink(missing_ok=True)
+                link.symlink_to('../README.md')
+                self.commit()
+                self.assertTrue(self.full())
+
+    def test_submodule_cannot_be_hidden_by_diff_config(self):
+        self.git('config', 'diff.ignoreSubmodules', 'all')
+        self.write(METHODS, 'changed\n')
+        self.git('add', METHODS)
+        self.git('update-index', '--add', '--cacheinfo', '160000', self.base, 'docs/images/vendor.md')
+        self.git('commit', '-qm', 'add gitlink')
+        self.assertTrue(self.full())
+
+    def test_failed_or_incomplete_comparison_runs_full_checks(self):
+        for result in [subprocess.CalledProcessError(1, 'git diff'),
+                       subprocess.TimeoutExpired('git diff', 60), b':100644 100644',
+                       b'unexpected\0README.md\0']:
+            with self.subTest(result=result), patch.object(ci_scope, 'git', side_effect=[b'commit\n', result]):
+                self.assertTrue(self.full())
+
+    def test_tree_object_is_not_a_base_commit(self):
+        tree = self.git('rev-parse', 'HEAD^{tree}')
+        self.write(METHODS, 'changed\n')
+        self.commit()
+        self.assertTrue(self.full(event={'pull_request': {'base': {'sha': tree}}}))
 
     def test_embedded_document_change_requires_full_checks(self):
         self.write('docs/TRANSCRIPTION_PLUGINS.md', 'changed embedded CLI content\n')
@@ -159,6 +222,38 @@ class ScopeTests(unittest.TestCase):
 
     def test_documentation_whitespace_error_fails_fast_path_check(self):
         self.assertNotEqual(self.fast_path_entrypoint('trailing whitespace \n').returncode, 0)
+
+    def process_check(self, text):
+        self.write(LESSONS, text)
+        self.commit()
+        self.assertFalse(self.full())
+        script = self.repo / 'scripts/ci_scope.py'
+        self.write('scripts/ci_scope.py', (ROOT / 'scripts/ci_scope.py').read_text())
+        return subprocess.run([sys.executable, '-I', str(script), '--check-links', self.base],
+                              capture_output=True, text=True)
+
+    def test_process_links_use_tracked_files_and_markdown_headings(self):
+        result = self.process_check(
+            '# 复盘\n## 复盘\n[本页](#复盘-1) [源码](../crates/core.rs) '
+            '[跨页](LOOP_METHODS.md#31-一个-pr多个任务) [外链](https://example.invalid)\n'
+            '```text\n[示意](missing.md)\n```\n`[示意](missing.md)`\n')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('checked 3 local links', result.stdout)
+
+    def test_missing_local_file_fails_documentation_step(self):
+        result = self.process_check('# 复盘\n[错误](../scripts/ci_scope.py)\n')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('missing local file', result.stderr)  # Untracked script exists on disk.
+
+    def test_removed_heading_breaks_link_from_unchanged_peer(self):
+        result = self.process_check('# 其他\n```md\n## 复盘\n```\n')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('LOOP_LESSONS.md#复盘', result.stderr)
+
+    def test_invalid_same_page_fragment_fails_documentation_step(self):
+        result = self.process_check('# 复盘\n[错误](#missing)\n')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('missing Markdown anchor', result.stderr)
 
     def test_missing_event_file_emits_full_scope(self):
         result = subprocess.run(
