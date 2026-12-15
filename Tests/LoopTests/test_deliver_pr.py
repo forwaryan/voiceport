@@ -46,6 +46,7 @@ class DeliveryTests(unittest.TestCase):
         self.writes = []
         self.reads = 0
         self.repo = dict(full_name=pr.REPO, default_branch='main')
+        self.live_main = None
         self.after_list = lambda: None
         self.change = lambda response: None
         self.run_real = pr.run
@@ -89,6 +90,9 @@ class DeliveryTests(unittest.TestCase):
             self.body = fields['body']
         if path == 'repos/' + pr.REPO:
             result = self.repo
+        elif path == f'repos/{pr.REPO}/git/ref/heads/main':
+            sha = self.live_main or Path('../origin.git/refs/heads/main').read_text().strip()
+            result = dict(ref='refs/heads/main', object=dict(type='commit', sha=sha))
         elif path.startswith(pr.PULLS + '?'):
             self.assertIn('head=forwaryan%3Atest%2Fwork', path)
             result = [] if self.body is None else [{'number': 7, 'draft': True, 'title': '测试'}]
@@ -302,6 +306,103 @@ class DeliveryTests(unittest.TestCase):
         self.assertFalse(self.writes)
         self.invoke(*self.pull, '--sync')
         self.assertEqual(self.writes, ['PATCH'])
+
+    def integrate_main(self):
+        self.git('push', 'origin', 'test/work')
+        self.body = TEMPLATE
+        self.previous = self.head
+        self.git('switch', '-q', 'main')
+        self.latest = self.commit('upstream', b'new main\n')
+        self.git('push', 'origin', 'main')
+        self.git('switch', '-q', 'test/work')
+        self.git('merge', '--no-ff', '-m', 'integrate main', self.latest)
+        self.head = self.git('rev-parse', 'HEAD')
+        self.change = self.stale_snapshot
+        return [*self.pull, '--base', self.latest]
+
+    def stale_snapshot(self, result):
+        result['draft'] = False
+        result['base']['sha'] = self.base
+
+    def test_stale_base_catches_up_after_fast_forward(self):
+        flags = self.integrate_main()
+        def refresh_after_push(result):
+            result['draft'] = False
+            if 'push' not in self.writes:
+                result['base']['sha'] = self.base
+
+        self.change = refresh_after_push
+        self.invoke(*flags, '--push', '--scope', '本版通过')
+        self.assertEqual(self.writes, ['push', 'PATCH'])
+        self.assertIn(self.latest, self.body)
+        self.assertIn(self.head, self.body)
+        self.assertNotIn(self.base, self.body)
+        self.assertIn('本版通过', self.body)
+
+    def test_stale_base_after_push_requires_readback_not_repush(self):
+        flags = self.integrate_main()
+        self.invoke(*flags, '--push', ok=False)
+        self.assertEqual(self.writes, ['push'])
+        self.assertEqual(self.body, TEMPLATE)
+        self.assertEqual(self.git('--git-dir=../origin.git', 'rev-parse', 'test/work'), self.head)
+        for mode in ([], ['--push'], ['--sync']):
+            self.invoke(*flags, *mode, ok=False)
+            self.assertFalse(self.writes)
+        self.change = lambda result: None
+        self.assertIn('待同步', self.invoke(*flags, ok=False))
+        self.invoke(*flags, '--sync')
+        self.assertEqual(self.writes, ['PATCH'])
+
+    def test_stale_base_requires_explicit_pin_and_ready_pr(self):
+        flags = self.integrate_main()
+        for options in [self.pull + ['--push'], flags, flags + ['--sync'], self.draft + ['--push', '--base', self.latest]]:
+            self.invoke(*options, ok=False)
+            self.assertFalse(self.writes)
+        self.change = lambda result: result['base'].update(sha=self.base)  # PR is still a draft.
+        self.invoke(*flags, '--push', ok=False)
+        self.assertFalse(self.writes)
+
+    def test_stale_base_needs_both_histories_and_live_main(self):
+        flags = self.integrate_main()
+        self.live_main = self.base
+        self.invoke(*flags, '--push', ok=False)
+        self.assertFalse(self.writes)
+        self.live_main = None
+        for parent in (self.previous, self.latest):
+            # Same proposed files, but one side's history is missing.
+            tip = self.git('commit-tree', self.head + '^{tree}', '-p', parent, '-m', 'one parent')
+            self.git('update-ref', 'HEAD', tip)
+            self.invoke(*flags, '--push', head=tip, ok=False)
+            self.assertFalse(self.writes)
+
+    def test_stale_base_rejects_unrelated_or_invalid_commit(self):
+        flags = self.integrate_main()
+        for sha in (self.previous, '0' * 40, self.base[:8], self.git('rev-parse', 'HEAD^{tree}')):
+            self.change = lambda result: result.update(draft=False, base={**result['base'], 'sha': sha})
+            self.invoke(*flags, '--push', ok=False)
+            self.assertFalse(self.writes)
+
+    def test_stale_base_rechecks_before_push(self):
+        flags = self.integrate_main()
+        for drift in ('body', 'head', 'repo', 'base', 'main'):
+            def change(result):
+                self.stale_snapshot(result)
+                if self.reads != 2:
+                    return
+                if drift == 'body':
+                    result['body'] = '人工补充\n' + result['body']
+                elif drift == 'head':
+                    result['head']['sha'] = self.head
+                elif drift == 'repo':
+                    result['base']['repo']['full_name'] = 'other/voiceport'
+                elif drift == 'base':
+                    result['base']['sha'] = self.latest
+                else:
+                    self.advance_remote('main', self.latest)
+            self.change = change
+            self.invoke(*flags, '--push', ok=False)
+            self.assertEqual(self.reads, 2)
+            self.assertFalse(self.writes)
 
     def test_pr_identity_base_and_conflicts(self):
         self.invoke(*self.draft, '--push')

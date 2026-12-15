@@ -82,15 +82,25 @@ def check_repository():
     require(repo['full_name'] == REPO and repo['default_branch'] == 'main', 'GitHub 仓库或目标分支不符')
 
 
-def pull(args, oid):
+def pull(args, oid, *, updating=False):
     pr, etag = api(f'{PULLS}/{args.pr}')
     require(pr['number'] == args.pr and pr['state'] == 'open' and
             pr['html_url'] == f'https://github.com/{REPO}/pull/{args.pr}', 'PR 身份或状态不符')
-    for side, branch, sha in (('head', args.branch, oid), ('base', 'main', args.base)):
+    for side, branch in (('head', args.branch), ('base', 'main')):
         ref = pr[side]
-        require(ref['repo']['full_name'] == REPO and ref['ref'] == branch and ref['sha'] == sha,
-                f'PR {side} 仓库、分支或提交不符')
-    return pr['body'], etag
+        require(ref['repo']['full_name'] == REPO and ref['ref'] == branch, f'PR {side} 仓库或分支不符')
+    require(pr['head']['sha'] == oid, 'PR head 提交不符')
+    base = pr['base']['sha']
+    if base != args.base:
+        require(updating and pr['draft'] is False and SHA.fullmatch(base), 'PR base 提交不符')
+        # GitHub can keep the previous merge's base SHA until the PR head advances.
+        require(git('--no-replace-objects', 'cat-file', '-t', base) == 'commit', 'PR base 不是提交')
+        for ancestor, tip in ((base, args.base), (args.base, args.head), (oid, args.head)):
+            git('--no-replace-objects', 'merge-base', '--is-ancestor', ancestor, tip)
+        live, _ = api(f'repos/{REPO}/git/ref/heads/main')
+        require(live['ref'] == MAIN and live['object']['type'] == 'commit' and
+                live['object']['sha'] == args.base, 'GitHub main 与指定基线不符')
+    return pr['body'], etag, base
 
 
 def summary(args):
@@ -148,6 +158,7 @@ def deliver(args):
     if args.scope is not None:
         require(args.base and args.scope.strip() and args.scope.splitlines() == [args.scope] and
                 'voiceport:delivery' not in args.scope, '验证范围须为单行并显式指定 --base')
+    pinned = args.base is not None
     args.base, old = remote(args)
     if args.draft:
         check_repository()
@@ -160,7 +171,8 @@ def deliver(args):
                     '已有 PR，核对后用 --pr 指定')
     if args.pr:
         require(old, '远端工作分支不存在')
-        existing, tag = pull(args, old)
+        updating = args.push and pinned and not args.draft and old != args.head
+        existing, tag, prior_base = pull(args, old, updating=updating)
     version = summary(args)
     source = args.body_file.read_bytes().decode() if args.draft else existing
     desired = render(source, version, args.scope)
@@ -173,11 +185,14 @@ def deliver(args):
         config = git('config', '--name-only', '--get-regexp', '^remote\\.origin\\.')
         require(not {'remote.origin.push', 'remote.origin.mirror'}.intersection(config.splitlines()),
                 '拒绝自定义推送映射或镜像')
+        if args.pr:
+            require(tag and pull(args, old, updating=updating) == (existing, tag, prior_base),
+                    '推送前 PR 已变更或缺少 ETag')
         require(remote(args)[1] == old, '推送前远端工作分支变更')
         git('push', '--no-follow-tags', '--recurse-submodules=no', 'origin', args.ref)
         if args.pr:
             require(remote(args)[1] == args.head, '推送后远端工作分支不匹配')
-            current, tag = pull(args, args.head)
+            current, tag, _ = pull(args, args.head)
             require(existing == current, '推送期间 PR 正文并发变化')
     if not args.pr:
         require(args.push, '草稿尚未创建')
@@ -190,7 +205,7 @@ def deliver(args):
     elif desired != existing:
         require(args.push or args.sync, '引用已核对，正文待同步')
         # GitHub rejects If-Match on PATCH /pulls. Compare fresh snapshots under the writer lock.
-        require(tag and pull(args, args.head) == (existing, tag), 'PR 已变更或缺少 ETag')
+        require(tag and pull(args, args.head) == (existing, tag, args.base), 'PR 已变更或缺少 ETag')
         require(remote(args)[1] == args.head, '写入前工作分支变更')
         api(f'{PULLS}/{args.pr}', 'PATCH', body=desired)
     require(pull(args, args.head)[0] == desired, 'PR 正文读回不一致')
