@@ -331,7 +331,7 @@ fn inspect_focus(pid: libc::pid_t, mut result: serde_json::Value) -> serde_json:
     let resolved = match focus::resolve(pid) {
         Ok(resolved) => resolved,
         Err(failure) => {
-            if let Failure::FocusRead(status) = failure {
+            if let Some(status) = failure.focus_status() {
                 result["focusedElementAXError"] = status.into();
             }
             result["failure"] = failure.message().into();
@@ -427,6 +427,13 @@ fn application_window(pid: libc::pid_t) -> Result<OwnedCf, Failure> {
     application_element(pid, "AXFocusedWindow")
 }
 
+fn application_attribute_error(key: &str, status: i32) -> Failure {
+    match (key, status) {
+        ("AXFocusedUIElement", -25204) => Failure::FocusedElementUnresponsive,
+        _ => Failure::FocusRead(status),
+    }
+}
+
 fn application_element(pid: libc::pid_t, key: &str) -> Result<OwnedCf, Failure> {
     #[cfg(test)]
     if let Some(element) = acceptance_fixture::application_element(pid, key) {
@@ -438,7 +445,8 @@ fn application_element(pid: libc::pid_t, key: &str) -> Result<OwnedCf, Failure> 
     if unsafe { AXUIElementSetMessagingTimeout(app.0, 0.25) } != 0 {
         return Err(Failure::Focus);
     }
-    let element = attribute(app.0, key).map_err(Failure::FocusRead)?;
+    let element =
+        attribute(app.0, key).map_err(|status| application_attribute_error(key, status))?;
     if unsafe { CFGetTypeID(element.0) != AXUIElementGetTypeID() } {
         return Err(Failure::Focus);
     }
@@ -876,6 +884,9 @@ struct KeyboardTarget {
     route: Option<DeliveryRoute>,
     comparison: Option<SnapshotComparison>,
     pending: Option<PendingWrite>,
+    // Only set after a transient focus read. Preserve the last observation
+    // if the next timer turn comes too late to read again.
+    focus_retry_expiry: Option<Failure>,
     modifiers: modifiers::ReleaseWait,
     placeholder: Option<String>,
 }
@@ -887,6 +898,7 @@ impl KeyboardTarget {
             route,
             comparison: None,
             pending: None,
+            focus_retry_expiry: None,
             modifiers: modifiers::ReleaseWait::default(),
             placeholder,
         }
@@ -990,6 +1002,7 @@ impl Target for KeyboardTarget {
         if let Some(binding) = &mut self.inner.acceptance {
             binding.needs_empty = false;
         }
+        self.focus_retry_expiry = None;
         self.pending = Some(PendingWrite {
             step: WriteStep::Text {
                 before: expected.clone(),
@@ -1001,15 +1014,41 @@ impl Target for KeyboardTarget {
     }
 
     fn confirm(&mut self, expected: &Snapshot) -> Result<bool, Failure> {
-        self.comparison = None;
         let Some(pending) = self.pending.take() else {
             return Err(Failure::Write);
         };
         if &pending.next != expected {
             return Err(Failure::Ownership);
         }
-        let current = self.read()?;
-        let action = pending.observe(&current, Instant::now()).inspect_err(|_| {
+        if let Some(reason) = self.focus_retry_expiry
+            && Instant::now() >= pending.deadline
+        {
+            return Err(reason);
+        }
+        self.comparison = None;
+        let current = match self.read() {
+            Err(error @ Failure::FocusedElementUnresponsive)
+                if self.inner.bundle == ORCA
+                    && (self.inner.acceptance.is_some()
+                        || self
+                            .route
+                            .is_some_and(|r| r.target == DeliveryTarget::AppEditor))
+                    && Instant::now() < pending.deadline =>
+            {
+                // AXCannotComplete says nothing about event reception. Keep
+                // the original write and deadline. The next timer turn must
+                // validate the same element and read the entire snapshot.
+                self.focus_retry_expiry = Some(error);
+                self.pending = Some(pending);
+                return Ok(false);
+            }
+            result => result?,
+        };
+        let now = Instant::now();
+        if self.focus_retry_expiry.is_some() && now >= pending.deadline {
+            return Err(Failure::ReadbackTimeout);
+        }
+        let action = pending.observe(&current, now).inspect_err(|_| {
             if let WriteStep::Text { before } = &pending.step {
                 self.comparison = Some(if current == *before {
                     SnapshotComparison::Unchanged
@@ -1030,6 +1069,9 @@ impl Target for KeyboardTarget {
                 });
                 // Normal typing owns caret movement too. Observe it; never
                 // repair a rich editor with an AX selection write.
+                if self.focus_retry_expiry.is_some() {
+                    self.focus_retry_expiry = Some(Failure::ReadbackTimeout);
+                }
                 self.pending = Some(pending);
                 Ok(false)
             }

@@ -30,6 +30,9 @@ struct State {
     unreadable: Option<&'static str>,
     echo: bool,
     delayed_echo: Option<Snapshot>,
+    focus_error: Option<i32>,
+    focus_reads: Option<Vec<String>>,
+    drop_post: Option<usize>,
     move_window_after_read: Option<usize>,
     posts: usize,
     after_first_post: Option<fn()>,
@@ -71,6 +74,9 @@ impl Fixture {
                 unreadable: None,
                 echo: true,
                 delayed_echo: None,
+                focus_error: None,
+                focus_reads: None,
+                drop_post: None,
                 move_window_after_read: None,
                 posts: 0,
                 after_first_post: None,
@@ -253,9 +259,18 @@ pub(super) fn owned_handle(element: CFTypeRef) -> bool {
 }
 
 pub(super) fn application_element(pid: i32, key: &str) -> Option<Result<OwnedCf, Failure>> {
-    STATE.with_borrow(|slot| {
-        slot.as_ref().map(|state| {
+    STATE.with_borrow_mut(|slot| {
+        slot.as_mut().map(|state| {
             assert_eq!(pid, state.prefs.orca_pid);
+            if let Some(reads) = &mut state.focus_reads {
+                reads.push(key.into());
+            }
+            if key == "AXFocusedUIElement"
+                && state.focus == COMPOSER
+                && let Some(status) = state.focus_error.take()
+            {
+                return Err(application_attribute_error(key, status));
+            }
             let handle = match key {
                 "AXFocusedWindow" => state.window,
                 "AXFocusedUIElement" => state.focus,
@@ -342,6 +357,11 @@ pub(super) fn post(pid: i32, text: &str) -> Result<(), Failure> {
             (state.window, state.focus, state.owner),
             (WINDOW, COMPOSER, WINDOW)
         );
+        // Submission can succeed without the editor receiving the event.
+        if state.drop_post == Some(state.posts + 1) {
+            state.posts += 1;
+            return Ok(None);
+        }
         let range = model::byte_range(&state.text, state.selection).ok_or(Failure::Selection)?;
         state.text.replace_range(range, text);
         state.selection.location += text.encode_utf16().count();

@@ -1,0 +1,321 @@
+// OS main thread, production GUI result handling and Orca routing. Only the
+// completion, AX target, input activity and keyboard receiver are synthetic.
+fn long_dictation() {
+    use crate::delivery::{AcceptanceFixture, model::TextRange};
+    use std::os::unix::fs::PermissionsExt;
+    use voiceport_control::{
+        DeliveryState,
+        trace::{
+            DeliveryCheck, DeliveryGuard, DeliveryMethod, DeliveryTarget, Event, Evidence, Journal,
+            SnapshotComparison,
+        },
+    };
+
+    let scope = tempfile::Builder::new()
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir_in("/private/tmp")
+        .unwrap();
+    let journal = Journal::for_socket(&scope.path().join("control.sock"));
+    let run = |case: &str, text: &str, at: usize| {
+        let terminal = case == "terminal";
+        let receiver = AcceptanceFixture::orca_receiver(terminal);
+        let draft = "左🙂草稿右";
+        let selected = TextRange {
+            location: 3,
+            length: 2,
+        };
+        if !terminal {
+            receiver.edit(draft, selected);
+        }
+        let clipboard = receiver.readback().2;
+        let mut c = Controller::new();
+        c.language = "zh".into();
+        c.gui_traces.bind(journal.clone());
+        c.use_keyboard_delivery_timer();
+        let (generation, _) = c
+            .prepare_start_with(StartProfile::gui(None), true, |delivery| {
+                receiver.capture_into(delivery)
+            })
+            .unwrap();
+        let trace = c.trace_id(generation).unwrap();
+        c.capture_started(generation, false, None, None);
+        assert!(c.state.transcribe());
+        c.active = Some(ActiveJob {
+            generation,
+            cancel: CancellationToken::new(),
+            custody: Custody::default(),
+            _recording: None,
+        });
+        let (jobs, _incoming) = mpsc::sync_channel(1);
+        let (outgoing, results) = mpsc::channel();
+        c.worker = Some(Worker { jobs, results });
+        let complete = || {
+            outgoing
+                .send(Completion {
+                    generation,
+                    elapsed: None,
+                    result: Ok(text.into()),
+                })
+                .unwrap();
+        };
+        complete();
+        c.poll();
+        if case == "dropped" {
+            receiver.drop_post(at);
+        }
+        if !terminal {
+            assert!(c.keyboard_delivery_pending());
+            for _ in 0..at {
+                c.poll_keyboard_delivery();
+            }
+            assert_eq!(receiver.readback().1, at);
+        }
+        if at > 0 {
+            let receipt = c.delivery.receipt();
+            assert_eq!(
+                (receipt.submitted_operations, receipt.confirmed_operations),
+                (at, at - 1)
+            );
+            let received = at - usize::from(case == "dropped");
+            let prefix: String = text.chars().take(received).collect();
+            assert!(receiver.readback().0 == format!("左🙂{prefix}右"));
+            let status = match case {
+                "denied" => -25211,
+                "invalid" => -25202,
+                _ => -25204,
+            };
+            receiver.fail_focus_read(status, || {
+                c.poll_keyboard_delivery();
+            });
+            assert_eq!(receiver.readback().1, at);
+            assert_eq!(c.delivery.receipt().confirmed_operations, at - 1);
+            if c.keyboard_delivery_pending() {
+                assert_eq!(c.delivery.receipt(), receipt);
+                assert_eq!(
+                    c.delivery.trace_observation().progress.unwrap().comparison,
+                    None
+                );
+            }
+            match case {
+                "switched" => receiver.change_focus(),
+                "activity" => receiver.observe_local_click(),
+                "prefix" => receiver.edit(
+                    &format!("左🙂改{}右", &prefix['一'.len_utf8()..]),
+                    receiver.selection(),
+                ),
+                "left" => receiver.edit(&format!("改🙂{prefix}右"), receiver.selection()),
+                "right" => receiver.edit(&format!("左🙂{prefix}改"), receiver.selection()),
+                "caret" => AcceptanceFixture::select_first_character(),
+                "unreadable" => {
+                    // A second failed read must not restart the original 800 ms.
+                    std::thread::sleep(Duration::from_millis(400));
+                    receiver.fail_focus_read(status, || {
+                        c.poll_keyboard_delivery();
+                    });
+                    assert_eq!(c.delivery.receipt(), receipt);
+                    std::thread::sleep(Duration::from_millis(420));
+                }
+                "expired" | "delayed" => {
+                    // The receiver got the event. AX still reports the prior snapshot.
+                    receiver.delay_echo(Some(crate::delivery::model::Snapshot {
+                        text: format!("左🙂{}右", text.chars().take(at - 1).collect::<String>()),
+                        selection: TextRange {
+                            location: 3 + at - 1,
+                            length: 0,
+                        },
+                    }));
+                    c.poll_keyboard_delivery();
+                    assert_eq!(c.delivery.receipt(), receipt);
+                    assert_eq!(
+                        c.delivery.trace_observation().progress.unwrap().comparison,
+                        Some(SnapshotComparison::Unchanged)
+                    );
+                    if case == "expired" {
+                        std::thread::sleep(Duration::from_millis(810));
+                    }
+                    receiver.delay_echo(None);
+                }
+                "dropped" if c.keyboard_delivery_pending() => {
+                    c.poll_keyboard_delivery();
+                    assert_eq!(c.delivery.receipt(), receipt);
+                    std::thread::sleep(Duration::from_millis(810));
+                }
+                _ => {}
+            }
+        } else if case == "draft" {
+            receiver.edit("左🙂新稿右", selected);
+        } else if case == "selection" {
+            AcceptanceFixture::select_first_character();
+        }
+        let before = (receiver.readback(), receiver.selection());
+        for _ in 0..=text.chars().count() {
+            if !c.delivery.has_pending() {
+                break;
+            }
+            if terminal {
+                c.poll();
+            } else {
+                c.poll_keyboard_delivery();
+            }
+        }
+        assert!(!c.delivery.has_pending(), "{case}");
+        let observation = c.delivery.trace_observation();
+        if case == "switched" {
+            assert!(c.delivery.original_focus_unavailable());
+        }
+        let receipt = observation.receipt;
+        let after = receiver.readback();
+        assert_eq!(after.2, clipboard);
+        assert_eq!(after.1, receipt.submitted_operations);
+        assert_eq!(c.gui_dictation_receipt().unwrap().delivery, receipt);
+        assert!(
+            matches!(c.visible_transcript, Some(VisibleTranscript::Final(g)) if g == generation)
+        );
+        assert!(c.transcript == text && c.has_unretrieved_dictation_text());
+        let report = journal.query(trace).unwrap();
+        assert_eq!(report.trace_id, trace);
+        assert!(
+            report
+                .events
+                .iter()
+                .any(|event| event.generation == generation
+                    && matches!(event.evidence, Evidence::Operation(Event::Delivery {
+                observation: actual, settled: true, ..
+            }) if actual == observation))
+        );
+        for exported in [
+            serde_json::to_string(&report).unwrap(),
+            std::fs::read_to_string(journal.current_path()).unwrap(),
+        ] {
+            for sentinel in [
+                "PRIVATE_BOT",
+                "Terminal input",
+                "左",
+                "右",
+                "草稿",
+                "一丁",
+                "🙂",
+                &clipboard,
+                crate::acceptance::ORCA,
+            ] {
+                assert!(!exported.contains(sentinel));
+            }
+        }
+        // Late callbacks must not revive a failed write or append a second final.
+        complete();
+        c.poll();
+        c.poll_keyboard_delivery();
+        assert_eq!(c.delivery.trace_observation(), observation);
+        assert!(receiver.readback() == after);
+        let inserted = if terminal {
+            Some(after.0.as_str())
+        } else {
+            after
+                .0
+                .strip_prefix("左🙂")
+                .and_then(|s| s.strip_suffix('右'))
+                .filter(|s| text.starts_with(s))
+        };
+        println!(
+            "{case} at={at} submitted={} confirmed={} received_utf16={:?} check={:?} guard={:?}",
+            receipt.submitted_operations,
+            receipt.confirmed_operations,
+            inserted.map(|s| s.encode_utf16().count()),
+            observation.check,
+            observation.guard
+        );
+        if terminal {
+            assert_eq!(observation.method, Some(DeliveryMethod::Terminal));
+            assert_eq!(observation.route.unwrap().target, DeliveryTarget::Terminal);
+            assert_eq!(receipt.state, DeliveryState::Submitted);
+            assert_eq!((after.1, receipt.confirmed_operations), (9, 0));
+            assert!(after.0 == text);
+        } else {
+            assert_eq!(observation.method, Some(DeliveryMethod::KeyboardFinal));
+            assert_eq!(observation.route.unwrap().target, DeliveryTarget::AppEditor);
+            if receipt.stopped {
+                assert!((after, receiver.selection()) == before);
+                assert_eq!(
+                    observation.check,
+                    Some(if at == 0 {
+                        DeliveryCheck::PreWrite
+                    } else {
+                        DeliveryCheck::Readback
+                    })
+                );
+                assert_eq!(
+                    receipt.state,
+                    if at == 0 {
+                        DeliveryState::NotSent
+                    } else {
+                        DeliveryState::Uncertain
+                    }
+                );
+                assert_eq!(
+                    (receipt.submitted_operations, receipt.confirmed_operations),
+                    (at, at.saturating_sub(1))
+                );
+            } else {
+                let units = text.encode_utf16().count();
+                assert!(after.0 == format!("左🙂{text}右"));
+                assert_eq!(
+                    receiver.selection(),
+                    TextRange {
+                        location: 3 + units,
+                        length: 0
+                    }
+                );
+                assert_eq!(receipt.state, DeliveryState::Confirmed);
+                assert_eq!(after.1, text.chars().count());
+                assert_eq!(receipt.confirmed_operations, after.1);
+                assert_eq!(observation.progress.unwrap().confirmed_utf16, Some(units));
+            }
+        }
+        observation
+    };
+
+    let long: String = ('一'..).take(168).collect();
+    run("terminal", &long, 0);
+    run("bot", &long, 0);
+    for (case, comparison) in [
+        ("draft", SnapshotComparison::TextChanged),
+        ("selection", SnapshotComparison::SelectionChanged),
+    ] {
+        let stopped = run(case, &long[..93 * '一'.len_utf8()], 0);
+        assert_eq!(stopped.guard, Some(DeliveryGuard::Ownership));
+        assert_eq!(stopped.progress.unwrap().comparison, Some(comparison));
+    }
+    let missing = run("dropped", &long, 122);
+    let received = run("resume", &long, 122);
+    assert_eq!(received.receipt.state, DeliveryState::Confirmed);
+    assert_eq!(missing.guard, Some(DeliveryGuard::Readback));
+    assert_eq!(
+        missing.progress.unwrap().comparison,
+        Some(SnapshotComparison::Unchanged)
+    );
+    assert_eq!(
+        run("delayed", &long, 122).receipt.state,
+        DeliveryState::Confirmed
+    );
+    for (case, guard) in [
+        ("switched", DeliveryGuard::FocusElementChanged),
+        ("activity", DeliveryGuard::UserInput),
+        ("prefix", DeliveryGuard::Ownership),
+        ("left", DeliveryGuard::Ownership),
+        ("right", DeliveryGuard::Ownership),
+        ("caret", DeliveryGuard::Ownership),
+        ("unreadable", DeliveryGuard::FocusReadCannotComplete),
+        ("expired", DeliveryGuard::Readback),
+        ("denied", DeliveryGuard::FocusRead),
+        ("invalid", DeliveryGuard::FocusRead),
+    ] {
+        assert_eq!(run(case, &long, 122).guard, Some(guard), "{case}");
+    }
+    let mixed = format!("🧭{long}e\u{301}𠀀");
+    for at in [1, mixed.chars().count() - 1, mixed.chars().count()] {
+        assert_eq!(
+            run("resume", &mixed, at).receipt.state,
+            DeliveryState::Confirmed
+        );
+    }
+}

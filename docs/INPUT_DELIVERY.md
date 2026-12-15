@@ -23,6 +23,8 @@
 | 微信缺少焦点字段的主窗口 | 最终文字一次性剪贴板 + Command+V，不展开菜单 | 仅确认事件提交；微信接收须独立实测 |
 | 已确认缺少标准 AX 文字能力的其他编辑区 | 最终文字一次性剪贴板 + Command+V | 仅确认事件提交；应用接收须独立实测 |
 
+Orca Bot 编辑区逐字键入时，如果已提交的按键在读回阶段遇到 AX 焦点查询暂时无法完成（`-25204`），下一次定时器只重读原目标，沿用该笔提交起算的 800 毫秒期限。原应用、控件和输入活动检查通过，且两侧草稿、已输入的全部前缀和选区与预期完全一致后，才确认这一笔并继续。读到写前原状时仍等待，不补发按键。切焦、用户编辑、其他读取错误或到期仍无法确认时停止，完整终稿留在面板。首笔提交前仍须核对原文与选区。终端的提交回执不增加读回确认。[分段写入诊断](OPERATION_TRACE.md#分段写入停在哪里)
+
 兼容路径不要求读取正文或光标范围，支持暴露为容器的自定义编辑区以及没有焦点字段接口但能绑定原窗口的应用。表格单元格 `AXCell` 必须明确返回布尔 `AXEditable=true` 才能进入该路径；缺少、错误类型或只读声明都不放行，也不扩大到整张表、按钮或任意未知角色。
 
 最终 Unicode 键入与兼容粘贴共用物理修饰键判定。Unicode 的每个待发段在原快照仍匹配时，非阻塞等待 Shift、Control、Option、Command、Fn 松开；连续等待最多1秒，超时停止，较晚松键不重投。等待期间不丢弃待发段，已发段先完成读回；取消只丢弃未发部分。事件构造后、真正发出前再查物理状态，新按键冲突时停止。标准 AX 编辑不依赖键盘组合，Orca 终端保持原专用策略。
@@ -141,6 +143,8 @@ AppKit 监测到未获豁免的按键或鼠标按下时，相关守卫停止投�
 ## 验证范围
 
 `cargo test --locked --offline -p voiceport-macos --test stop_failure -- --case orca-input-routes` 在主线程调用[生产选路](../crates/voiceport-macos/src/delivery/native.rs)，以[合成控件](../crates/voiceport-macos/src/delivery/native/acceptance_fixture/orca_routes.rs)替代应用、焦点、AX 元数据和系统收键。百字中文在不回显的三种终端中各提交 5 段，读回确认均为 0，接收器独立核对全文恰好一次。回显正常的聊天框与普通网页字段分别确认 100 次和 5 次。简繁同名框、明确的搜索框和近似标签在空框、有草稿、选中草稿三种状态下，连续预览后取消均零写入且原选区未变。另测停录不刷新预览、混合字符、换行、首段后切焦、用户输入、回显和分类变化、取消及拒绝重贴。该验证不覆盖实际 Orca 暴露的 AX 属性或终端内程序接收。
+
+`cargo test --locked --offline -p voiceport-macos --test stop_failure -- --case orca-long-dictation` 从 [GUI 结果接收和投递队列](../crates/voiceport-macos/src/controller/long_dictation_fixture.rs)验证 168 字中文。合成终端实收全文，提交 9 段，确认 0 段。Bot 第 122 笔提交后，直接读取 `AXFocusedUIElement` 遇到一次 `-25204`。此时提交 122 次、确认 121 次，合成接收器可能已收到 121 或 122 字。前者在原状持续到期时停止，后者仅在期限内读回完整匹配时续写至 168 字。焦点查询一直失败时 Trace 保留 `focus_read_cannot_complete`，恢复后只读到旧快照并超时则记录 `readback`。两者都不重发。此用例使用合成焦点和收键，未验证真实 Orca 窗口。
 
 [共享最终粘贴回归](../crates/voiceport-macos/tests/wechat_paste.rs)覆盖预览不写入、仅提交一次、Unicode/控制字符处理、焦点/权限/安全输入/剪贴板变更、取消和未知失败不重放。[投递回执回归](../crates/voiceport-macos/tests/delivery_receipt.rs)用 `clipboard_submission_is_not_confirmation_and_uncertainty_cannot_retry` 区分提交与确认。原生投递的库内回归另覆盖直接及异步准备后的通用路径选择。
 
