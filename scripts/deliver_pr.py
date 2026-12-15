@@ -16,6 +16,7 @@ ORIGINS = {f'{host}/{REPO}{suffix}' for host in ('https://github.com', 'ssh://gi
            for suffix in ('', '.git')} | {f'git@github.com:{REPO}.git'}
 PULLS = f'repos/{REPO}/pulls'
 MAIN = 'refs/heads/main'
+SHA = re.compile('[0-9a-f]{40}')
 BEGIN = '<!-- voiceport:delivery -->'
 END = '<!-- /voiceport:delivery -->'
 SIGNATURE = '🤖 Generated with [Claude Code](https://claude.com/claude-code)'
@@ -55,10 +56,10 @@ def remote(args):
     refs = {}
     for line in git('ls-remote', '--refs', 'origin', MAIN, args.ref).splitlines():
         oid, ref = line.split('\t')
-        require(ref in (MAIN, args.ref) and ref not in refs and re.fullmatch('[0-9a-f]{40}', oid),
+        require(ref in (MAIN, args.ref) and ref not in refs and SHA.fullmatch(oid),
                 '远端引用不精确或重复')
         refs[ref] = oid
-    require(MAIN in refs and (not args.base or refs[MAIN] == args.base), '远端 main 缺失或变更')
+    require(MAIN in refs and (args.base is None or refs[MAIN] == args.base), '远端 main 缺失或变更')
     return refs[MAIN], refs.get(args.ref)
 
 
@@ -74,6 +75,11 @@ def api(path, method='GET', **fields):
     require(headers.split()[1] in ('200', '201'), 'GitHub 响应状态异常')
     tags = re.findall(r'^etag: (.+)$', headers, re.I | re.M)
     return json.loads(payload), tags[0] if len(tags) == 1 else None
+
+
+def check_repository():
+    repo, _ = api(f'repos/{REPO}')
+    require(repo['full_name'] == REPO and repo['default_branch'] == 'main', 'GitHub 仓库或目标分支不符')
 
 
 def pull(args, oid):
@@ -133,7 +139,8 @@ def checksum(content):
 
 
 def deliver(args):
-    require(re.fullmatch('[0-9a-f]{40}', args.head), '须指定完整 head SHA')
+    require(SHA.fullmatch(args.head), '须指定完整 head SHA')
+    require(args.base is None or SHA.fullmatch(args.base), '提供 --base 时须指定完整 base SHA')
     require(args.branch not in ('main', 'HEAD') and not args.branch.startswith(('-', 'refs/'))
             and '`' not in args.branch, '只允许指定工作分支短名')
     args.ref = 'refs/heads/' + args.branch
@@ -143,8 +150,7 @@ def deliver(args):
                 'voiceport:delivery' not in args.scope, '验证范围须为单行并显式指定 --base')
     args.base, old = remote(args)
     if args.draft:
-        repo, _ = api(f'repos/{REPO}')
-        require(repo['full_name'] == REPO and repo['default_branch'] == 'main', 'GitHub 仓库或目标分支不符')
+        check_repository()
         query = urlencode({'state': 'open', 'head': f'{REPO.split("/")[0]}:{args.branch}'})
         found, _ = api(f'{PULLS}?{query}')
         require(isinstance(found, list) and len(found) <= 1, '工作分支对应多个 PR')
@@ -167,23 +173,25 @@ def deliver(args):
         config = git('config', '--name-only', '--get-regexp', '^remote\\.origin\\.')
         require(not {'remote.origin.push', 'remote.origin.mirror'}.intersection(config.splitlines()),
                 '拒绝自定义推送映射或镜像')
-        local(args)
+        require(remote(args)[1] == old, '推送前远端工作分支变更')
         git('push', '--no-follow-tags', '--recurse-submodules=no', 'origin', args.ref)
-        require(remote(args)[1] == args.head, '推送后远端工作分支不匹配')
         if args.pr:
+            require(remote(args)[1] == args.head, '推送后远端工作分支不匹配')
             current, tag = pull(args, args.head)
             require(existing == current, '推送期间 PR 正文并发变化')
     if not args.pr:
         require(args.push, '草稿尚未创建')
+        check_repository()
+        require(remote(args)[1] == args.head, '创建草稿前远端工作分支不匹配')
         created, _ = api(PULLS, 'POST', title=args.draft, head=args.branch, base='main',
                          draft=True, body=desired)
         require(created['draft'] is True, '未创建草稿')
         args.pr = created['number']
     elif desired != existing:
         require(args.push or args.sync, '引用已核对，正文待同步')
-        require(remote(args)[1] == args.head, '写入前工作分支变更')
         # GitHub rejects If-Match on PATCH /pulls. Compare fresh snapshots under the writer lock.
         require(tag and pull(args, args.head) == (existing, tag), 'PR 已变更或缺少 ETag')
+        require(remote(args)[1] == args.head, '写入前工作分支变更')
         api(f'{PULLS}/{args.pr}', 'PATCH', body=desired)
     require(pull(args, args.head)[0] == desired, 'PR 正文读回不一致')
     require(remote(args)[1] == args.head, '远端工作分支在交付时变化')

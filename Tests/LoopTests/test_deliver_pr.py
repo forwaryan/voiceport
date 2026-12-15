@@ -45,6 +45,8 @@ class DeliveryTests(unittest.TestCase):
         self.body = None
         self.writes = []
         self.reads = 0
+        self.repo = dict(full_name=pr.REPO, default_branch='main')
+        self.after_list = lambda: None
         self.change = lambda response: None
         self.run_real = pr.run
         self.patch(mock.patch.object(pr, 'run', self.command))
@@ -86,10 +88,11 @@ class DeliveryTests(unittest.TestCase):
                 self.assertEqual(set(fields), {'body'})
             self.body = fields['body']
         if path == 'repos/' + pr.REPO:
-            result = dict(full_name=pr.REPO, default_branch='main')
+            result = self.repo
         elif path.startswith(pr.PULLS + '?'):
             self.assertIn('head=forwaryan%3Atest%2Fwork', path)
             result = [] if self.body is None else [{'number': 7, 'draft': True, 'title': '测试'}]
+            self.after_list()
         else:
             if method == 'GET':
                 self.assertEqual(path, pr.PULLS + '/7')
@@ -108,7 +111,7 @@ class DeliveryTests(unittest.TestCase):
         self.writes.clear()
         self.reads = 0
         with mock.patch.object(sys, 'argv', argv), contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
-            self.assertEqual(pr.main(), 0 if ok else 1, stderr.getvalue())
+            self.assertEqual(pr.main(), 0 if ok else 1, f'{stderr.getvalue()} writes={self.writes}')
         if ok:
             self.assertIn(self.head, stdout.getvalue())
         else:
@@ -129,6 +132,81 @@ class DeliveryTests(unittest.TestCase):
         self.assertFalse(self.writes)
         self.invoke(*self.pull)
         self.assertFalse(self.writes)
+
+    def draft_with_published_head(self, change=None):
+        self.git('push', 'origin', 'test/work')
+        if change:
+            self.after_list = change
+        self.invoke(*self.draft, '--push', '--base', self.base, '--scope', '本版通过', ok=change is None)
+        if change:
+            self.assertEqual(self.writes, [])
+            self.assertIsNone(self.body)
+
+    def test_draft_list_stable_creates_once_without_push(self):
+        self.draft_with_published_head()
+        self.assertEqual(self.writes, ['POST'])
+        self.assertIn('本版通过', self.body)
+
+    def advance_remote(self, branch, old):
+        repo = '--git-dir=../origin.git'
+        new = self.git(repo, 'commit-tree', old + '^{tree}', '-p', old, '-m', 'remote advance')
+        self.git(repo, 'update-ref', 'refs/heads/' + branch, new, old)
+
+    def test_draft_list_base_drift(self):
+        self.draft_with_published_head(lambda: self.advance_remote('main', self.base))
+
+    def test_draft_list_remote_head_drift(self):
+        self.draft_with_published_head(lambda: self.advance_remote('test/work', self.head))
+
+    def test_draft_list_local_head_drift(self):
+        self.draft_with_published_head(lambda: self.commit('later', b'new head\n'))
+
+    def test_draft_list_repository_drift(self):
+        self.draft_with_published_head(lambda: self.git('remote', 'set-url', '--push', 'origin', '../other.git'))
+
+    def test_draft_list_github_repository_drift(self):
+        self.draft_with_published_head(lambda: self.repo.update(full_name='other/voiceport'))
+
+    def test_draft_list_branch_published_by_another_writer(self):
+        self.after_list = lambda: self.git('push', 'origin', 'test/work')
+        self.invoke(*self.draft, '--push', ok=False)
+        self.assertFalse(self.writes)
+        self.assertIsNone(self.body)
+
+    def test_sync_rechecks_refs_after_reading_body(self):
+        self.invoke(*self.draft, '--push')
+        original = self.body
+        self.change = lambda result: self.advance_remote('main', self.base) if not self.writes and self.reads == 2 else None
+        self.invoke(*self.pull, '--sync', '--base', self.base, '--scope', '本版通过', ok=False)
+        self.assertFalse(self.writes)
+        self.assertEqual(self.body, original)
+
+    def test_sync_drift_during_patch_is_unconfirmed(self):
+        self.invoke(*self.draft, '--push')
+        self.change = lambda result: self.advance_remote('main', self.base) if self.writes and self.reads == 2 else None
+        self.invoke(*self.pull, '--sync', '--base', self.base, '--scope', '本版通过', ok=False)
+        self.assertEqual(self.writes, ['PATCH'])
+
+    def assert_invalid_base_rejected(self, *flags):
+        for base in ('', ' ', self.base[:8], 'g' * 40, self.base + ' '):
+            with self.subTest(base=base):
+                self.invoke(*flags, '--base', base, ok=False)
+                self.assertFalse(self.writes)
+        self.invoke(*flags, '--base', '', '--scope', '本版通过', ok=False)
+        self.assertFalse(self.writes)
+
+    def test_invalid_base_draft(self):
+        self.assert_invalid_base_rejected(*self.draft, '--push')
+        self.assertIsNone(self.body)
+
+    def test_invalid_base_sync(self):
+        self.git('push', 'origin', 'test/work')
+        self.body = TEMPLATE
+        self.assert_invalid_base_rejected(*self.pull, '--sync')
+        self.assertEqual(self.body, TEMPLATE)
+        self.invoke(*self.pull, '--sync', '--base', self.base)
+        self.assertEqual(self.writes, ['PATCH'])
+        self.assertIn('当前版本待验证', self.body)
 
     def test_sync_preserves_human_text_and_invalidates_old_result(self):
         self.invoke(*self.draft, '--push')
