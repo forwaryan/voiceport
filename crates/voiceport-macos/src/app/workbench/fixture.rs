@@ -263,14 +263,29 @@ pub(in crate::app) fn isolated_regression(mtm: MainThreadMarker) {
     owner.select_page(true);
     let controls = owner.ivars();
     let repair = controls.accessibility.get().unwrap();
-    let status = controls.accessibility_status.get().unwrap();
-    owner.refresh_accessibility_preference(true);
+    let status = controls.accessibility_feedback.get().unwrap();
+    owner.refresh_accessibility_preference(true, true, true);
     assert!(repair.isHidden());
     assert!(!status.isHidden() && status.isAccessibilityElement() && !status.isEditable());
-    assert_eq!(status.stringValue().to_string(), "已授权");
-    owner.refresh_accessibility_preference(false);
-    assert!(status.isHidden() && !repair.isHidden());
+    assert_eq!(
+        status.stringValue().to_string(),
+        "已授权，可将文字输入其他应用。"
+    );
+    owner.refresh_accessibility_preference(true, false, true);
+    assert!(repair.isEnabled() && !repair.isHidden());
     assert_eq!(repair.action(), Some(objc2::sel!(requestAccessibility:)));
+    assert_eq!(
+        status.stringValue().to_string(),
+        "未授权，自动输入需要此权限。"
+    );
+    owner.refresh_accessibility_preference(false, false, true);
+    assert!(repair.isHidden());
+    assert_eq!(
+        status.stringValue().to_string(),
+        "仅转写，无需辅助功能权限。"
+    );
+    let help = controls.shortcut_help.get().unwrap();
+    assert_eq!(help.action(), Some(objc2::sel!(showShortcutHelp:)));
     let slots = controls.settings_input_slots.get().unwrap();
     let device = slots
         .input_device

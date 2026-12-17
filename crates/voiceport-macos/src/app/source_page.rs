@@ -3,6 +3,7 @@ use super::*;
 use crate::local_models::{Catalog, SessionSource};
 use objc2::{Message, rc::Weak};
 use source_manager::destination::Destination;
+use voiceport_core::language;
 
 #[cfg(debug_assertions)]
 pub(super) mod fixture;
@@ -10,6 +11,8 @@ pub(super) mod fixture;
 const NEXT_DICTATION: &str = "切换用于下一轮听写。已有录音和手动重试继续使用当时的来源与配置。";
 const SOURCE_CHANGED: &str = "来源或听写设置已变化，请重新查看并确认音频去向。";
 const UNAVAILABLE: &str = "所选来源不可用，请选择其他来源。";
+const CHOOSE_LANGUAGE: &str = "请选择兼容语言";
+const UNSELECTED_LANGUAGE: &str = "-";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Choice {
@@ -29,13 +32,13 @@ impl Choice {
     }
 
     fn supports(&self, language: &str) -> bool {
-        supports_language(&self.source, language)
+        language::supported(language) && supports_language(&self.source, language)
     }
 
-    fn matches(&self, controller: &Controller) -> bool {
+    fn matches(&self, controller: &Controller, language: &str) -> bool {
         !controller.busy()
             && !controller.discovering()
-            && self.supports(&controller.language)
+            && self.supports(language)
             && controller.catalog.entries.iter().any(|entry| {
                 entry.id == self.id
                     && entry.title == self.title
@@ -48,20 +51,20 @@ impl Choice {
         controller: &mut Controller,
         confirmed: bool,
         original_source: &str,
+        original_language: &str,
         language: &str,
-        persist: impl FnOnce(&mut Controller, String),
-    ) -> Result<(), &'static str> {
+        persist: impl FnOnce(&mut Controller, String, &str) -> Result<(), String>,
+    ) -> Result<(), String> {
         if !confirmed {
             return Ok(());
         }
         if controller.source_id != original_source
-            || controller.language != language
-            || !self.matches(controller)
+            || controller.language != original_language
+            || !self.matches(controller, language)
         {
-            return Err(SOURCE_CHANGED);
+            return Err(SOURCE_CHANGED.into());
         }
-        persist(controller, self.id);
-        Ok(())
+        persist(controller, self.id, language)
     }
 }
 
@@ -79,10 +82,15 @@ fn gguf_stale_choice_cannot_replace_the_current_source() {
     let language = c.language.clone();
     assert!(Choice::resolve(&c.catalog, &choice.id).is_none());
     assert_eq!(
-        choice.apply(&mut c, true, &original, &language, |_, _| panic!(
-            "stale selection"
-        )),
-        Err(SOURCE_CHANGED)
+        choice.apply(
+            &mut c,
+            true,
+            &original,
+            &language,
+            &language,
+            |_, _, _| panic!("stale selection")
+        ),
+        Err(SOURCE_CHANGED.into())
     );
     assert_eq!(c.source_id, original);
 }
@@ -94,9 +102,36 @@ pub(super) fn supports_language(source: &SessionSource, language: &str) -> bool 
     }
 }
 
+pub(super) fn language_allowed(c: &Controller, code: &str) -> bool {
+    language::supported(code)
+        && c.catalog
+            .snapshot(&c.source_id)
+            .as_ref()
+            .map_or(true, |source| supports_language(source, code))
+}
+
+pub(super) fn sync_language_menu(
+    control: &NSPopUpButton,
+    source: Option<&SessionSource>,
+    code: &str,
+) {
+    for (item, (option, _)) in control.itemArray().iter().zip(language::LANGUAGES) {
+        let enabled = source.is_none_or(|source| supports_language(source, option));
+        if item.isEnabled() != enabled {
+            item.setEnabled(enabled);
+        }
+    }
+    let selected = language::index(code) as isize;
+    // Re-selecting an unchanged item dismisses native menu tracking.
+    if control.indexOfSelectedItem() != selected {
+        control.selectItemAtIndex(selected);
+    }
+}
+
 struct Controls {
     current: Retained<NSTextField>,
     source: Retained<NSPopUpButton>,
+    language: Retained<NSPopUpButton>,
     availability: Retained<NSTextField>,
     destination: Retained<NSTextField>,
     permission: Retained<NSTextField>,
@@ -107,9 +142,51 @@ struct Controls {
 }
 
 #[derive(Default)]
-struct Rows {
+pub(super) struct SourceLabels {
     input: Vec<(String, String)>,
     display: Vec<(String, String)>,
+}
+
+impl SourceLabels {
+    pub(super) fn refresh(&mut self, catalog: &Catalog, current: &str) -> bool {
+        let mut input: Vec<_> = catalog
+            .entries
+            .iter()
+            .map(|entry| (entry.id.clone(), entry.title.clone()))
+            .collect();
+        if !input.iter().any(|(id, _)| id == current) {
+            input.push((current.into(), format!("{current}（不可用）")));
+        }
+        if self.input == input {
+            return false;
+        }
+        self.display.clone_from(&input);
+        file_transcription::disambiguate_source_titles(&mut self.display);
+        self.input = input;
+        true
+    }
+
+    pub(super) fn current_title(&self, catalog: &Catalog, current: &str) -> String {
+        let title = self.display.iter().find(|(id, _)| id == current);
+        let Some((_, title)) = title else {
+            return format!("{current}（不可用）");
+        };
+        if catalog
+            .entries
+            .iter()
+            .any(|entry| entry.id == current && entry.current().is_err())
+        {
+            format!("{title}（不可用）")
+        } else {
+            title.clone()
+        }
+    }
+}
+
+#[derive(Default)]
+struct Rows {
+    sources: SourceLabels,
+    languages: Vec<(String, String)>,
 }
 
 pub(super) struct PageIvars {
@@ -117,6 +194,7 @@ pub(super) struct PageIvars {
     controls: OnceCell<Controls>,
     rows: RefCell<Rows>,
     current_id: RefCell<Option<String>>,
+    current_language: RefCell<Option<String>>,
     draft: RefCell<Option<Choice>>,
 }
 
@@ -131,7 +209,8 @@ define_class!(
         #[unsafe(method(previewDictationSource:))]
         fn preview_action(&self, sender: &NSPopUpButton) {
             if let Some(owner) = self.ivars().owner.load()
-                && std::ptr::eq(sender, &*self.controls().source)
+                && (std::ptr::eq(sender, &*self.controls().source)
+                    || std::ptr::eq(sender, &*self.controls().language))
             {
                 self.refresh_from(&owner);
             }
@@ -145,8 +224,9 @@ define_class!(
                 && sender.isEnabled()
                 && let Some(choice) = draft
                 && picker::selected_id(&self.controls().source).as_deref() == Some(choice.id.as_str())
+                && let Some(language) = picker::selected_id(&self.controls().language)
             {
-                owner.review_source_choice(choice);
+                owner.review_source_choice(choice, Some(&language));
                 self.refresh_from(&owner);
             }
         }
@@ -161,6 +241,7 @@ impl Page {
             controls: OnceCell::new(),
             rows: RefCell::new(Rows::default()),
             current_id: RefCell::new(None),
+            current_language: RefCell::new(None),
             draft: RefCell::new(None),
         });
         let page: Retained<Self> = unsafe { msg_send![super(page), initWithFrame: frame] };
@@ -193,9 +274,24 @@ impl Page {
         }
         page.addSubview(&source);
 
-        let availability = owner.label(&page, "", rect(0., height - 219., width, 44.), 13.);
-        let destination = owner.label(&page, "", rect(0., height - 268., width, 44.), 13.);
-        let permission = owner.caption(&page, "", rect(0., height - 309., width, 36.));
+        let language_label = owner.label(&page, "识别语言", rect(0., height - 185., 80., 20.), 13.);
+        language_label.setAutoresizingMask(NSAutoresizingMaskOptions::ViewMinYMargin);
+        let language = NSPopUpButton::initWithFrame_pullsDown(
+            NSPopUpButton::alloc(mtm),
+            rect(84., height - 191., width - 84., 30.),
+            false,
+        );
+        language.setAccessibilityLabel(Some(ns_string!("此来源的识别语言")));
+        language.setAccessibilityIdentifier(Some(ns_string!("voiceport.sources.language")));
+        unsafe {
+            language.setTarget(Some(&page));
+            language.setAction(Some(sel!(previewDictationSource:)));
+        }
+        page.addSubview(&language);
+
+        let availability = owner.label(&page, "", rect(0., height - 238., width, 40.), 13.);
+        let destination = owner.label(&page, "", rect(0., height - 282., width, 40.), 13.);
+        let permission = owner.caption(&page, "", rect(0., height - 324., width, 36.));
         let apply = unsafe {
             NSButton::buttonWithTitle_target_action(
                 ns_string!("用于下一轮听写"),
@@ -204,17 +300,17 @@ impl Page {
                 mtm,
             )
         };
-        apply.setFrame(rect(0., height - 349., 166., 32.));
+        apply.setFrame(rect(0., height - 358., 166., 32.));
         apply.setAccessibilityIdentifier(Some(ns_string!("voiceport.sources.apply")));
         apply.setEnabled(false);
         page.addSubview(&apply);
-        let refresh = owner.button(&page, "刷新", sel!(refreshModels:), 0., height - 388., 66.);
+        let refresh = owner.button(&page, "刷新", sel!(refreshModels:), 0., height - 398., 66.);
         let manage = owner.button(
             &page,
             "管理来源…",
             sel!(manageSources:),
             74.,
-            height - 388.,
+            height - 398.,
             104.,
         );
         let test = owner.button(
@@ -222,7 +318,7 @@ impl Page {
             "测试各来源连通性与耗时…",
             sel!(testSource:),
             186.,
-            height - 388.,
+            height - 398.,
             202.,
         );
         for (button, id) in [
@@ -235,11 +331,12 @@ impl Page {
             button.setEnabled(false);
         }
 
-        let views: [&NSView; 7] = [
+        let views: [&NSView; 8] = [
             &title,
             &subtitle,
             &current,
             &source,
+            &language,
             &availability,
             &destination,
             &permission,
@@ -254,6 +351,7 @@ impl Page {
         let _ = page.ivars().controls.set(Controls {
             current,
             source,
+            language,
             availability,
             destination,
             permission,
@@ -270,10 +368,11 @@ impl Page {
         self.ivars().controls.get().expect("source page controls")
     }
 
-    pub(super) fn key_views(&self) -> [&NSView; 5] {
+    pub(super) fn key_views(&self) -> [&NSView; 6] {
         let controls = self.controls();
         [
             &controls.source,
+            &controls.language,
             &controls.apply,
             &controls.refresh,
             &controls.manage,
@@ -307,50 +406,84 @@ impl Page {
         let ivars = self.ivars();
         let current = &controller.source_id;
         let mut rows = ivars.rows.borrow_mut();
-        // Rebuild and normalize native titles only when the catalog's rows change.
-        let mut input: Vec<_> = controller
-            .catalog
-            .entries
-            .iter()
-            .map(|entry| (entry.id.clone(), entry.title.clone()))
-            .collect();
-        if !input.iter().any(|(id, _)| id == current) {
-            input.push((current.clone(), format!("{current}（不可用）")));
-        }
-        if rows.input != input {
+        if rows.sources.refresh(&controller.catalog, current) {
             let previous = picker::selected_id(&controls.source);
-            rows.display.clone_from(&input);
-            file_transcription::disambiguate_source_titles(&mut rows.display);
-            picker::set_rows(&controls.source, &rows.display);
+            picker::set_rows(&controls.source, &rows.sources.display);
             if !picker::select_id(&controls.source, previous.as_deref().unwrap_or(current)) {
                 picker::select_id(&controls.source, current);
             }
-            rows.input = input;
         }
-        if ivars.current_id.borrow().as_ref() != Some(current) {
+        let source_changed = ivars.current_id.borrow().as_ref() != Some(current);
+        if source_changed {
             *ivars.current_id.borrow_mut() = Some(current.clone());
             picker::select_id(&controls.source, current);
         }
-        let current_title = rows
-            .display
-            .iter()
-            .find(|(id, _)| id == current)
-            .map_or(current.as_str(), |(_, title)| title);
-        set_text(&controls.current, &format!("当前来源：{current_title}"));
+        let current_title = rows.sources.current_title(&controller.catalog, current);
+        let current_language = language_title(&controller.language);
+        set_text(
+            &controls.current,
+            &format!("当前来源：{current_title} · {current_language}"),
+        );
 
         let id = picker::selected_id(&controls.source);
         let choice = id
             .as_deref()
             .and_then(|id| Choice::resolve(&controller.catalog, id));
-        let (availability, destination, permission) =
-            describe(controller, id.as_deref(), choice.as_ref());
+        let language_changed =
+            ivars.current_language.borrow().as_ref() != Some(&controller.language);
+        if language_changed {
+            ivars
+                .current_language
+                .replace(Some(controller.language.clone()));
+        }
+        let mut languages = Vec::new();
+        if let Some(choice) = &choice {
+            if !choice.supports(&controller.language) {
+                languages.push((UNSELECTED_LANGUAGE.into(), CHOOSE_LANGUAGE.into()));
+            }
+            languages.extend(
+                language::LANGUAGES
+                    .iter()
+                    .filter(|(code, _)| choice.supports(code))
+                    .map(|(code, label)| ((*code).to_owned(), (*label).to_owned())),
+            );
+        }
+        let draft_changed = choice.as_ref().map(|choice| &choice.id)
+            != ivars.draft.borrow().as_ref().map(|choice| &choice.id);
+        let previous_language = picker::selected_id(&controls.language);
+        let refresh_languages = rows.languages != languages;
+        if refresh_languages {
+            picker::set_rows(&controls.language, &languages);
+            rows.languages = languages;
+        }
+        if refresh_languages || source_changed || draft_changed || language_changed {
+            let preferred = if source_changed || draft_changed || language_changed {
+                &controller.language
+            } else {
+                previous_language.as_ref().unwrap_or(&controller.language)
+            };
+            if !picker::select_id(&controls.language, preferred) {
+                picker::select_id(&controls.language, UNSELECTED_LANGUAGE);
+            }
+        }
+        let selected = picker::selected_id(&controls.language);
+        let selected_language = selected.as_deref().filter(|code| language::supported(code));
+        let (availability, destination, permission) = describe(
+            controller,
+            id.as_deref(),
+            choice.as_ref(),
+            selected_language,
+        );
         set_text(&controls.availability, &availability);
         set_text(
             &controls.destination,
             &format!("音频去向：{}", destination.summary()),
         );
         set_text(&controls.permission, permission);
-        controls.source.setEnabled(!rows.display.is_empty());
+        controls.source.setEnabled(!rows.sources.display.is_empty());
+        controls
+            .language
+            .setEnabled(idle && !controller.discovering() && !rows.languages.is_empty());
         controls
             .refresh
             .setEnabled(idle && !controller.busy() && !controller.discovering());
@@ -361,9 +494,12 @@ impl Page {
             .test
             .setEnabled((idle || controller.source_tests.busy()) && !controller.discovering());
         controls.apply.setEnabled(
-            idle && choice
-                .as_ref()
-                .is_some_and(|choice| choice.id != *current && choice.matches(controller)),
+            idle && choice.as_ref().is_some_and(|choice| {
+                selected_language.is_some_and(|language| {
+                    (choice.id != *current || language != controller.language)
+                        && choice.matches(controller, language)
+                })
+            }),
         );
         *ivars.draft.borrow_mut() = choice;
     }
@@ -377,10 +513,18 @@ fn set_text(label: &NSTextField, text: &str) {
     }
 }
 
+pub(super) fn language_title(code: &str) -> &str {
+    language::LANGUAGES
+        .iter()
+        .find(|(id, _)| *id == code)
+        .map_or("未知语言", |(_, label)| *label)
+}
+
 fn describe(
     controller: &Controller,
     id: Option<&str>,
     choice: Option<&Choice>,
+    language: Option<&str>,
 ) -> (String, Destination, &'static str) {
     let destination = choice.map_or(Destination::Unknown, |choice| {
         Destination::for_session(&choice.source)
@@ -388,12 +532,15 @@ fn describe(
     let availability = if controller.discovering() {
         "正在检查来源".into()
     } else if let Some(choice) = choice {
-        if !choice.supports(&controller.language) {
-            "不支持当前听写语言，请在设置中更改语言。".into()
-        } else if destination.requires_confirmation() {
-            "可选用 · 连接状态未检测".into()
-        } else {
-            "可选用".into()
+        match language.filter(|code| choice.supports(code)) {
+            None => format!(
+                "不支持当前语言（{}），请在上方选择兼容语言。",
+                language_title(&controller.language)
+            ),
+            Some(code) if destination.requires_confirmation() => {
+                format!("支持 {} · 连接状态未检测", language_title(code))
+            }
+            Some(code) => format!("支持 {}", language_title(code)),
         }
     } else {
         format!(
@@ -413,28 +560,37 @@ fn describe(
 }
 
 impl Delegate {
-    fn review_source_choice(&self, choice: Choice) {
+    fn review_source_choice(&self, choice: Choice, language: Option<&str>) {
         self.workflow_dialog(|| {
-            let (original_source, language) = {
+            let (original_source, original_language) = {
                 let slot = self.ivars().controller.borrow();
                 let controller = slot.as_ref().ok_or(UNAVAILABLE)?;
-                if !choice.matches(controller) {
-                    return Err(SOURCE_CHANGED.into());
-                }
-                if controller.source_id == choice.id {
-                    return Ok(());
-                }
                 (controller.source_id.clone(), controller.language.clone())
             };
+            let language = language.unwrap_or(&original_language);
+            if !choice.supports(language) {
+                return Err("所选来源不支持当前语言，请在「转写来源」页选择兼容语言。".into());
+            }
+            {
+                let slot = self.ivars().controller.borrow();
+                let controller = slot.as_ref().ok_or(UNAVAILABLE)?;
+                if !choice.matches(controller, language) {
+                    return Err(SOURCE_CHANGED.into());
+                }
+            }
+            if original_source == choice.id && original_language == language {
+                return Ok(());
+            }
             let destination = Destination::for_session(&choice.source);
             let confirmed = !destination.requires_confirmation()
                 || self
                     .workflow_alert(
                         "允许后续听写使用此来源？",
                         &format!(
-                            "来源：{}\n来源标识：{}\n\n{}\n\n{NEXT_DICTATION}",
+                            "来源：{}\n来源标识：{}\n识别语言：{}\n\n{}\n\n{NEXT_DICTATION}",
                             choice.title,
                             choice.id,
+                            language_title(language),
                             destination.details()
                         ),
                         &["确认切换", "取消"],
@@ -450,11 +606,36 @@ impl Delegate {
                 controller,
                 confirmed,
                 &original_source,
-                &language,
-                |c, id| self.set_source(c, id),
+                &original_language,
+                language,
+                |c, id, language| self.save_recognition_choice(c, id, language),
             )?;
             Ok(())
         });
+    }
+
+    fn save_recognition_choice(
+        &self,
+        controller: &mut Controller,
+        source: String,
+        language: &str,
+    ) -> Result<(), String> {
+        let defaults = self.workflow_defaults();
+        Self::sync_workflow_preferences(
+            &defaults,
+            &[
+                (
+                    ns_string!("transcriptionSource"),
+                    NSString::from_str(&source),
+                ),
+                (ns_string!("language"), NSString::from_str(language)),
+            ],
+            || defaults.synchronize(),
+        )?;
+        controller.source_id = source;
+        controller.language = language.into();
+        self.ivars().legacy_language_invalid.set(false);
+        Ok(())
     }
 
     /// The quick switch uses the same source review as the workbench.
@@ -466,7 +647,7 @@ impl Delegate {
             .as_ref()
             .and_then(|controller| Choice::resolve(&controller.catalog, id));
         if let Some(choice) = choice {
-            self.review_source_choice(choice);
+            self.review_source_choice(choice, None);
         }
     }
 }

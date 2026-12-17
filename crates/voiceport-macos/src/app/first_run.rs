@@ -57,7 +57,6 @@ fn selected_local(c: &Controller) -> bool {
 
 #[derive(Clone, Copy)]
 pub(super) enum PermissionCheck {
-    CurrentSource,
     Microphone,
     Speech,
 }
@@ -322,14 +321,14 @@ impl Panel {
     ) {
         set_label(&self.microphone, permission_label(readiness.microphone));
         let speech = if uses_speech {
-            "ChatGPT 设备端预览"
+            format!(
+                "{} · ChatGPT 设备端预览",
+                permission_label(readiness.speech)
+            )
         } else {
-            "当前来源不使用"
+            "当前来源不使用此权限".into()
         };
-        set_label(
-            &self.speech,
-            &format!("{} · {speech}", permission_label(readiness.speech)),
-        );
+        set_label(&self.speech, &speech);
         let input_mode = if automatic {
             "自动输入已开启"
         } else {
@@ -365,7 +364,8 @@ impl Panel {
             .setHidden(readiness.hotkey == Hotkey::Registered);
         self.repair_shortcut
             .setEnabled(can_repair && readiness.hotkey != Hotkey::Suspended);
-        self.transcribe_only.setHidden(!automatic);
+        self.transcribe_only
+            .setHidden(!automatic || readiness.accessibility != Permission::Denied);
         self.transcribe_only.setEnabled(can_repair);
         self.source_settings.setEnabled(can_repair);
     }
@@ -715,7 +715,7 @@ impl Delegate {
         self.can_prepare_permissions() && !self.ivars().control.borrow().preparing()
     }
 
-    fn can_prepare_permissions(&self) -> bool {
+    pub(super) fn can_prepare_permissions(&self) -> bool {
         !self.ivars().quitting.get()
             && self.ivars().permission_rx.borrow().is_none()
             && self.ivars().pending_hotkey.borrow().is_none()
@@ -734,10 +734,6 @@ impl Delegate {
         };
         let use_speech = c.uses_system_speech();
         let (status, pane, message) = match check {
-            PermissionCheck::CurrentSource if use_speech => {
-                ("", "", "正在准备麦克风与系统语音权限；不会开始录音。")
-            }
-            PermissionCheck::CurrentSource => ("", "", "正在准备麦克风权限；不会开始录音。"),
             PermissionCheck::Microphone => (
                 Recorder::permission_status().0,
                 "Privacy_Microphone",
@@ -758,7 +754,7 @@ impl Delegate {
             }
             return;
         }
-        if !matches!(status, "" | "notDetermined") {
+        if status != "notDetermined" {
             return;
         }
         let (sender, receiver) = std::sync::mpsc::channel();
@@ -767,11 +763,9 @@ impl Delegate {
         self.refresh();
         match check {
             PermissionCheck::Speech => Recorder::request_speech_preview(sender),
-            _ => Recorder::request_permissions_for_source(
-                0,
-                sender,
-                matches!(check, PermissionCheck::CurrentSource) && use_speech,
-            ),
+            PermissionCheck::Microphone => {
+                Recorder::request_permissions_for_source(0, sender, false)
+            }
         }
     }
 
@@ -821,6 +815,28 @@ fn set_label(label: &NSTextField, text: &str) {
     if label.stringValue().to_string() != text {
         label.setStringValue(&NSString::from_str(text));
     }
+}
+
+pub(super) fn next_capture_permission(c: &Controller) -> Option<(PermissionCheck, &'static str)> {
+    let (microphone, speech) = c.capture_permission_status();
+    match (microphone, speech, c.uses_system_speech()) {
+        ("notDetermined", _, _) => Some((PermissionCheck::Microphone, "授权麦克风…")),
+        ("denied", _, _) => Some((PermissionCheck::Microphone, "麦克风系统设置…")),
+        (_, "notDetermined", true) => Some((PermissionCheck::Speech, "授权语音预览…")),
+        (_, "denied", true) => Some((PermissionCheck::Speech, "语音预览系统设置…")),
+        _ => None,
+    }
+}
+
+pub(super) fn capture_permission_label(status: &str) -> &'static str {
+    permission_label(match status {
+        "authorized" => Permission::Granted,
+        "denied" => Permission::Denied,
+        "restricted" => Permission::Restricted,
+        "notDetermined" => Permission::NotDetermined,
+        "unavailable" => Permission::Unavailable,
+        _ => Permission::Unknown,
+    })
 }
 
 fn permission_label(status: Permission) -> &'static str {

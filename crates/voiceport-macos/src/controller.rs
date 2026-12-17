@@ -416,6 +416,7 @@ pub struct Controller {
     microphone_test: Option<crate::audio::level::Job>,
     microphone_test_status: String,
     microphone_test_fault: Option<crate::audio::level::Fault>,
+    microphone_test_reading: Option<(crate::audio::level::Reading, Instant)>,
     microphone_test_revalidated: bool,
     last_microphone_test: Option<String>,
     delivery: Delivery,
@@ -622,6 +623,7 @@ impl Controller {
             microphone_test: None,
             microphone_test_status: String::new(),
             microphone_test_fault: None,
+            microphone_test_reading: None,
             microphone_test_revalidated: false,
             last_microphone_test: None,
             delivery: Delivery::new(),
@@ -2117,6 +2119,7 @@ impl Controller {
             Ok(test) => {
                 self.microphone_test_status = "正在打开麦克风…".into();
                 self.microphone_test_fault = None;
+                self.microphone_test_reading = None;
                 self.microphone_test_revalidated = false;
                 self.last_microphone_test = Some(test.id.clone());
                 self.microphone_test = Some(test);
@@ -2139,11 +2142,6 @@ impl Controller {
     pub(crate) fn microphone_test_status(&self) -> &str {
         &self.microphone_test_status
     }
-    pub(crate) fn microphone_test_display_is_stale(&self, now: Instant) -> bool {
-        self.microphone_test
-            .as_ref()
-            .is_some_and(|test| test.display_is_stale(now))
-    }
     pub(crate) fn last_microphone_test_id(&self) -> Option<&str> {
         self.last_microphone_test.as_deref()
     }
@@ -2154,6 +2152,20 @@ impl Controller {
         self.is_last_microphone_test(operation)
             .then_some(self.microphone_test_status.as_str())
     }
+    pub(crate) fn microphone_test_reading(
+        &self,
+        operation: Option<&str>,
+        now: Instant,
+    ) -> Option<(crate::audio::level::Reading, Instant)> {
+        if !self.is_last_microphone_test(operation) {
+            return None;
+        }
+        self.microphone_test.as_ref().map_or_else(
+            || self.microphone_test_reading.clone(),
+            |test| test.reading().map(|reading| (reading, now)),
+        )
+    }
+
     pub(crate) fn microphone_test_fault(
         &self,
         operation: Option<&str>,
@@ -2173,7 +2185,9 @@ impl Controller {
     }
     pub(crate) fn stop_microphone_test(&mut self) {
         if let Some(test) = self.microphone_test.take() {
-            self.microphone_test_revalidated = test.cancel();
+            let (revalidated, reading) = test.stop();
+            self.microphone_test_revalidated = revalidated;
+            self.microphone_test_reading = reading;
             self.microphone_test_status = "电平测试已停止。".into();
         }
     }

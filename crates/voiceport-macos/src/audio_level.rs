@@ -19,9 +19,18 @@ use std::{
 const DURATION: Duration = Duration::from_secs(10);
 const STALE: Duration = Duration::from_millis(500);
 
-#[derive(Default)]
-struct Level(Option<(Instant, f64)>);
-impl Level {
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) enum Sample {
+    #[default]
+    Waiting,
+    Peak {
+        at: Instant,
+        value: f64,
+    },
+    Unavailable,
+}
+
+impl Sample {
     fn observe(&mut self, buffer: &AVAudioPCMBuffer, now: Instant) {
         let Ok(pcm) = pcm_samples(buffer, MAXIMUM_TAP_FRAMES as usize) else {
             return;
@@ -39,17 +48,30 @@ impl Level {
                 peak = peak.max(sample.abs());
             }
         }
-        self.0 = Some((now, peak.min(1.0)));
+        *self = Self::Peak {
+            at: now,
+            value: peak.min(1.0),
+        };
     }
 
-    fn text(&self, now: Instant) -> String {
-        match self
-            .0
-            .filter(|(at, _)| now.saturating_duration_since(*at) <= STALE)
-        {
-            Some((_, 0.0)) => "峰值：静音（已收到采样）".into(),
-            Some((_, peak)) => format!("峰值：{:.0} dBFS", 20.0 * peak.log10()),
-            None => "峰值：等待有效采样…".into(),
+    pub(crate) fn is_stale_at(self, now: Instant) -> bool {
+        matches!(self, Self::Peak { at, .. } if now.saturating_duration_since(at) > STALE)
+    }
+
+    pub(crate) fn text(self) -> String {
+        match self {
+            Self::Waiting => "峰值：等待有效采样…".into(),
+            Self::Unavailable => "峰值：不可用".into(),
+            Self::Peak { value: 0.0, .. } => "峰值：静音（已收到采样）".into(),
+            Self::Peak { value, .. } => format!("峰值：{:.0} dBFS", 20.0 * value.log10()),
+        }
+    }
+
+    fn detail(self, now: Instant) -> String {
+        if self.is_stale_at(now) {
+            Self::Waiting.text()
+        } else {
+            self.text()
         }
     }
 }
@@ -58,6 +80,42 @@ impl Level {
 pub(crate) struct Fault {
     stage: &'static str,
     reason: &'static str,
+}
+
+impl Fault {
+    pub(crate) fn timeout_detail(self) -> Option<&'static str> {
+        match (self.stage, self.reason) {
+            ("opening", "timeout") => Some("打开麦克风超时，测试未开始。"),
+            ("admitting", "timeout") => Some("接入麦克风采样超时，测试未开始。"),
+            ("checking_input", "timeout") => Some("测试期间检查输入超时，测试已停止。"),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn next_step(self) -> &'static str {
+        match (self.stage, self.reason) {
+            (_, "permission_denied") => "在「首次使用与自检」修复麦克风权限，再重新测试。",
+            ("opening", "timeout") => "待音频输入释放后刷新设备，重新选择麦克风再测。",
+            ("admitting", "timeout") => "关闭正在使用麦克风的其他应用，再重新测试。",
+            ("checking_input", "timeout") => "检查麦克风连接和系统输入电平，再重新测试。",
+            (_, "disconnected" | "input_unavailable" | "input_unverified") => {
+                "确认麦克风已连接，刷新设备并重新选择后再测。"
+            }
+            _ => "待系统释放音频输入后重新测试；如仍失败，请尝试另一支麦克风。",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct Reading {
+    pub route: String,
+    pub sample: Sample,
+}
+
+impl Reading {
+    fn detail(&self, now: Instant) -> String {
+        format!("{} · {}", self.route, self.sample.detail(now))
+    }
 }
 
 #[derive(Debug)]
@@ -91,35 +149,105 @@ impl End {
 const CANCELLED: u8 = 1;
 const REVALIDATED: u8 = 2;
 
+#[derive(Clone, Copy, Default)]
+enum Stage {
+    #[default]
+    Opening,
+    Admitting,
+    CheckingInput,
+}
+
+impl Stage {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Opening => "opening",
+            Self::Admitting => "admitting",
+            Self::CheckingInput => "checking_input",
+        }
+    }
+}
+
 #[derive(Default)]
-struct JobState(AtomicU8);
+struct Meter {
+    stage: Stage,
+    reading: Option<Reading>,
+}
+
+#[derive(Default)]
+struct JobState {
+    flags: AtomicU8,
+    meter: Mutex<Meter>,
+}
 
 impl JobState {
     fn cancelled(&self) -> bool {
-        self.0.load(Ordering::Acquire) & CANCELLED != 0
+        self.flags.load(Ordering::Acquire) & CANCELLED != 0
     }
 
     fn revalidated(&self) -> bool {
-        self.0.load(Ordering::Acquire) & REVALIDATED != 0
+        self.flags.load(Ordering::Acquire) & REVALIDATED != 0
     }
 
     fn mark_revalidated(&self) {
         // Publish success and cancel through the same atomic so that stopping
         // a job can take a final snapshot without racing a later publication.
         let _ = self
-            .0
+            .flags
             .compare_exchange(0, REVALIDATED, Ordering::AcqRel, Ordering::Acquire);
     }
 
     fn cancel(&self) -> bool {
-        self.0.fetch_or(CANCELLED, Ordering::AcqRel) & REVALIDATED != 0
+        self.flags.fetch_or(CANCELLED, Ordering::AcqRel) & REVALIDATED != 0
+    }
+
+    fn stage(&self) -> Stage {
+        self.meter
+            .lock()
+            .map_or(Stage::Opening, |meter| meter.stage)
+    }
+
+    fn enter(&self, stage: Stage, route: Option<String>) {
+        if let Ok(mut meter) = self.meter.lock()
+            && !self.cancelled()
+        {
+            meter.stage = stage;
+            meter.reading = route.map(|route| Reading {
+                route,
+                sample: Sample::Waiting,
+            });
+        }
+    }
+
+    fn observe(&self, buffer: &AVAudioPCMBuffer) {
+        let mut sample = Sample::Waiting;
+        sample.observe(buffer, Instant::now());
+        if matches!(sample, Sample::Peak { .. })
+            && let Ok(mut meter) = self.meter.try_lock()
+            && !self.cancelled()
+            && let Some(reading) = &mut meter.reading
+        {
+            reading.sample = sample;
+        }
+    }
+
+    fn stop(&self) -> (bool, Option<(Reading, Instant)>) {
+        // Only short in-memory updates hold this lock. In particular, PCM
+        // scanning and native input operations stay outside it. Cancellation
+        // and the callback's final write are ordered by the same lock.
+        let meter = self.meter.lock();
+        let revalidated = self.cancel();
+        let stopped_at = Instant::now();
+        let reading = meter
+            .ok()
+            .and_then(|meter| meter.reading.clone())
+            .map(|reading| (reading, stopped_at));
+        (revalidated, reading)
     }
 }
 
 struct LevelTest {
     input: OpenInput,
     route: Route,
-    level: Arc<Mutex<Level>>,
     until: Instant,
     startup_deadline: Instant,
     state: Arc<JobState>,
@@ -135,44 +263,48 @@ impl LevelTest {
             return Err(End::fault(
                 "opening",
                 "permission_denied",
-                "请先使用设置中的「检查麦克风与语音权限」，再测试输入电平。",
+                "尚未获得麦克风权限，无法开始电平测试。",
             ));
         }
         let check = || check_startup(&state, startup_deadline);
         let initial = OpenInput::select(preferred, &check)
             .map_err(|error| End::startup("opening", error, startup_deadline))?;
-        let level = Arc::new(Mutex::new(Level::default()));
+        state.enter(Stage::Admitting, None);
         let verify = || {
             Recorder::check_microphone()?;
             check()
         };
         let (route, input, ()) = initial
             .admit(&verify, |route, input| {
-                let output = level.clone();
-                let state = state.clone();
-                input.attach(
+                let accepting = state.clone();
+                let callback = state.clone();
+                let summary = route.summary();
+                input.attach_consumer(
                     route,
                     &verify,
-                    move || !state.cancelled(),
-                    move |buffer| {
-                        if let Ok(mut level) = output.try_lock() {
-                            level.observe(buffer, Instant::now());
-                        }
-                    },
+                    move || !accepting.cancelled(),
+                    false,
+                    || state.enter(Stage::CheckingInput, Some(summary)),
+                    move |buffer, _| callback.observe(buffer),
                 )
             })
             .map_err(|error| End::startup("admitting", error, startup_deadline))?;
+        // Exercise stopping after the callback can run and before the first
+        // worker status can be published.
+        #[cfg(test)]
+        if let Some(backend) = super::devices::fixture::current() {
+            backend.after_first_frame_write();
+        }
         Ok(Self {
             input,
             route,
-            level,
             until: Instant::now() + DURATION,
             startup_deadline,
             state,
         })
     }
 
-    fn status(&mut self, now: Instant) -> Result<String, End> {
+    fn status(&mut self, now: Instant) -> Result<Reading, End> {
         if now >= self.until {
             return Err(End {
                 detail: "电平测试已结束。".into(),
@@ -244,11 +376,16 @@ impl LevelTest {
             };
             return Err(End::fault("checking_input", reason, detail));
         }
-        let text = self
-            .level
+        let reading = self
+            .state
+            .meter
             .lock()
-            .map_or_else(|_| "峰值：不可用".into(), |level| level.text(now));
-        Ok(format!("{} · {text}", self.route.summary()))
+            .ok()
+            .and_then(|meter| meter.reading.clone());
+        Ok(reading.unwrap_or_else(|| Reading {
+            route: self.route.summary(),
+            sample: Sample::Unavailable,
+        }))
     }
 }
 
@@ -263,7 +400,7 @@ fn check_startup(state: &JobState, deadline: Instant) -> Result<(), String> {
 pub(crate) struct Job {
     pub id: String,
     state: Arc<JobState>,
-    status: Arc<Mutex<Option<(Instant, String)>>>,
+    status: Arc<Mutex<Option<(Instant, Reading)>>>,
     result: Receiver<End>,
     deadline: Instant,
     last_update: Option<Instant>,
@@ -284,7 +421,9 @@ impl Job {
                 while !worker_state.cancelled() {
                     let now = Instant::now();
                     let reading = objc2::rc::autoreleasepool(|_| input.status(now))?;
-                    if let Ok(mut slot) = snapshot.lock() {
+                    if let Ok(mut slot) = snapshot.lock()
+                        && !worker_state.cancelled()
+                    {
                         *slot = Some((now, reading));
                     }
                     std::thread::sleep(Duration::from_millis(100));
@@ -309,17 +448,20 @@ impl Job {
         self.state.revalidated()
     }
 
-    pub fn cancel(&self) -> bool {
-        self.state.cancel()
+    pub fn stop(&self) -> (bool, Option<(Reading, Instant)>) {
+        self.state.stop()
+    }
+
+    pub fn reading(&self) -> Option<Reading> {
+        self.status
+            .lock()
+            .ok()?
+            .as_ref()
+            .map(|(_, reading)| reading.clone())
     }
 
     pub fn measuring(&self) -> bool {
         self.last_update.is_some()
-    }
-
-    pub fn display_is_stale(&self, now: Instant) -> bool {
-        self.last_update
-            .is_some_and(|updated| now.saturating_duration_since(updated) > STALE)
     }
 
     pub fn status(&mut self, now: Instant) -> Result<Option<String>, End> {
@@ -327,11 +469,7 @@ impl Job {
             Ok(end) => return Err(end),
             Err(TryRecvError::Disconnected) => {
                 return Err(End::fault(
-                    if self.measuring() {
-                        "checking_input"
-                    } else {
-                        "opening"
-                    },
+                    self.state.stage().name(),
                     "worker_ended",
                     "麦克风测试已结束。",
                 ));
@@ -339,21 +477,17 @@ impl Job {
             Err(TryRecvError::Empty) => {}
         }
         if let Ok(slot) = self.status.try_lock()
-            && let Some((updated, text)) = slot.as_ref()
+            && let Some((updated, reading)) = slot.as_ref()
         {
             self.deadline = *updated + WAIT;
             if now < self.deadline {
                 self.last_update = Some(*updated);
-                return Ok(Some(text.clone()));
+                return Ok(Some(reading.detail(*updated)));
             }
         }
         if now >= self.deadline {
             return Err(End::fault(
-                if self.measuring() {
-                    "checking_input"
-                } else {
-                    "opening"
-                },
+                self.state.stage().name(),
                 "timeout",
                 "等待麦克风测试超时。",
             ));
@@ -364,7 +498,7 @@ impl Job {
 
 impl Drop for Job {
     fn drop(&mut self) {
-        self.cancel();
+        self.state.cancel();
     }
 }
 
@@ -395,7 +529,7 @@ mod tests {
             assert!(first_status.is_ok(), "{preferred:?}: {first_status:?}");
             let reading = test.status(Instant::now()).unwrap();
             assert!(test.state.revalidated());
-            assert!(reading.contains("-18 dBFS"), "{reading:?}");
+            assert!(reading.sample.text().contains("-18 dBFS"), "{reading:?}");
             let finished = test.status(test.until).unwrap_err();
             assert!(finished.fault.is_none());
             assert_eq!(finished.detail, "电平测试已结束。");
@@ -438,7 +572,7 @@ mod tests {
                 "repeated_notice" => backend.notify_engine_configuration(),
                 "after_first_frame" => {
                     let reading = test.status(Instant::now()).unwrap();
-                    assert!(reading.contains("-18 dBFS"));
+                    assert!(reading.sample.text().contains("-18 dBFS"));
                 }
                 _ => unreachable!(),
             }
@@ -457,13 +591,53 @@ mod tests {
     }
 
     #[test]
+    fn distinguishes_open_and_input_check_timeouts_without_changing_cli_receipts() {
+        use super::*;
+
+        let now = Instant::now();
+        for (phase, stage, message, next_step) in [
+            (Stage::Opening, "opening", "打开麦克风超时", "刷新设备"),
+            (
+                Stage::Admitting,
+                "admitting",
+                "接入麦克风采样超时",
+                "其他应用",
+            ),
+            (
+                Stage::CheckingInput,
+                "checking_input",
+                "检查输入超时",
+                "系统输入电平",
+            ),
+        ] {
+            let (_done, result) = mpsc::sync_channel(1);
+            let mut job = Job {
+                id: String::new(),
+                state: Arc::default(),
+                status: Arc::default(),
+                result,
+                deadline: now,
+                last_update: None,
+            };
+            job.state.enter(phase, None);
+            let end = job.status(now).unwrap_err();
+            assert_eq!(end.detail, "等待麦克风测试超时。");
+            let fault = end.fault.unwrap();
+            assert_eq!(fault.stage, stage);
+            assert_eq!(fault.reason, "timeout");
+            assert!(fault.timeout_detail().unwrap().contains(message));
+            assert!(fault.next_step().contains(next_step));
+        }
+    }
+
+    #[test]
     fn reports_direct_peak_distinguishing_silence_no_frames_and_stale_readings() {
         use super::*;
 
         let now = Instant::now();
         let (_, buffer) = super::super::tests::synthetic_buffer(48_000., 2, 8);
-        let mut level = Level::default();
-        assert_eq!(level.text(now), "峰值：等待有效采样…");
+        let mut level = Sample::default();
+        assert_eq!(level.text(), "峰值：等待有效采样…");
         unsafe {
             let data = buffer.floatChannelData();
             assert!(!data.is_null());
@@ -472,15 +646,15 @@ mod tests {
             }
         }
         level.observe(&buffer, now);
-        assert_eq!(level.text(now), "峰值：静音（已收到采样）");
+        assert_eq!(level.text(), "峰值：静音（已收到采样）");
         // A louder value on the second channel must not be hidden by mixing.
         unsafe {
             *(*buffer.floatChannelData().add(1)).as_ptr().add(4) = -0.5;
         }
         level.observe(&buffer, now);
-        assert_eq!(level.text(now), "峰值：-6 dBFS");
+        assert_eq!(level.text(), "峰值：-6 dBFS");
         assert_eq!(
-            level.text(now + STALE + Duration::from_millis(1)),
+            level.detail(now + STALE + Duration::from_millis(1)),
             "峰值：等待有效采样…"
         );
     }

@@ -327,11 +327,6 @@ impl Delegate {
             Some(voiceport_control::trace::update::Journal::for_socket(path));
         Ok(())
     }
-    pub(super) fn set_source(&self, c: &mut Controller, id: String) {
-        if let Err(reason) = self.try_set_source(c, id) {
-            c.message = reason;
-        }
-    }
     fn try_set_source(&self, c: &mut Controller, id: String) -> Result<(), String> {
         let defaults = &NSUserDefaults::standardUserDefaults();
         #[cfg(debug_assertions)]

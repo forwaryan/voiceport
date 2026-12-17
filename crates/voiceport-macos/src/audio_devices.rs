@@ -1379,24 +1379,34 @@ impl OpenInput {
         }
     }
 
-    pub fn attach(
+    #[cfg(test)]
+    fn attach(
         &self,
         route: &Route,
         check: &impl Fn() -> Result<(), String>,
         accepting: impl Fn() -> bool + Send + Sync + 'static,
         consume: impl Fn(&AVAudioPCMBuffer) + Send + Sync + 'static,
     ) -> Result<(), OpenError> {
-        self.attach_consumer(route, check, accepting, false, move |buffer, _| {
-            consume(buffer)
-        })
+        self.attach_consumer(
+            route,
+            check,
+            accepting,
+            false,
+            || {},
+            move |buffer, _| consume(buffer),
+        )
     }
 
+    /// Runs `on_attached` after installing the verified consumer, before the
+    /// tap unlocks. The callback may publish in-memory state and must not call
+    /// back into the tap or native input.
     pub(super) fn attach_consumer(
         &self,
         route: &Route,
         check: &impl Fn() -> Result<(), String>,
         accepting: impl Fn() -> bool + Send + Sync + 'static,
         initial_recording: bool,
+        on_attached: impl FnOnce(),
         consume: impl Fn(&AVAudioPCMBuffer, PublishFirstFrame<'_>) + Send + Sync + 'static,
     ) -> Result<(), OpenError> {
         check()?;
@@ -1448,6 +1458,7 @@ impl OpenInput {
                 }
             }
         }));
+        on_attached();
         #[cfg(debug_assertions)]
         if let InputEngine::Synthetic(input) = &self.native {
             input.attached();

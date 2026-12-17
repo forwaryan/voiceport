@@ -185,6 +185,73 @@ fn gguf_scene_final_check_preserves_all_preferences_then_switches_together() {
     println!("scene sync failed, rollback read back, prepared ChatGPT/en then GGUF/zh, ASR jobs=0");
 }
 
+struct DictionaryFields {
+    rules: Retained<NSTextView>,
+    enable: Retained<NSButton>,
+    trim: Retained<NSButton>,
+    normalize: Retained<NSButton>,
+    sample: Retained<NSTextView>,
+    result: Retained<NSTextView>,
+}
+
+impl DictionaryFields {
+    fn read(&self, mut preferences: Workflows) -> Result<Workflows, String> {
+        preferences.rules = exchange::parse_editor(&self.rules.string().to_string())?;
+        preferences.dictionary_enabled = self.enable.state() == NSControlStateValueOn;
+        preferences.output_rules = OutputRules {
+            trim_edges: self.trim.state() == NSControlStateValueOn,
+            normalize_newlines: self.normalize.state() == NSControlStateValueOn,
+        };
+        Ok(preferences)
+    }
+}
+
+define_class!(
+    #[unsafe(super = NSObject)]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = DictionaryFields]
+    struct DictionaryPreview;
+
+    impl DictionaryPreview {
+        #[unsafe(method(previewDictionaryDraft:))]
+        fn preview(&self, _sender: &NSButton) {
+            let fields = self.ivars();
+            let text = match fields.read(Workflows::default()) {
+                Ok(draft) => {
+                    let sample = fields.sample.string().to_string();
+                    let pipeline = draft.output_for_session(draft.dictionary_enabled, draft.output_rules);
+                    let stages = pipeline.process(&sample);
+                    format!("词典结果\n{}\n\n最终输出\n{}", stages.after_dictionary, stages.final_text())
+                }
+                Err(error) => format!("检查草稿规则：{error}"),
+            };
+            fields.result.setString(&NSString::from_str(&text));
+        }
+    }
+);
+
+#[cfg(debug_assertions)]
+pub(super) fn isolated_dictionary_preview(mtm: MainThreadMarker) {
+    let owner = Delegate::new(mtm);
+    let saved = Workflows::default();
+    let (_view, preview, button) = owner.dictionary_editor(&saved);
+    let fields = preview.ivars();
+    fields.rules.setString(ns_string!("原词 → 新词"));
+    fields.sample.setString(ns_string!("  原词  "));
+    fields.enable.setState(NSControlStateValueOn);
+    fields.trim.setState(NSControlStateValueOn);
+    unsafe { button.performClick(None) };
+    assert_eq!(
+        fields.result.string().to_string(),
+        "词典结果\n  新词  \n\n最终输出\n新词"
+    );
+    assert!(saved.rules.is_empty());
+    assert!(!fields.result.isEditable());
+    fields.rules.setString(ns_string!("无分隔规则"));
+    unsafe { button.performClick(None) };
+    assert!(fields.result.string().to_string().contains("检查草稿规则"));
+}
+
 impl Delegate {
     pub(super) fn workflow_dialog(&self, action: impl FnOnce() -> Result<(), String>) {
         let iv = self.ivars();
@@ -228,14 +295,14 @@ impl Delegate {
             let view = self.workflow_view(170.);
             self.workflow_text(&view, &original, "原始转写", 0., 170., false);
             let alert = self.workflow_alert(
-                "原始转写",
+                "识别原文",
                 "应用文字处理规则前的本次听写结果。",
-                &["关闭", "复制原始转写"],
+                &["关闭", "复制识别原文"],
             );
             alert.setAccessoryView(Some(&view));
             if alert.runModal() == NSAlertSecondButtonReturn {
                 if !self.copy_dictation_text(&original) {
-                    return Err("复制失败，请重新打开原始转写后重试。".into());
+                    return Err("复制失败，请重新打开识别原文后重试。".into());
                 }
                 self.with_controller(|c| c.record_raw_copy(generation, &original));
             }
@@ -243,8 +310,76 @@ impl Delegate {
         });
     }
 
+    fn dictionary_editor(
+        &self,
+        preferences: &Workflows,
+    ) -> (
+        Retained<NSView>,
+        Retained<DictionaryPreview>,
+        Retained<NSButton>,
+    ) {
+        let view = self.workflow_view(449.);
+        let enable = self.workflow_checkbox(
+            &view,
+            "启用转写后替换",
+            preferences.dictionary_enabled,
+            422.,
+        );
+        self.label(&view, "词典草稿", rect(0., 393., 410., 22.), 13.);
+        let rules = self.workflow_text(
+            &view,
+            &exchange::format_editor(&preferences.rules),
+            "词典草稿规则",
+            271.,
+            116.,
+            true,
+        );
+        let trim = self.workflow_checkbox(
+            &view,
+            "去除首尾空白",
+            preferences.output_rules.trim_edges,
+            244.,
+        );
+        let normalize = self.workflow_checkbox(
+            &view,
+            "统一换行为 LF",
+            preferences.output_rules.normalize_newlines,
+            216.,
+        );
+        self.label(&view, "样例原文", rect(0., 190., 200., 22.), 13.);
+        let sample = self.workflow_text(&view, "", "输出预览样例原文", 132., 54., true);
+        self.label(&view, "最近一次草稿预览", rect(0., 107., 410., 22.), 13.);
+        let result = self.workflow_text(
+            &view,
+            "输入样例后点「预览草稿」。",
+            "草稿的词典结果与最终输出",
+            0.,
+            103.,
+            false,
+        );
+        let preview = DictionaryPreview::alloc(self.mtm()).set_ivars(DictionaryFields {
+            rules,
+            enable,
+            trim,
+            normalize,
+            sample,
+            result,
+        });
+        let preview: Retained<DictionaryPreview> = unsafe { msg_send![super(preview), init] };
+        let run_preview = self.button(
+            &view,
+            "预览草稿",
+            sel!(previewDictionaryDraft:),
+            278.,
+            187.,
+            132.,
+        );
+        unsafe { run_preview.setTarget(Some(&*preview)) };
+        (view, preview, run_preview)
+    }
+
     fn edit_dictionary(&self) -> Result<(), String> {
-        let mut preferences = self
+        let preferences = self
             .ivars()
             .controller
             .borrow()
@@ -252,40 +387,11 @@ impl Delegate {
             .unwrap()
             .workflows
             .clone();
-        let view = self.workflow_view(324.);
-        let enable = self.workflow_checkbox(
-            &view,
-            "启用转写后替换",
-            preferences.dictionary_enabled,
-            298.,
-        );
-        self.label(&view, "纠错与常用短语", rect(0., 273., 410., 22.), 13.);
-        let rules = self.workflow_text(
-            &view,
-            &exchange::format_editor(&preferences.rules),
-            "词典规则",
-            137.,
-            130.,
-            true,
-        );
-        let trim = self.workflow_checkbox(
-            &view,
-            "去除首尾空白",
-            preferences.output_rules.trim_edges,
-            109.,
-        );
-        let newlines = self.workflow_checkbox(
-            &view,
-            "统一换行为 LF",
-            preferences.output_rules.normalize_newlines,
-            81.,
-        );
-        self.label(&view, "试一段文字", rect(0., 55., 410., 22.), 13.);
-        let sample = self.workflow_text(&view, "", "输出预览输入", 0., 52., true);
+        let (view, preview, _run_preview) = self.dictionary_editor(&preferences);
         let alert = self.workflow_alert(
             "个人词典与输出",
-            "规则在本机替换最终转写文字，识别模型不会收到词典。每行用 → 分隔，例如 北经 → 北京。词典也支持 UTF-8 CSV。可在本机预览草稿。",
-            &["保存", "预览", "交换文件…", "取消"],
+            "每行用 → 分隔，例如 北经 → 北京。预览只处理样例，草稿保存后才用于听写。导出读取已保存规则。",
+            &["保存并应用", "导入到草稿…", "导出已保存…", "取消"],
         );
         alert.setAccessoryView(Some(&view));
         loop {
@@ -293,97 +399,64 @@ impl Delegate {
             if self.ivars().quitting.get() {
                 return Ok(());
             }
-            if response == NSAlertThirdButtonReturn {
-                if let Err(error) = self.exchange_dictionary(&rules) {
-                    self.workflow_alert("无法交换词典", &error, &["返回编辑"])
-                        .runModal();
+            let fields = preview.ivars();
+            if response == NSAlertFirstButtonReturn {
+                match fields.read(preferences.clone()) {
+                    Ok(candidate) => {
+                        self.update_workflows(candidate)?;
+                        self.with_controller(|c| c.message = "已保存个人词典与输出规则。".into());
+                        return Ok(());
+                    }
+                    Err(error) => fields
+                        .result
+                        .setString(&NSString::from_str(&format!("检查草稿规则：{error}"))),
                 }
                 continue;
             }
-            if response != NSAlertFirstButtonReturn && response != NSAlertSecondButtonReturn {
+            let exchange = if response == NSAlertSecondButtonReturn {
+                self.import_dictionary(&fields.rules)
+            } else if response == NSAlertThirdButtonReturn {
+                self.export_saved_dictionary()
+            } else {
                 return Ok(());
-            }
-            let candidate = match exchange::parse_editor(&rules.string().to_string()) {
-                Ok(candidate) => candidate,
-                Err(message) => {
-                    self.workflow_alert("检查词典规则", &message, &["返回编辑"])
-                        .runModal();
-                    continue;
-                }
             };
-            preferences.rules = candidate;
-            preferences.dictionary_enabled = enable.state() == NSControlStateValueOn;
-            preferences.output_rules = OutputRules {
-                trim_edges: trim.state() == NSControlStateValueOn,
-                normalize_newlines: newlines.state() == NSControlStateValueOn,
-            };
-            if response == NSAlertSecondButtonReturn {
-                let sample = sample.string().to_string();
-                let pipeline = preferences
-                    .output_for_session(preferences.dictionary_enabled, preferences.output_rules);
-                let stages = pipeline.process(&sample);
-                let preview = self.workflow_view(247.);
-                for (label, text, y) in [
-                    ("原文", stages.original, 166.),
-                    ("词典结果", stages.after_dictionary.as_ref(), 83.),
-                    ("最终输出", stages.final_text(), 0.),
-                ] {
-                    self.label(&preview, label, rect(0., y + 58., 410., 20.), 13.);
-                    self.workflow_text(&preview, text, label, y, 56., false);
-                }
-                let result = self.workflow_alert(
-                    "输出预览",
-                    "最终输出是面板保留的正文。自动输入会将换行和控制字符转为空格，不会发送回车。",
-                    &["返回编辑"],
-                );
-                result.setAccessoryView(Some(&preview));
-                result.runModal();
-                continue;
+            if let Err(error) = exchange {
+                self.workflow_alert("无法交换词典", &error, &["返回编辑"])
+                    .runModal();
             }
-            self.update_workflows(preferences)?;
-            self.with_controller(|c| c.message = "已保存个人词典与输出规则。".into());
-            return Ok(());
         }
     }
 
-    fn exchange_dictionary(&self, editor: &NSTextView) -> Result<(), String> {
-        let action = self.workflow_alert(
-            "交换个人词典",
-            "导入到当前草稿，或将已保存规则导出为 UTF-8 CSV。",
-            &["导入…", "导出已保存规则…", "取消"],
-        );
-        match action.runModal() {
-            response if response == NSAlertFirstButtonReturn => self.import_dictionary(editor),
-            response if response == NSAlertSecondButtonReturn => {
-                let panel = NSSavePanel::savePanel(self.mtm());
-                panel.setNameFieldStringValue(ns_string!("VoicePort-词典.csv"));
-                panel.setMessage(Some(ns_string!("请使用新的 .csv 文件名。")));
-                if panel.runModal() == NSModalResponseOK && !self.ivars().quitting.get() {
-                    let path = panel
-                        .URL()
-                        .and_then(|url| url.path())
-                        .ok_or("无法读取导出路径。")?;
-                    let saved = self
-                        .ivars()
-                        .controller
-                        .borrow()
-                        .as_ref()
-                        .unwrap()
-                        .workflows
-                        .rules
-                        .clone();
-                    exchange::write(&PathBuf::from(path.to_string()), &saved)?;
-                    self.workflow_alert(
-                        "已导出个人词典",
-                        &format!("已导出 {} 条规则。", saved.len()),
-                        &["好"],
-                    )
-                    .runModal();
-                }
-                Ok(())
-            }
-            _ => Ok(()),
+    fn export_saved_dictionary(&self) -> Result<(), String> {
+        let panel = NSSavePanel::savePanel(self.mtm());
+        panel.setNameFieldStringValue(ns_string!("VoicePort-词典.csv"));
+        panel.setMessage(Some(ns_string!(
+            "导出已保存的规则。请使用新的 .csv 文件名。"
+        )));
+        if panel.runModal() != NSModalResponseOK || self.ivars().quitting.get() {
+            return Ok(());
         }
+        let path = panel
+            .URL()
+            .and_then(|url| url.path())
+            .ok_or("无法读取导出路径。")?;
+        let saved = self
+            .ivars()
+            .controller
+            .borrow()
+            .as_ref()
+            .unwrap()
+            .workflows
+            .rules
+            .clone();
+        exchange::write(&PathBuf::from(path.to_string()), &saved)?;
+        self.workflow_alert(
+            "已导出个人词典",
+            &format!("已导出 {} 条已保存规则。", saved.len()),
+            &["好"],
+        )
+        .runModal();
+        Ok(())
     }
 
     fn import_dictionary(&self, editor: &NSTextView) -> Result<(), String> {
@@ -441,70 +514,82 @@ impl Delegate {
     }
 
     fn edit_presets(&self) -> Result<(), String> {
-        let preferences = self
-            .ivars()
-            .controller
-            .borrow()
-            .as_ref()
-            .unwrap()
-            .workflows
-            .clone();
-        if preferences.presets.is_empty() {
-            if self
-                .workflow_alert(
-                    "听写场景",
-                    "保存来源、识别语言、词典开关和当前输出规则，之后可手动应用。",
-                    &["新建场景", "关闭"],
-                )
-                .runModal()
-                == NSAlertFirstButtonReturn
+        let mut notice = None;
+        let mut selection = 0;
+        loop {
+            let preferences = self
+                .ivars()
+                .controller
+                .borrow()
+                .as_ref()
+                .unwrap()
+                .workflows
+                .clone();
+            let summary = app_rules::matching_summary(&preferences);
+            let detail = notice
+                .take()
+                .map_or_else(|| summary.clone(), |notice| format!("{notice}\n{summary}"));
+            if preferences.presets.is_empty() {
+                let response = self
+                    .workflow_alert("听写场景", &detail, &["新建场景", "关闭"])
+                    .runModal();
+                if response == NSAlertFirstButtonReturn && !self.ivars().quitting.get() {
+                    self.create_preset(preferences)?;
+                }
+                return Ok(());
+            }
+            let view = self.workflow_view(34.);
+            let picker = self.workflow_picker(
+                &view,
+                preferences
+                    .presets
+                    .iter()
+                    .map(|preset| preset.name.as_str()),
+                "已保存的听写场景",
+                0.,
+                selection,
+            );
+            let mut buttons = vec![APPLY, "新建场景", "删除场景", "关闭"];
+            if app_rules::manual_scene(&preferences).is_some() {
+                buttons.push("恢复应用匹配");
+            }
+            let alert = self.workflow_alert("听写场景", &detail, &buttons);
+            alert.setAccessoryView(Some(&view));
+            let response = alert.runModal();
+            if self.ivars().quitting.get() {
+                return Ok(());
+            }
+            selection = picker.indexOfSelectedItem().max(0) as usize;
+            if response == NSAlertThirdButtonReturn + 2 && buttons.len() == 5 {
+                notice = Some(match self.restore_saved_matching() {
+                    Ok(()) => "已恢复应用匹配。".to_owned(),
+                    Err(error) => format!("无法恢复应用匹配：{error}"),
+                });
+                continue;
+            }
+            if response == NSAlertSecondButtonReturn {
+                return self.create_preset(preferences);
+            }
+            let Some(preset) = preferences.presets.get(selection) else {
+                return Ok(());
+            };
+            if response == NSAlertFirstButtonReturn {
+                self.apply_preset(preset, preferences.clone())?;
+                continue;
+            }
+            if response == NSAlertThirdButtonReturn
+                && self
+                    .workflow_alert("删除听写场景", &preset.name, &["删除", "取消"])
+                    .runModal()
+                    == NSAlertFirstButtonReturn
+                && !self.ivars().quitting.get()
             {
-                self.create_preset(preferences)?;
+                let mut preferences = preferences;
+                preferences.remove_preset(selection);
+                self.update_workflows(preferences)?;
             }
             return Ok(());
         }
-        let view = self.workflow_view(34.);
-        let picker = self.workflow_picker(
-            &view,
-            preferences
-                .presets
-                .iter()
-                .map(|preset| preset.name.as_str()),
-            "已保存的听写场景",
-            0.,
-            0,
-        );
-        let alert = self.workflow_alert(
-            "听写场景",
-            "选择一个场景，确认后将应用到当前听写设置。",
-            &[APPLY, "新建场景", "删除场景", "关闭"],
-        );
-        alert.setAccessoryView(Some(&view));
-        let response = alert.runModal();
-        if self.ivars().quitting.get() {
-            return Ok(());
-        }
-        if response == NSAlertSecondButtonReturn {
-            return self.create_preset(preferences);
-        }
-        let index = picker.indexOfSelectedItem() as usize;
-        let Some(preset) = preferences.presets.get(index) else {
-            return Ok(());
-        };
-        if response == NSAlertFirstButtonReturn {
-            self.apply_preset(preset, preferences.clone())?;
-        } else if response == NSAlertThirdButtonReturn
-            && self
-                .workflow_alert("删除听写场景", &preset.name, &["删除", "取消"])
-                .runModal()
-                == NSAlertFirstButtonReturn
-            && !self.ivars().quitting.get()
-        {
-            let mut preferences = preferences;
-            preferences.remove_preset(index);
-            self.update_workflows(preferences)?;
-        }
-        Ok(())
     }
 
     fn create_preset(&self, mut preferences: Workflows) -> Result<(), String> {
@@ -692,32 +777,11 @@ impl Delegate {
                     NSString::from_str(&encoded),
                 ),
             ];
-            let previous = changes
-                .each_ref()
-                .map(|(key, _)| defaults.objectForKey(key));
             // Last fallible source check, after preparation and before **any** write.
             if &preset.source(&c.catalog)? != confirmed {
                 return Err("来源配置已变化，请重新确认音频去向。".into());
             }
-            for (key, value) in &changes {
-                unsafe { defaults.setObject_forKey(Some(value), key) };
-            }
-            if !synchronize() {
-                for ((key, _), old) in changes.iter().zip(previous) {
-                    if let Some(value) = old {
-                        unsafe { defaults.setObject_forKey(Some(&value), key) };
-                    } else {
-                        defaults.removeObjectForKey(key);
-                    }
-                }
-                return Err(if synchronize() {
-                    "无法保存听写设置，已恢复原设置。"
-                } else {
-                    "无法同步听写设置，请在重启后核对来源和语言。"
-                }
-                .into());
-            }
-            Ok(())
+            Self::sync_workflow_preferences(defaults, &changes, synchronize)
         };
         if let Err(error) = save() {
             c.message = format!("未应用听写场景「{}」。{error}", preset.name);
@@ -734,6 +798,36 @@ impl Delegate {
         let mut result = Err("听写尚未就绪。".into());
         self.with_controller(|c| result = self.commit_workflows(c, preferences));
         result
+    }
+
+    pub(super) fn sync_workflow_preferences(
+        defaults: &NSUserDefaults,
+        changes: &[(&NSString, Retained<NSString>)],
+        synchronize: impl Fn() -> bool,
+    ) -> Result<(), String> {
+        let previous: Vec<_> = changes
+            .iter()
+            .map(|(key, _)| defaults.objectForKey(key))
+            .collect();
+        for (key, value) in changes {
+            unsafe { defaults.setObject_forKey(Some(value), key) };
+        }
+        if synchronize() {
+            return Ok(());
+        }
+        for ((key, _), old) in changes.iter().zip(previous) {
+            if let Some(value) = old {
+                unsafe { defaults.setObject_forKey(Some(&value), key) };
+            } else {
+                defaults.removeObjectForKey(key);
+            }
+        }
+        Err(if synchronize() {
+            "无法保存听写设置，已恢复原设置。"
+        } else {
+            "无法同步听写设置，请在重启后核对来源和语言。"
+        }
+        .into())
     }
 
     pub(super) fn workflow_defaults(&self) -> Retained<NSUserDefaults> {
@@ -845,7 +939,7 @@ impl Delegate {
         check
     }
 
-    fn workflow_picker<'a>(
+    pub(super) fn workflow_picker<'a>(
         &self,
         view: &NSView,
         titles: impl IntoIterator<Item = &'a str>,

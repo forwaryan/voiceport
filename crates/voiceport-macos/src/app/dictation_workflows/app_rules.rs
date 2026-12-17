@@ -125,7 +125,7 @@ define_class!(
         fn restore_app_rules(&self, _sender: &NSButton) {
             let state = self.ivars();
             if state.owner.ivars().quitting.get() { return; }
-            let notice = match self.restore_saved_matching() {
+            let notice = match state.owner.restore_saved_matching() {
                 Ok(()) => "已恢复应用匹配。规则草稿仍需另行保存。".into(),
                 Err(error) => format!("无法恢复应用匹配：{error}"),
             };
@@ -356,21 +356,17 @@ impl Editor {
         let state = self.ivars();
         let slot = state.owner.ivars().controller.borrow();
         let c = slot.as_ref().unwrap();
-        let rules = &c.workflows.app_rules;
-        let manual = match rules.selection(None, &c.workflows.presets) {
-            AppRuleSelection::Manual(name) => Some(name),
-            _ => None,
-        };
-        state.restore.get().unwrap().setHidden(manual.is_none());
+        state
+            .restore
+            .get()
+            .unwrap()
+            .setHidden(manual_scene(&c.workflows).is_none());
         let result = match state.previewed_id.borrow().as_deref() {
             Some(id) => {
                 let own_id = NSBundle::mainBundle().bundleIdentifier();
                 match_preview(c, id, own_id.is_some_and(|own| own.to_string() == id))
             }
-            None => match manual {
-                Some(name) => format!("手动场景「{name}」正在覆盖应用匹配。\n{PREVIEW_PROMPT}"),
-                None => PREVIEW_PROMPT.into(),
-            },
+            None => format!("{}\n{PREVIEW_PROMPT}", matching_summary(&c.workflows)),
         };
         let message = match notice {
             Some(notice) => format!("{notice}\n\n{result}"),
@@ -382,23 +378,6 @@ impl Editor {
         state
             .preview_result
             .scrollRangeToVisible(NSRange::new(0, 0));
-    }
-
-    fn restore_saved_matching(&self) -> Result<(), String> {
-        let owner = &self.ivars().owner;
-        let slot = owner.ivars().controller.borrow();
-        let c = slot.as_ref().ok_or("听写尚未就绪。")?;
-        let mut next = c.workflows.clone();
-        if !matches!(
-            next.app_rules.selection(None, &next.presets),
-            AppRuleSelection::Manual(_)
-        ) {
-            return Err("当前没有手动场景覆盖。".into());
-        }
-        next.app_rules
-            .set_enabled(true, &next.presets, &c.catalog)?;
-        drop(slot);
-        owner.update_workflows(next)
     }
 
     fn store_row(&self) {
@@ -570,6 +549,38 @@ impl Editor {
                 false
             }
         }
+    }
+}
+
+pub(super) fn manual_scene(preferences: &Workflows) -> Option<&str> {
+    match preferences.app_rules.selection(None, &preferences.presets) {
+        AppRuleSelection::Manual(name) => Some(name),
+        _ => None,
+    }
+}
+
+pub(super) fn matching_summary(preferences: &Workflows) -> String {
+    if let Some(name) = manual_scene(preferences) {
+        format!("当前使用手动场景「{name}」，应用匹配已暂停。")
+    } else if preferences.app_rules.enabled {
+        "应用匹配已启用。听写开始时按应用匹配，未命中时使用全局设置。".into()
+    } else {
+        "应用匹配已关闭，当前使用全局设置。".into()
+    }
+}
+
+impl Delegate {
+    pub(super) fn restore_saved_matching(&self) -> Result<(), String> {
+        let slot = self.ivars().controller.borrow();
+        let c = slot.as_ref().ok_or("听写尚未就绪。")?;
+        let mut next = c.workflows.clone();
+        if manual_scene(&next).is_none() {
+            return Err("当前没有手动场景覆盖。".into());
+        }
+        next.app_rules
+            .set_enabled(true, &next.presets, &c.catalog)?;
+        drop(slot);
+        self.update_workflows(next)
     }
 }
 

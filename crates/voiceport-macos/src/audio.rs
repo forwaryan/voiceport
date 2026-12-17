@@ -919,6 +919,7 @@ impl Sink {
             check,
             accepting,
             initial_recording,
+            || {},
             move |buffer, publish| {
                 if let Some(bridge) = &bridge {
                     sink.consume_replacement(bridge, buffer, publish);

@@ -117,14 +117,7 @@ define_class!(
                 return;
             }
             match shown {
-                PrimaryAction::Use => {
-                    let owner = &self.ivars().owner;
-                    if !owner.ivars().controller.borrow().as_ref().is_some_and(|c| d.kind.supports_language(&c.language)) {
-                        self.notice("此模型不支持所选语言，请更改语言后使用。");
-                        return;
-                    }
-                    self.open_source_page(Some(d.id));
-                }
+                PrimaryAction::Use => self.open_source_page(Some(d.id)),
                 PrimaryAction::Download | PrimaryAction::Reinstall => self.start(d, Operation::Download),
                 PrimaryAction::AwaitCatalog | PrimaryAction::ReadOnlyUnavailable => {}
             }
@@ -181,11 +174,17 @@ define_class!(
         #[unsafe(method(modelLanguage:))]
         fn language_action(&self, _sender: Option<&AnyObject>) {
             if !self.ready() { return; }
-            let language = voiceport_core::language::code(self.ivars().language.get().unwrap().indexOfSelectedItem() as usize);
-            self.ivars().owner.with_controller(|c| {
-                c.language = language.into();
-                unsafe { NSUserDefaults::standardUserDefaults().setObject_forKey(Some(&NSString::from_str(language)), ns_string!("language")); }
+            let selected = self.ivars().language.get().unwrap().indexOfSelectedItem();
+            let Some(&(language, _)) = voiceport_core::language::LANGUAGES.get(selected as usize) else { return; };
+            let owner = &self.ivars().owner;
+            owner.with_controller(|c| {
+                if source_page::language_allowed(c, language) {
+                    owner.set_language(c, language.into());
+                } else {
+                    self.notice("当前模型不支持所选语言。可使用支持该语言的模型。");
+                }
             });
+            self.refresh();
             self.ivars().owner.refresh();
         }
     }
@@ -332,7 +331,8 @@ impl Manager {
             return;
         }
 
-        let local_visible = reason == RefreshReason::Open || self.window().isVisible();
+        let local_visible = matches!(reason, RefreshReason::Open | RefreshReason::Action)
+            || self.window().isVisible();
         let sampled = self.ivars().local_refresh.borrow_mut().sample(
             Instant::now(),
             local_visible,
@@ -363,13 +363,14 @@ impl Manager {
         let Some(c) = slot.as_ref() else {
             return;
         };
-        self.ivars().language.get().unwrap().setEnabled(ready);
-        let index = voiceport_core::language::index(&c.language) as isize;
         let language = self.ivars().language.get().unwrap();
-        if language.indexOfSelectedItem() != index {
-            language.selectItemAtIndex(index);
-        }
+        language.setEnabled(ready);
         let current = c.catalog.entries.iter().find(|e| e.id == c.source_id);
+        source_page::sync_language_menu(
+            language,
+            current.and_then(|entry| entry.current().ok()),
+            &c.language,
+        );
         let title = current.map(|e| e.title.as_str()).unwrap_or("尚不可用");
         if !local_visible {
             self.ivars().local_view.borrow_mut().take();
@@ -566,6 +567,7 @@ impl Manager {
             row.remove.setHidden(!own);
             row.primary
                 .setTitle(&NSString::from_str(match model.primary {
+                    PrimaryAction::Use if !compatible => "选兼容语言…",
                     PrimaryAction::Use if selected => "使用中",
                     PrimaryAction::Use => "前往来源",
                     PrimaryAction::ReadOnlyUnavailable => "只读",
@@ -574,7 +576,7 @@ impl Manager {
                     PrimaryAction::AwaitCatalog => "正在刷新…",
                 }));
             row.primary.setEnabled(match model.primary {
-                PrimaryAction::Use => view.ready && !selected && compatible,
+                PrimaryAction::Use => view.ready && (!selected || !compatible),
                 PrimaryAction::Download | PrimaryAction::Reinstall => can_write,
                 PrimaryAction::AwaitCatalog | PrimaryAction::ReadOnlyUnavailable => false,
             });
@@ -806,11 +808,21 @@ fn model_size(bytes: u64) -> String {
 }
 
 pub(super) fn show(owner: &Delegate) -> Result<(), String> {
-    let paths = Paths::system()?;
+    let manager = build(
+        owner,
+        Paths::system()?,
+        crate::local_models::orca_model_root(),
+    );
+    manager.window().center();
+    manager.bring_forward();
+    Ok(())
+}
+
+fn build(owner: &Delegate, paths: Paths, orca_root: Option<PathBuf>) -> Retained<Manager> {
     let manager = Manager::alloc(owner.mtm()).set_ivars(State {
         owner: owner.retain(),
         paths,
-        orca_root: crate::local_models::orca_model_root(),
+        orca_root,
         local_refresh: RefCell::default(),
         local_view: RefCell::default(),
         open_sources: OnceCell::new(),
@@ -845,9 +857,41 @@ pub(super) fn show(owner: &Delegate) -> Result<(), String> {
     presentation::build(&manager, owner);
     owner.ivars().managing_models.set(true);
     *owner.ivars().model_manager.borrow_mut() = Some(manager.clone());
-    manager.window().center();
-    manager.bring_forward();
-    Ok(())
+    manager
+}
+
+#[cfg(debug_assertions)]
+pub(super) fn click_installed_model_fixture(owner: &Delegate, paths: Paths, id: &str) {
+    assert_eq!(
+        NSApplication::sharedApplication(owner.mtm()).activationPolicy(),
+        NSApplicationActivationPolicy::Prohibited
+    );
+    let definition = MODELS.iter().find(|model| model.id == id).unwrap();
+    local_state::write_engine(&paths);
+    local_state::write_model(&paths.root, definition);
+    let model = paths.discover(definition).unwrap();
+    owner.with_controller(|c| {
+        c.catalog
+            .entries
+            .push(crate::local_models::local_entry(id, model))
+    });
+    let manager = build(owner, paths, None);
+    manager.refresh_for(RefreshReason::Open);
+    let button = manager
+        .ivars()
+        .rows
+        .borrow()
+        .iter()
+        .find(|row| row.definition.id == id)
+        .expect("fixture model row")
+        .primary
+        .clone();
+    assert!(button.isEnabled());
+    assert_eq!(button.title().to_string(), "选兼容语言…");
+    assert!(!manager.window().isVisible());
+    unsafe { button.performClick(None) };
+    assert!(manager.ivars().closed.get());
+    assert!(owner.ivars().model_manager.borrow().is_none());
 }
 
 #[cfg(test)]

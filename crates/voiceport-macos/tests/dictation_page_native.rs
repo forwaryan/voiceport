@@ -147,7 +147,7 @@ fn main() {
         assert_eq!(page.result.string().to_string(), original);
         assert!(page.result.isSelectable() && !page.result.isEditable());
         assert!(!page.raw_original.isHidden() && page.raw_original.isEnabled());
-        assert_eq!(page.copy.title().to_string(), "复制正文");
+        assert_eq!(page.copy.title().to_string(), "复制当前正文");
         assert_eq!(
             page.result.accessibilityLabel().unwrap().to_string(),
             "本轮转写正文（只读）"
@@ -216,13 +216,13 @@ fn main() {
         assert!(page.result.isEditable());
         assert_eq!(
             page.result.accessibilityLabel().unwrap().to_string(),
-            "编辑副本（可编辑）"
+            "编辑临时副本（可编辑）"
         );
         assert_eq!(
             NSAccessibility::accessibilityLabel(&*page.copy)
                 .unwrap()
                 .to_string(),
-            "复制副本"
+            "复制编辑副本"
         );
         page.result
             .setString(&NSString::from_str("Synthetic edited copy"));
