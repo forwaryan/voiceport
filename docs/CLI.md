@@ -106,7 +106,7 @@ GUI 的来源 App 负责识别，目标 App 接收文字。QQ 或微信目标输
 
 `status:"ok"`/退出 0 表示诊断报告已产生；安装问题在 `data.blockers` 中。`connection_status:"not_tested"`、`transcription_verified:false`、`automatic_setup_supported:false` 明确说明尚未测试真实连接。普通 QQ 不会自动提供 VoicePort 桥接，安装检查通过也不能作为转写联通证明。缺运行环境、失败或超时均返回固定可读错误，原始子进程输出不进入错误信息；其他平台返回 `unsupported`。
 
-Discover GUI-owned work with `gui-jobs list`. Use the returned instance ID, operation ID and generation for individual reads or supported retries. For a settled local batch, `gui-jobs batch-retry INSTANCE BATCH REVISION --confirm` queues only eligible failed rows using the original files and source. Read the new revision and row states with `gui-jobs list`. See [GUI job commands](../skills/voiceport/references/cli.md#gui-jobs).
+Discover GUI-owned work with `gui-jobs list`. Use the returned instance ID, operation ID and generation for individual reads or supported retries. For a settled local batch, `gui-jobs batch-retry INSTANCE BATCH REVISION --confirm` queues the failed rows shown as eligible in that revision, using their original files and source. Any change to the eligible rows invalidates the old revision. Review the fresh snapshot before confirming again. Read the new revision and row states with `gui-jobs list`. See [GUI job commands](../skills/voiceport/references/cli.md#gui-jobs).
 
 Use `first-run trial start` or `first-run practice start` to open a tracked native check. The user operates the trial button or focused Space control. Read the outcome with `first-run trial result OPERATION` or `first-run practice result OPERATION`. `first-run check-input` verifies the isolated App text view. See [first-run checks](../skills/voiceport/references/cli.md#first-run-checks).
 

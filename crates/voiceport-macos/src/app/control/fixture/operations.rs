@@ -536,7 +536,10 @@ fn verify_file_jobs(fixture: &Fixture<'_>, root: &Path) {
     let bad_file = root.join("private-batch-input.wav");
     fs::write(&bad_file, b"invalid audio").unwrap();
     let retry_file = root.join("private-retry.wav");
-    let replaced_file = root.join("private-replaced.wav");
+    let original_directory = root.join("original-batch-directory");
+    let hidden_directory = root.join("hidden-batch-directory");
+    fs::create_dir(&original_directory).unwrap();
+    let replaced_file = original_directory.join("private-replaced.wav");
     let mut failing_audio = audio.clone();
     *failing_audio.last_mut().unwrap() = 127;
     fs::write(&retry_file, &failing_audio).unwrap();
@@ -638,9 +641,53 @@ fn verify_file_jobs(fixture: &Fixture<'_>, root: &Path) {
     );
     owner.with_controller(|c| c.catalog.entries.push(local_entry.take().unwrap()));
 
+    // Moving only the parent preserves the failed row's original open file and identity.
+    fs::rename(&original_directory, &hidden_directory).unwrap();
+    let reduced = read();
+    let reduced_files = &reduced["files"];
+    assert_eq!(reduced_files["rows"][1]["retry_possible"], true);
+    assert_eq!(reduced_files["rows"][2]["retry_possible"], false);
+    let reduced_revision = reduced_files["revision"].as_str().unwrap();
+    let preview = retry_batch(instance, id, reduced_revision, false, 5);
+    assert_eq!(preview["error"]["code"], "confirmation_required");
+    assert_eq!(&preview["data"]["files"], reduced_files);
+
+    fs::rename(&hidden_directory, &original_directory).unwrap();
+    // No second read before confirming. The handler must detect the expansion itself.
+    let refusal = retry_batch(instance, id, reduced_revision, true, 6);
+    assert_eq!(refusal["error"]["code"], "not_found");
+    let expanded = read();
+    assert_eq!(expanded["files"], refusal["data"]["files"]);
+    assert_eq!(expanded["files"]["rows"][2]["retry_possible"], true);
+    let expanded_revision = expanded["files"]["revision"].as_str().unwrap();
+    assert_ne!(expanded_revision, reduced_revision);
+    assert_ne!(expanded_revision, revision);
+    assert_eq!(
+        expanded["files"]["rows"][1]["status"],
+        files["rows"][1]["status"]
+    );
+    assert_eq!(
+        expanded["files"]["rows"][2]["status"],
+        files["rows"][2]["status"]
+    );
+    // A fresh listing by another CLI process cannot expand the first reader's confirmation.
+    assert_eq!(
+        retry_batch(instance, id, reduced_revision, true, 6)["error"]["code"],
+        "not_found"
+    );
+
     fs::rename(&replaced_file, root.join("previous.wav")).unwrap();
     fs::write(&replaced_file, &failing_audio).unwrap();
-    assert_eq!(read()["files"]["rows"][2]["retry_possible"], false);
+    let shrunk = retry_batch(instance, id, expanded_revision, true, 6);
+    assert_eq!(shrunk["error"]["code"], "not_found");
+    let shrunk_files = &shrunk["data"]["files"];
+    assert_eq!(shrunk_files["rows"][2]["retry_possible"], false);
+    let revision = shrunk_files["revision"].as_str().unwrap();
+    assert_ne!(
+        revision, reduced_revision,
+        "a later preview of the same rows is a new revision"
+    );
+    assert_eq!(&read()["files"], shrunk_files);
     owner.complete_cli_file_fixture();
     let accepted = retry_batch(instance, id, revision, true, 0);
     assert_eq!(accepted["data"]["retry_of_revision"], revision);
