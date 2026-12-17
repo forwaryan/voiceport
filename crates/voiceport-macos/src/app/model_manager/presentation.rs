@@ -86,13 +86,8 @@ pub(super) fn render_progress(manager: &Manager, display: ProgressDisplay) {
 
 pub(super) const ROW_HEIGHT: f64 = 104.;
 
-pub(super) fn list_frame(width: f64, height: f64, local: bool) -> NSRect {
-    rect(
-        20.,
-        76.,
-        width - 40.,
-        height - if local { 328. } else { 282. },
-    )
+pub(super) fn list_frame(width: f64, height: f64) -> NSRect {
+    rect(20., 76., width - 40., height - 328.)
 }
 
 pub(super) fn recommendation_frame(width: f64, height: f64) -> NSRect {
@@ -100,7 +95,6 @@ pub(super) fn recommendation_frame(width: f64, height: f64) -> NSRect {
 }
 
 pub(super) struct Recommendation {
-    pub container: Retained<NSView>,
     title: Retained<NSTextField>,
     detail: Retained<NSTextField>,
 }
@@ -120,11 +114,7 @@ impl Recommendation {
         let detail = owner.caption(&container, "", rect(12., 5., width, 16.));
         detail
             .setAccessibilityIdentifier(Some(ns_string!("voiceport.models.recommendation.detail")));
-        Self {
-            container,
-            title,
-            detail,
-        }
+        Self { title, detail }
     }
 
     pub(super) fn render(&self, view: &LocalView) {
@@ -313,7 +303,7 @@ fn row(
     );
     primary.setBezelColor(Some(&NSColor::controlAccentColor()));
     for (button, action, label) in [
-        (&primary, "primary", "下载或使用"),
+        (&primary, "primary", "下载或在转写来源中查看"),
         (&import, "import", "导入模型文件夹"),
         (&update, "update", "更新或重新安装"),
         (&details, "details", "查看固定版本、文件与许可"),
@@ -393,23 +383,14 @@ pub(super) fn build(manager: &Manager, owner: &Delegate) {
         12.,
     );
     caption.setTextColor(Some(&NSColor::secondaryLabelColor()));
-    manager.ivars().caption.set(caption).ok();
-    let page_tabs = NSSegmentedControl::initWithFrame(
-        NSSegmentedControl::alloc(owner.mtm()),
-        rect(width - 218., height - 48., 194., 28.),
+    let sources = manager.button(
+        &view,
+        "管理转写来源…",
+        sel!(modelOpenSources:),
+        rect(width - 172., height - 50., 148., 32.),
     );
-    page_tabs.setSegmentCount(2);
-    page_tabs.setLabel_forSegment(ns_string!("这台电脑"), 0);
-    page_tabs.setLabel_forSegment(ns_string!("云端"), 1);
-    page_tabs.setSelectedSegment(0);
-    page_tabs.setAccessibilityLabel(Some(ns_string!("模型位置")));
-    page_tabs.setAccessibilityIdentifier(Some(ns_string!("voiceport.models.location")));
-    unsafe {
-        page_tabs.setTarget(Some(manager));
-        page_tabs.setAction(Some(sel!(modelPage:)));
-    }
-    view.addSubview(&page_tabs);
-    manager.ivars().page_tabs.set(page_tabs).ok();
+    sources.setAccessibilityIdentifier(Some(ns_string!("voiceport.models.open-sources")));
+    manager.ivars().open_sources.set(sources).ok();
     owner.icon(
         &view,
         "arrow.triangle.branch",
@@ -529,7 +510,7 @@ pub(super) fn build(manager: &Manager, owner: &Delegate) {
     let recommendation = Recommendation::build(owner, &view, recommendation_frame(width, height));
     manager.ivars().recommendation.set(recommendation).ok();
 
-    let frame = list_frame(width, height, true);
+    let frame = list_frame(width, height);
     let scroll = NSScrollView::initWithFrame(NSScrollView::alloc(owner.mtm()), frame);
     scroll.setHasVerticalScroller(true);
     scroll.setAutohidesScrollers(true);
@@ -572,17 +553,6 @@ pub(super) fn build(manager: &Manager, owner: &Delegate) {
     );
     empty.setHidden(true);
     list.scrollPoint(NSPoint::new(0., list_height));
-    let cloud_scroll = NSScrollView::initWithFrame(
-        NSScrollView::alloc(owner.mtm()),
-        list_frame(width, height, false),
-    );
-    cloud_scroll.setHasVerticalScroller(true);
-    cloud_scroll.setAutohidesScrollers(true);
-    cloud_scroll.setDrawsBackground(false);
-    cloud_scroll.setHidden(true);
-    view.addSubview(&cloud_scroll);
-    manager.ivars().cloud.scroll.set(cloud_scroll).ok();
-
     divider(owner, &view, rect(28., 68., width - 56., 0.5));
     let progress = NSProgressIndicator::initWithFrame(
         NSProgressIndicator::alloc(owner.mtm()),
@@ -598,7 +568,7 @@ pub(super) fn build(manager: &Manager, owner: &Delegate) {
     view.addSubview(&progress);
     let notice = owner.caption(
         &view,
-        "安装后点击「使用」切换识别来源。",
+        "安装后可在「转写来源」确认切换。",
         rect(28., 34., width - 174., 23.),
     );
     let cancel = manager.button(
@@ -609,11 +579,10 @@ pub(super) fn build(manager: &Manager, owner: &Delegate) {
     );
     let footer = owner.caption(
         &view,
-        "模型来源与许可保存在详情中；更新失败会保留旧副本。",
+        "模型来源与许可见详情；更新失败保留旧副本。识别质量与性能尚未测量。",
         rect(28., 12., width - 56., 19.),
     );
     footer.setFont(Some(&NSFont::systemFontOfSize(10.)));
-    manager.ivars().footer.set(footer).ok();
     manager.ivars().tabs.set(tabs).ok();
     manager.ivars().scroll.set(scroll).ok();
     manager.ivars().list.set(list).ok();

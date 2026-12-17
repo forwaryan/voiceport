@@ -62,11 +62,17 @@ pub(in crate::app::quick_panel) fn run(
     assert!(uuid::Uuid::parse_str(&first_summary.id).is_ok());
     assert!(first_summary.created_at_unix_ms > 0);
 
+    let workbench = d.prepare_workbench(Some(workbench::Page::Result));
+    assert!(!workbench.isVisible());
+    let selected_page = || d.ivars().workbench.get().unwrap().selected_page();
     panel.screen_height.set(260.);
     refresh(panel, d, &source.controller);
     assert!(history.detail.borrow().is_none());
     assert_eq!(history.disclosure.title().to_string(), "最近听写");
     assert!(!history.disclosure.isAccessibilityExpanded());
+    assert!(history.open_all.isHidden());
+    history.open_all(d, &history.open_all);
+    assert_eq!(selected_page(), Some(workbench::Page::Result));
     history.expanded.set(true);
     refresh(panel, d, &source.controller);
     let (newest_button, first_button) = {
@@ -76,17 +82,28 @@ pub(in crate::app::quick_panel) fn run(
     };
     assert_eq!(
         unsafe { history.disclosure.nextKeyView() }.as_deref(),
-        Some(&***history.clear)
+        Some(&***history.open_all)
     );
     assert_eq!(
-        unsafe { history.clear.nextKeyView() }.as_deref(),
+        unsafe { history.open_all.nextKeyView() }.as_deref(),
         Some(&***newest_button)
     );
     assert_eq!(
         unsafe { newest_button.nextKeyView() }.as_deref(),
         Some(&***first_button)
     );
-    assert!(NSAccessibility::accessibilityLabel(&*history.clear).is_some());
+    assert_eq!(history.open_all.title().to_string(), "查看全部听写");
+    assert_eq!(history.open_all.action(), Some(sel!(openAllQuickHistory:)));
+    assert!(!history.open_all.isHidden() && history.open_all.isEnabled());
+    assert!(
+        history.open_all.frame().size.width >= history.open_all.cell().unwrap().cellSize().width
+    );
+    assert!(window.makeFirstResponder(Some(&history.open_all)));
+    history.open_all(d, &history.disclosure);
+    assert_eq!(selected_page(), Some(workbench::Page::Result));
+    history.open_all(d, &history.open_all);
+    assert_eq!(selected_page(), Some(workbench::Page::History));
+    assert_eq!(source.controller.list_recent_dictations(5), confirmed);
     assert!(!first_button.isAccessibilityExpanded());
     history.select(d, &first_button, &source.controller);
     refresh(panel, d, &source.controller);
@@ -345,7 +362,7 @@ pub(in crate::app::quick_panel) fn run(
     source.finish(in_flight, "清空前开始");
     assert!(source.controller.list_recent_dictations(5).is_empty());
     refresh(panel, d, &source.controller);
-    assert!(!history.empty.isHidden() && !history.clear.isEnabled());
+    assert!(!history.empty.isHidden() && history.open_all.isEnabled());
     assert_eq!(oversized_body.string().to_string(), "");
     let (generation, _) = source.begin(true, false);
     source.finish(generation, "清空前一条");

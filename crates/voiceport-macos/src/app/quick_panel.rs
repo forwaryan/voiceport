@@ -657,7 +657,7 @@ impl Delegate {
                 self.refresh();
             }
             Action::Add => unsafe { msg_send![self, quickManageSources: sender] },
-            Action::Refresh => unsafe { msg_send![self, refreshModels: sender] },
+            Action::Refresh => self.show_workbench_page(workbench::Page::Sources),
             Action::Source
                 if !panel.disclosure.isHidden()
                     && panel.is_shown()
@@ -670,7 +670,7 @@ impl Delegate {
             {
                 self.show_quick_sources(panel);
             }
-            Action::Source => self.open_quick_setting(&self.ivars().source),
+            Action::Source => self.show_workbench_page(workbench::Page::Sources),
             Action::Language => self.open_quick_setting(&self.ivars().language),
             Action::AppRule => self.show_app_rules(),
             Action::Checks => self.show_first_run_checks(),
@@ -1122,7 +1122,7 @@ impl QuickPanel {
         let lock_reason = if c.discovering() {
             Some("正在检查来源，请稍候")
         } else if c.catalog_refresh_failed() {
-            Some("来源检查未完成，请重新检查")
+            Some("来源检查未完成，请在转写来源页刷新")
         } else if !snapshot.idle {
             Some("当前有任务或设置操作，请完成后再更换来源")
         } else {

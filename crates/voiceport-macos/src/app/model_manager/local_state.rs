@@ -202,6 +202,32 @@ impl ModelView {
     }
 }
 
+#[cfg(any(test, debug_assertions))]
+pub(super) fn write_engine(paths: &Paths) {
+    let runtime = paths.runtime();
+    std::fs::create_dir(&runtime).unwrap();
+    std::fs::write(runtime.join("package.json"), br#"{"version":"2.0.1"}"#).unwrap();
+    for filename in ["libsherpa-onnx-c-api.dylib", "libonnxruntime.dylib"] {
+        std::fs::write(
+            runtime.join(filename),
+            [0xcf, 0xfa, 0xed, 0xfe, 0x0c, 0, 0, 1],
+        )
+        .unwrap();
+    }
+}
+
+#[cfg(any(test, debug_assertions))]
+pub(super) fn write_model(root: &Path, definition: &crate::model_library::Definition) {
+    let directory = root.join(definition.directory);
+    std::fs::create_dir_all(&directory).unwrap();
+    for asset in definition.assets {
+        std::fs::File::create(directory.join(asset.name))
+            .unwrap()
+            .set_len(asset.bytes)
+            .unwrap();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -321,30 +347,6 @@ mod tests {
         assert!(!probe().catalog_differs(&checked, CHATGPT));
         replace();
         assert!(probe().catalog_differs(&checked, CHATGPT));
-    }
-
-    fn write_engine(paths: &Paths) {
-        let runtime = paths.runtime();
-        std::fs::create_dir(&runtime).unwrap();
-        std::fs::write(runtime.join("package.json"), br#"{"version":"2.0.1"}"#).unwrap();
-        for filename in ["libsherpa-onnx-c-api.dylib", "libonnxruntime.dylib"] {
-            std::fs::write(
-                runtime.join(filename),
-                [0xcf, 0xfa, 0xed, 0xfe, 0x0c, 0, 0, 1],
-            )
-            .unwrap();
-        }
-    }
-
-    fn write_model(root: &Path, definition: &crate::model_library::Definition) {
-        let directory = root.join(definition.directory);
-        std::fs::create_dir_all(&directory).unwrap();
-        for asset in definition.assets {
-            std::fs::File::create(directory.join(asset.name))
-                .unwrap()
-                .set_len(asset.bytes)
-                .unwrap();
-        }
     }
 
     fn sample(
@@ -512,10 +514,6 @@ mod tests {
         use crate::model_library::{Job, Operation, protected_root};
         let reason = protected_root(orca_root.as_deref()).unwrap_err();
         assert!(reason.contains("HOME") && !reason.contains("GGUF"));
-        use super::super::page_notice;
-        assert!(page_notice(true, None).contains("保存配置"));
-        assert_eq!(page_notice(false, orca_root.as_deref()), reason);
-        assert!(page_notice(false, Some(&paths.root)).contains("安装后"));
         for operation in [Operation::Engine, Operation::Download] {
             assert_eq!(
                 paths.check_operation(definition, &operation).unwrap_err(),

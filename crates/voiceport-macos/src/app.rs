@@ -198,13 +198,11 @@ struct Ivars {
     menu_shortcut: OnceCell<Retained<NSMenuItem>>,
     menu_cancel: OnceCell<Retained<NSMenuItem>>,
     menu_copy: OnceCell<Retained<NSMenuItem>>,
-    menu_repaste: OnceCell<Retained<NSMenuItem>>,
     menu_output_notice: OnceCell<Retained<NSMenuItem>>,
     overlay: RefCell<status_overlay::Overlay>,
     overlay_menu: OnceCell<Retained<NSMenuItem>>,
     update: RefCell<update_ui::UpdateUi>,
     update_item: OnceCell<Retained<NSMenuItem>>,
-    update_refresh_item: OnceCell<Retained<NSMenuItem>>,
     update_auto_item: OnceCell<Retained<NSMenuItem>>,
     update_commit: RefCell<Option<std::process::ChildStdin>>,
     acceptance_stage: RefCell<Option<tempfile::TempDir>>,
@@ -230,16 +228,13 @@ struct Ivars {
     language: OnceCell<Retained<NSPopUpButton>>,
     language_feedback: OnceCell<Retained<NSTextField>>,
     legacy_language_invalid: Cell<bool>,
-    source: OnceCell<Retained<NSPopUpButton>>,
-    source_rows: RefCell<Vec<(String, String)>>,
-    source_detail: OnceCell<Retained<NSTextField>>,
-    refresh_models: OnceCell<Retained<NSButton>>,
+    source_current: OnceCell<Retained<NSTextField>>,
+    preference_source_labels: RefCell<source_page::SourceLabels>,
+    open_sources: OnceCell<Retained<NSButton>>,
     manage_models: OnceCell<Retained<NSButton>>,
     managing_models: Cell<bool>,
     model_manager: RefCell<Option<Retained<model_manager::Manager>>>,
     microphone_panel: OnceCell<Retained<microphone::Panel>>,
-    manage_sources: OnceCell<Retained<NSButton>>,
-    test_source: OnceCell<Retained<NSButton>>,
     managing_sources: Cell<bool>,
     source_manager: RefCell<Option<Retained<source_manager::Manager>>>,
     source_probe_panel: RefCell<Option<Retained<source_probes::Panel>>>,
@@ -273,6 +268,7 @@ struct Ivars {
     capture_permission_feedback: OnceCell<Retained<NSTextField>>,
     accessibility_feedback: OnceCell<Retained<NSTextField>>,
     accessibility: OnceCell<Retained<NSButton>>,
+    shortcut_help: OnceCell<Retained<NSButton>>,
     hotkey_error: RefCell<Option<String>>,
     hotkey_registration_failure: Cell<Option<voiceport_control::readiness::Hotkey>>,
 }
@@ -415,7 +411,8 @@ define_class!(
         }
         #[unsafe(method(firstRunSourceSettings:))]
         fn first_run_source_settings_action(&self, _sender: Option<&AnyObject>) {
-            self.open_first_run_setting(&self.ivars().source);
+            self.show_workbench_page(workbench::Page::Sources);
+            self.close_first_run_checks();
         }
         #[unsafe(method(firstRunTranscribeOnly:))]
         fn first_run_transcribe_only_action(&self, _sender: Option<&AnyObject>) {
@@ -470,8 +467,8 @@ define_class!(
         fn quick_panel_action(&self, _sender: Option<&AnyObject>) { self.toggle_quick_panel(); }
         #[unsafe(method(quickManageSources:))]
         fn quick_manage_action(&self, _sender: Option<&AnyObject>) {
-            self.show_workbench_page(workbench::Page::Settings);
-            self.manage_sources_action(sel!(manageSources:), None);
+            self.show_workbench_page(workbench::Page::Sources);
+            self.open_source_manager();
         }
         #[unsafe(method(showWindow:))]
         fn show_action(&self, _sender: Option<&AnyObject>) { self.show_window(); }
@@ -545,13 +542,6 @@ define_class!(
             self.with_controller(|c| self.set_automatic_input(c, !c.automatic));
             self.refresh();
         }
-        #[unsafe(method(selectSource:))]
-        fn source_action(&self, _sender: Option<&AnyObject>) {
-            if let Some(id) = self.ivars().source.get().and_then(|control| picker::selected_id(control)) {
-                self.request_dictation_source(&id);
-            }
-            self.refresh();
-        }
         #[unsafe(method(showSources:))]
         fn show_sources_action(&self, _sender: Option<&AnyObject>) {
             self.show_workbench_page(workbench::Page::Sources);
@@ -597,6 +587,8 @@ define_class!(
         fn app_rules_action(&self, _sender: Option<&AnyObject>) { self.show_app_rules(); }
         #[unsafe(method(showOriginalTranscript:))]
         fn original_action(&self, _sender: Option<&AnyObject>) { self.show_original_transcript(); }
+        #[unsafe(method(showShortcutHelp:))]
+        fn shortcut_help_action(&self, _sender: Option<&AnyObject>) { self.show_shortcut_help(); }
         #[unsafe(method(cycleShortcut:))]
         fn shortcut_action(&self, _sender: Option<&AnyObject>) {
             self.change_shortcut();
@@ -829,10 +821,6 @@ impl Delegate {
             }
         }
         menu.addItem(&NSMenuItem::separatorItem(mtm));
-        let repaste = self.menu_item("重贴最近听写", sel!(showWindow:), "");
-        repaste.setEnabled(false);
-        menu.addItem(&repaste);
-        let _ = self.ivars().menu_repaste.set(repaste);
         let output_notice = self.menu_item("", sel!(showWindow:), "");
         output_notice.setEnabled(false);
         output_notice.setHidden(true);
@@ -847,9 +835,6 @@ impl Delegate {
         menu.addItem(&update);
         let _ = self.ivars().update_item.set(update);
         if !test_build::active() {
-            let refresh = self.menu_item("重新检查更新…", sel!(refreshVoicePortUpdate:), "");
-            menu.addItem(&refresh);
-            let _ = self.ivars().update_refresh_item.set(refresh);
             let automatic = self.menu_item("自动检查更新", sel!(toggleAutoUpdate:), "");
             menu.addItem(&automatic);
             let _ = self.ivars().update_auto_item.set(automatic);
@@ -1196,6 +1181,7 @@ impl Delegate {
                 iv.recording_ready_cue_switch.get().unwrap(),
                 iv.shortcut_mode_control.get().unwrap(),
                 iv.shortcut.get().unwrap(),
+                iv.shortcut_help.get().unwrap(),
                 iv.language.get().unwrap(),
                 iv.automatic.get().unwrap(),
                 iv.accessibility.get().unwrap(),
@@ -1205,11 +1191,8 @@ impl Delegate {
                 iv.dictionary_settings.get().unwrap(),
                 iv.preset_settings.get().unwrap(),
                 iv.app_rules_settings.get().unwrap(),
-                iv.source.get().unwrap(),
+                iv.open_sources.get().unwrap(),
                 iv.manage_models.get().unwrap(),
-                iv.refresh_models.get().unwrap(),
-                iv.manage_sources.get().unwrap(),
-                iv.test_source.get().unwrap(),
             ],
         );
         let history = iv
@@ -1332,7 +1315,7 @@ impl Delegate {
         if let Some(sources) = self.ivars().source_page.get()
             && !sources.isHiddenOrHasHiddenAncestor()
         {
-            sources.refresh(c, idle && !c.discovering());
+            sources.refresh(c, idle);
         }
         for button in [
             self.ivars().dictionary_settings.get(),
@@ -1347,41 +1330,7 @@ impl Delegate {
         if let Some(button) = self.ivars().manage_models.get() {
             button.setEnabled((idle && !c.discovering()) || self.ivars().managing_models.get());
         }
-        if let Some(button) = self.ivars().manage_sources.get() {
-            button.setEnabled(idle && !c.discovering());
-        }
-        if let Some(button) = self.ivars().test_source.get() {
-            button.setEnabled((idle || c.source_tests.busy()) && !c.discovering());
-        }
-        if let Some(control) = self.ivars().source.get() {
-            let rows: Vec<_> = c
-                .catalog
-                .entries
-                .iter()
-                .map(|entry| (entry.id.clone(), entry.title.clone()))
-                .collect();
-            if *self.ivars().source_rows.borrow() != rows {
-                picker::set_rows(control, &rows);
-                *self.ivars().source_rows.borrow_mut() = rows;
-            }
-            picker::select_id(control, &c.source_id);
-            if control.isEnabled() != idle {
-                control.setEnabled(idle);
-            }
-        }
-        if let Some(label) = self.ivars().source_detail.get() {
-            let detail = c.catalog.detail(&c.source_id);
-            if label.stringValue().to_string() != detail {
-                label.setStringValue(&NSString::from_str(detail));
-            }
-            label.setToolTip(Some(&NSString::from_str(detail)));
-        }
-        if let Some(button) = self.ivars().refresh_models.get() {
-            let enabled = idle && !c.discovering();
-            if button.isEnabled() != enabled {
-                button.setEnabled(enabled);
-            }
-        }
+        self.refresh_source_preference(c);
         if let Some(page) = self.ivars().dictation_result.get() {
             let release_notice = c.audio_release_notice();
             let capture_stage = c.capture_stage();

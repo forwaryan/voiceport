@@ -880,7 +880,7 @@ impl Delegate {
         alert
     }
 
-    pub(super) fn workflow_view(&self, height: f64) -> Retained<NSView> {
+    fn workflow_view(&self, height: f64) -> Retained<NSView> {
         NSView::initWithFrame(NSView::alloc(self.mtm()), rect(0., 0., 410., height))
     }
 

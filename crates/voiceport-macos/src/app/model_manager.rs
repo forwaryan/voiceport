@@ -8,22 +8,11 @@ use local_state::{LocalRefresh, ModelView, PrimaryAction, RefreshReason};
 use objc2::Message;
 use std::{path::PathBuf, time::Instant};
 mod browse;
-mod cloud;
 mod local_state;
 use browse::{Browse, Order, preview_from_index};
 use voiceport_control::ModelPreview;
 mod presentation;
 use presentation::ROW_HEIGHT;
-
-fn page_notice(cloud: bool, orca_root: Option<&std::path::Path>) -> &'static str {
-    if cloud {
-        return "保存配置不会发送音频。点击「使用」后切换来源。";
-    }
-    match crate::model_library::protected_root(orca_root) {
-        Ok(_) => "安装后点击「使用」切换识别来源。",
-        Err(reason) => reason,
-    }
-}
 
 struct Row {
     index: usize,
@@ -57,10 +46,7 @@ pub(super) struct State {
     orca_root: Option<PathBuf>,
     local_refresh: RefCell<LocalRefresh>,
     local_view: RefCell<Option<LocalView>>,
-    cloud: cloud::State,
-    page_tabs: OnceCell<Retained<NSSegmentedControl>>,
-    caption: OnceCell<Retained<NSTextField>>,
-    footer: OnceCell<Retained<NSTextField>>,
+    open_sources: OnceCell<Retained<NSButton>>,
     window: OnceCell<Retained<NSWindow>>,
     rows: RefCell<Vec<Row>>,
     notice: OnceCell<Retained<NSTextField>>,
@@ -131,7 +117,7 @@ define_class!(
                 return;
             }
             match shown {
-                PrimaryAction::Use => self.use_model(d),
+                PrimaryAction::Use => self.open_source_page(Some(d.id)),
                 PrimaryAction::Download | PrimaryAction::Reinstall => self.start(d, Operation::Download),
                 PrimaryAction::AwaitCatalog | PrimaryAction::ReadOnlyUnavailable => {}
             }
@@ -165,17 +151,14 @@ define_class!(
             let list = self.ivars().list.get().unwrap();
             list.scrollPoint(NSPoint::new(0., list.frame().size.height));
         }
-        #[unsafe(method(modelPage:))]
-        fn page_action(&self, _sender: Option<&AnyObject>) {
-            // A job may finish during refresh and publish its own result.
-            let idle = self.ivars().job.borrow().is_none();
-            self.refresh();
-            if idle {
-                self.notice(page_notice(self.cloud_page(), self.ivars().orca_root.as_deref()));
+        #[unsafe(method(modelOpenSources:))]
+        fn open_sources_action(&self, sender: &NSButton) {
+            if sender.isEnabled()
+                && self.ivars().open_sources.get().is_some_and(|button| std::ptr::eq(&**button, sender))
+            {
+                self.open_source_page(None);
             }
         }
-        #[unsafe(method(modelCloudItem:))]
-        fn cloud_item_action(&self, sender: &NSButton) { self.cloud_action(sender); }
         #[unsafe(method(modelCancel:))]
         fn cancel_action(&self, _sender: Option<&AnyObject>) { self.cancel_job(); }
         #[unsafe(method(modelEngine:))]
@@ -216,71 +199,28 @@ impl Manager {
             self.window().makeKeyAndOrderFront(None);
         }
     }
-    fn cloud_page(&self) -> bool {
-        self.ivars().page_tabs.get().unwrap().selectedSegment() == 1
-    }
-    fn use_model(&self, definition: &Definition) {
-        let owner = &self.ivars().owner;
-        let (original_source, original_language, selected_model) = {
-            let slot = owner.ivars().controller.borrow();
-            let Some(c) = slot.as_ref() else {
-                return;
-            };
-            let Ok(source @ crate::local_models::SessionSource::Local(_)) =
-                c.catalog.snapshot(definition.id)
-            else {
-                self.notice("模型当前不可用，刷新后重试。");
-                return;
-            };
-            (c.source_id.clone(), c.language.clone(), source)
-        };
-        if definition.kind.supports_language(&original_language) {
-            owner.with_controller(|c| owner.set_source(c, definition.id.into()));
-        } else {
-            let choices: Vec<_> = voiceport_core::language::LANGUAGES
-                .iter()
-                .copied()
-                .filter(|(code, _)| definition.kind.supports_language(code))
-                .collect();
-            let view = owner.workflow_view(34.);
-            let language = owner.workflow_picker(
-                &view,
-                choices.iter().map(|(_, label)| *label),
-                "模型的识别语言",
-                0.,
-                0,
-            );
-            let alert = owner.workflow_alert(
-                "选择兼容语言",
-                "此模型不支持已保存的识别语言。请选择新语言后再使用。",
-                &["使用模型和语言", "取消"],
-            );
-            alert.setAccessoryView(Some(&view));
-            if alert.runModal() != NSAlertFirstButtonReturn || !self.recheck_local() {
-                return;
-            }
-            let Some(&(code, _)) = choices.get(language.indexOfSelectedItem() as usize) else {
-                return;
-            };
-            let mut result = Err("模型或偏好已变化，请重新选择。".to_owned());
-            owner.with_controller(|c| {
-                if c.source_id == original_source
-                    && c.language == original_language
-                    && c.catalog.snapshot(definition.id).as_ref() == Ok(&selected_model)
-                {
-                    result = owner.save_recognition_choice(c, definition.id.into(), code);
-                }
-            });
-            if let Err(error) = result {
-                self.notice(&error);
-            }
+    fn open_source_page(&self, model: Option<&str>) {
+        if !self.ready() || self.ivars().owner.ivars().quitting.get() {
+            return;
         }
-        self.refresh();
-        owner.refresh();
+        let manager = self.retain();
+        let owner = &manager.ivars().owner;
+        manager.window().performClose(None);
+        if !manager.ivars().closed.get() {
+            return;
+        }
+        owner.show_workbench_page(workbench::Page::Sources);
+        if let Some(id) = model {
+            if let Some(page) = owner.ivars().source_page.get() {
+                page.preview_source(owner, id);
+            }
+        } else {
+            owner.open_source_manager();
+        }
     }
 
     fn recheck_local(&self) -> bool {
-        if !self.ready() || self.cloud_page() {
+        if !self.ready() {
             return false;
         }
         self.refresh_for(RefreshReason::Action);
@@ -333,7 +273,6 @@ impl Manager {
         }
     }
     pub(super) fn shutdown(&self) {
-        self.close_cloud_editor();
         self.ivars().shutting_down.set(true);
         if self.ivars().job.borrow().is_some() {
             self.cancel_job();
@@ -392,9 +331,8 @@ impl Manager {
             return;
         }
 
-        let cloud_page = self.cloud_page();
-        let local_visible =
-            !cloud_page && (reason == RefreshReason::Open || self.window().isVisible());
+        let local_visible = matches!(reason, RefreshReason::Open | RefreshReason::Action)
+            || self.window().isVisible();
         let sampled = self.ivars().local_refresh.borrow_mut().sample(
             Instant::now(),
             local_visible,
@@ -420,41 +358,7 @@ impl Manager {
             });
         }
         let ready = self.ready();
-        self.ivars().scroll.get().unwrap().setHidden(cloud_page);
-        self.ivars().tabs.get().unwrap().setHidden(cloud_page);
-        self.ivars().browse_bar.get().unwrap().setHidden(cloud_page);
-        self.ivars()
-            .recommendation
-            .get()
-            .unwrap()
-            .container
-            .setHidden(cloud_page);
-        self.ivars().engine.get().unwrap().setHidden(cloud_page);
-        self.ivars()
-            .cloud
-            .scroll
-            .get()
-            .unwrap()
-            .setHidden(!cloud_page);
-        self.ivars().page_tabs.get().unwrap().setEnabled(ready);
-        self.ivars()
-            .caption
-            .get()
-            .unwrap()
-            .setStringValue(&NSString::from_str(if cloud_page {
-                "开始听写后，音频才会发送至所选服务。"
-            } else {
-                "本机识别，音频留在这台电脑。"
-            }));
-        self.ivars()
-            .footer
-            .get()
-            .unwrap()
-            .setStringValue(&NSString::from_str(if cloud_page {
-                "凭据保存在系统钥匙串；连接未检测，识别质量尚未测量。"
-            } else {
-                "模型来源与许可见详情；更新失败保留旧副本。识别质量与性能尚未测量。"
-            }));
+        self.ivars().open_sources.get().unwrap().setEnabled(ready);
         let slot = self.ivars().owner.ivars().controller.borrow();
         let Some(c) = slot.as_ref() else {
             return;
@@ -468,14 +372,6 @@ impl Manager {
             &c.language,
         );
         let title = current.map(|e| e.title.as_str()).unwrap_or("尚不可用");
-        if cloud_page {
-            self.ivars().local_view.borrow_mut().take();
-            self.set_current(title);
-            self.set_summary("添加或选择服务", 24.);
-            self.render_cloud(&c.source_id, ready && self.cloud_store().is_ok());
-            return;
-        }
-
         if !local_visible {
             self.ivars().local_view.borrow_mut().take();
             return;
@@ -673,7 +569,7 @@ impl Manager {
                 .setTitle(&NSString::from_str(match model.primary {
                     PrimaryAction::Use if !compatible => "选兼容语言…",
                     PrimaryAction::Use if selected => "使用中",
-                    PrimaryAction::Use => "使用",
+                    PrimaryAction::Use => "前往来源",
                     PrimaryAction::ReadOnlyUnavailable => "只读",
                     PrimaryAction::Download => "下载",
                     PrimaryAction::Reinstall => "更新 / 重装",
@@ -820,7 +716,7 @@ impl Manager {
         panel.beginSheetModalForWindow_completionHandler(self.window(), &callback);
     }
     fn removable_model(&self, d: &Definition) -> Option<(u64, u64)> {
-        if !self.ready() || self.cloud_page() {
+        if !self.ready() {
             return None;
         }
         let selected = self
@@ -912,17 +808,24 @@ fn model_size(bytes: u64) -> String {
 }
 
 pub(super) fn show(owner: &Delegate) -> Result<(), String> {
-    let paths = Paths::system()?;
+    let manager = build(
+        owner,
+        Paths::system()?,
+        crate::local_models::orca_model_root(),
+    );
+    manager.window().center();
+    manager.bring_forward();
+    Ok(())
+}
+
+fn build(owner: &Delegate, paths: Paths, orca_root: Option<PathBuf>) -> Retained<Manager> {
     let manager = Manager::alloc(owner.mtm()).set_ivars(State {
         owner: owner.retain(),
         paths,
-        orca_root: crate::local_models::orca_model_root(),
+        orca_root,
         local_refresh: RefCell::default(),
         local_view: RefCell::default(),
-        cloud: cloud::State::new()?,
-        page_tabs: OnceCell::new(),
-        caption: OnceCell::new(),
-        footer: OnceCell::new(),
+        open_sources: OnceCell::new(),
         window: OnceCell::new(),
         rows: RefCell::new(vec![]),
         notice: OnceCell::new(),
@@ -954,9 +857,41 @@ pub(super) fn show(owner: &Delegate) -> Result<(), String> {
     presentation::build(&manager, owner);
     owner.ivars().managing_models.set(true);
     *owner.ivars().model_manager.borrow_mut() = Some(manager.clone());
-    manager.window().center();
-    manager.bring_forward();
-    Ok(())
+    manager
+}
+
+#[cfg(debug_assertions)]
+pub(super) fn click_installed_model_fixture(owner: &Delegate, paths: Paths, id: &str) {
+    assert_eq!(
+        NSApplication::sharedApplication(owner.mtm()).activationPolicy(),
+        NSApplicationActivationPolicy::Prohibited
+    );
+    let definition = MODELS.iter().find(|model| model.id == id).unwrap();
+    local_state::write_engine(&paths);
+    local_state::write_model(&paths.root, definition);
+    let model = paths.discover(definition).unwrap();
+    owner.with_controller(|c| {
+        c.catalog
+            .entries
+            .push(crate::local_models::local_entry(id, model))
+    });
+    let manager = build(owner, paths, None);
+    manager.refresh_for(RefreshReason::Open);
+    let button = manager
+        .ivars()
+        .rows
+        .borrow()
+        .iter()
+        .find(|row| row.definition.id == id)
+        .expect("fixture model row")
+        .primary
+        .clone();
+    assert!(button.isEnabled());
+    assert_eq!(button.title().to_string(), "选兼容语言…");
+    assert!(!manager.window().isVisible());
+    unsafe { button.performClick(None) };
+    assert!(manager.ivars().closed.get());
+    assert!(owner.ivars().model_manager.borrow().is_none());
 }
 
 #[cfg(test)]
@@ -996,7 +931,7 @@ mod tests {
             let filter_bottom = layout - 194.;
             let recommendation = presentation::recommendation_frame(620., layout);
             let recommendation_top = recommendation.origin.y + recommendation.size.height;
-            let list = presentation::list_frame(620., layout, true);
+            let list = presentation::list_frame(620., layout);
             let list_top = list.origin.y + list.size.height;
             assert!(recommendation_top < filter_bottom);
             assert!(list_top < recommendation.origin.y);

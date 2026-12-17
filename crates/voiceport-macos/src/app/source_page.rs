@@ -136,12 +136,56 @@ struct Controls {
     destination: Retained<NSTextField>,
     permission: Retained<NSTextField>,
     apply: Retained<NSButton>,
+    refresh: Retained<NSButton>,
+    manage: Retained<NSButton>,
+    test: Retained<NSButton>,
+}
+
+#[derive(Default)]
+pub(super) struct SourceLabels {
+    input: Vec<(String, String)>,
+    display: Vec<(String, String)>,
+}
+
+impl SourceLabels {
+    pub(super) fn refresh(&mut self, catalog: &Catalog, current: &str) -> bool {
+        let mut input: Vec<_> = catalog
+            .entries
+            .iter()
+            .map(|entry| (entry.id.clone(), entry.title.clone()))
+            .collect();
+        if !input.iter().any(|(id, _)| id == current) {
+            input.push((current.into(), format!("{current}（不可用）")));
+        }
+        if self.input == input {
+            return false;
+        }
+        self.display.clone_from(&input);
+        file_transcription::disambiguate_source_titles(&mut self.display);
+        self.input = input;
+        true
+    }
+
+    pub(super) fn current_title(&self, catalog: &Catalog, current: &str) -> String {
+        let title = self.display.iter().find(|(id, _)| id == current);
+        let Some((_, title)) = title else {
+            return format!("{current}（不可用）");
+        };
+        if catalog
+            .entries
+            .iter()
+            .any(|entry| entry.id == current && entry.current().is_err())
+        {
+            format!("{title}（不可用）")
+        } else {
+            title.clone()
+        }
+    }
 }
 
 #[derive(Default)]
 struct Rows {
-    input: Vec<(String, String)>,
-    display: Vec<(String, String)>,
+    sources: SourceLabels,
     languages: Vec<(String, String)>,
 }
 
@@ -256,10 +300,36 @@ impl Page {
                 mtm,
             )
         };
-        apply.setFrame(rect(0., height - 365., 166., 32.));
+        apply.setFrame(rect(0., height - 358., 166., 32.));
         apply.setAccessibilityIdentifier(Some(ns_string!("voiceport.sources.apply")));
         apply.setEnabled(false);
         page.addSubview(&apply);
+        let refresh = owner.button(&page, "刷新", sel!(refreshModels:), 0., height - 398., 66.);
+        let manage = owner.button(
+            &page,
+            "管理来源…",
+            sel!(manageSources:),
+            74.,
+            height - 398.,
+            104.,
+        );
+        let test = owner.button(
+            &page,
+            "测试各来源连通性与耗时…",
+            sel!(testSource:),
+            186.,
+            height - 398.,
+            202.,
+        );
+        for (button, id) in [
+            (&refresh, ns_string!("voiceport.sources.refresh")),
+            (&manage, ns_string!("voiceport.sources.manage")),
+            (&test, ns_string!("voiceport.sources.test")),
+        ] {
+            button.setAccessibilityIdentifier(Some(id));
+            button.setAutoresizingMask(NSAutoresizingMaskOptions::ViewMinYMargin);
+            button.setEnabled(false);
+        }
 
         let views: [&NSView; 8] = [
             &title,
@@ -286,6 +356,9 @@ impl Page {
             destination,
             permission,
             apply,
+            refresh,
+            manage,
+            test,
         });
         page.refresh_from(owner);
         page
@@ -295,9 +368,25 @@ impl Page {
         self.ivars().controls.get().expect("source page controls")
     }
 
-    pub(super) fn key_views(&self) -> [&NSView; 3] {
+    pub(super) fn key_views(&self) -> [&NSView; 6] {
         let controls = self.controls();
-        [&controls.source, &controls.language, &controls.apply]
+        [
+            &controls.source,
+            &controls.language,
+            &controls.apply,
+            &controls.refresh,
+            &controls.manage,
+            &controls.test,
+        ]
+    }
+
+    pub(super) fn preview_source(&self, owner: &Delegate, id: &str) {
+        self.refresh_from(owner);
+        picker::select_id(&self.controls().source, id);
+        self.refresh_from(owner);
+        if let Some(window) = self.window() {
+            window.makeFirstResponder(Some(&*self.controls().source));
+        }
     }
 
     fn refresh_from(&self, owner: &Delegate) {
@@ -317,36 +406,19 @@ impl Page {
         let ivars = self.ivars();
         let current = &controller.source_id;
         let mut rows = ivars.rows.borrow_mut();
-        // Rebuild and normalize native titles only when the catalog's rows change.
-        let mut input: Vec<_> = controller
-            .catalog
-            .entries
-            .iter()
-            .map(|entry| (entry.id.clone(), entry.title.clone()))
-            .collect();
-        if !input.iter().any(|(id, _)| id == current) {
-            input.push((current.clone(), format!("{current}（不可用）")));
-        }
-        if rows.input != input {
+        if rows.sources.refresh(&controller.catalog, current) {
             let previous = picker::selected_id(&controls.source);
-            rows.display.clone_from(&input);
-            file_transcription::disambiguate_source_titles(&mut rows.display);
-            picker::set_rows(&controls.source, &rows.display);
+            picker::set_rows(&controls.source, &rows.sources.display);
             if !picker::select_id(&controls.source, previous.as_deref().unwrap_or(current)) {
                 picker::select_id(&controls.source, current);
             }
-            rows.input = input;
         }
         let source_changed = ivars.current_id.borrow().as_ref() != Some(current);
         if source_changed {
             *ivars.current_id.borrow_mut() = Some(current.clone());
             picker::select_id(&controls.source, current);
         }
-        let current_title = rows
-            .display
-            .iter()
-            .find(|(id, _)| id == current)
-            .map_or(current.as_str(), |(_, title)| title);
+        let current_title = rows.sources.current_title(&controller.catalog, current);
         let current_language = language_title(&controller.language);
         set_text(
             &controls.current,
@@ -408,10 +480,19 @@ impl Page {
             &format!("音频去向：{}", destination.summary()),
         );
         set_text(&controls.permission, permission);
-        controls.source.setEnabled(!rows.display.is_empty());
+        controls.source.setEnabled(!rows.sources.display.is_empty());
         controls
             .language
             .setEnabled(idle && !controller.discovering() && !rows.languages.is_empty());
+        controls
+            .refresh
+            .setEnabled(idle && !controller.busy() && !controller.discovering());
+        controls
+            .manage
+            .setEnabled(idle && !controller.busy() && !controller.discovering());
+        controls
+            .test
+            .setEnabled((idle || controller.source_tests.busy()) && !controller.discovering());
         controls.apply.setEnabled(
             idle && choice.as_ref().is_some_and(|choice| {
                 selected_language.is_some_and(|language| {
@@ -533,7 +614,7 @@ impl Delegate {
         });
     }
 
-    pub(super) fn save_recognition_choice(
+    fn save_recognition_choice(
         &self,
         controller: &mut Controller,
         source: String,
@@ -557,7 +638,7 @@ impl Delegate {
         Ok(())
     }
 
-    /// Legacy selectors can use the same review path while they are still present.
+    /// The quick switch uses the same source review as the workbench.
     pub(super) fn request_dictation_source(&self, id: &str) {
         let choice = self
             .ivars()
