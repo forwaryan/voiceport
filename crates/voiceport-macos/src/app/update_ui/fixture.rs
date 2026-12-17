@@ -184,6 +184,18 @@ impl Delegate {
         }
     }
 
+    pub(in crate::app) fn configure_cli_update_fixture(
+        &self,
+        defaults: Retained<NSUserDefaults>,
+    ) -> Receiver<mpsc::Sender<app_update::Result<Staged>>> {
+        let (downloads, receiver) = mpsc::channel();
+        let mut update = self.ivars().update.borrow_mut();
+        update.fixture_defaults = Some(defaults);
+        update.workbench_fixture = Some(WorkbenchActions { downloads });
+        update.fixture_handoffs = Some(0);
+        receiver
+    }
+
     pub(in crate::app) fn click_fixture_update_check(&self) {
         let snapshot = self.update_view_snapshot();
         let check = {
@@ -212,14 +224,14 @@ impl Delegate {
     ) -> (mpsc::Sender<app_update::Result<Staged>>, DownloadProgress) {
         let (started, start) = mpsc::channel();
         let (done, finish) = mpsc::channel::<app_update::Result<Staged>>();
-        assert!(self.begin_update_download(move |_, progress| {
+        assert!(self.begin_update_download(true, move |_, progress| {
             started.send(progress.clone()).unwrap();
             finish
                 .recv_timeout(Duration::from_secs(8))
                 .unwrap()
                 .map_err(|error| (error, UpdateFailure::Verification))
         }));
-        assert!(!self.begin_update_download(|_, _| panic!("duplicate download")));
+        assert!(!self.begin_update_download(true, |_, _| panic!("duplicate download")));
         (done, start.recv_timeout(Duration::from_secs(2)).unwrap())
     }
 
@@ -270,9 +282,10 @@ impl Delegate {
         assert!(page.check.isEnabled());
         assert!(page.download.isHidden() && !page.download.isEnabled());
         drop(update);
-        assert!(
-            !self.begin_update_download(|_, _| Err(("不应发起下载", UpdateFailure::Preparation)))
-        );
+        assert!(!self.begin_update_download(true, |_, _| Err((
+            "不应发起下载",
+            UpdateFailure::Preparation
+        ))));
     }
 
     pub(in crate::app) fn verify_update_release_link(&self, visible: bool) {

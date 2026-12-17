@@ -365,6 +365,16 @@ impl Delegate {
             if trial_action(c, c.capture_permission_status().0, unlocked) != TrialAction::Start {
                 return;
             }
+            if !panel.checks.allow_native_start(
+                c,
+                FirstRunCheck::Practice,
+                self.ivars().shortcut_mode.get(),
+            ) {
+                practice
+                    .notice
+                    .set(Some("来源、语言或模式已变化，请重新开始。"));
+                return;
+            }
             if let Err(reason) = start_trial(c) {
                 practice.notice.set(Some(reason));
             } else if c.first_run_trial().is_some() {
@@ -376,6 +386,7 @@ impl Delegate {
             } else {
                 practice.notice.set(Some("未能开始练习，请查看就绪状态。"));
             }
+            panel.checks.native_started(c, FirstRunCheck::Practice);
         });
         panel.updated.set(None);
         self.refresh();
@@ -478,6 +489,7 @@ impl Delegate {
         };
         let practice = &panel.practice;
         practice.apply_cancellation(c);
+        panel.checks.sync(c);
         let Some(exercise) = practice.exercise.get() else {
             return;
         };

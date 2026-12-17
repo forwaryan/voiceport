@@ -250,6 +250,16 @@ impl Input {
         })
     }
 
+    pub(crate) fn verify_path(&self, path: &Path) -> Result<(), Error> {
+        let current = path.symlink_metadata().map_err(|_| CHANGED)?;
+        if !current.is_file()
+            || (current.dev(), current.ino()) != (self.selected.dev(), self.selected.ino())
+        {
+            return Err(CHANGED);
+        }
+        self.verify_unchanged()
+    }
+
     fn verify_unchanged(&self) -> Result<(), Error> {
         let current = self.file.metadata().map_err(|_| STAGING)?;
         let fingerprint = |metadata: &Metadata| {
@@ -268,7 +278,7 @@ impl Input {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Eq, PartialEq)]
 pub(crate) struct Plan {
     pub target: Target,
     source: SessionSource,
@@ -761,11 +771,13 @@ fn check_cancel(cancel: &CancellationToken) -> Result<(), Error> {
     }
 }
 
+type WorkResult = (Result<FileTranscript, Error>, Option<Input>);
+
 struct Active {
     status: Status,
     batch_row: Option<usize>,
-    receiver: Receiver<(u64, Result<FileTranscript, Error>)>,
-    completion: Option<Result<FileTranscript, Error>>,
+    receiver: Receiver<(u64, WorkResult)>,
+    completion: Option<WorkResult>,
     cancel: CancellationToken,
     custody: Custody,
 }
@@ -774,6 +786,7 @@ struct Completed {
     status: Status,
     transcript: Option<FileTranscript>,
     exported: bool,
+    retry_input: Option<Input>,
 }
 
 #[derive(Default)]
@@ -819,6 +832,29 @@ impl Jobs {
         self.start_input(move || Input::open(&path), plan, false, Some(row))
     }
 
+    pub(crate) fn retry_local_path(
+        &mut self,
+        row: usize,
+        path: PathBuf,
+        input: Input,
+        plan: Plan,
+    ) -> Result<Status, Error> {
+        self.start_input(
+            move || {
+                input.verify_path(&path)?;
+                Ok(input)
+            },
+            plan,
+            false,
+            Some(row),
+        )
+    }
+
+    pub(crate) fn batch_retry_input(&self, operation: &str) -> Option<Input> {
+        let job = self.completed(operation).ok()?;
+        job.retry_input.clone()
+    }
+
     fn start_input(
         &mut self,
         open_input: impl FnOnce() -> Result<Input, Error> + Send + std::panic::UnwindSafe + 'static,
@@ -862,8 +898,31 @@ impl Jobs {
         std::thread::Builder::new()
             .name("voiceport-file-transcription".into())
             .spawn(move || {
-                let result = std::panic::catch_unwind(|| work.execute(open_input, transcriber))
-                    .unwrap_or(Err(TRANSCRIPTION));
+                let result = std::panic::catch_unwind(|| {
+                    let mut opened = None;
+                    let result = work.execute(
+                        || {
+                            let input = open_input()?;
+                            if batch_row.is_some() {
+                                opened = Some(input.clone());
+                            }
+                            Ok(input)
+                        },
+                        transcriber,
+                    );
+                    let retry_input = if result.as_ref().is_err_and(|error| {
+                        !matches!(
+                            error.code,
+                            "invalid_audio" | "file_changed" | "file_read_error" | "cancelled"
+                        )
+                    }) {
+                        opened
+                    } else {
+                        None
+                    };
+                    (result, retry_input)
+                })
+                .unwrap_or((Err(TRANSCRIPTION), None));
                 let _ = sender.send((generation, result));
             })
             .map_err(|_| TRANSCRIPTION)?;
@@ -887,7 +946,7 @@ impl Jobs {
             active.completion = match active.receiver.try_recv() {
                 Ok((generation, result)) if generation == active.status.generation => Some(result),
                 Ok(_) | Err(TryRecvError::Empty) => None,
-                Err(TryRecvError::Disconnected) => Some(Err(TRANSCRIPTION)),
+                Err(TryRecvError::Disconnected) => Some((Err(TRANSCRIPTION), None)),
             };
         }
         if active.completion.is_none() {
@@ -900,8 +959,8 @@ impl Jobs {
         let Some(mut active) = self.active.take() else {
             return;
         };
-        let result = if active.cancel.is_cancelled() {
-            Err(CANCELLED)
+        let (result, retry_input) = if active.cancel.is_cancelled() {
+            (Err(CANCELLED), None)
         } else {
             active.completion.take().expect("settled job")
         };
@@ -925,6 +984,7 @@ impl Jobs {
             status: active.status,
             transcript,
             exported: false,
+            retry_input,
         };
         if let Some(row) = active.batch_row {
             self.page_batch[row] = Some(completed);

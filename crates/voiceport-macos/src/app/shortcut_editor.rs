@@ -70,13 +70,13 @@ impl Delegate {
             2 => self.record_shortcut(),
             _ => None,
         };
-        self.finish_shortcut_change(candidate);
+        let _ = self.finish_shortcut_change(candidate);
     }
 
     pub(super) fn open_shortcut_recorder(&self) {
         if self.may_change_shortcut() {
             let candidate = self.record_shortcut();
-            self.finish_shortcut_change(candidate);
+            let _ = self.finish_shortcut_change(candidate);
         }
     }
 
@@ -103,11 +103,13 @@ impl Delegate {
         value
     }
 
-    fn finish_shortcut_change(&self, candidate: Option<Shortcut>) {
+    pub(super) fn finish_shortcut_change(&self, candidate: Option<Shortcut>) -> Result<(), String> {
         if self.ivars().quitting.get() {
             self.refresh();
-            return;
+            return Err("VoicePort is quitting.".into());
         }
+        let defaults = self.workflow_defaults();
+        let mut outcome = Ok(());
         if let Some(candidate) = candidate {
             match self.install_hotkey(candidate) {
                 Ok(()) => {
@@ -115,7 +117,6 @@ impl Delegate {
                     self.ivars().hold_session.set(None);
                     *self.ivars().shortcut_notice.borrow_mut() =
                         Some(format!("已保存：{}", candidate.label()));
-                    let defaults = NSUserDefaults::standardUserDefaults();
                     unsafe {
                         defaults.setObject_forKey(
                             Some(&NSString::from_str(
@@ -138,6 +139,7 @@ impl Delegate {
                         self.ivars().shortcut_binding.get().label()
                     ));
                     self.with_controller(|c| c.message = format!("{error} 已保留原快捷键设置。"));
+                    outcome = Err(error);
                 }
             }
         }
@@ -145,7 +147,7 @@ impl Delegate {
         // If a different app took it during editing, report the actual failure.
         let needs_restore = self.ivars().hotkey.borrow().is_none()
             && (!test_build::active()
-                || NSUserDefaults::standardUserDefaults()
+                || defaults
                     .objectForKey(ns_string!("dictationShortcut"))
                     .is_some());
         if needs_restore
@@ -158,5 +160,6 @@ impl Delegate {
         }
         self.install_repaste_shortcut();
         self.refresh();
+        outcome
     }
 }

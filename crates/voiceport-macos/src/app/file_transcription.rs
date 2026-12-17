@@ -47,6 +47,7 @@ enum FileSourceChoice {
 struct PageOperation {
     id: String,
     file_name: String,
+    plan: Plan,
 }
 
 pub(super) struct Page {
@@ -613,40 +614,102 @@ impl Page {
             return;
         }
         owner.with_controller(|controller| {
-            if controller.busy() {
-                return;
+            if !controller.busy() && self.selection.borrow().is_some() {
+                let _ = self.start_one(controller, plan, true);
             }
-            let launch = {
-                let mut selection = self.selection.borrow_mut();
-                let Some(selection) = selection.as_mut() else {
-                    return;
-                };
-                controller
-                    .start_prepared_file(selection.input.clone(), plan, true)
-                    .map(|status| {
-                        selection.attempted = true;
-                        controller.file_jobs.keep_for_page(&status.operation);
-                        self.operation.replace(Some(PageOperation {
-                            id: status.operation,
-                            file_name: selection.name.clone(),
-                        }));
-                        self.displayed_error.set(None);
-                    })
-            };
-            match launch {
-                Ok(()) => set_label(&self.notice, ""),
-                Err(error) => {
-                    if error.code == "source_changed" {
-                        self.selection.borrow_mut().take();
-                        self.require_reselection();
-                    } else if error.code == "source_unavailable" {
-                        self.require_reselection();
-                    }
-                    set_label(&self.notice, error.message);
-                }
-            }
-            self.refresh(controller);
         });
+    }
+
+    fn start_one(
+        &self,
+        controller: &mut Controller,
+        plan: Plan,
+        accept_upload: bool,
+    ) -> Result<service::Status, service::Error> {
+        let launch = {
+            let mut selection = self.selection.borrow_mut();
+            let selection = selection.as_mut().ok_or(SINGLE_FILE)?;
+            controller
+                .start_prepared_file(selection.input.clone(), plan.clone(), accept_upload)
+                .inspect(|status| {
+                    selection.attempted = true;
+                    controller.file_jobs.keep_for_page(&status.operation);
+                    self.operation.replace(Some(PageOperation {
+                        id: status.operation.clone(),
+                        file_name: selection.name.clone(),
+                        plan,
+                    }));
+                    self.displayed_error.set(None);
+                })
+        };
+        match &launch {
+            Ok(_) => set_label(&self.notice, ""),
+            Err(error) => {
+                if error.code == "source_changed" {
+                    self.selection.borrow_mut().take();
+                    self.require_reselection();
+                } else if error.code == "source_unavailable" {
+                    self.require_reselection();
+                }
+                set_label(&self.notice, error.message);
+            }
+        }
+        self.refresh(controller);
+        launch
+    }
+
+    pub(super) fn gui_job_snapshot(&self, jobs: &service::Jobs) -> serde_json::Value {
+        if let Some(batch) = self.batch.borrow().as_ref() {
+            return batch.job_snapshot(jobs);
+        }
+        let operation = self.operation.borrow();
+        let Some(status) = operation.as_ref().and_then(|job| jobs.status(&job.id).ok()) else {
+            return serde_json::Value::Null;
+        };
+        serde_json::json!({"kind":"single", "status": status, "retry_possible": self.retry_plan(status).is_some()})
+    }
+
+    pub(super) fn owns_gui_job(&self, id: &str) -> bool {
+        if let Some(batch) = self.batch.borrow().as_ref() {
+            batch.owns_job(id)
+        } else {
+            self.operation
+                .borrow()
+                .as_ref()
+                .is_some_and(|job| job.id == id)
+        }
+    }
+
+    pub(super) fn retry_plan(&self, status: &service::Status) -> Option<Plan> {
+        if status.state != State::Failed
+            || status.error.as_ref().is_some_and(requires_new_file)
+            || self.batch.borrow().is_some()
+            || self.panel.borrow().is_some()
+            || !self
+                .selection
+                .borrow()
+                .as_ref()
+                .is_some_and(|selection| selection.attempted)
+        {
+            return None;
+        }
+        let job = self.operation.borrow();
+        let job = job.as_ref().filter(|job| job.id == status.operation)?;
+        let current = self.plan.borrow();
+        (current.as_ref() == Some(&job.plan)
+            && job.plan.target == status.target
+            && picker::selected_id(&self.source).as_deref()
+                == Some(job.plan.target.source.as_str()))
+        .then(|| job.plan.clone())
+    }
+
+    pub(super) fn retry_gui_job(
+        &self,
+        c: &mut Controller,
+        plan: Plan,
+        accept_upload: bool,
+    ) -> Result<service::Status, service::Error> {
+        self.start_one(c, plan, accept_upload)
     }
 
     fn set_batch_layout(&self, batch: bool) {
@@ -705,12 +768,7 @@ impl Page {
         let error = status.and_then(|status| status.error.as_ref());
         let pending = matches!(state, Some(State::Working | State::Cancelling));
         let has_result = state == Some(State::Ready);
-        let needs_new_file = error.is_some_and(|error| {
-            matches!(
-                error.code,
-                "invalid_audio" | "file_changed" | "file_read_error"
-            )
-        });
+        let needs_new_file = error.is_some_and(requires_new_file);
         let attempted = self
             .selection
             .borrow()
@@ -879,6 +937,13 @@ impl Page {
             self.refresh(controller);
         });
     }
+}
+
+fn requires_new_file(error: &service::Error) -> bool {
+    matches!(
+        error.code,
+        "invalid_audio" | "file_changed" | "file_read_error"
+    )
 }
 
 impl Delegate {

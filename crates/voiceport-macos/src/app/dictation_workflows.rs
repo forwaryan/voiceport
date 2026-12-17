@@ -743,7 +743,7 @@ impl Delegate {
         result
     }
 
-    fn commit_preset(
+    pub(super) fn commit_preset(
         c: &mut Controller,
         preset: &Preset,
         confirmed: &crate::local_models::SessionSource,

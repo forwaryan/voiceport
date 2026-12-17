@@ -98,6 +98,43 @@ impl Shortcut {
         })
     }
 
+    pub(crate) fn parse_binding(binding: &str) -> Result<Self, &'static str> {
+        if binding.eq_ignore_ascii_case("default") {
+            return Ok(Self::DEFAULT);
+        }
+        if binding.eq_ignore_ascii_case("alternative") {
+            return Ok(Self::ALTERNATIVE);
+        }
+        if binding.len() > 96 {
+            return Err("Shortcut binding is too long.");
+        }
+        let mut parts = binding.split('+');
+        let key = parts.next_back().unwrap_or_default().trim();
+        let mut modifiers = 0;
+        for part in parts {
+            let bit = match part.trim().to_ascii_lowercase().as_str() {
+                "control" | "ctrl" => CONTROL,
+                "option" | "alt" => OPTION,
+                "shift" => SHIFT,
+                "command" | "cmd" => COMMAND,
+                _ => return Err("Use Control, Option, Shift or Command before the physical key."),
+            };
+            if modifiers & bit != 0 {
+                return Err("A shortcut modifier can appear only once.");
+            }
+            modifiers |= bit;
+        }
+        let key = if key.eq_ignore_ascii_case("space") {
+            "空格"
+        } else {
+            key
+        };
+        let code = (0..=127)
+            .find(|&code| key_name(code).is_some_and(|name| name.eq_ignore_ascii_case(key)))
+            .ok_or("Unsupported physical key.")?;
+        Self::new(code, modifiers)
+    }
+
     pub(crate) fn key_code(self) -> u32 {
         u32::from(self.key_code)
     }
@@ -156,6 +193,30 @@ impl Shortcut {
         } else {
             2
         }
+    }
+}
+
+#[test]
+fn parses_cli_bindings_with_native_key_validation() {
+    for (input, expected) in [
+        ("default", Shortcut::DEFAULT),
+        ("control + option + Space", Shortcut::DEFAULT),
+        ("alternative", Shortcut::ALTERNATIVE),
+        ("Shift+Ctrl+Space", Shortcut::ALTERNATIVE),
+        ("Cmd+←", Shortcut::new(123, COMMAND).unwrap()),
+        ("Command+-", Shortcut::new(27, COMMAND).unwrap()),
+    ] {
+        assert_eq!(Shortcut::parse_binding(input), Ok(expected));
+    }
+    for input in [
+        "Space",
+        "Shift+A",
+        "Ctrl+Control+A",
+        "Ctrl+Esc",
+        "Ctrl++",
+        "Ctrl+F21",
+    ] {
+        assert!(Shortcut::parse_binding(input).is_err(), "{input}");
     }
 }
 

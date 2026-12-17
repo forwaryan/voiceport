@@ -10,8 +10,8 @@ use std::{
     sync::mpsc::{self, Receiver},
 };
 use voiceport_control::{
-    Action, AppRulesRequest, DictionaryRequest, FileRequest, Page, PreferencesRequest, Response,
-    ScenesRequest,
+    Action, AppRulesRequest, DictionaryRequest, FileRequest, FirstRunRequest, Page,
+    PreferencesRequest, Response, ScenesRequest,
     readiness::Hotkey,
     transport::{Pending, Server},
 };
@@ -28,6 +28,7 @@ pub use fixture::{
     isolated_dictionary_exchange_regression, isolated_history_restart_regression,
     isolated_performance_baseline, isolated_update_regression,
 };
+mod gui_jobs;
 mod history;
 mod models;
 mod product;
@@ -36,12 +37,14 @@ mod product;
 pub(super) struct Control {
     pub server: Option<Server>,
     window: Option<(product::Window, Pending)>,
+    gui_instance: std::cell::OnceCell<uuid::Uuid>,
     microphone_operation: Option<String>,
     microphone_inventory: Option<product::MicrophoneInventory>,
     history_search: Option<history::PendingSearch>,
     models: models::ModelControl,
     files: files::FileControl,
     dictionary_import: Option<dictionary::ProposedImport>,
+    scene_plan: Option<product::ScenePlan>,
     background: Option<Receiver<Completed>>,
     operation: Option<Operation>,
     probe: Option<super::control_probes::ProbeOperation>,
@@ -587,8 +590,47 @@ impl Delegate {
                 }
             }
             Action::Capabilities => product::capabilities(),
+            Action::FirstRun {
+                request: FirstRunRequest::Status,
+            } => self.first_run_snapshot(c),
+            Action::FirstRun {
+                request: FirstRunRequest::CheckInput,
+            } => self.check_isolated_input(),
+            Action::FirstRun {
+                request: FirstRunRequest::Result { check, operation },
+            } => self.first_run_check_result(c, check, operation),
+            Action::FirstRun {
+                request: FirstRunRequest::Start { check },
+            } => {
+                if unavailable || c.busy() {
+                    busy()
+                } else {
+                    control.window = Some((product::Window::FirstRunStart(check), pending));
+                    return;
+                }
+            }
+            Action::FirstRun {
+                request: FirstRunRequest::Open { step },
+            } => {
+                if self.ivars().quitting.get() {
+                    busy()
+                } else {
+                    control.window = Some((product::Window::FirstRun(step), pending));
+                    return;
+                }
+            }
+            Action::Shortcut { request } => {
+                let busy = unavailable || c.busy();
+                drop(slot);
+                pending.respond(self.control_shortcut(request, busy));
+                return;
+            }
             Action::UpdateCheck => self.control_update_check(),
             Action::UpdateStatus => Response::ok(self.update_snapshot()),
+            Action::Update { request } => {
+                control.window = Some((product::Window::Update(request), pending));
+                return;
+            }
             Action::CopyLastDictation | Action::PasteLastDictation { .. } if locked || c.busy() => {
                 busy()
             }
@@ -655,6 +697,7 @@ impl Delegate {
                 response
             }
             Action::SourcesDestination { id } => product::destination(c, &id),
+            Action::GuiJobs { request } => self.control_gui_jobs(control, c, request, unavailable),
             Action::GuiResult {
                 generation,
                 original,
@@ -671,10 +714,14 @@ impl Delegate {
                     | DictionaryRequest::OutputPreview { .. }),
             } => self.control_dictionary(control, c, request),
             Action::Scenes {
-                request: request @ ScenesRequest::List,
-            } => self.control_scenes(c, request),
+                request: request @ (ScenesRequest::List | ScenesRequest::Preview { .. }),
+            } => self.control_scenes(control, c, request),
             Action::AppRules {
-                request: request @ (AppRulesRequest::List | AppRulesRequest::Match { .. }),
+                request:
+                    request @ (AppRulesRequest::List
+                    | AppRulesRequest::Match { .. }
+                    | AppRulesRequest::Preview { .. }
+                    | AppRulesRequest::LocalSource { .. }),
             } => self.control_app_rules(c, request, pending.deadline),
             Action::Microphone {
                 request: voiceport_control::MicrophoneRequest::List,
@@ -747,7 +794,7 @@ impl Delegate {
                     }
                 }
             }
-            Action::Scenes { request } => self.control_scenes(c, request),
+            Action::Scenes { request } => self.control_scenes(control, c, request),
             Action::AppRules { request } => self.control_app_rules(c, request, pending.deadline),
             Action::DictationTranscribeFragment {
                 operation,
@@ -946,7 +993,7 @@ impl Delegate {
         }
     }
 }
-fn phase(p: Phase) -> &'static str {
+pub(super) fn phase(p: Phase) -> &'static str {
     match p {
         Phase::Idle => "idle",
         Phase::Permissions => "permissions",

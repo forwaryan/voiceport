@@ -1,0 +1,235 @@
+//! GUI-owned operations stay outside the ordinary CLI job registry.
+use super::*;
+use voiceport_control::{GuiJobsRequest, trace::TraceId};
+
+impl Delegate {
+    pub(super) fn control_gui_jobs(
+        &self,
+        control: &Control,
+        c: &mut Controller,
+        request: GuiJobsRequest,
+        locked: bool,
+    ) -> Response {
+        use GuiJobsRequest::*;
+        let instance = *control.gui_instance.get_or_init(TraceId::new_v4);
+        let requested = match &request {
+            List => None,
+            BatchRetry { instance, .. }
+            | DictationResult { instance, .. }
+            | DictationRetry { instance, .. }
+            | DictationFragment { instance, .. }
+            | FileStatus { instance, .. }
+            | FileResult { instance, .. }
+            | FileRetry { instance, .. } => Some(*instance),
+        };
+        if requested.is_some_and(|requested| requested != instance) {
+            return err(
+                "instance_mismatch",
+                "The receipt belongs to another running App instance.",
+            );
+        }
+        let page = self.ivars().file_page.get();
+        let gui = c.gui_dictation_receipt().filter(|receipt| {
+            c.state.accepts(receipt.generation)
+                && control
+                    .operation
+                    .as_ref()
+                    .is_none_or(|op| op.generation != receipt.generation)
+        });
+        let gui_generation = gui.as_ref().map(|receipt| receipt.generation);
+        let locked = locked || self.file_sheet_open();
+        let mut response = match request {
+            List => Response::ok(json!({
+                "pid": std::process::id(), "actions_blocked": locked || c.busy(),
+                "dictation": gui.map(|receipt| json!({
+                    "receipt": receipt,
+                    "retry": FragmentPlan::read_gui_retry(c).map(|plan| recovery_plan(&plan)),
+                    "fragment": FragmentPlan::read_gui(c).map(|plan| recovery_plan(&plan)),
+                })),
+                "files": page.map(|page| page.gui_job_snapshot(&c.file_jobs)),
+            })),
+            BatchRetry {
+                batch,
+                revision,
+                confirm,
+                ..
+            } => page.map_or_else(missing, |page| {
+                page.retry_cli_batch(c, batch, revision, confirm, locked)
+            }),
+            DictationResult {
+                generation,
+                original,
+                ..
+            } if gui_generation == Some(generation) => product::gui_result(c, generation, original),
+            DictationRetry {
+                generation,
+                confirm,
+                accept_upload,
+                ..
+            } if gui_generation == Some(generation) => recover_dictation(
+                c,
+                FragmentPlan::read_gui_retry(c),
+                None,
+                confirm,
+                accept_upload,
+                locked,
+            ),
+            DictationFragment {
+                generation,
+                token,
+                confirm,
+                accept_upload,
+                ..
+            } if gui_generation == Some(generation) => {
+                let plan = FragmentPlan::read_gui(c).filter(|plan| plan.confirmation == token);
+                recover_dictation(
+                    c,
+                    plan,
+                    Some(token.as_str()),
+                    confirm,
+                    accept_upload,
+                    locked,
+                )
+            }
+            FileStatus {
+                ref operation,
+                generation,
+                ..
+            }
+            | FileResult {
+                ref operation,
+                generation,
+                ..
+            }
+            | FileRetry {
+                ref operation,
+                generation,
+                ..
+            } => {
+                let Some(page) = page.filter(|page| page.owns_gui_job(operation)) else {
+                    return missing();
+                };
+                let Ok(status) = c.file_jobs.status(operation) else {
+                    return missing();
+                };
+                if status.generation != generation {
+                    return missing();
+                }
+                match request {
+                    FileStatus { .. } => Response::ok(json!({"status": status})),
+                    FileResult { .. } => {
+                        let (_, text) = c
+                            .file_jobs
+                            .result(operation)
+                            .expect("status of this operation was just read");
+                        Response::ok(json!({"status": status, "text": text}))
+                    }
+                    FileRetry {
+                        confirm,
+                        accept_upload,
+                        ..
+                    } => {
+                        if locked || c.busy() {
+                            job_failure(
+                                "busy",
+                                "The App is busy. Read back the same operation before retrying.",
+                                json!({"status": status}),
+                            )
+                        } else if let Some(plan) = page.retry_plan(status) {
+                            if !confirm
+                                || (plan.target.destination.requires_confirmation()
+                                    && !accept_upload)
+                            {
+                                job_failure(
+                                    "confirmation_required",
+                                    "Confirm retry of this file with --confirm and any external destination with --accept-upload.",
+                                    json!({"status": status}),
+                                )
+                            } else {
+                                let previous = status.clone();
+                                match page.retry_gui_job(c, plan, accept_upload) {
+                                    Ok(status) => Response::ok(
+                                        json!({"retry_of": previous.operation, "status": status}),
+                                    ),
+                                    Err(error) => job_failure(
+                                        error.code,
+                                        error.message,
+                                        json!({"status": previous}),
+                                    ),
+                                }
+                            }
+                        } else {
+                            job_failure(
+                                "unsupported",
+                                "This job cannot be safely retried through CLI. Review the file or batch in the App.",
+                                json!({"status": status, "next": "app open files"}),
+                            )
+                        }
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            _ => missing(),
+        };
+        if response.data.is_object() {
+            response.data["instance"] = json!(instance);
+        }
+        response
+    }
+}
+
+fn recovery_plan(plan: &FragmentPlan) -> Value {
+    json!({
+        "generation": plan.generation, "token": (!plan.confirmation.is_empty()).then_some(&plan.confirmation),
+        "source": plan.source, "language": plan.language,
+        "destination": product::destination_data(&plan.destination),
+        "requires_accept_upload": plan.destination.requires_confirmation(),
+    })
+}
+
+fn job_failure(code: &str, message: &str, data: Value) -> Response {
+    let mut response = err(code, message);
+    response.data = data;
+    response
+}
+
+fn recover_dictation(
+    c: &mut Controller,
+    plan: Option<FragmentPlan>,
+    fragment: Option<&str>,
+    confirm: bool,
+    accept_upload: bool,
+    locked: bool,
+) -> Response {
+    if locked || c.busy() {
+        return busy();
+    }
+    let Some(plan) = plan else {
+        return missing();
+    };
+    let data = recovery_plan(&plan);
+    if !confirm || (plan.destination.requires_confirmation() && !accept_upload) {
+        return job_failure(
+            "confirmation_required",
+            "Confirm this retry with --confirm and any external destination with --accept-upload.",
+            data,
+        );
+    }
+    if let Some(token) = fragment {
+        c.transcribe_fragment(token);
+    } else {
+        c.retry();
+    }
+    let generation = c.state.generation();
+    let state = phase(c.state.phase);
+    let receipt = json!({"retry_of_generation": plan.generation, "generation": generation, "state": state,
+        "receipt": c.gui_dictation_receipt()});
+    if generation == plan.generation || c.state.phase == Phase::Failed {
+        return job_failure(
+            "invalid_state",
+            "The recording could not start transcription. Review its status in VoicePort.",
+            receipt,
+        );
+    }
+    Response::ok(receipt)
+}
