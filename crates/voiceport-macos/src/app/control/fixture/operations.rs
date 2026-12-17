@@ -260,9 +260,18 @@ pub(super) fn verify(mtm: MainThreadMarker, cli: &Path) {
         .owner
         .configure_cli_update_fixture(defaults.store.clone());
     assert_eq!(
-        call(&["app", "update", "auto-check"], 0)["automatic_checks"]["enabled"],
-        false
+        call(&["app", "update", "auto-check"], 0)["automatic_checks"],
+        json!({"enabled":false, "supported":true, "interval_hours":12})
     );
+    assert_eq!(
+        call(&["app", "update", "auto-check", "interval", "6"], 0)["automatic_checks"],
+        json!({"enabled":false, "supported":true, "interval_hours":6})
+    );
+    assert_eq!(
+        call(&["app", "update", "auto-check"], 0)["automatic_checks"]["interval_hours"],
+        6
+    );
+    assert_eq!(receiver.try_recv().unwrap_err(), mpsc::TryRecvError::Empty);
     assert_eq!(
         call(&["app", "update", "auto-check", "on"], 0)["automatic_checks"]["enabled"],
         true

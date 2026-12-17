@@ -14,7 +14,8 @@ pub use product::{
     AppRulesRequest, DictionaryImportMode, DictionaryRequest, FileFormat, FileRequest,
     FirstRunCheck, FirstRunRequest, FirstRunStep, GuiJobsRequest, HistoryDelivery, HistoryRequest,
     MicrophoneRequest, ModelMutation, ModelPreview, ModelsRequest, OutputRule, Page,
-    PreferencesRequest, RecordingMode, ScenesRequest, ShortcutRequest, UpdateRequest,
+    PreferencesRequest, RecordingMode, ScenesRequest, ShortcutRequest, UPDATE_CHECK_INTERVAL_HOURS,
+    UpdateRequest,
 };
 pub mod readiness;
 pub mod trace;

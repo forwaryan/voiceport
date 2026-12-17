@@ -203,6 +203,7 @@ struct Ivars {
     overlay_menu: OnceCell<Retained<NSMenuItem>>,
     update: RefCell<update_ui::UpdateUi>,
     update_item: OnceCell<Retained<NSMenuItem>>,
+    update_install_item: OnceCell<Retained<NSMenuItem>>,
     update_auto_item: OnceCell<Retained<NSMenuItem>>,
     update_commit: RefCell<Option<std::process::ChildStdin>>,
     acceptance_stage: RefCell<Option<tempfile::TempDir>>,
@@ -601,6 +602,10 @@ define_class!(
         fn update_voiceport_action(&self, _sender: Option<&AnyObject>) {
             self.show_workbench_page(workbench::Page::Updates);
         }
+        #[unsafe(method(installOfferedVoicePortUpdate:))]
+        fn install_offered_voiceport_action(&self, sender: &NSMenuItem) {
+            self.install_offered_update(sender);
+        }
         #[unsafe(method(refreshVoicePortUpdate:))]
         fn refresh_voiceport_action(&self, _sender: Option<&AnyObject>) { self.start_update_check(true); }
         #[unsafe(method(toggleAutoUpdate:))]
@@ -834,7 +839,14 @@ impl Delegate {
         let update = self.menu_item("软件更新…", sel!(updateVoicePort:), "");
         menu.addItem(&update);
         let _ = self.ivars().update_item.set(update);
-        if !test_build::active() {
+        if !self.updates_disabled() {
+            let install = self.menu_item("", sel!(installOfferedVoicePortUpdate:), "");
+            install.setImage(symbol_image("arrow.down.circle", 15.).as_deref());
+            install.setToolTip(Some(ns_string!("下载、校验，并在可以安全退出时安装新版")));
+            install.setHidden(true);
+            install.setEnabled(false);
+            menu.addItem(&install);
+            let _ = self.ivars().update_install_item.set(install);
             let automatic = self.menu_item("自动检查更新", sel!(toggleAutoUpdate:), "");
             menu.addItem(&automatic);
             let _ = self.ivars().update_auto_item.set(automatic);

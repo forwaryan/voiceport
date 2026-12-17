@@ -160,7 +160,11 @@ python3 -I scripts/macos_artifacts.py verify /absolute/attachments \
 
 从 VoicePort 右键菜单的更新项或工作台侧栏的「软件更新」进入更新页，手动点击「检查更新」查询发行信息。查询成功后显示当前版本与 GitHub 最新发行版本，并区分发现更新、两者相同、本机版本较新和发行包不可用。查询失败时可在页面查看原因。只有已经核对的发行标签才会作为最新版本显示。
 
-「自动检查更新」默认关闭。开启后会后台查询，发现新版时菜单显示版本信息。发现新版或校验完成后，可以在软件更新页选择「重新检查」。重新查询成功会按新结果刷新并清理旧暂存包；查询失败时，缓存版本标为「上次已知」。下载并安装由用户在更新页主动发起。后台检查不会弹窗、下载或安装。
+「自动检查更新」默认关闭。在「软件更新」页可选每 1、6、12 或 24 小时检查一次。已有设置保留开关，未设置间隔时沿用 12 小时。关闭时也可以先保存间隔。开启会安排一次检查，已在检查时沿用当前这次。修改间隔立即按最近一次已发起的检查重算下次时间。启用了自动检查的应用启动后约 15 秒安排首查。休眠时间计入间隔，唤醒时已到期只查一次。检查失败也等待当前间隔，手动检查可随时发起，但不会与正在进行的检查或下载重叠。
+
+开启自动检查时，右键点击菜单栏 VoicePort 图标可看到「发现新版 v… · 更新」。只有当前查到且支持应用内安装的候选才显示该项。查询到同一版本只保留一个菜单项。检查中、查找失败、下载或校验中、关闭自动检查或不再有新版时会撤下该项。已打开的菜单会撤销失效的操作，下次打开时显示最新候选。后台检查只查询发行信息。
+
+点菜单里的「更新」会直接下载、校验并等待安全重启，同时打开「软件更新」查看进度和取消自动安装。发现新版或校验完成后，也可以在该页选择「重新检查」。重新查询成功会按新结果刷新并清理旧暂存包。查询失败时，缓存版本标为「上次已知」。
 
 快捷面板在「打开完整界面」旁用小标提示「有新版」「检查中」「下载中」「校验中」「可安装」等状态。点击小标或用 Tab 聚焦后按空格，打开软件更新页。通常空闲或已是最新版时，小标会收起。检查或下载失败可通过小标进入详情，查看原因及可用的重试操作。
 
@@ -208,7 +212,7 @@ python3 -I scripts/macos_artifacts.py verify /absolute/attachments \
 
 需要重新查询时，明确执行一次 `voiceport --json app update check`，随后用 `app update status` 查看结果。退出码 0 表示请求已接收或快照已读取，上次查询结论见 `last_check_state`。下载或验包失败时，`state` 为 `download_failed`，`reason` 给出本次失败原因，`last_check_state` 仍单独反映版本查询结果。忙碌时检查请求返回退出码 4，并带有当前快照。两条命令与 App 的软件更新页共用状态。`app capabilities` 的 `app_open_workbench` 含 `updates` 时，可用 `voiceport app open updates` 直达。该命令只打开页面。可在页面内确认下载和安装，重启前 App 会检查任务与待保留结果。完整字段见 [CLI 命令参考](../skills/voiceport/references/cli.md#app-commands-macos)。
 
-`app update auto-check` 读取自动检查设置，`app update auto-check on|off` 写入并读回。`app update plan` 返回可信候选的 `check_id`，或已暂存下载的 `download_id` 和当前重启阻塞原因。`app update download CHECK_ID` 仅下载、校验和暂存。下载回执指向同一实例的签名与路径检查流程。
+`app update auto-check` 读取 `data.automatic_checks`，其中 `enabled` 是开关，`interval_hours` 是保存的间隔。`app update auto-check on|off` 改开关，`app update auto-check interval HOURS` 改间隔并读回，`HOURS` 接受 `1`、`6`、`12` 或 `24`。无效间隔返回退出码 2。不支持写入设置的安装或测试实例返回 7，应用正在退出时返回 4。`app update plan` 返回可信候选的 `check_id`，或已暂存下载的 `download_id` 和当前重启阻塞原因。`app update download CHECK_ID` 仅下载、校验和暂存。下载回执指向同一实例的签名与路径检查流程。
 
 保存需要保留的听写、录音和文件结果后，用 `app update install DOWNLOAD_ID --confirm-restart` 安装仍处于就绪状态的同一份更新。若应用忙或仍有结果待处理，该次申请终止，请处理后重新确认。需要在原生界面放弃保留结果时，打开 `app open updates`。要取消某次 GUI 下载携带的自动安装授权，使用 `app update cancel-auto-install DOWNLOAD_ID`，回执中的 `auto_install_pending` 随即变为 `false`。收到 `restart_requested` 后，保留安装 Trace ID 复查实际重启。
 

@@ -1,6 +1,8 @@
 use super::*;
 use serde_json::json;
 
+#[cfg(target_arch = "aarch64")]
+mod scheduled;
 mod trace_copy;
 mod workbench_actions;
 pub(super) use workbench_actions::WorkbenchActions;
@@ -150,6 +152,11 @@ fn verify_workbench_actions(window: &NSWindow, page: &page::Page, idle: &UpdateV
 }
 
 impl Delegate {
+    #[cfg(target_arch = "aarch64")]
+    pub(in crate::app) fn verify_scheduled_update(&self) {
+        scheduled::verify(self.mtm());
+    }
+
     pub(in crate::app) fn verify_saved_conflict(&self, restore: impl FnOnce()) {
         {
             let mut update = self.ivars().update.borrow_mut();
@@ -191,6 +198,7 @@ impl Delegate {
         let (downloads, receiver) = mpsc::channel();
         let mut update = self.ivars().update.borrow_mut();
         update.fixture_defaults = Some(defaults);
+        update.initialized = false;
         update.workbench_fixture = Some(WorkbenchActions { downloads });
         update.fixture_handoffs = Some(0);
         receiver

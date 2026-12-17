@@ -88,12 +88,17 @@ pub enum GuiJobsRequest {
     },
 }
 
+pub const UPDATE_CHECK_INTERVAL_HOURS: [u8; 4] = [1, 6, 12, 24];
+
 #[derive(Deserialize, Serialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum UpdateRequest {
     Plan,
     AutoCheck {
         enabled: Option<bool>,
+    },
+    AutoCheckInterval {
+        hours: u8,
     },
     Download {
         check_id: super::trace::TraceId,
