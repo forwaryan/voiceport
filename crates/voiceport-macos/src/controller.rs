@@ -416,6 +416,7 @@ pub struct Controller {
     microphone_test: Option<crate::audio::level::Job>,
     microphone_test_status: String,
     microphone_test_fault: Option<crate::audio::level::Fault>,
+    microphone_test_reading: Option<crate::audio::level::Reading>,
     microphone_test_revalidated: bool,
     last_microphone_test: Option<String>,
     delivery: Delivery,
@@ -622,6 +623,7 @@ impl Controller {
             microphone_test: None,
             microphone_test_status: String::new(),
             microphone_test_fault: None,
+            microphone_test_reading: None,
             microphone_test_revalidated: false,
             last_microphone_test: None,
             delivery: Delivery::new(),
@@ -2117,6 +2119,7 @@ impl Controller {
             Ok(test) => {
                 self.microphone_test_status = "正在打开麦克风…".into();
                 self.microphone_test_fault = None;
+                self.microphone_test_reading = None;
                 self.microphone_test_revalidated = false;
                 self.last_microphone_test = Some(test.id.clone());
                 self.microphone_test = Some(test);
@@ -2154,6 +2157,19 @@ impl Controller {
         self.is_last_microphone_test(operation)
             .then_some(self.microphone_test_status.as_str())
     }
+    pub(crate) fn microphone_test_reading(
+        &self,
+        operation: Option<&str>,
+    ) -> Option<crate::audio::level::Reading> {
+        if !self.is_last_microphone_test(operation) {
+            return None;
+        }
+        self.microphone_test.as_ref().map_or_else(
+            || self.microphone_test_reading.clone(),
+            crate::audio::level::Job::reading,
+        )
+    }
+
     pub(crate) fn microphone_test_fault(
         &self,
         operation: Option<&str>,
@@ -2174,6 +2190,7 @@ impl Controller {
     pub(crate) fn stop_microphone_test(&mut self) {
         if let Some(test) = self.microphone_test.take() {
             self.microphone_test_revalidated = test.cancel();
+            self.microphone_test_reading = test.reading();
             self.microphone_test_status = "电平测试已停止。".into();
         }
     }

@@ -96,8 +96,9 @@ define_class!(
                 if self.owns_running_test(c) {
                     c.stop_microphone_test();
                 } else if allowed && !c.busy() && !c.audio_input_busy() {
+                    let previous = c.last_microphone_test_id().map(str::to_owned);
                     c.start_microphone_test();
-                    let id = c.microphone_test_id();
+                    let id = c.last_microphone_test_id().filter(|id| Some(*id) != previous.as_deref());
                     self.ivars().test_id.replace(id.map(str::to_owned));
                     self.ivars().test_start_error.replace(
                         id.is_none().then(|| c.microphone_test_status().to_owned()),
@@ -218,14 +219,10 @@ impl Panel {
         set_label(&ui.actual, &activity.actual(route.as_deref()));
         let test_id = self.ivars().test_id.borrow();
         let start_error = self.ivars().test_start_error.borrow();
-        let level = if owns_test && c.microphone_test_display_is_stale(now) {
-            "电平读数已过期，等待输入设备响应…"
-        } else {
-            c.microphone_test_detail(test_id.as_deref())
-                .or(start_error.as_deref())
-                .unwrap_or("只测量峰值，不保存音频或转写。")
-        };
-        set_label(&ui.level, level);
+        set_label(
+            &ui.level,
+            &presentation::test_result(c, test_id.as_deref(), start_error.as_deref(), now),
+        );
     }
 
     pub(super) fn close(&self) {
@@ -316,7 +313,10 @@ pub(super) fn build(owner: &Delegate, frame: NSRect) -> Retained<Panel> {
     );
     test.setAutoresizingMask(Mask::ViewMinYMargin);
     test.setAccessibilityIdentifier(Some(ns_string!("voiceport.microphone.test")));
-    let level = status(27., ns_string!("voiceport.microphone.level"));
+    let level = owner.label(&root, "", rect(24., top - 27., width - 48., 91.), 12.);
+    level.setAutoresizingMask(wide);
+    level.setMaximumNumberOfLines(5);
+    level.setAccessibilityIdentifier(Some(ns_string!("voiceport.microphone.level")));
     unsafe {
         selection.setTarget(Some(&*panel));
         refresh.setTarget(Some(&*panel));

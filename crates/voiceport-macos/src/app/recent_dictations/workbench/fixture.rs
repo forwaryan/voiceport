@@ -327,10 +327,70 @@ pub(in crate::app) fn capture_pages(mtm: MainThreadMarker, output: &Path) {
         controls.position.stringValue().to_string(),
         "第 2 / 3 页  ·  共 14 条"
     );
-    click(&controls.clear);
+    controls
+        .application
+        .selectItemWithTitle(ns_string!("com.example.Notes"));
+    apply_filter(&controls.application);
+    click(&controls.next);
+    click(&controls.rows[0]);
+    let selected_body = controls.text.string().to_string();
+    assert!(!selected_body.is_empty());
+    assert_eq!(
+        controls.position.stringValue().to_string(),
+        "第 2 / 2 页  ·  共 7 条"
+    );
+    assert_eq!(controls.clear.title().to_string(), "清空全部历史");
+    page.clear_with(&controls.clear, |alert| {
+        let scope = alert.informativeText().to_string();
+        assert!(scope.contains("所有页") && scope.contains("筛选条件以外"));
+        let buttons = alert.buttons();
+        assert_eq!(buttons.objectAtIndex(0).title().to_string(), "取消");
+        assert_eq!(buttons.objectAtIndex(1).title().to_string(), "清空全部历史");
+        NSAlertFirstButtonReturn
+    });
+    assert_eq!(controls.text.string().to_string(), selected_body);
+    assert_eq!(
+        controls.position.stringValue().to_string(),
+        "第 2 / 2 页  ·  共 7 条"
+    );
+    assert_eq!(
+        controls
+            .application
+            .titleOfSelectedItem()
+            .unwrap()
+            .to_string(),
+        "com.example.Notes"
+    );
+    assert_eq!(
+        owner
+            .ivars()
+            .controller
+            .borrow()
+            .as_ref()
+            .unwrap()
+            .list_recent_dictations(20)
+            .len(),
+        14
+    );
+    page.clear_with(&controls.clear, |_| NSAlertSecondButtonReturn);
     assert_eq!(controls.position.stringValue().to_string(), "共 0 条");
+    assert_eq!(
+        controls.retention.stringValue().to_string(),
+        "已删除 14 条历史记录"
+    );
+    assert_eq!(controls.application.indexOfSelectedItem(), 0);
     assert!(!controls.next.isEnabled() && !controls.previous.isEnabled());
-    assert!(page.ivars().entries.borrow().is_empty());
+    assert!(controls.detail.isHidden() && page.ivars().entries.borrow().is_empty());
+    assert!(
+        owner
+            .ivars()
+            .controller
+            .borrow()
+            .as_ref()
+            .unwrap()
+            .list_recent_dictations(20)
+            .is_empty()
+    );
     assert!(!window.isVisible() && !window.isKeyWindow());
     window.close();
     println!(
@@ -399,7 +459,9 @@ pub(in crate::app) fn run(mtm: MainThreadMarker, output: &Path) {
         "clear must reach the first pending entry"
     );
     assert!(window.makeFirstResponder(Some(&controls.clear)));
-    with_controller(&owner, &mut source, || click(&controls.clear));
+    with_controller(&owner, &mut source, || {
+        page.clear_with(&controls.clear, |_| NSAlertSecondButtonReturn)
+    });
     assert!(!page.has_focus(&controls.clear));
     assert!(!controls.clear.isEnabled());
     source.finish(pending, "首轮清空后完成");
@@ -582,7 +644,7 @@ pub(in crate::app) fn run(mtm: MainThreadMarker, output: &Path) {
         apply_filter(&controls.search);
         controls.delivery.selectItemAtIndex(2);
         apply_filter(&controls.delivery);
-        click(&controls.clear);
+        page.clear_with(&controls.clear, |_| NSAlertSecondButtonReturn);
     });
     assert!(!page.has_focus(&controls.clear));
     assert!(
@@ -606,7 +668,9 @@ pub(in crate::app) fn run(mtm: MainThreadMarker, output: &Path) {
     source.finish(confirming, "清空前等待确认");
     page.refresh(&source.controller);
     assert!(controls.rows[0].title().to_string().contains("等待确认"));
-    with_controller(&owner, &mut source, || click(&controls.clear));
+    with_controller(&owner, &mut source, || {
+        page.clear_with(&controls.clear, |_| NSAlertSecondButtonReturn)
+    });
     receiver.borrow_mut().confirm = true;
     source.poll();
     page.refresh(&source.controller);
@@ -683,7 +747,7 @@ pub(in crate::app) fn run(mtm: MainThreadMarker, output: &Path) {
                 true
             });
         }
-        click(&controls.clear);
+        page.clear_with(&controls.clear, |_| NSAlertSecondButtonReturn);
     });
     assert_eq!(controls.application.numberOfItems(), 1);
     assert!(controls.context.isHidden() && controls.context.stringValue().is_empty());
@@ -726,7 +790,9 @@ pub(in crate::app) fn run(mtm: MainThreadMarker, output: &Path) {
         }
     });
 
-    with_controller(&owner, &mut source, || click(&controls.clear));
+    with_controller(&owner, &mut source, || {
+        page.clear_with(&controls.clear, |_| NSAlertSecondButtonReturn)
+    });
     let (generation, _) = source.begin(true, false);
     source.finish(generation, "清空后新收录的听写");
     let retained = source.controller.list_recent_dictations(PAGE_SIZE);

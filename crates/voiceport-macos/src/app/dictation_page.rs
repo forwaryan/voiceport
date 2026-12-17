@@ -585,7 +585,7 @@ impl Page {
         empty.setTextColor(Some(&NSColor::secondaryLabelColor()));
         empty.setHidden(true);
         let raw_original = make(
-            "查看原始转写",
+            "查看识别原文",
             sel!(showOriginalTranscript:),
             "voiceport.dictation.raw-original",
             trailing(170.),
@@ -594,7 +594,7 @@ impl Page {
         );
         raw_original.setHidden(true);
         let edit = make(
-            "编辑副本",
+            "编辑临时副本",
             sel!(editDictationCopy:),
             "voiceport.dictation.edit-copy",
             trailing(308.),
@@ -602,7 +602,7 @@ impl Page {
             125.,
         );
         let copy = make(
-            "复制原文",
+            "复制当前正文",
             sel!(copyDictationResult:),
             "voiceport.dictation.copy",
             trailing(435.),
@@ -830,7 +830,7 @@ impl Page {
         } else if previous.is_some() && is_final {
             "上一轮正文"
         } else if self.editing.get() {
-            "编辑副本"
+            "编辑临时副本"
         } else if !has_text {
             "暂无正文"
         } else if incomplete {
@@ -901,7 +901,7 @@ impl Page {
             if self.editing.get() {
                 "放弃副本"
             } else {
-                "编辑副本"
+                "编辑临时副本"
             },
         );
         let panel_only = is_final
@@ -913,10 +913,9 @@ impl Page {
             &self.copy,
             match (self.editing.get(), previous.is_some()) {
                 (true, true) => "复制上一轮副本",
-                (true, false) => "复制副本",
+                (true, false) => "复制编辑副本",
                 (false, true) => "复制上一轮正文",
-                (false, false) if panel_only || raw_visible => "复制正文",
-                (false, false) => "复制原文",
+                (false, false) => "复制当前正文",
             },
         );
         emphasize(&self.copy, panel_only && current_round);

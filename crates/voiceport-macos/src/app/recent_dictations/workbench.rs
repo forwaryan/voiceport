@@ -62,6 +62,7 @@ pub(in crate::app) struct Ivars {
     rendered: RefCell<Option<PageRequest>>,
     applications_revision: Cell<Option<u64>>,
     search: RefCell<Option<HistorySearch>>,
+    clear_feedback: RefCell<Option<(u64, String)>>,
 }
 
 define_class!(
@@ -89,14 +90,7 @@ define_class!(
 
         #[unsafe(method(clearWorkbenchDictations:))]
         fn clear(&self, sender: &NSButton) {
-            let Some(owner) = self.action_owner() else { return; };
-            if std::ptr::eq(&*self.controls().clear, sender) && sender.isEnabled() {
-                owner.with_controller(|c| {
-                    let cleared = c.clear_recent_dictations().is_ok();
-                    sender.setTitle(if cleared { ns_string!("清空") } else { ns_string!("清空失败") });
-                });
-                self.refresh_from_owner();
-            }
+            self.clear_with(sender, NSAlert::runModal);
         }
 
         #[unsafe(method(filterWorkbenchDictations:))]
@@ -175,6 +169,7 @@ impl HistoryPage {
             rendered: RefCell::new(None),
             applications_revision: Cell::new(None),
             search: RefCell::new(None),
+            clear_feedback: RefCell::new(None),
         });
         let page: Retained<Self> = unsafe { msg_send![super(page), initWithFrame: frame] };
         let width = frame.size.width;
@@ -209,16 +204,15 @@ impl HistoryPage {
         position.setAutoresizingMask(top | wide);
         position
             .setAccessibilityIdentifier(Some(ns_string!("voiceport.workbench.history.position")));
-        let retention = owner.caption(&page, "", rect(16., height - 58., width - 124., 18.));
+        let retention = owner.caption(&page, "", rect(16., height - 58., width - 168., 18.));
         retention.setAutoresizingMask(top | wide);
         let clear = page.button(
-            "清空",
+            "清空全部历史",
             sel!(clearWorkbenchDictations:),
             "clear",
-            rect(width - 100., height - 65., 84., 26.),
+            rect(width - 144., height - 65., 128., 26.),
         );
         clear.setAutoresizingMask(top | NSAutoresizingMaskOptions::ViewMinXMargin);
-        clear.setAccessibilityLabel(Some(ns_string!("清空最近听写")));
         let search = NSSearchField::initWithFrame(
             NSSearchField::alloc(mtm),
             rect(16., height - 91., width - 398., 26.),
@@ -392,6 +386,43 @@ impl HistoryPage {
         .then_some(owner)
     }
 
+    fn clear_with(&self, sender: &NSButton, confirm: impl FnOnce(&NSAlert) -> NSModalResponse) {
+        if !std::ptr::eq(&*self.controls().clear, sender)
+            || !sender.isEnabled()
+            || self.action_owner().is_none()
+        {
+            return;
+        }
+        let alert = NSAlert::new(self.mtm());
+        alert.setMessageText(ns_string!("清空全部历史？"));
+        alert.setInformativeText(ns_string!(
+            "这会删除本机所有页的听写历史，包括当前筛选条件以外的记录。删除后无法恢复。"
+        ));
+        let cancel = alert.addButtonWithTitle(ns_string!("取消"));
+        cancel.setKeyEquivalent(ns_string!("\u{1b}"));
+        let clear = alert.addButtonWithTitle(ns_string!("清空全部历史"));
+        clear.setKeyEquivalent(ns_string!(""));
+        if confirm(&alert) != NSAlertSecondButtonReturn {
+            return;
+        }
+        let Some(owner) = self.action_owner() else {
+            return;
+        };
+        owner.with_controller(|c| {
+            let feedback = match c.clear_recent_dictations() {
+                Ok(removed) => format!("已删除 {removed} 条历史记录"),
+                Err(_) => "清空失败，请重试".to_owned(),
+            };
+            self.controls()
+                .retention
+                .setStringValue(&NSString::from_str(&feedback));
+            self.ivars()
+                .clear_feedback
+                .replace(Some((c.history_revision(), feedback)));
+        });
+        self.refresh_from_owner();
+    }
+
     fn refresh_from_owner(&self) {
         let Some(owner) = self.ivars().owner.load() else {
             return;
@@ -514,8 +545,12 @@ impl HistoryPage {
                 .position
                 .setStringValue(&NSString::from_str(&position));
         }
-        let retention = c
-            .history_storage_warning()
+        let clear_feedback = iv.clear_feedback.borrow();
+        let retention = clear_feedback
+            .as_ref()
+            .filter(|(revision, _)| *revision == c.history_revision())
+            .map(|(_, feedback)| feedback.as_str())
+            .or_else(|| c.history_storage_warning())
             .unwrap_or("符合条件的听写保存在本机，直到手动清空。");
         if controls.retention.stringValue().to_string() != retention {
             controls
@@ -684,6 +719,7 @@ impl HistoryPage {
     pub(in crate::app) fn clear_display(&self) {
         self.reset_filters();
         let controls = self.controls();
+        self.ivars().clear_feedback.borrow_mut().take();
         self.ivars().entries.borrow_mut().clear();
         for row in &controls.rows {
             row.setTitle(ns_string!(""));

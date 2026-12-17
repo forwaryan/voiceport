@@ -471,6 +471,7 @@ pub(super) fn build(manager: &Manager, owner: &Delegate) {
         language.setTarget(Some(manager));
         language.setAction(Some(sel!(modelLanguage:)));
     }
+    language.menu().unwrap().setAutoenablesItems(false);
     language.setFont(Some(&NSFont::systemFontOfSize(12.)));
     language.setAccessibilityLabel(Some(ns_string!("模型识别语言")));
     language.setAccessibilityIdentifier(Some(ns_string!("voiceport.models.language")));

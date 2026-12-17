@@ -83,7 +83,7 @@ impl Delegate {
                 Self::build_dictation_preferences as fn(&Self, &NSView),
             ),
             (
-                158.,
+                185.,
                 "输入与权限",
                 ns_string!("voiceport.settings.input"),
                 Self::build_input_preferences,
@@ -213,11 +213,11 @@ impl Delegate {
         let _ = self.ivars().shortcut.set(shortcut);
 
         self.label(section, "识别语言", rect(16., 31., 275., 20.), 13.);
-        self.caption(
-            section,
-            "选择模型或服务支持的语言。",
-            rect(16., 14., 275., 17.),
-        );
+        let language_feedback = self.caption(section, "", rect(16., 4., caption_width, 29.));
+        language_feedback.setAutoresizingMask(Resize::ViewWidthSizable);
+        language_feedback
+            .setAccessibilityIdentifier(Some(ns_string!("voiceport.settings.languageStatus")));
+        let _ = self.ivars().language_feedback.set(language_feedback);
         let language = self.popup(
             section,
             &voiceport_core::language::LANGUAGES
@@ -229,7 +229,62 @@ impl Delegate {
         );
         pin_right(&language);
         language.setAccessibilityLabel(Some(ns_string!("识别语言")));
+        language.menu().unwrap().setAutoenablesItems(false);
         let _ = self.ivars().language.set(language);
+    }
+
+    pub(super) fn choose_preference_language(&self) {
+        if self.settings_locked() || self.ivars().quitting.get() {
+            return;
+        }
+        let Some(control) = self.ivars().language.get() else {
+            return;
+        };
+        let selected = control.indexOfSelectedItem();
+        self.with_controller(|c| {
+            if c.busy() || c.discovering() || selected < 0 {
+                return;
+            }
+            let language = voiceport_core::language::code(selected as usize);
+            if source_page::language_allowed(c, language) {
+                self.set_language(c, language.into());
+            }
+        });
+        self.refresh();
+    }
+
+    pub(super) fn refresh_language_preferences(&self, c: &Controller, idle: bool) {
+        let Some(control) = self.ivars().language.get() else {
+            return;
+        };
+        let source = c.catalog.snapshot(&c.source_id);
+        let supports = |language| {
+            source.as_ref().map_or(true, |source| {
+                source_page::supports_language(source, language)
+            })
+        };
+        source_page::sync_language_menu(control, source.as_ref().ok(), &c.language);
+        let enabled = idle && !c.discovering();
+        if control.isEnabled() != enabled {
+            control.setEnabled(enabled);
+        }
+        let feedback = self.ivars().language_feedback.get().unwrap();
+        let message = if !supports(&c.language) {
+            "当前来源不支持已保存的语言。请选择可用语言，或在「转写来源」页改选来源。"
+        } else if self.ivars().legacy_language_invalid.get() {
+            "旧语言设置无法识别。请重新选择识别语言以修复偏好。"
+        } else if c.discovering() {
+            "正在检查当前来源。"
+        } else if source.is_err() {
+            "当前来源不可用。请在「转写来源」页选择或修复来源。"
+        } else if matches!(source, Ok(crate::local_models::SessionSource::Local(_))) {
+            "当前模型支持所选语言。灰色选项不可用。"
+        } else {
+            "语言支持范围以所选服务为准。"
+        };
+        if feedback.stringValue().to_string() != message {
+            feedback.setStringValue(&NSString::from_str(message));
+        }
     }
 
     fn build_output_preferences(&self, section: &NSView) {
@@ -281,15 +336,15 @@ impl Delegate {
 
     fn build_input_preferences(&self, section: &NSView) {
         let right = section.bounds().size.width - 16.;
-        self.label(section, "自动输入到原光标", rect(16., 98., 300., 20.), 13.);
+        self.label(section, "自动输入到原光标", rect(16., 125., 300., 20.), 13.);
         self.caption(
             section,
             "停止后，将文字送回开始时的输入位置。",
-            rect(16., 81., 330., 17.),
+            rect(16., 108., 330., 17.),
         );
         let automatic = NSSwitch::initWithFrame(
             NSSwitch::alloc(self.mtm()),
-            rect(right - 42., 86., 42., 28.),
+            rect(right - 42., 113., 42., 28.),
         );
         pin_right(&automatic);
         unsafe {
@@ -300,31 +355,37 @@ impl Delegate {
         section.addSubview(&automatic);
         let _ = self.ivars().automatic.set(automatic);
 
-        self.label(section, "辅助功能", rect(16., 56., 300., 20.), 13.);
-        self.caption(
-            section,
-            "允许 VoicePort 将文字输入其他应用。",
-            rect(16., 39., 330., 17.),
-        );
+        self.label(section, "辅助功能", rect(16., 83., 300., 20.), 13.);
+        let accessibility_feedback = self.caption(section, "", rect(16., 66., 330., 17.));
+        let _ = self
+            .ivars()
+            .accessibility_feedback
+            .set(accessibility_feedback);
         let accessibility = self.button(
             section,
             "前往授权",
             sel!(requestAccessibility:),
             right - 116.,
-            46.,
+            73.,
             116.,
         );
         pin_right(&accessibility);
         let _ = self.ivars().accessibility.set(accessibility);
         let prepare = self.button(
             section,
-            "检查麦克风与语音权限…",
+            "授权麦克风…",
             sel!(preparePermissions:),
             16.,
-            5.,
+            32.,
             200.,
         );
         prepare.setAlignment(NSTextAlignment::Left);
+        let feedback = self.caption(section, "", rect(16., 5., right - 16., 25.));
+        feedback.setAutoresizingMask(Resize::ViewWidthSizable);
+        feedback.setAccessibilityIdentifier(Some(ns_string!(
+            "voiceport.settings.capturePermissionStatus"
+        )));
+        let _ = self.ivars().capture_permission_feedback.set(feedback);
 
         // Integration points: each slot accepts its own button/control at local
         // (0, 0), without moving the other rows or adding to the shared shell.
@@ -335,13 +396,13 @@ impl Delegate {
             self_check: anchor(
                 section,
                 self.mtm(),
-                rect(checks_x, 5., 140., 32.),
+                rect(checks_x, 32., 140., 32.),
                 ns_string!("voiceport.settings.input.selfCheckSlot"),
             ),
             input_device: anchor(
                 section,
                 self.mtm(),
-                rect(device_x, 5., 140., 32.),
+                rect(device_x, 32., 140., 32.),
                 ns_string!("voiceport.settings.input.deviceSlot"),
             ),
         };
@@ -368,6 +429,48 @@ impl Delegate {
         )
         .setAccessibilityIdentifier(Some(ns_string!("voiceport.microphone.open")));
         let _ = self.ivars().settings_input_slots.set(slots);
+    }
+
+    pub(super) fn refresh_permission_preferences(&self, c: &Controller, trusted: bool) {
+        let iv = self.ivars();
+        let (microphone, speech) = c.capture_permission_status();
+        let enabled = self.can_prepare_permissions() && !c.busy();
+        if let Some(button) = iv.prepare_permissions.get() {
+            let action = first_run::next_capture_permission(c);
+            button.setHidden(action.is_none());
+            button.setEnabled(enabled && action.is_some());
+            if let Some((_, title)) = action
+                && button.title().to_string() != title
+            {
+                button.setTitle(&NSString::from_str(title));
+            }
+        }
+        if let Some(feedback) = iv.capture_permission_feedback.get() {
+            let microphone = first_run::capture_permission_label(microphone);
+            let message = if c.uses_system_speech() {
+                let speech = first_run::capture_permission_label(speech);
+                format!("麦克风 · {microphone}，系统语音预览 · {speech}（可选）")
+            } else {
+                format!("麦克风 · {microphone}，此来源无需系统语音识别")
+            };
+            if feedback.stringValue().to_string() != message {
+                feedback.setStringValue(&NSString::from_str(&message));
+            }
+        }
+        if let Some(button) = iv.accessibility.get() {
+            let missing = c.automatic && !trusted;
+            button.setHidden(!missing);
+            button.setEnabled(enabled && missing);
+            let feedback = iv.accessibility_feedback.get().unwrap();
+            let text = match (c.automatic, trusted) {
+                (false, _) => "仅转写，无需辅助功能权限。",
+                (true, true) => "已授权，可将文字输入其他应用。",
+                (true, false) => "未授权，自动输入需要此权限。",
+            };
+            if feedback.stringValue().to_string() != text {
+                feedback.setStringValue(&NSString::from_str(text));
+            }
+        }
     }
 
     fn build_source_preferences(&self, section: &NSView) {

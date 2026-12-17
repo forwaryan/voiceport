@@ -180,7 +180,7 @@ pub(super) fn run(mtm: MainThreadMarker) {
             );
         }
         if name == "panel" {
-            assert_eq!(page.copy.title().to_string(), "复制正文");
+            assert_eq!(page.copy.title().to_string(), "复制当前正文");
         }
         if retained.is_some() {
             assert_eq!(page.copy.title().to_string(), "复制上一轮正文");

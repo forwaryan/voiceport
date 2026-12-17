@@ -201,6 +201,47 @@ pub(super) enum Activity {
     OtherWork,
 }
 
+pub(super) fn test_result(
+    c: &Controller,
+    operation: Option<&str>,
+    start_error: Option<&str>,
+    now: Instant,
+) -> String {
+    let detail = c.microphone_test_detail(operation).or(start_error);
+    let Some(detail) = detail else {
+        return "只测量峰值，不保存音频或转写。".into();
+    };
+    let reading = c.microphone_test_reading(operation);
+    let running = operation.is_some() && operation == c.microphone_test_id();
+    let stale = running && c.microphone_test_display_is_stale(now);
+    let route = reading
+        .as_ref()
+        .map_or("尚未确认", |reading| &reading.route);
+    let sample = match (&reading, stale, running) {
+        (_, true, _) => "采样：读数已过期，等待输入设备响应…".to_owned(),
+        (Some(reading), false, true) => reading.peak.clone(),
+        (Some(reading), false, false) => format!("最后一次读数 · {}", reading.peak),
+        (None, _, _) => "采样：尚无可报告的读数".into(),
+    };
+    let mut result = format!("测试麦克风：{route}\n{sample}");
+    if !running || reading.is_none() {
+        result.push('\n');
+        result.push_str(detail);
+    }
+    let next = if let Some(fault) = c.microphone_test_fault(operation) {
+        fault.next_step()
+    } else if start_error.is_some() {
+        "待系统释放音频输入后重新测试。"
+    } else if running {
+        "对麦克风说话，观察峰值变化。"
+    } else {
+        "可刷新设备或重新测试。"
+    };
+    result.push('\n');
+    result.push_str(next);
+    result
+}
+
 impl Activity {
     pub(super) fn read(c: &Controller, reading: bool, has_route: bool) -> Self {
         if c.finalizing_capture() {

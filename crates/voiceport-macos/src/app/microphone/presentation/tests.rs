@@ -240,6 +240,8 @@ fn level_test_ignores_cached_permission_and_opens_the_current_system_route() {
         !c.microphone_test_running() && !c.audio_input_busy()
     });
     assert!(c.microphone_test_status().contains("权限"));
+    let denied = test_result(&c, c.last_microphone_test_id(), None, Instant::now());
+    assert!(denied.contains("测试麦克风：尚未确认") && denied.contains("修复麦克风权限"));
     assert_eq!(backend.counts(), (0, 0, 0, 0));
 
     backend.set_authorized(true);
@@ -252,9 +254,20 @@ fn level_test_ignores_cached_permission_and_opens_the_current_system_route() {
     assert!(c.microphone_test_status().contains("Synthetic input 2"));
     assert!(c.microphone_route().is_none());
     assert!(!c.microphone_test_display_is_stale(Instant::now()));
-    assert!(c.microphone_test_display_is_stale(Instant::now() + Duration::from_secs(1)));
+    let stale_at = Instant::now() + Duration::from_secs(1);
+    assert!(c.microphone_test_display_is_stale(stale_at));
+    let operation = c.last_microphone_test_id().unwrap().to_owned();
+    let running = test_result(&c, Some(&operation), None, Instant::now());
+    assert!(running.contains("测试麦克风：Synthetic input 2") && running.contains("峰值："));
+    assert!(test_result(&c, Some(&operation), None, stale_at).contains("读数已过期"));
     c.stop_microphone_test();
     until(|| !c.audio_input_busy());
+    let stopped = test_result(&c, Some(&operation), None, Instant::now());
+    assert!(stopped.contains("Synthetic input 2") && stopped.contains("最后一次读数"));
+    assert!(stopped.contains("电平测试已停止") && stopped.contains("重新测试"));
+    assert!(
+        !test_result(&c, Some("older-operation"), None, Instant::now()).contains("Synthetic input")
+    );
     asr.assert_no_job();
     assert!(!root.path().join(NAMESPACE).exists());
 }

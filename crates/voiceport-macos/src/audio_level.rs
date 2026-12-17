@@ -60,6 +60,30 @@ pub(crate) struct Fault {
     reason: &'static str,
 }
 
+impl Fault {
+    pub(crate) fn next_step(self) -> &'static str {
+        match self.reason {
+            "permission_denied" => "在「首次使用与自检」修复麦克风权限，再重新测试。",
+            "disconnected" | "input_unavailable" | "input_unverified" => {
+                "确认麦克风已连接，刷新设备并重新选择后再测。"
+            }
+            _ => "待系统释放音频输入后重新测试；如仍失败，请尝试另一支麦克风。",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct Reading {
+    pub route: String,
+    pub peak: String,
+}
+
+impl Reading {
+    fn detail(&self) -> String {
+        format!("{} · {}", self.route, self.peak)
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct End {
     pub detail: String,
@@ -135,7 +159,7 @@ impl LevelTest {
             return Err(End::fault(
                 "opening",
                 "permission_denied",
-                "请先使用设置中的「检查麦克风与语音权限」，再测试输入电平。",
+                "尚未获得麦克风权限，无法开始电平测试。",
             ));
         }
         let check = || check_startup(&state, startup_deadline);
@@ -172,7 +196,7 @@ impl LevelTest {
         })
     }
 
-    fn status(&mut self, now: Instant) -> Result<String, End> {
+    fn status(&mut self, now: Instant) -> Result<Reading, End> {
         if now >= self.until {
             return Err(End {
                 detail: "电平测试已结束。".into(),
@@ -244,11 +268,14 @@ impl LevelTest {
             };
             return Err(End::fault("checking_input", reason, detail));
         }
-        let text = self
+        let peak = self
             .level
             .lock()
             .map_or_else(|_| "峰值：不可用".into(), |level| level.text(now));
-        Ok(format!("{} · {text}", self.route.summary()))
+        Ok(Reading {
+            route: self.route.summary(),
+            peak,
+        })
     }
 }
 
@@ -263,7 +290,7 @@ fn check_startup(state: &JobState, deadline: Instant) -> Result<(), String> {
 pub(crate) struct Job {
     pub id: String,
     state: Arc<JobState>,
-    status: Arc<Mutex<Option<(Instant, String)>>>,
+    status: Arc<Mutex<Option<(Instant, Reading)>>>,
     result: Receiver<End>,
     deadline: Instant,
     last_update: Option<Instant>,
@@ -284,7 +311,9 @@ impl Job {
                 while !worker_state.cancelled() {
                     let now = Instant::now();
                     let reading = objc2::rc::autoreleasepool(|_| input.status(now))?;
-                    if let Ok(mut slot) = snapshot.lock() {
+                    if let Ok(mut slot) = snapshot.lock()
+                        && !worker_state.cancelled()
+                    {
                         *slot = Some((now, reading));
                     }
                     std::thread::sleep(Duration::from_millis(100));
@@ -313,6 +342,14 @@ impl Job {
         self.state.cancel()
     }
 
+    pub fn reading(&self) -> Option<Reading> {
+        self.status
+            .lock()
+            .ok()?
+            .as_ref()
+            .map(|(_, reading)| reading.clone())
+    }
+
     pub fn measuring(&self) -> bool {
         self.last_update.is_some()
     }
@@ -339,12 +376,12 @@ impl Job {
             Err(TryRecvError::Empty) => {}
         }
         if let Ok(slot) = self.status.try_lock()
-            && let Some((updated, text)) = slot.as_ref()
+            && let Some((updated, reading)) = slot.as_ref()
         {
             self.deadline = *updated + WAIT;
             if now < self.deadline {
                 self.last_update = Some(*updated);
-                return Ok(Some(text.clone()));
+                return Ok(Some(reading.detail()));
             }
         }
         if now >= self.deadline {
@@ -395,7 +432,7 @@ mod tests {
             assert!(first_status.is_ok(), "{preferred:?}: {first_status:?}");
             let reading = test.status(Instant::now()).unwrap();
             assert!(test.state.revalidated());
-            assert!(reading.contains("-18 dBFS"), "{reading:?}");
+            assert!(reading.peak.contains("-18 dBFS"), "{reading:?}");
             let finished = test.status(test.until).unwrap_err();
             assert!(finished.fault.is_none());
             assert_eq!(finished.detail, "电平测试已结束。");
@@ -438,7 +475,7 @@ mod tests {
                 "repeated_notice" => backend.notify_engine_configuration(),
                 "after_first_frame" => {
                     let reading = test.status(Instant::now()).unwrap();
-                    assert!(reading.contains("-18 dBFS"));
+                    assert!(reading.peak.contains("-18 dBFS"));
                 }
                 _ => unreachable!(),
             }

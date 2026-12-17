@@ -60,6 +60,7 @@ pub fn isolated_shortcut_regression(mtm: MainThreadMarker) {
     {
         workbench::isolated_regression(mtm);
         source_page::fixture::native(mtm);
+        dictation_workflows::isolated_dictionary_preview(mtm);
         menu_surface::isolated_recovery_regression(mtm);
     }
 }
@@ -227,6 +228,8 @@ struct Ivars {
     #[cfg(debug_assertions)]
     recording_ready_cue_fixture: OnceCell<recording_ready_cue::Fixture>,
     language: OnceCell<Retained<NSPopUpButton>>,
+    language_feedback: OnceCell<Retained<NSTextField>>,
+    legacy_language_invalid: Cell<bool>,
     source: OnceCell<Retained<NSPopUpButton>>,
     source_rows: RefCell<Vec<(String, String)>>,
     source_detail: OnceCell<Retained<NSTextField>>,
@@ -267,6 +270,8 @@ struct Ivars {
     last_start_trace: RefCell<Option<serde_json::Value>>,
     permission_rx: RefCell<Option<std::sync::mpsc::Receiver<(u64, crate::audio::AudioEvent)>>>,
     prepare_permissions: OnceCell<Retained<NSButton>>,
+    capture_permission_feedback: OnceCell<Retained<NSTextField>>,
+    accessibility_feedback: OnceCell<Retained<NSTextField>>,
     accessibility: OnceCell<Retained<NSButton>>,
     hotkey_error: RefCell<Option<String>>,
     hotkey_registration_failure: Cell<Option<voiceport_control::readiness::Hotkey>>,
@@ -372,7 +377,11 @@ define_class!(
     impl Delegate {
         #[unsafe(method(preparePermissions:))]
         fn prepare_permissions_action(&self, _sender: Option<&AnyObject>) {
-            self.prepare_permission_check(first_run::PermissionCheck::CurrentSource);
+            let next = self.ivars().controller.borrow().as_ref()
+                .and_then(first_run::next_capture_permission);
+            if let Some((check, _)) = next {
+                self.prepare_permission_check(check);
+            }
         }
         #[unsafe(method(showFirstRunChecks:))]
         fn show_first_run_action(&self, _sender: Option<&AnyObject>) { self.show_first_run_checks(); }
@@ -514,7 +523,7 @@ define_class!(
             }
         }
         #[unsafe(method(requestAccessibility:))]
-        fn accessibility_action(&self, _sender: Option<&AnyObject>) { Delivery::request_accessibility(); }
+        fn accessibility_action(&self, _sender: Option<&AnyObject>) { self.request_first_run_accessibility(); }
         #[unsafe(method(toggleDictationOverlay:))]
         fn dictation_overlay_action(&self, _sender: Option<&AnyObject>) {
             status_overlay::set_enabled(!status_overlay::enabled());
@@ -578,12 +587,7 @@ define_class!(
         }
         #[unsafe(method(cycleLanguage:))]
         fn language_action(&self, _sender: Option<&AnyObject>) {
-            if self.settings_locked() { return; }
-            self.with_controller(|c| {
-                if c.busy() { return; }
-                let selected = self.ivars().language.get().map(|control| control.indexOfSelectedItem()).unwrap_or(0);
-                self.set_language(c, voiceport_core::language::code(selected as usize).into());
-            }); self.refresh();
+            self.choose_preference_language();
         }
         #[unsafe(method(showPersonalDictionary:))]
         fn dictionary_action(&self, _sender: Option<&AnyObject>) { self.show_dictionary(); }
@@ -713,6 +717,7 @@ impl Delegate {
 
     fn set_language(&self, c: &mut Controller, language: String) {
         c.language = language;
+        self.ivars().legacy_language_invalid.set(false);
         unsafe {
             NSUserDefaults::standardUserDefaults().setObject_forKey(
                 Some(&NSString::from_str(&c.language)),
@@ -937,6 +942,12 @@ impl Delegate {
     fn initialize(&self) {
         let defaults = NSUserDefaults::standardUserDefaults();
         let mut controller = Self::load_controller_preferences(&defaults);
+        self.ivars().legacy_language_invalid.set(
+            defaults.objectForKey(ns_string!("language")).is_some()
+                && defaults
+                    .stringForKey(ns_string!("language"))
+                    .is_none_or(|code| !voiceport_core::language::supported(&code.to_string())),
+        );
         if let Ok(path) = Self::control_path() {
             controller.set_audio_capture_socket(&path);
         }
@@ -1307,20 +1318,7 @@ impl Delegate {
         }
         let preparing_permissions = self.ivars().permission_rx.borrow().is_some();
         let returning_to_input = self.ivars().pending_hotkey.borrow().is_some();
-        if let Some(button) = self.ivars().prepare_permissions.get() {
-            let enabled = !c.busy() && !preparing_permissions && !returning_to_input;
-            if button.isEnabled() != enabled {
-                button.setEnabled(enabled);
-            }
-            let title = if c.uses_system_speech() {
-                "检查麦克风与语音权限…"
-            } else {
-                "检查麦克风权限（此来源）…"
-            };
-            if button.title().to_string() != title {
-                button.setTitle(&NSString::from_str(title));
-            }
-        }
+        self.refresh_permission_preferences(c, trusted);
         let recording = c.state.phase == Phase::Recording;
         let state_text = snapshot.state;
         let shortcut = snapshot.shortcut.as_str();
@@ -1506,17 +1504,7 @@ impl Delegate {
         if let Some(control) = self.ivars().recording_ready_cue_switch.get() {
             control.setEnabled(idle && !c.discovering());
         }
-        if let Some(control) = self.ivars().language.get() {
-            let selected = voiceport_core::language::index(&c.language) as isize;
-            // Re-selecting even the same item dismisses an open native menu.
-            // Common-mode timer ticks must leave active control tracking alone.
-            if control.indexOfSelectedItem() != selected {
-                control.selectItemAtIndex(selected);
-            }
-            if control.isEnabled() != idle {
-                control.setEnabled(idle);
-            }
-        }
+        self.refresh_language_preferences(c, idle);
         if let Some(label) = self.ivars().shortcut_feedback.get() {
             let notice = self.ivars().shortcut_notice.borrow();
             let text = notice.as_deref().unwrap_or(if hotkey_failed {
@@ -1558,18 +1546,6 @@ impl Delegate {
             if control.isEnabled() != idle {
                 control.setEnabled(idle);
             }
-        }
-        if let Some(button) = self.ivars().accessibility.get() {
-            button.setTitle(if trusted {
-                ns_string!("已授权 · 检查")
-            } else {
-                ns_string!("未授权 · 设置")
-            });
-            button.setAccessibilityLabel(Some(if trusted {
-                ns_string!("辅助功能已授权，点击检查")
-            } else {
-                ns_string!("辅助功能未授权，前往系统设置")
-            }));
         }
     }
 }

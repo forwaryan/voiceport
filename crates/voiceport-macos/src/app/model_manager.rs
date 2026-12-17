@@ -131,16 +131,7 @@ define_class!(
                 return;
             }
             match shown {
-                PrimaryAction::Use => {
-                    let owner = &self.ivars().owner;
-                    if !owner.ivars().controller.borrow().as_ref().is_some_and(|c| d.kind.supports_language(&c.language)) {
-                        self.notice("此模型不支持所选语言，请更改语言后使用。");
-                        return;
-                    }
-                    owner.with_controller(|c| owner.set_source(c, d.id.into()));
-                    self.refresh();
-                    owner.refresh();
-                }
+                PrimaryAction::Use => self.use_model(d),
                 PrimaryAction::Download | PrimaryAction::Reinstall => self.start(d, Operation::Download),
                 PrimaryAction::AwaitCatalog | PrimaryAction::ReadOnlyUnavailable => {}
             }
@@ -200,11 +191,17 @@ define_class!(
         #[unsafe(method(modelLanguage:))]
         fn language_action(&self, _sender: Option<&AnyObject>) {
             if !self.ready() { return; }
-            let language = voiceport_core::language::code(self.ivars().language.get().unwrap().indexOfSelectedItem() as usize);
-            self.ivars().owner.with_controller(|c| {
-                c.language = language.into();
-                unsafe { NSUserDefaults::standardUserDefaults().setObject_forKey(Some(&NSString::from_str(language)), ns_string!("language")); }
+            let selected = self.ivars().language.get().unwrap().indexOfSelectedItem();
+            let Some(&(language, _)) = voiceport_core::language::LANGUAGES.get(selected as usize) else { return; };
+            let owner = &self.ivars().owner;
+            owner.with_controller(|c| {
+                if source_page::language_allowed(c, language) {
+                    owner.set_language(c, language.into());
+                } else {
+                    self.notice("当前模型不支持所选语言。可使用支持该语言的模型。");
+                }
             });
+            self.refresh();
             self.ivars().owner.refresh();
         }
     }
@@ -222,6 +219,66 @@ impl Manager {
     fn cloud_page(&self) -> bool {
         self.ivars().page_tabs.get().unwrap().selectedSegment() == 1
     }
+    fn use_model(&self, definition: &Definition) {
+        let owner = &self.ivars().owner;
+        let (original_source, original_language, selected_model) = {
+            let slot = owner.ivars().controller.borrow();
+            let Some(c) = slot.as_ref() else {
+                return;
+            };
+            let Ok(source @ crate::local_models::SessionSource::Local(_)) =
+                c.catalog.snapshot(definition.id)
+            else {
+                self.notice("模型当前不可用，刷新后重试。");
+                return;
+            };
+            (c.source_id.clone(), c.language.clone(), source)
+        };
+        if definition.kind.supports_language(&original_language) {
+            owner.with_controller(|c| owner.set_source(c, definition.id.into()));
+        } else {
+            let choices: Vec<_> = voiceport_core::language::LANGUAGES
+                .iter()
+                .copied()
+                .filter(|(code, _)| definition.kind.supports_language(code))
+                .collect();
+            let view = owner.workflow_view(34.);
+            let language = owner.workflow_picker(
+                &view,
+                choices.iter().map(|(_, label)| *label),
+                "模型的识别语言",
+                0.,
+                0,
+            );
+            let alert = owner.workflow_alert(
+                "选择兼容语言",
+                "此模型不支持已保存的识别语言。请选择新语言后再使用。",
+                &["使用模型和语言", "取消"],
+            );
+            alert.setAccessoryView(Some(&view));
+            if alert.runModal() != NSAlertFirstButtonReturn || !self.recheck_local() {
+                return;
+            }
+            let Some(&(code, _)) = choices.get(language.indexOfSelectedItem() as usize) else {
+                return;
+            };
+            let mut result = Err("模型或偏好已变化，请重新选择。".to_owned());
+            owner.with_controller(|c| {
+                if c.source_id == original_source
+                    && c.language == original_language
+                    && c.catalog.snapshot(definition.id).as_ref() == Ok(&selected_model)
+                {
+                    result = owner.save_recognition_choice(c, definition.id.into(), code);
+                }
+            });
+            if let Err(error) = result {
+                self.notice(&error);
+            }
+        }
+        self.refresh();
+        owner.refresh();
+    }
+
     fn recheck_local(&self) -> bool {
         if !self.ready() || self.cloud_page() {
             return false;
@@ -402,13 +459,14 @@ impl Manager {
         let Some(c) = slot.as_ref() else {
             return;
         };
-        self.ivars().language.get().unwrap().setEnabled(ready);
-        let index = voiceport_core::language::index(&c.language) as isize;
         let language = self.ivars().language.get().unwrap();
-        if language.indexOfSelectedItem() != index {
-            language.selectItemAtIndex(index);
-        }
+        language.setEnabled(ready);
         let current = c.catalog.entries.iter().find(|e| e.id == c.source_id);
+        source_page::sync_language_menu(
+            language,
+            current.and_then(|entry| entry.current().ok()),
+            &c.language,
+        );
         let title = current.map(|e| e.title.as_str()).unwrap_or("尚不可用");
         if cloud_page {
             self.ivars().local_view.borrow_mut().take();
@@ -613,6 +671,7 @@ impl Manager {
             row.remove.setHidden(!own);
             row.primary
                 .setTitle(&NSString::from_str(match model.primary {
+                    PrimaryAction::Use if !compatible => "选兼容语言…",
                     PrimaryAction::Use if selected => "使用中",
                     PrimaryAction::Use => "使用",
                     PrimaryAction::ReadOnlyUnavailable => "只读",
@@ -621,7 +680,7 @@ impl Manager {
                     PrimaryAction::AwaitCatalog => "正在刷新…",
                 }));
             row.primary.setEnabled(match model.primary {
-                PrimaryAction::Use => view.ready && !selected && compatible,
+                PrimaryAction::Use => view.ready && (!selected || !compatible),
                 PrimaryAction::Download | PrimaryAction::Reinstall => can_write,
                 PrimaryAction::AwaitCatalog | PrimaryAction::ReadOnlyUnavailable => false,
             });

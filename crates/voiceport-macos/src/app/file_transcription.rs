@@ -227,6 +227,12 @@ impl Page {
     fn build(owner: &Delegate, bounds: NSRect) -> Self {
         let mtm = owner.mtm();
         let area = DropArea::build(owner, rect(0., 0., PAGE_WIDTH, PAGE_HEIGHT), true);
+        let batch_hint = owner.caption(
+            &area,
+            "批量转写须先选 VoicePort 本机模型。",
+            rect(24., 418., 524., 18.),
+        );
+        batch_hint.setAccessibilityIdentifier(Some(ns_string!("voiceport.file.batch-requirement")));
         let choose = owner.button(
             &area,
             "选择音频…",
