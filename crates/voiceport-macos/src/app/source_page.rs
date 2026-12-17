@@ -283,11 +283,10 @@ impl Page {
 
     pub(super) fn preview_source(&self, owner: &Delegate, id: &str) {
         self.refresh_from(owner);
-        if picker::select_id(&self.controls().source, id) {
-            self.refresh_from(owner);
-            if let Some(window) = self.window() {
-                window.makeFirstResponder(Some(&*self.controls().source));
-            }
+        picker::select_id(&self.controls().source, id);
+        self.refresh_from(owner);
+        if let Some(window) = self.window() {
+            window.makeFirstResponder(Some(&*self.controls().source));
         }
     }
 

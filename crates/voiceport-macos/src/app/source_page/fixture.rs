@@ -99,9 +99,17 @@ pub(in crate::app) fn native(mtm: MainThreadMarker) {
         "team-a"
     );
     page.preview_source(&owner, "absent-model");
+    assert_eq!(picker::selected_id(&controls.source), None);
+    assert!(!controls.apply.isEnabled() && page.ivars().draft.borrow().is_none());
     assert_eq!(
-        picker::selected_id(&controls.source).as_deref(),
-        Some("team-b")
+        owner
+            .ivars()
+            .controller
+            .borrow()
+            .as_ref()
+            .unwrap()
+            .source_id,
+        "team-a"
     );
     select("disabled");
     assert!(!controls.apply.isEnabled());
