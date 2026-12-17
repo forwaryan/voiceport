@@ -28,6 +28,8 @@ fn wait_for(fixture: &Fixture<'_>, expected: &str) -> Value {
 }
 
 pub(super) fn verify(fixture: &Fixture<'_>, folder: &Path) -> [Value; 6] {
+    #[cfg(target_arch = "aarch64")]
+    fixture.owner.verify_scheduled_update();
     let installed = folder.join("Applications/VoicePort.app");
     let (requests, received) = mpsc::channel();
     fixture

@@ -152,6 +152,11 @@ fn verify_workbench_actions(window: &NSWindow, page: &page::Page, idle: &UpdateV
 }
 
 impl Delegate {
+    #[cfg(target_arch = "aarch64")]
+    pub(in crate::app) fn verify_scheduled_update(&self) {
+        scheduled::verify(self.mtm());
+    }
+
     pub(in crate::app) fn verify_saved_conflict(&self, restore: impl FnOnce()) {
         {
             let mut update = self.ivars().update.borrow_mut();
@@ -218,8 +223,6 @@ impl Delegate {
         };
         if snapshot.phase == UpdateViewPhase::Idle {
             workbench_actions::verify(self.mtm());
-            #[cfg(target_arch = "aarch64")]
-            scheduled::verify(self.mtm());
         }
         unsafe { check.performClick(None) };
     }
