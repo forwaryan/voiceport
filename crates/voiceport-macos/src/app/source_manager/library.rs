@@ -193,11 +193,16 @@ impl Library {
         self.ivars().presentation.complete(token);
         self.ivars().editor.borrow_mut().take();
     }
-    fn edit(&self, index: Option<usize>, plugin: Manifest) {
+    fn edit(
+        &self,
+        index: Option<usize>,
+        plugin: Manifest,
+        preset: Option<crate::cloud_models::Preset>,
+    ) {
         let Some(token) = self.ivars().presentation.begin() else {
             return;
         };
-        let editor = editor::show(self, index, plugin, token);
+        let editor = editor::show(self, index, plugin, token, preset);
         *self.ivars().editor.borrow_mut() = Some(editor);
     }
     pub(super) fn ready(&self) -> bool {
@@ -261,13 +266,39 @@ impl Library {
         if !self.available() || !self.ready() {
             return;
         }
-        // A short routing sheet; explanations live in explicit help.
-        self.sheet("添加转写方式", "已有服务地址和模型？连接兼容 API。\n本地插件需要作者提供的 VoicePort .json 清单和已安装的适配器。\n要下载或导入语音模型，请关闭此窗口，到偏好设置的“语音模型…”操作。", &["连接兼容 API…", "导入本地插件…", "AI / Skill 帮助…", "取消"], |library, code| match code {
-            1000 => library.perform(Action::Add(crate::plugins::HTTP.into())),
-            1001 => library.import(),
-            1002 => library.ai_help(),
-            _ => {}
-        });
+        self.sheet(
+            "添加转写方式",
+            "连接转写 API，或导入插件作者提供的 VoicePort .json 清单。下载或导入本机模型请打开「语音模型」。",
+            &["连接转写 API…", "导入本地插件…", "AI / Skill 帮助…", "取消"],
+            |library, code| match code {
+                1000 => library.choose_api_configuration(),
+                1001 => library.import(),
+                1002 => library.ai_help(),
+                _ => {}
+            },
+        );
+    }
+    fn choose_api_configuration(&self) {
+        use crate::cloud_models::Preset;
+        self.sheet(
+            "连接转写 API",
+            "GPT Transcribe 预填 OpenAI 的地址和模型，使用独立 API 密钥与服务计费。兼容服务可填写基础 URL 或完整转写地址。",
+            &["GPT Transcribe…", "填写基础 URL…", "填写完整地址…", "取消"],
+            |library, code| {
+                let preset = match code {
+                    1000 => Some(Preset::GptTranscribe),
+                    1001 => Some(Preset::Compatible),
+                    1002 => None,
+                    _ => return,
+                };
+                if library.ready() {
+                    match library.store().plugin(crate::plugins::HTTP) {
+                        Ok(plugin) => library.edit(None, plugin, preset),
+                        Err(error) => library.set_notice(&error, true),
+                    }
+                }
+            },
+        );
     }
     fn ai_help(&self) {
         let cli_name = if voiceport_core::test_build::active() {
@@ -673,14 +704,14 @@ impl Library {
         }
         match action {
             Action::Add(id) => match self.store().plugin(&id) {
-                Ok(plugin) => self.edit(None, plugin),
+                Ok(plugin) => self.edit(None, plugin, None),
                 Err(e) => self.set_notice(&e, true),
             },
             Action::Edit(id) => {
                 let store = self.store();
                 if let Some(index) = store.sources.iter().position(|s| s.id == id) {
                     match store.plugin(&store.sources[index].plugin_id) {
-                        Ok(plugin) => self.edit(Some(index), plugin),
+                        Ok(plugin) => self.edit(Some(index), plugin, None),
                         Err(e) => self.set_notice(&e, true),
                     }
                 }

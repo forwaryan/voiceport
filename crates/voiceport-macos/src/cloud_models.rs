@@ -1,5 +1,5 @@
-//! Model-page presets for the existing HTTP adapter. These functions perform no I/O.
-use crate::plugins::{HTTP, Source, validate_endpoint};
+//! Source library presets for the existing HTTP adapter. These functions perform no I/O.
+use crate::plugins::validate_endpoint;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Preset {
@@ -23,12 +23,6 @@ impl Preset {
         match self {
             Self::GptTranscribe => "gpt-4o-transcribe",
             Self::Compatible => "",
-        }
-    }
-    pub(crate) fn description(self) -> &'static str {
-        match self {
-            Self::GptTranscribe => "选中后将音频发送给 OpenAI；使用独立 API 密钥及服务计费。",
-            Self::Compatible => "选中后将音频发送到你配置的服务；本地服务器可不填密钥。",
         }
     }
 }
@@ -70,19 +64,6 @@ pub(crate) fn editable_base(endpoint: &str) -> String {
         return url.as_str().trim_end_matches('/').into();
     }
     endpoint.into()
-}
-
-/// Display only destination origin; never echo a path/query supplied by a service.
-pub(crate) fn destination(source: &Source) -> String {
-    source
-        .config
-        .get("endpoint")
-        .and_then(|s| validate_endpoint(s).ok())
-        .map(|url| url.origin().ascii_serialization())
-        .unwrap_or_else(|| "地址需要修正".into())
-}
-pub(crate) fn is_http(source: &Source) -> bool {
-    source.plugin_id == HTTP
 }
 
 #[cfg(test)]

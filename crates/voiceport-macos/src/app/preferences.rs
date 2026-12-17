@@ -95,7 +95,7 @@ impl Delegate {
                 Self::build_output_preferences,
             ),
             (
-                144.,
+                106.,
                 "来源与模型",
                 ns_string!("voiceport.settings.sources"),
                 Self::build_source_preferences,
@@ -193,7 +193,17 @@ impl Delegate {
         mode.selectItemAtIndex(self.ivars().shortcut_mode.get().index());
         let _ = self.ivars().shortcut_mode_control.set(mode);
 
-        self.label(section, "听写快捷键", rect(16., 81., 275., 20.), 13.);
+        self.label(section, "听写快捷键", rect(16., 81., 96., 20.), 13.);
+        let help = self.button(
+            section,
+            "快捷键帮助…",
+            sel!(showShortcutHelp:),
+            108.,
+            78.,
+            110.,
+        );
+        help.setAccessibilityIdentifier(Some(ns_string!("voiceport.settings.shortcut.help")));
+        let _ = self.ivars().shortcut_help.set(help);
         let feedback = self.caption(
             section,
             "选择预设，或点自定义后试按组合键。",
@@ -308,14 +318,25 @@ impl Delegate {
         );
         let accessibility = self.button(
             section,
-            "前往授权",
+            "未授权 · 设置",
             sel!(requestAccessibility:),
             right - 116.,
             46.,
             116.,
         );
         pin_right(&accessibility);
+        accessibility.setAccessibilityLabel(Some(ns_string!("辅助功能未授权，前往系统设置")));
+        let status = self.label(section, "已授权", rect(right - 116., 52., 116., 20.), 13.);
+        status.setAlignment(NSTextAlignment::Right);
+        status.setAccessibilityElement(true);
+        status.setAccessibilityLabel(Some(ns_string!("辅助功能已授权")));
+        status.setHidden(true);
+        pin_right(&status);
         let _ = self.ivars().accessibility.set(accessibility);
+        let _ = self.ivars().accessibility_status.set(status);
+        if let Some(c) = self.ivars().controller.borrow().as_ref() {
+            self.refresh_accessibility_preference(c.accessibility_trusted());
+        }
         let prepare = self.button(
             section,
             "检查麦克风与语音权限…",
@@ -360,7 +381,7 @@ impl Delegate {
         .setAccessibilityIdentifier(Some(ns_string!("voiceport.settings.input.selfCheck")));
         self.button(
             &slots.input_device,
-            "麦克风设置…",
+            "麦克风…",
             sel!(microphoneSettings:),
             0.,
             0.,
@@ -372,54 +393,74 @@ impl Delegate {
 
     fn build_source_preferences(&self, section: &NSView) {
         let width = section.bounds().size.width;
-        self.label(section, "转写来源", rect(16., 88., 84., 20.), 13.);
-        let source = self.popup(
+        let current = self.label(
             section,
-            &[],
-            sel!(selectSource:),
-            rect(width - 248., 82., 232., 30.),
+            "当前来源：正在读取…",
+            rect(16., 42., width - 32., 22.),
+            13.,
         );
-        pin_right(&source);
-        source.setAccessibilityLabel(Some(ns_string!("转写来源")));
-        let _ = self.ivars().source.set(source);
-        let detail = self.caption(
-            section,
-            "正在检查已安装的模型…",
-            rect(16., 43., width - 32., 39.),
-        );
-        detail.setAutoresizingMask(Resize::ViewWidthSizable);
-        let _ = self.ivars().source_detail.set(detail);
-
-        let iv = self.ivars();
-        let mut x = 16.;
-        for (title, action, min_width, slot) in [
-            ("语音模型…", sel!(manageModels:), 96., &iv.manage_models),
-            ("刷新", sel!(refreshModels:), 58., &iv.refresh_models),
-            ("管理来源…", sel!(manageSources:), 104., &iv.manage_sources),
-            (
-                "测试各来源连通性与耗时…",
-                sel!(testSource:),
-                210.,
-                &iv.test_source,
-            ),
-        ] {
-            let button = self.button(section, title, action, x, 8., min_width);
-            // Native bezel and title metrics vary between macOS versions.
-            let width = button
-                .cell()
-                .unwrap()
-                .cellSize()
-                .width
-                .ceil()
-                .max(min_width);
-            button.setFrameSize(NSSize::new(width, button.frame().size.height));
-            x += width + 6.;
-            let _ = slot.set(button);
+        current.setAutoresizingMask(Resize::ViewWidthSizable);
+        current.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
+        current.setAccessibilityElement(true);
+        current.setAccessibilityIdentifier(Some(ns_string!("voiceport.settings.source.current")));
+        let _ = self.ivars().source_current.set(current);
+        if let Some(c) = self.ivars().controller.borrow().as_ref() {
+            self.refresh_source_preference(c);
         }
-        iv.manage_models
-            .get()
-            .unwrap()
-            .setAccessibilityIdentifier(Some(ns_string!("voiceport.models.open")));
+        let sources = self.button(section, "打开转写来源…", sel!(showSources:), 16., 8., 132.);
+        sources.setAccessibilityIdentifier(Some(ns_string!("voiceport.settings.source.open")));
+        let _ = self.ivars().open_sources.set(sources);
+        let models = self.button(section, "语音模型…", sel!(manageModels:), 154., 8., 100.);
+        models.setAccessibilityIdentifier(Some(ns_string!("voiceport.models.open")));
+        let _ = self.ivars().manage_models.set(models);
+    }
+
+    pub(super) fn refresh_source_preference(&self, c: &Controller) {
+        if let Some(label) = self.ivars().source_current.get() {
+            let title = c
+                .catalog
+                .entries
+                .iter()
+                .find(|entry| entry.id == c.source_id)
+                .map_or(c.source_id.as_str(), |entry| entry.title.as_str());
+            let current = NSString::from_str(&format!("当前来源：{title}"));
+            if *label.stringValue() != *current {
+                label.setStringValue(&current);
+                label.setAccessibilityLabel(Some(&current));
+                label.setToolTip(Some(&current));
+            }
+        }
+    }
+
+    pub(super) fn show_shortcut_help(&self) {
+        let Some(window) = self.ivars().window.get() else {
+            return;
+        };
+        if self.ivars().quitting.get() || window.attachedSheet().is_some() {
+            return;
+        }
+        let alert = NSAlert::new(self.mtm());
+        alert.setMessageText(ns_string!("重贴最近听写"));
+        let detail = if self.ivars().repaste_hotkey.borrow().is_some() {
+            ns_string!(
+                "在目标输入框放好光标或选区，再按 ⌃⌥⇧V 重贴最近听写。请检查原输入框里的文字。"
+            )
+        } else {
+            ns_string!("⌃⌥⇧V 未注册。可从菜单栏右键菜单复制最近听写，再手动粘贴。")
+        };
+        alert.setInformativeText(detail);
+        alert.addButtonWithTitle(ns_string!("好"));
+        alert.beginSheetModalForWindow_completionHandler(window, None);
+    }
+
+    pub(super) fn refresh_accessibility_preference(&self, trusted: bool) {
+        let iv = self.ivars();
+        if let (Some(button), Some(status)) =
+            (iv.accessibility.get(), iv.accessibility_status.get())
+        {
+            button.setHidden(trusted);
+            status.setHidden(!trusted);
+        }
     }
 }
 
@@ -508,22 +549,16 @@ pub(super) fn assert_layout(delegate: &Delegate, page: &NSView) -> Retained<NSSc
         assert_eq!(popup.frame().origin.x, mode.frame().origin.x);
         assert_eq!(popup.frame().size.width, mode.frame().size.width);
     }
-    assert_eq!(
-        iv.source.get().unwrap().frame().max().x,
-        mode.frame().max().x
-    );
+    let source_link = iv.open_sources.get().unwrap();
+    assert_eq!(source_link.action(), Some(sel!(showSources:)));
+    assert_eq!(identifier(source_link), "voiceport.settings.source.open");
     let slots = iv.settings_input_slots.get().unwrap();
     assert_row_spacing(&[
         iv.prepare_permissions.get().unwrap(),
         &slots.self_check,
         &slots.input_device,
     ]);
-    assert_row_spacing(&[
-        iv.manage_models.get().unwrap(),
-        iv.refresh_models.get().unwrap(),
-        iv.manage_sources.get().unwrap(),
-        iv.test_source.get().unwrap(),
-    ]);
+    assert_row_spacing(&[source_link, iv.manage_models.get().unwrap()]);
     assert_eq!(
         identifier(&slots.self_check),
         "voiceport.settings.input.selfCheckSlot"
@@ -541,7 +576,7 @@ pub(super) fn assert_layout(delegate: &Delegate, page: &NSView) -> Retained<NSSc
         ),
         (
             &slots.input_device,
-            "麦克风设置…",
+            "麦克风…",
             "voiceport.microphone.open",
             sel!(microphoneSettings:),
         ),
@@ -568,7 +603,6 @@ pub(super) fn assert_layout(delegate: &Delegate, page: &NSView) -> Retained<NSSc
     assert!(delegate.ivars().dictionary_settings.get().is_some());
     assert!(delegate.ivars().preset_settings.get().is_some());
     assert!(delegate.ivars().app_rules_settings.get().is_some());
-    assert!(delegate.ivars().manage_sources.get().is_some());
-    assert!(delegate.ivars().test_source.get().is_some());
+
     scroll
 }
