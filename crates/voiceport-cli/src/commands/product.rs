@@ -5,12 +5,16 @@ use std::{
 };
 use voiceport_control::{
     Action, AppRulesRequest, DictionaryImportMode, DictionaryRequest, FileFormat, FileRequest,
-    HistoryDelivery, HistoryRequest, MicrophoneRequest, ModelMutation, ModelPreview, ModelsRequest,
-    OutputRule, Page, PreferencesRequest, Response, ScenesRequest,
+    FirstRunCheck, FirstRunRequest, FirstRunStep, GuiJobsRequest, HistoryDelivery, HistoryRequest,
+    MicrophoneRequest, ModelMutation, ModelPreview, ModelsRequest, OutputRule, Page,
+    PreferencesRequest, Response, ScenesRequest, ShortcutRequest, UpdateRequest,
 };
 
 pub(super) const GROUPS: &[&str] = &[
     "preferences",
+    "shortcut",
+    "first-run",
+    "gui-jobs",
     "microphone",
     "models",
     "dictionary",
@@ -22,6 +26,28 @@ pub(super) const GROUPS: &[&str] = &[
 
 pub(super) fn parse(words: &[&str]) -> Result<Action, Response> {
     Ok(match words {
+        ["app", "update", rest @ ..] => Action::Update {
+            request: match rest {
+                ["plan"] => UpdateRequest::Plan,
+                ["auto-check"] => UpdateRequest::AutoCheck { enabled: None },
+                ["auto-check", enabled] => UpdateRequest::AutoCheck {
+                    enabled: Some(boolean(enabled)?),
+                },
+                ["download", id] => UpdateRequest::Download {
+                    check_id: id.parse().map_err(|_| invalid())?,
+                },
+                ["install", id, tail @ ..] if tail.is_empty() || *tail == ["--confirm-restart"] => {
+                    UpdateRequest::Install {
+                        download_id: id.parse().map_err(|_| invalid())?,
+                        confirm: !tail.is_empty(),
+                    }
+                }
+                ["cancel-auto-install", id] => UpdateRequest::CancelAutoInstall {
+                    download_id: id.parse().map_err(|_| invalid())?,
+                },
+                _ => return Err(invalid()),
+            },
+        },
         ["app", "capabilities"] => Action::Capabilities,
         ["app", "open", page] => Action::Open {
             page: match *page {
@@ -55,6 +81,53 @@ pub(super) fn parse(words: &[&str]) -> Result<Action, Response> {
         },
         ["preferences", rest @ ..] => Action::Preferences {
             request: preferences(rest)?,
+        },
+        ["gui-jobs", rest @ ..] => Action::GuiJobs {
+            request: gui_jobs(rest)?,
+        },
+        ["first-run", rest @ ..] => Action::FirstRun {
+            request: match rest {
+                ["status"] => FirstRunRequest::Status,
+                ["check-input"] => FirstRunRequest::CheckInput,
+                [check, "start"] => FirstRunRequest::Start {
+                    check: first_run_check(check)?,
+                },
+                [check, "result", operation] => FirstRunRequest::Result {
+                    check: first_run_check(check)?,
+                    operation: operation.parse().map_err(|_| invalid())?,
+                },
+                ["open", step] => FirstRunRequest::Open {
+                    step: match *step {
+                        "permissions" => FirstRunStep::Permissions,
+                        "input" => FirstRunStep::Input,
+                        "trial" => FirstRunStep::Trial,
+                        "practice" => FirstRunStep::Practice,
+                        _ => return Err(invalid()),
+                    },
+                },
+                _ => return Err(invalid()),
+            },
+        },
+        ["shortcut", rest @ ..] => Action::Shortcut {
+            request: match rest {
+                ["get"] => ShortcutRequest::Get,
+                ["validate", binding] if positional(binding) && binding.len() <= 96 => {
+                    ShortcutRequest::Validate {
+                        binding: (*binding).into(),
+                    }
+                }
+                ["set", binding, tail @ ..]
+                    if positional(binding)
+                        && binding.len() <= 96
+                        && (tail.is_empty() || tail == ["--confirm"]) =>
+                {
+                    ShortcutRequest::Set {
+                        binding: (*binding).into(),
+                        confirm: !tail.is_empty(),
+                    }
+                }
+                _ => return Err(invalid()),
+            },
         },
         ["microphone", "open"] => Action::Open {
             page: Page::Microphone,
@@ -121,6 +194,92 @@ pub(super) fn parse(words: &[&str]) -> Result<Action, Response> {
         },
         _ => return Err(invalid()),
     })
+}
+
+fn first_run_check(value: &str) -> Result<FirstRunCheck, Response> {
+    match value {
+        "trial" => Ok(FirstRunCheck::Trial),
+        "practice" => Ok(FirstRunCheck::Practice),
+        _ => Err(invalid()),
+    }
+}
+
+fn gui_jobs(words: &[&str]) -> Result<GuiJobsRequest, Response> {
+    use GuiJobsRequest::*;
+    if words == ["list"] {
+        return Ok(List);
+    }
+    let [verb, instance, rest @ ..] = words else {
+        return Err(invalid());
+    };
+    let instance = instance.parse().map_err(|_| invalid())?;
+    let generation = |value: &str| value.parse().ok().filter(|n| *n > 0).ok_or_else(invalid);
+    Ok(match (*verb, rest) {
+        ("batch-retry", [batch, revision, tail @ ..]) if matches!(tail, [] | ["--confirm"]) => {
+            BatchRetry {
+                instance,
+                batch: batch.parse().map_err(|_| invalid())?,
+                revision: revision.parse().map_err(|_| invalid())?,
+                confirm: !tail.is_empty(),
+            }
+        }
+        ("dictation-result", [g, tail @ ..]) if tail.is_empty() || *tail == ["--original"] => {
+            DictationResult {
+                instance,
+                generation: generation(g)?,
+                original: !tail.is_empty(),
+            }
+        }
+        ("dictation-retry", [g, tail @ ..]) if recovery_flags(tail) => DictationRetry {
+            instance,
+            generation: generation(g)?,
+            confirm: tail.contains(&"--confirm"),
+            accept_upload: tail.contains(&"--accept-upload"),
+        },
+        ("dictation-fragment", [g, token, tail @ ..])
+            if positional(token) && recovery_flags(tail) =>
+        {
+            DictationFragment {
+                instance,
+                generation: generation(g)?,
+                token: (*token).into(),
+                confirm: tail.contains(&"--confirm"),
+                accept_upload: tail.contains(&"--accept-upload"),
+            }
+        }
+        ("file-status", [operation, g]) if positional(operation) => FileStatus {
+            instance,
+            operation: (*operation).into(),
+            generation: generation(g)?,
+        },
+        ("file-result", [operation, g]) if positional(operation) => FileResult {
+            instance,
+            operation: (*operation).into(),
+            generation: generation(g)?,
+        },
+        ("file-retry", [operation, g, tail @ ..])
+            if positional(operation) && recovery_flags(tail) =>
+        {
+            FileRetry {
+                instance,
+                operation: (*operation).into(),
+                generation: generation(g)?,
+                confirm: tail.contains(&"--confirm"),
+                accept_upload: tail.contains(&"--accept-upload"),
+            }
+        }
+        _ => return Err(invalid()),
+    })
+}
+
+fn recovery_flags(words: &[&str]) -> bool {
+    matches!(
+        words,
+        [] | ["--confirm"]
+            | ["--accept-upload"]
+            | ["--confirm", "--accept-upload"]
+            | ["--accept-upload", "--confirm"]
+    )
 }
 
 fn positional(value: &str) -> bool {
@@ -371,6 +530,25 @@ fn scenes(words: &[&str]) -> Result<ScenesRequest, Response> {
                 confirm: !rest.is_empty(),
             }
         }
+        ["preview", name] if positional(name) => Preview {
+            name: (*name).into(),
+        },
+        ["apply-plan", operation, rest @ ..]
+            if positional(operation)
+                && matches!(
+                    rest,
+                    [] | ["--confirm"]
+                        | ["--accept-upload"]
+                        | ["--confirm", "--accept-upload"]
+                        | ["--accept-upload", "--confirm"]
+                ) =>
+        {
+            ApplyPlan {
+                operation: (*operation).into(),
+                confirm: rest.contains(&"--confirm"),
+                accept_upload: rest.contains(&"--accept-upload"),
+            }
+        }
         ["apply", name] if positional(name) => Apply {
             name: (*name).into(),
         },
@@ -399,6 +577,25 @@ fn app_rules(words: &[&str]) -> Result<AppRulesRequest, Response> {
         ("remove", [id]) if !id.is_empty() => Remove {
             bundle_id: (*id).into(),
         },
+        ("preview", []) => Preview { bundle_id: None },
+        ("preview", [id]) if positional(id) => Preview {
+            bundle_id: Some((*id).into()),
+        },
+        ("local-source", [id]) if positional(id) => LocalSource {
+            bundle_id: (*id).into(),
+        },
+        ("local-source", [id, scene, value, rest @ ..])
+            if positional(id)
+                && positional(scene)
+                && (rest.is_empty() || *rest == ["--confirm"]) =>
+        {
+            SetLocalSource {
+                bundle_id: (*id).into(),
+                scene: (*scene).into(),
+                enabled: boolean(value)?,
+                confirm: !rest.is_empty(),
+            }
+        }
         ("match", []) => Match { bundle_id: None },
         ("match", [id]) if !id.is_empty() => Match {
             bundle_id: Some((*id).into()),

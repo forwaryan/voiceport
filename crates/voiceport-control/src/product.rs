@@ -43,6 +43,113 @@ pub enum PreferencesRequest {
 
 #[derive(Deserialize, Serialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub enum GuiJobsRequest {
+    List,
+    BatchRetry {
+        instance: super::trace::TraceId,
+        batch: super::trace::TraceId,
+        revision: super::trace::TraceId,
+        confirm: bool,
+    },
+    DictationResult {
+        instance: super::trace::TraceId,
+        generation: u64,
+        original: bool,
+    },
+    DictationRetry {
+        instance: super::trace::TraceId,
+        generation: u64,
+        confirm: bool,
+        accept_upload: bool,
+    },
+    DictationFragment {
+        instance: super::trace::TraceId,
+        generation: u64,
+        token: String,
+        confirm: bool,
+        accept_upload: bool,
+    },
+    FileStatus {
+        instance: super::trace::TraceId,
+        operation: String,
+        generation: u64,
+    },
+    FileResult {
+        instance: super::trace::TraceId,
+        operation: String,
+        generation: u64,
+    },
+    FileRetry {
+        instance: super::trace::TraceId,
+        operation: String,
+        generation: u64,
+        confirm: bool,
+        accept_upload: bool,
+    },
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub enum UpdateRequest {
+    Plan,
+    AutoCheck {
+        enabled: Option<bool>,
+    },
+    Download {
+        check_id: super::trace::TraceId,
+    },
+    Install {
+        download_id: super::trace::TraceId,
+        confirm: bool,
+    },
+    CancelAutoInstall {
+        download_id: super::trace::TraceId,
+    },
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub enum FirstRunRequest {
+    Status,
+    CheckInput,
+    Open {
+        step: FirstRunStep,
+    },
+    Start {
+        check: FirstRunCheck,
+    },
+    Result {
+        check: FirstRunCheck,
+        operation: super::trace::TraceId,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FirstRunCheck {
+    Trial,
+    Practice,
+}
+
+#[derive(Clone, Copy, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FirstRunStep {
+    Permissions,
+    Input,
+    Trial,
+    Practice,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ShortcutRequest {
+    Get,
+    Validate { binding: String },
+    Set { binding: String, confirm: bool },
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum MicrophoneRequest {
     List,
     Status,
@@ -157,10 +264,31 @@ pub enum OutputRule {
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum AppRulesRequest {
     List,
-    Enable { enabled: bool },
-    Set { bundle_id: String, scene: String },
-    Remove { bundle_id: String },
-    Match { bundle_id: Option<String> },
+    Enable {
+        enabled: bool,
+    },
+    Set {
+        bundle_id: String,
+        scene: String,
+    },
+    Remove {
+        bundle_id: String,
+    },
+    Match {
+        bundle_id: Option<String>,
+    },
+    Preview {
+        bundle_id: Option<String>,
+    },
+    LocalSource {
+        bundle_id: String,
+    },
+    SetLocalSource {
+        bundle_id: String,
+        scene: String,
+        enabled: bool,
+        confirm: bool,
+    },
 }
 
 #[derive(Deserialize, Serialize)]
@@ -179,6 +307,14 @@ pub enum ScenesRequest {
     },
     Apply {
         name: String,
+    },
+    Preview {
+        name: String,
+    },
+    ApplyPlan {
+        operation: String,
+        confirm: bool,
+        accept_upload: bool,
     },
 }
 

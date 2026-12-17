@@ -10,11 +10,12 @@ use std::{
     time::{Duration, Instant},
 };
 use voiceport_control::{
-    Response,
+    FirstRunCheck, Response,
     readiness::{self, Hotkey, Permission},
 };
 
 mod field;
+mod operations;
 mod practice;
 
 use practice::Practice;
@@ -22,7 +23,8 @@ use practice::Practice;
 const CHECKS_HEIGHT: f64 = 500.;
 const LOCAL_HEIGHT: f64 = 170.;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 enum LoginFile {
     Present,
     Missing,
@@ -136,6 +138,8 @@ pub(super) struct Panel {
     field: Retained<NSTextView>,
     result: Retained<NSTextField>,
     updated: Cell<Option<Instant>>,
+    input_check: Cell<Option<Result<(), &'static str>>>,
+    checks: operations::Checks,
 }
 
 impl Panel {
@@ -303,6 +307,8 @@ impl Panel {
             field,
             result,
             updated: Cell::new(None),
+            input_check: Cell::new(None),
+            checks: operations::Checks::default(),
         }
     }
 
@@ -478,6 +484,7 @@ impl Panel {
 
     fn check_input(&self) -> Result<(), &'static str> {
         let result = field::check(&self.field);
+        self.input_check.set(Some(result));
         let message = match result {
             Ok(()) => "通过 · 样例插入 A 与 B 之间，仅写入一次。模拟光标移动时已停止。".into(),
             Err(reason) => format!("自检未通过 · {reason}"),
@@ -534,6 +541,7 @@ impl Delegate {
         if !panel.is_own_window(notification) {
             return false;
         }
+        self.with_controller(|c| panel.checks.cancel(c));
         self.first_run_practice_lost_focus("");
         panel.practice.notice.set(None);
         self.with_controller(Controller::close_first_run_trial);
@@ -565,9 +573,17 @@ impl Delegate {
                 TrialAction::Wait(_) => {}
                 TrialAction::Stop => c.stop(),
                 TrialAction::Start => {
+                    if !panel.checks.allow_native_start(
+                        c,
+                        FirstRunCheck::Trial,
+                        self.ivars().shortcut_mode.get(),
+                    ) {
+                        return;
+                    }
                     if let Err(reason) = start_trial(c) {
                         repair = Some(TrialAction::Models(reason));
                     }
+                    panel.checks.native_started(c, FirstRunCheck::Trial);
                 }
                 _ => {
                     c.close_first_run_trial();
@@ -599,6 +615,62 @@ impl Delegate {
         let _ = panel.check_input();
     }
 
+    fn first_run_readiness(
+        &self,
+        c: &Controller,
+        microphone: &str,
+        speech: &str,
+        trusted: bool,
+    ) -> readiness::Readiness {
+        let bundle = NSBundle::mainBundle().bundlePath().to_string();
+        let pid = std::process::id();
+        let status = Response::ok(serde_json::json!({
+            "bundle_path": bundle, "pid": pid, "source": c.source_id,
+            "permissions": {"microphone": microphone, "speech": speech, "accessibility": trusted},
+            "hotkey": {"registration": self.hotkey_registration()},
+            "input": {"automatic": c.automatic},
+        }));
+        readiness::assess(Path::new(&bundle), Some(pid), &status)
+    }
+
+    pub(super) fn first_run_snapshot(&self, c: &Controller) -> Response {
+        use serde_json::json;
+        let (microphone, speech) = c.capture_permission_status();
+        let panel = self.ivars().first_run.get();
+        let trial = c.first_run_trial();
+        let login = (c.source_id == CHATGPT)
+            .then(|| LoginFile::read(voiceport_core::auth::default_path().ok().as_deref()));
+        Response::ok(json!({
+            "pid": std::process::id(), "source": c.source_id,
+            "source_configured": c.catalog.snapshot(&c.source_id).is_ok(), "login_file_metadata": login,
+            "readiness": self.first_run_readiness(c, microphone, speech, c.accessibility_trusted()),
+            "checks": {
+                "trial": panel.and_then(|panel| panel.checks.snapshot(c, FirstRunCheck::Trial, None)),
+                "practice": panel.and_then(|panel| panel.checks.snapshot(c, FirstRunCheck::Practice, None)),
+            },
+            "native_input": panel.and_then(|panel| panel.input_check.get()).map(|result| match result {
+                Ok(()) => json!({"state": "passed"}),
+                Err(reason) => json!({"state": "failed", "reason": reason}),
+            }),
+            "trial": {"local_source_selected": selected_local(c),
+                "state": trial.map(|_| control::phase(c.state.phase)),
+                "text_available": trial.is_some_and(|text| !text.trim().is_empty())},
+            "practice": {"running": panel.is_some_and(|panel| panel.practice.is_running()),
+                "notice": panel.and_then(|panel| panel.practice.notice.get())},
+        }))
+    }
+
+    pub(super) fn check_isolated_input(&self) -> Response {
+        let field =
+            NSTextView::initWithFrame(NSTextView::alloc(self.mtm()), rect(0., 0., 300., 48.));
+        let (mut response, state) = match field::check(&field) {
+            Ok(()) => (Response::ok(serde_json::Value::Null), "passed"),
+            Err(reason) => (Response::error("input_self_check_failed", reason), "failed"),
+        };
+        response.data = serde_json::json!({"scope": "isolated_app_text_view", "state": state});
+        response
+    }
+
     pub(super) fn refresh_first_run(&self, c: &Controller, trusted: bool) {
         let Some(panel) = self
             .ivars()
@@ -618,15 +690,7 @@ impl Delegate {
         }
         panel.updated.set(Some(now));
         let (microphone, speech) = c.capture_permission_status();
-        let bundle = NSBundle::mainBundle().bundlePath().to_string();
-        let pid = std::process::id();
-        let status = Response::ok(serde_json::json!({
-            "bundle_path": bundle, "pid": pid, "source": c.source_id,
-            "permissions": {"microphone": microphone, "speech": speech, "accessibility": trusted},
-            "hotkey": {"registration": self.hotkey_registration()},
-            "input": {"automatic": c.automatic},
-        }));
-        let readiness = readiness::assess(Path::new(&bundle), Some(pid), &status);
+        let readiness = self.first_run_readiness(c, microphone, speech, trusted);
         let login = if c.source_id == CHATGPT {
             LoginFile::read(voiceport_core::auth::default_path().ok().as_deref())
         } else {

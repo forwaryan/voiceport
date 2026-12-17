@@ -5,7 +5,7 @@ use crate::{
     controller::AudioFixtureAsr,
     hotkey::{HotKeyEvent, KeyPress, Stroke},
 };
-use voiceport_control::{Action, Page, transport};
+use voiceport_control::{Action, FirstRunRequest, Page, trace::TraceId, transport};
 
 pub(in crate::app::first_run) fn run(
     delegate: &Delegate,
@@ -28,6 +28,31 @@ pub(in crate::app::first_run) fn run(
     practice.fixture_focused.set(Some(true));
 
     let cli = |action, args: &[&str], exit| control(delegate, &socket, action, args, exit);
+    let check_verb = |check| match check {
+        FirstRunCheck::Trial => "trial",
+        FirstRunCheck::Practice => "practice",
+    };
+    let start_check = |check, exit| {
+        cli(
+            Action::FirstRun {
+                request: FirstRunRequest::Start { check },
+            },
+            &["first-run", check_verb(check), "start"],
+            exit,
+        )
+    };
+    let read_check = |check, id: &str, exit| {
+        cli(
+            Action::FirstRun {
+                request: FirstRunRequest::Result {
+                    check,
+                    operation: id.parse::<TraceId>().unwrap(),
+                },
+            },
+            &["first-run", check_verb(check), "result", id],
+            exit,
+        )
+    };
     let start_cli = |exit| {
         cli(
             Action::DictationStart {
@@ -172,6 +197,12 @@ pub(in crate::app::first_run) fn run(
     focus();
 
     backend.set_authorized(false);
+    let before_denied = backend.counts();
+    assert_eq!(
+        start_check(FirstRunCheck::Trial, 1).error.unwrap().code,
+        "permission_required"
+    );
+    assert_eq!(backend.counts(), before_denied);
     down(); // Stale ready UI cannot request a permission or start capture.
     up();
     render();
@@ -203,6 +234,79 @@ pub(in crate::app::first_run) fn run(
     assert_eq!(backend.counts(), before);
     asr.assert_no_job();
 
+    let run_trial = |outcome, phase, expected, text_available| {
+        let before = backend.counts();
+        let trial = start_check(FirstRunCheck::Trial, 0);
+        let id = trial.data["operation"].as_str().unwrap();
+        assert_eq!(trial.data["state"], "awaiting_native_start");
+        assert_eq!(read_check(FirstRunCheck::Trial, id, 0).data, trial.data);
+        assert_eq!(
+            read_check(FirstRunCheck::Practice, id, 6)
+                .error
+                .unwrap()
+                .code,
+            "not_found"
+        );
+        assert_eq!(
+            start_check(FirstRunCheck::Practice, 4).error.unwrap().code,
+            "busy"
+        );
+        assert_eq!(backend.counts(), before);
+        asr.assert_no_job();
+        unsafe { panel.trial.performClick(None) };
+        wait(Phase::Recording, &|c| c.capture_level().is_some());
+        let active = read_check(FirstRunCheck::Trial, id, 0);
+        assert_eq!(active.data["state"], "recording");
+        let generation = active.data["generation"].as_u64().unwrap();
+        unsafe { panel.trial.performClick(None) };
+        wait(Phase::Transcribing, &|c| !c.finalizing_capture());
+        asr.take_live_local(generation, true);
+        asr.send_result(generation, outcome);
+        wait(phase, &|c| !c.audio_input_busy());
+        let finished = read_check(FirstRunCheck::Trial, id, 0);
+        assert_eq!(finished.data["state"], expected);
+        assert_eq!(finished.data["text_available_in_panel"], text_available);
+        assert!(
+            !finished
+                .data
+                .to_string()
+                .contains("Synthetic operation trial")
+        );
+        id.to_owned()
+    };
+    run_trial(Ok(""), Phase::Ready, "empty", false);
+    run_trial(
+        Err("Synthetic operation trial failure"),
+        Phase::Failed,
+        "failed",
+        false,
+    );
+    let trial_id = run_trial(
+        Ok("Synthetic operation trial"),
+        Phase::Ready,
+        "passed",
+        true,
+    );
+    assert_eq!(result(), "Synthetic operation trial");
+
+    iv.shortcut_mode.set(ShortcutMode::Hold);
+    let stale = start_check(FirstRunCheck::Practice, 0);
+    iv.shortcut_mode.set(ShortcutMode::Toggle);
+    render();
+    focus();
+    tap();
+    assert_eq!(
+        read_check(
+            FirstRunCheck::Practice,
+            stale.data["operation"].as_str().unwrap(),
+            0
+        )
+        .data["state"],
+        "configuration_changed"
+    );
+    asr.assert_no_job();
+    let before = backend.counts();
+
     for mode in [ShortcutMode::Hold, ShortcutMode::Toggle] {
         iv.shortcut_mode.set(mode);
         render();
@@ -218,12 +322,21 @@ pub(in crate::app::first_run) fn run(
             assert_eq!(backend.counts(), before);
             asr.assert_no_job();
         }
+        let before_handoff = backend.counts();
+        let operation = start_check(FirstRunCheck::Practice, 0);
+        let id = operation.data["operation"].as_str().unwrap();
+        assert_eq!(operation.data["state"], "awaiting_native_start");
+        assert_eq!(backend.counts(), before_handoff);
+        asr.assert_no_job();
         focus();
         down();
         assert_phase(delegate, Phase::Permissions);
         render();
         assert!(!panel.trial.isEnabled() && !practice.cancel.isHidden());
         let generation = recording();
+        let active = read_check(FirstRunCheck::Practice, id, 0);
+        assert_eq!(active.data["state"], "recording");
+        assert_eq!(active.data["generation"], generation);
         key(NSEventType::KeyDown, true);
         down();
         assert_phase(delegate, Phase::Recording);
@@ -243,6 +356,29 @@ pub(in crate::app::first_run) fn run(
         asr.send_result(generation, Ok("Synthetic practice result"));
         wait(Phase::Ready, &|c| !c.audio_input_busy());
         assert_eq!(result(), "Synthetic practice result");
+        let passed = read_check(FirstRunCheck::Practice, id, 0);
+        assert_eq!(passed.data["state"], "passed");
+        assert_eq!(passed.data["text_available_in_panel"], true);
+        assert!(
+            !passed
+                .data
+                .to_string()
+                .contains("Synthetic practice result")
+        );
+        let states = cli(
+            Action::FirstRun {
+                request: FirstRunRequest::Status,
+            },
+            &["first-run", "status"],
+            0,
+        );
+        assert_eq!(states.data["checks"]["practice"], passed.data);
+        assert_eq!(states.data["checks"]["trial"]["operation"], trial_id);
+        assert_eq!(states.data["checks"]["trial"]["state"], "passed");
+        assert_eq!(
+            states.data["checks"]["trial"]["text_available_in_panel"],
+            false
+        );
         assert!(
             status().contains("练习完成") && practice.cancel.isHidden() && panel.trial.isEnabled()
         );
@@ -264,6 +400,8 @@ pub(in crate::app::first_run) fn run(
     );
 
     // Native button activation starts Toggle. The cancel button remains reachable during capture.
+    let operation = start_check(FirstRunCheck::Practice, 0);
+    let cancel_id = operation.data["operation"].as_str().unwrap();
     unsafe { practice.button.performClick(None) };
     let interrupted = recording();
     let (incoming, token) = asr.take_live_local(interrupted, false);
@@ -280,6 +418,13 @@ pub(in crate::app::first_run) fn run(
     asr.stale_reply(interrupted);
     idle();
     assert!(status().contains("已取消练习") && !result().contains("Late"));
+    assert_eq!(
+        read_check(FirstRunCheck::Practice, cancel_id, 0).data["state"],
+        "cancelled"
+    );
+    println!(
+        "PASS first-run trial and practice receipts, exact operation, native start, result isolation, configuration change and cancellation"
+    );
     focus();
     window.sendEvent(&old_down);
     assert_phase(delegate, Phase::Idle);

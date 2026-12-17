@@ -77,6 +77,96 @@ fn delayed_result(
     Ok(text)
 }
 
+impl Delegate {
+    pub(in crate::app) fn select_cli_file_fixture(&self, paths: &[&Path]) {
+        use crate::local_models::{Entry, Model, ModelKind, SessionSource, WHISPER};
+        let page = self.file_page_with_bounds(rect(0., 0., PAGE_WIDTH, PAGE_HEIGHT));
+        page.fixture.borrow_mut().replace(FixtureChoices::default());
+        self.with_controller(|c| {
+            page.refresh(c);
+            c.language = "en".into();
+            if paths.len() == 1 {
+                c.file_jobs.use_test_transcriber(known_failure);
+            } else {
+                c.source_id = WHISPER.into();
+                c.catalog.entries.push(Entry {
+                    id: WHISPER.into(),
+                    title: "Synthetic local model".into(),
+                    detail: String::new(),
+                    source: Ok(SessionSource::Local(Model {
+                        kind: ModelKind::Whisper,
+                        managed: false,
+                        directory: paths[0].parent().unwrap().to_owned(),
+                        runtime: PathBuf::new(),
+                        encoder: PathBuf::new(),
+                        decoder: PathBuf::new(),
+                        joiner: None,
+                        tokens: PathBuf::new(),
+                    })),
+                });
+                c.file_jobs.use_test_transcriber(|_, audio, cancel, _| {
+                    match fs::read(audio).unwrap().last() {
+                        Some(127) => {
+                            return Err(service::Error::new(
+                                "transcription_error",
+                                "合成来源失败。",
+                            ));
+                        }
+                        Some(126) => {
+                            let deadline = Instant::now() + Duration::from_secs(5);
+                            while !cancel.is_cancelled() {
+                                assert!(Instant::now() < deadline);
+                                std::thread::sleep(Duration::from_millis(4));
+                            }
+                        }
+                        _ => {}
+                    }
+                    Ok(FileTranscript::plain(TEXT))
+                });
+                page.prepare_sources(c);
+            }
+            page.refresh(c);
+        });
+        let urls: Vec<_> = paths
+            .iter()
+            .map(|path| NSURL::fileURLWithPath(&NSString::from_str(path.to_str().unwrap())))
+            .collect();
+        page.finish_open(self, &NSArray::from_retained_slice(&urls));
+        assert!(page.start.isEnabled());
+    }
+
+    pub(in crate::app) fn start_cli_file_fixture(&self) {
+        self.ivars().file_page.get().unwrap().start(self);
+    }
+
+    pub(in crate::app) fn cancel_cli_batch_fixture(&self) {
+        let page = self.ivars().file_page.get().unwrap();
+        self.with_controller(|c| {
+            page.batch
+                .borrow_mut()
+                .as_mut()
+                .unwrap()
+                .cancel(&mut c.file_jobs)
+        });
+    }
+
+    pub(in crate::app) fn complete_cli_file_fixture(&self) {
+        let page = self.ivars().file_page.get().unwrap();
+        self.with_controller(|c| {
+            if page.batch.borrow().is_some() {
+                c.file_jobs.use_test_transcriber(|plan, audio, _, _| {
+                    assert_eq!(plan.target.destination, service::Destination::OnDevice);
+                    assert_eq!(plan.target.language, "en");
+                    assert_eq!(fs::read(audio).unwrap().last(), Some(&127));
+                    Ok(FileTranscript::plain(TEXT))
+                });
+            } else {
+                c.file_jobs.use_test_transcriber(transcribe);
+            }
+        });
+    }
+}
+
 fn drop_item(url: &NSURL) -> Retained<NSPasteboardItem> {
     let item = NSPasteboardItem::new();
     assert!(

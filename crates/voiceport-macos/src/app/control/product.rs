@@ -11,17 +11,42 @@ use crate::{
     dictation_workflows::{Preset, Workflows},
     local_models::SessionSource,
     model_library::ALL_MODELS as MODELS,
-    shortcut::ShortcutMode,
+    shortcut::{Shortcut, ShortcutMode},
 };
 use objc2::DefinedClass;
+use objc2_foundation::NSBundle;
 use serde_json::{Value, json};
 use voiceport_control::{
-    AppRulesRequest, DictionaryRequest, MicrophoneRequest, OutputRule, Page, PreferencesRequest,
-    RecordingMode, ScenesRequest, TranscriptionState,
+    AppRulesRequest, DictionaryRequest, FirstRunCheck, FirstRunStep, MicrophoneRequest, OutputRule,
+    Page, PreferencesRequest, RecordingMode, ScenesRequest, ShortcutRequest, TranscriptionState,
+    UpdateRequest,
 };
+
+pub(super) struct ScenePlan {
+    id: String,
+    preset: Preset,
+    source: SessionSource,
+    app_rules_enabled: bool,
+    expires: std::time::Instant,
+}
+
+impl ScenePlan {
+    fn snapshot(&self, state: &str) -> Value {
+        let destination = Destination::for_session(&self.source);
+        json!({
+            "operation": self.id, "state": state, "scene": self.preset,
+            "destination": destination.summary(), "destination_details": destination.details(),
+            "requires_accept_upload": destination.requires_confirmation(),
+            "suspends_app_matching": self.app_rules_enabled,
+        })
+    }
+}
 
 pub(super) enum Window {
     Page(Page),
+    FirstRun(FirstRunStep),
+    FirstRunStart(FirstRunCheck),
+    Update(UpdateRequest),
     ApplyScene(String),
 }
 
@@ -34,6 +59,28 @@ impl Delegate {
             Window::ApplyScene(name) => {
                 pending.respond(user_action(Page::Scenes, "confirm_scene_destination"));
                 self.confirm_named_scene(&name);
+                return;
+            }
+            Window::Update(request) => {
+                pending.respond(self.control_update(request));
+                return;
+            }
+            Window::FirstRunStart(check) => {
+                pending.respond(self.start_first_run_check(check));
+                return;
+            }
+            Window::FirstRun(step) => {
+                self.show_first_run_checks();
+                let next = match step {
+                    FirstRunStep::Permissions => "review_and_use_native_permission_controls",
+                    FirstRunStep::Input => "click_run_input_check_in_self_check_panel",
+                    FirstRunStep::Trial => "start_and_stop_transcription_trial_with_microphone",
+                    FirstRunStep::Practice => "focus_practice_control_and_press_space",
+                };
+                let mut response = user_action(Page::FirstRun, next);
+                response.data["step"] = json!(step);
+                response.data["readback"] = json!("first-run status");
+                pending.respond(response);
                 return;
             }
             Window::Page(page) => page,
@@ -112,6 +159,64 @@ impl Delegate {
             }
         };
         pending.respond(response);
+    }
+
+    pub(super) fn control_shortcut(&self, request: ShortcutRequest, locked: bool) -> Response {
+        let binding = |shortcut: Shortcut| {
+            json!({
+                "label": shortcut.label(), "key_code": shortcut.key_code(),
+                "modifiers": shortcut.modifiers(),
+            })
+        };
+        let current = || {
+            json!({
+                "binding": binding(self.ivars().shortcut_binding.get()),
+                "registration": self.hotkey_registration(),
+                "presets": {
+                    "default": binding(Shortcut::DEFAULT),
+                    "alternative": binding(Shortcut::ALTERNATIVE),
+                },
+            })
+        };
+        let (input, confirm) = match request {
+            ShortcutRequest::Get => return Response::ok(current()),
+            ShortcutRequest::Validate { binding } => (binding, None),
+            ShortcutRequest::Set { binding, confirm } => (binding, Some(confirm)),
+        };
+        let failure = |code, message| {
+            let mut response = err(code, message);
+            response.data = current();
+            response
+        };
+        let candidate = match Shortcut::parse_binding(&input) {
+            Ok(candidate) => candidate,
+            Err(message) => return failure("invalid_request", message),
+        };
+        let Some(confirm) = confirm else {
+            let mut data = current();
+            data["candidate"] = binding(candidate);
+            data["state"] = json!("validated");
+            return Response::ok(data);
+        };
+        if !confirm {
+            let mut response = failure(
+                "confirmation_required",
+                "Confirm the shortcut change with --confirm.",
+            );
+            response.data["candidate"] = binding(candidate);
+            return response;
+        }
+        if locked {
+            return failure("busy", "The current App operation blocks shortcut changes.");
+        }
+        match self.finish_shortcut_change(Some(candidate)) {
+            Ok(()) => {
+                let mut data = current();
+                data["state"] = json!("applied");
+                Response::ok(data)
+            }
+            Err(message) => failure("shortcut_registration_failed", &message),
+        }
     }
 
     pub(super) fn control_preferences(
@@ -363,6 +468,50 @@ impl Delegate {
     ) -> Response {
         match request {
             AppRulesRequest::List => return Response::ok(json!(c.workflows.app_rules)),
+            AppRulesRequest::Preview { bundle_id } => {
+                return app_rule_preview(c, bundle_id.as_deref());
+            }
+            AppRulesRequest::LocalSource { bundle_id } => {
+                return app_rule_local_source(c, &bundle_id);
+            }
+            AppRulesRequest::SetLocalSource {
+                bundle_id,
+                scene,
+                enabled,
+                confirm,
+            } => {
+                let failure = |code, message| {
+                    let mut reply = err(code, message);
+                    reply.data = app_rule_local_source(c, &bundle_id).data;
+                    reply
+                };
+                if !confirm {
+                    return failure(
+                        "confirmation_required",
+                        "Confirm the local-model preference for this bundle and scene with --confirm.",
+                    );
+                }
+                let mut next = c.workflows.clone();
+                if let Err(message) = next.app_rules.set_local_source(
+                    &bundle_id,
+                    &scene,
+                    enabled,
+                    &next.presets,
+                    &c.catalog,
+                ) {
+                    return failure("invalid_config", &message);
+                }
+                if std::time::Instant::now() >= deadline {
+                    return failure(
+                        "timeout",
+                        "Request expired before saving the local-model preference.",
+                    );
+                }
+                return match self.commit_workflows(c, next) {
+                    Ok(()) => app_rule_local_source(c, &bundle_id),
+                    Err(message) => err("invalid_config", &message),
+                };
+            }
             AppRulesRequest::Match { bundle_id } => {
                 let rules = &c.workflows.app_rules;
                 let (selection, scene) =
@@ -402,7 +551,7 @@ impl Delegate {
                     return missing();
                 }
             }
-            AppRulesRequest::List | AppRulesRequest::Match { .. } => unreachable!(),
+            _ => unreachable!("readback and opted-in writes return earlier"),
         }
         if std::time::Instant::now() >= deadline {
             return err(
@@ -416,7 +565,12 @@ impl Delegate {
         Response::ok(json!(c.workflows.app_rules))
     }
 
-    pub(super) fn control_scenes(&self, c: &mut Controller, request: ScenesRequest) -> Response {
+    pub(super) fn control_scenes(
+        &self,
+        control: &mut Control,
+        c: &mut Controller,
+        request: ScenesRequest,
+    ) -> Response {
         let mut next = c.workflows.clone();
         match request {
             ScenesRequest::List => return Response::ok(json!({"scenes":next.presets})),
@@ -452,6 +606,82 @@ impl Delegate {
                 }
                 next.remove_preset(index);
             }
+            ScenesRequest::Preview { name } => {
+                let Some(preset) = next.presets.iter().find(|preset| preset.name == name) else {
+                    return missing();
+                };
+                let source = match preset.source(&c.catalog) {
+                    Ok(source) => source,
+                    Err(message) => return err("invalid_config", &message),
+                };
+                let plan = ScenePlan {
+                    id: uuid::Uuid::new_v4().to_string(),
+                    preset: preset.clone(),
+                    source,
+                    app_rules_enabled: next.app_rules.enabled,
+                    expires: std::time::Instant::now() + std::time::Duration::from_secs(300),
+                };
+                let reply = Response::ok(plan.snapshot("preview"));
+                control.scene_plan = Some(plan);
+                return reply;
+            }
+            ScenesRequest::ApplyPlan {
+                operation,
+                confirm,
+                accept_upload,
+            } => {
+                let Some(plan) = control
+                    .scene_plan
+                    .as_ref()
+                    .filter(|plan| plan.id == operation)
+                else {
+                    return missing();
+                };
+                if plan.expires <= std::time::Instant::now()
+                    || next.app_rules.enabled != plan.app_rules_enabled
+                    || !next.presets.contains(&plan.preset)
+                    || plan.preset.source(&c.catalog).as_ref() != Ok(&plan.source)
+                {
+                    control.scene_plan = None;
+                    return scene_failure(
+                        c,
+                        "invalid_state",
+                        "Scene or source changed or the preview expired. Create a new preview.",
+                    );
+                }
+                let destination = Destination::for_session(&plan.source);
+                if matches!(
+                    destination,
+                    Destination::Unknown | Destination::HttpNotConfigured
+                ) {
+                    let mut response = err(
+                        "invalid_config",
+                        "VoicePort could not determine the audio destination. Review the source settings before applying this scene.",
+                    );
+                    response.data = plan.snapshot("preview");
+                    response.data["next"] = json!("app open sources");
+                    return response;
+                }
+                if !confirm || (destination.requires_confirmation() && !accept_upload) {
+                    let mut response = err(
+                        "confirmation_required",
+                        "Confirm this scene with --confirm and acknowledge an external audio destination with --accept-upload.",
+                    );
+                    response.data = plan.snapshot("preview");
+                    return response;
+                }
+                let plan = control.scene_plan.take().unwrap();
+                return match Self::commit_preset(
+                    c,
+                    &plan.preset,
+                    &plan.source,
+                    next,
+                    &self.workflow_defaults(),
+                ) {
+                    Ok(()) => Response::ok(plan.snapshot("applied")),
+                    Err(message) => scene_failure(c, "invalid_config", &message),
+                };
+            }
             ScenesRequest::Apply { .. } => unreachable!("handled as a named native confirmation"),
         }
         if self.commit_workflows(c, next).is_err() {
@@ -459,6 +689,104 @@ impl Delegate {
         }
         Response::ok(json!({"scenes":c.workflows.presets}))
     }
+}
+
+fn app_rule_local_source(c: &Controller, bundle_id: &str) -> Response {
+    let Some(row) = c
+        .workflows
+        .app_rules
+        .rows()
+        .find(|row| row.bundle_id == bundle_id)
+    else {
+        return missing();
+    };
+    Response::ok(json!({
+        "bundle_id": row.bundle_id, "scene": row.scene, "local_source": row.local_source,
+        "effective": app_rule_preview(c, Some(bundle_id)).data,
+    }))
+}
+
+fn app_rule_preview(c: &Controller, bundle_id: Option<&str>) -> Response {
+    let rules = &c.workflows.app_rules;
+    let own_id = NSBundle::mainBundle()
+        .bundleIdentifier()
+        .map(|id| id.to_string());
+    let (selection, scene, source, language, local) = match rules.selection(
+        bundle_id.filter(|id| Some(*id) != own_id.as_deref()),
+        &c.workflows.presets,
+    ) {
+        AppRuleSelection::Global => ("global", None, &c.source_id, &c.language, None),
+        AppRuleSelection::Manual(name) => ("manual", Some(name), &c.source_id, &c.language, None),
+        AppRuleSelection::Application {
+            preset,
+            local_source: false,
+        } => (
+            "scene",
+            Some(preset.name.as_str()),
+            &c.source_id,
+            &c.language,
+            None,
+        ),
+        AppRuleSelection::Application {
+            preset,
+            local_source: true,
+        } => (
+            "scene",
+            Some(preset.name.as_str()),
+            &preset.source_id,
+            &preset.language,
+            Some(preset),
+        ),
+        AppRuleSelection::MissingLocalScene(name) => {
+            return Response::ok(json!({
+                "enabled": rules.enabled, "selection": "scene", "scene": name,
+                "state": "unavailable", "reason": "missing_local_scene",
+                "source": null, "language": null, "destination": null,
+            }));
+        }
+    };
+    let resolved = match local {
+        Some(preset) => preset
+            .app_local_model(&c.catalog)
+            .map(SessionSource::Local)
+            .map_err(|(_, message)| message),
+        None => c.catalog.snapshot(source),
+    }
+    .and_then(|source| {
+        if let SessionSource::Local(model) = &source {
+            model.validate()?;
+            if model.managed
+                && let Some(definition) = MODELS.iter().find(|entry| entry.kind == model.kind)
+            {
+                definition.validate_assets(&model.directory)?;
+            }
+        }
+        Ok(source)
+    });
+    let issue = c
+        .failed_app_rule()
+        .filter(|issue| Some(issue.bundle_id.as_str()) == bundle_id);
+    let state = match (&resolved, &issue) {
+        (Err(_), _) if c.discovering() => "checking",
+        (Err(_), _) | (_, Some(_)) => "unavailable",
+        (Ok(SessionSource::Local(_)), None) => "requires_model_start_check",
+        _ => "configured",
+    };
+    Response::ok(json!({
+        "enabled": rules.enabled, "selection": selection, "scene": scene, "state": state,
+        "source": source, "language": language_code(language),
+        "reason": issue.map(|issue| issue.issue).or_else(|| resolved.as_ref().err().cloned()),
+        "destination": resolved.ok().filter(|_| state != "unavailable").map(|source| destination_data(&Destination::for_session(&source))),
+    }))
+}
+
+fn scene_failure(c: &Controller, code: &str, message: &str) -> Response {
+    let mut response = err(code, message);
+    response.data = json!({
+        "source": c.source_id, "language": language_code(&c.language),
+        "dictionary_enabled": c.workflows.dictionary_enabled, "output_rules": c.workflows.output_rules,
+    });
+    response
 }
 
 fn output_preview(workflows: &Workflows, text: &str, staged: bool) -> Response {
@@ -559,15 +887,29 @@ fn dictation_output_empty_result_does_not_expose_original_via_cli() {
 }
 
 pub(super) fn capabilities() -> Response {
-    let updates: &[&str] = if voiceport_core::test_build::active() {
-        &["status"]
-    } else {
-        &["check", "status"]
-    };
+    let updates: &[&str] =
+        if voiceport_core::test_build::active() || crate::acceptance::current().is_some() {
+            &["status", "plan", "auto-check"]
+        } else {
+            &[
+                "check",
+                "status",
+                "plan",
+                "auto-check",
+                "download",
+                "install",
+                "cancel-auto-install",
+            ]
+        };
     Response::ok(json!({
         "control_schema":voiceport_control::VERSION, "version":env!("CARGO_PKG_VERSION"),
         "user_scope":"effective_user", "platform":"macos",
         "app_update":updates,
+        "shortcut":["get","validate","set"],
+        "first_run":["status","check-input","open","trial","practice"],
+        "gui_jobs":["list","dictation-result","dictation-retry","dictation-fragment","file-status","file-result","file-retry","batch-retry"],
+        "scenes_plan":["preview","apply-plan"],
+        "app_rule_local_source":["preview","local-source"],
         "app_open_workbench":[Page::File, Page::History, Page::Updates],
         "history_filters":["query","delivery","application"],
         "history_pagination":{"offset":true,"default_limit":20,"max_limit":100},
@@ -575,7 +917,7 @@ pub(super) fn capabilities() -> Response {
         "dictionary_output":["show","set","preview"],
         "dictation_output":["copy-last","paste-last"],
         "dictation_recovery":["fragment","transcribe-fragment"],
-        "groups":["app","status","sources","plugins","dictation","preferences","microphone","models","dictionary","scenes","app-rules","history","file"],
+        "groups":["app","status","sources","plugins","dictation","preferences","shortcut","first-run","gui-jobs","microphone","models","dictionary","scenes","app-rules","history","file"],
     }))
 }
 

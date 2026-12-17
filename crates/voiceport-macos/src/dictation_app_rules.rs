@@ -147,6 +147,31 @@ impl AppRules {
         Ok(())
     }
 
+    pub(crate) fn set_local_source(
+        &mut self,
+        bundle_id: &str,
+        scene: &str,
+        enabled: bool,
+        presets: &[Preset],
+        catalog: &Catalog,
+    ) -> Result<(), String> {
+        if self.bindings.get(bundle_id).map(String::as_str) != Some(scene) {
+            return Err("The application is no longer bound to the expected scene.".into());
+        }
+        if enabled {
+            presets
+                .iter()
+                .find(|preset| preset.name == scene)
+                .ok_or("The bound scene is missing.")?
+                .check_app_local_source(catalog)
+                .map_err(|(_, message)| message)?;
+            self.local_sources.insert(bundle_id.to_owned());
+        } else {
+            self.local_sources.remove(bundle_id);
+        }
+        Ok(())
+    }
+
     pub(crate) fn remove(&mut self, bundle_id: &str) -> bool {
         self.local_sources.remove(bundle_id);
         self.bindings.remove(bundle_id).is_some()

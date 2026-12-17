@@ -17,6 +17,7 @@ use voiceport_control::{
 mod fixture;
 #[cfg(debug_assertions)]
 pub(super) use fixture::release as fixture_release;
+mod control;
 mod page;
 mod presentation;
 
@@ -45,6 +46,8 @@ pub(super) struct UpdateUi {
     workbench_fixture: Option<fixture::WorkbenchActions>,
     #[cfg(debug_assertions)]
     fixture_handoffs: Option<usize>,
+    #[cfg(debug_assertions)]
+    fixture_defaults: Option<Retained<NSUserDefaults>>,
 }
 
 impl UpdateUi {
@@ -637,11 +640,24 @@ impl Delegate {
             );
             return;
         }
-        let mut update = self.ivars().update.borrow_mut();
-        update.automatic = !update.automatic;
+        let enabled = !self.ivars().update.borrow().automatic;
+        self.save_automatic_update(enabled);
+    }
+
+    fn update_defaults(&self, _update: &UpdateUi) -> Retained<NSUserDefaults> {
+        #[cfg(debug_assertions)]
+        if let Some(defaults) = &_update.fixture_defaults {
+            return defaults.clone();
+        }
         NSUserDefaults::standardUserDefaults()
-            .setBool_forKey(update.automatic, &NSString::from_str(AUTO_UPDATE_PREF));
-        update.next = update.automatic.then(Instant::now);
+    }
+
+    fn save_automatic_update(&self, enabled: bool) {
+        let mut update = self.ivars().update.borrow_mut();
+        self.update_defaults(&update)
+            .setBool_forKey(enabled, &NSString::from_str(AUTO_UPDATE_PREF));
+        update.automatic = enabled;
+        update.next = enabled.then(Instant::now);
         drop(update);
         self.update_menu();
     }
@@ -823,6 +839,10 @@ impl Delegate {
     }
 
     fn download_update(&self) {
+        self.start_update_download(true);
+    }
+
+    fn start_update_download(&self, auto_install: bool) -> bool {
         #[cfg(debug_assertions)]
         {
             let fixture = self
@@ -833,7 +853,7 @@ impl Delegate {
                 .as_ref()
                 .map(|fixture| fixture.downloads.clone());
             if let Some(requests) = fixture {
-                self.begin_update_download(move |_, _| {
+                return self.begin_update_download(auto_install, move |_, _| {
                     let (done, finish) = mpsc::channel();
                     requests
                         .send(done)
@@ -843,17 +863,17 @@ impl Delegate {
                         .map_err(|_| ("合成下载未完成。", UpdateFailure::Interrupted))?
                         .map_err(|error| (error, UpdateFailure::Preparation))
                 });
-                return;
             }
         }
         let (installed, home) = location();
-        self.begin_update_download(move |candidate, progress| {
+        self.begin_update_download(auto_install, move |candidate, progress| {
             app_update::stage(&home, &installed, candidate, progress)
-        });
+        })
     }
 
     fn begin_update_download(
         &self,
+        auto_install: bool,
         stage: impl FnOnce(&Update, &DownloadProgress) -> app_update::StageResult + Send + 'static,
     ) -> bool {
         if self.ivars().quitting.get() {
@@ -894,7 +914,7 @@ impl Delegate {
                 offer,
                 progress,
                 next_refresh: Instant::now(),
-                auto_install: true,
+                auto_install,
             }
         } else {
             update.record(UpdateEvent::Failed {
@@ -1083,6 +1103,15 @@ impl Delegate {
         Ok(())
     }
 
+    fn install_handoff_path(&self) -> PathBuf {
+        #[cfg(debug_assertions)]
+        if let Some(count) = &mut self.ivars().update.borrow_mut().fixture_handoffs {
+            *count += 1;
+            return PathBuf::new(); // Reject before staging or spawning a helper.
+        }
+        location().0
+    }
+
     fn install_staged_update(&self, automatic: bool) {
         if automatic && let Err(reason) = self.automatic_install_allowed() {
             let mut update = self.ivars().update.borrow_mut();
@@ -1099,14 +1128,7 @@ impl Delegate {
             }
             return;
         }
-        self.install_staged_with(automatic, alert, || {
-            #[cfg(debug_assertions)]
-            if let Some(count) = &mut self.ivars().update.borrow_mut().fixture_handoffs {
-                *count += 1;
-                return PathBuf::new(); // Reject before staging or spawning a helper.
-            }
-            location().0
-        });
+        self.install_staged_with(automatic, alert, || self.install_handoff_path());
     }
 
     fn install_staged_with(
@@ -1175,7 +1197,8 @@ impl Delegate {
         let mut update = self.ivars().update.borrow_mut();
         if !update.initialized {
             update.initialized = true;
-            update.automatic = NSUserDefaults::standardUserDefaults()
+            update.automatic = self
+                .update_defaults(&update)
                 .boolForKey(&NSString::from_str(AUTO_UPDATE_PREF));
             update
                 .next

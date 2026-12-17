@@ -658,7 +658,7 @@ impl Delegate {
         result
     }
 
-    fn commit_preset(
+    pub(super) fn commit_preset(
         c: &mut Controller,
         preset: &Preset,
         confirmed: &crate::local_models::SessionSource,
@@ -736,7 +736,7 @@ impl Delegate {
         result
     }
 
-    fn workflow_defaults(&self) -> Retained<NSUserDefaults> {
+    pub(super) fn workflow_defaults(&self) -> Retained<NSUserDefaults> {
         #[cfg(debug_assertions)]
         if let Some(defaults) = self
             .ivars()
