@@ -20,20 +20,18 @@ pub(super) use fixture::release as fixture_release;
 mod control;
 mod page;
 mod presentation;
+mod schedule;
 
 pub(super) use presentation::{UpdateViewPhase, UpdateViewSnapshot};
+use schedule::Schedule;
 
-const AUTO_UPDATE_PREF: &str = "automaticallyCheckForUpdates";
-const FIRST_CHECK: Duration = Duration::from_secs(15);
-const CHECK_INTERVAL: Duration = Duration::from_secs(12 * 60 * 60);
 const DOWNLOAD_REFRESH: Duration = Duration::from_millis(250);
 
 #[derive(Default)]
 pub(super) struct UpdateUi {
     version: OnceCell<String>,
     initialized: bool,
-    automatic: bool,
-    next: Option<Instant>,
+    schedule: Schedule,
     state: State,
     last_check: CheckSummary,
     pub(super) journal: Option<diagnostics::Journal>,
@@ -65,6 +63,34 @@ impl UpdateUi {
             offer.check_id = self.trace.as_deref().map(diagnostics::Trace::id);
         }
         state
+    }
+
+    fn check_location(&self) -> (PathBuf, PathBuf) {
+        #[cfg(debug_assertions)]
+        if let Some(fixture) = &self.fixture {
+            return (fixture.installed.clone(), fixture.home.clone());
+        }
+        location()
+    }
+
+    fn checkable_location(&self) -> bool {
+        let (installed, home) = self.check_location();
+        app_update::checkable_installation(&installed, &home)
+    }
+
+    fn silent_automatic_offer(&self) -> bool {
+        !self.schedule.enabled
+            && matches!(&self.state, State::Offered(offer)
+                if offer.automatic_discovery && offer.refresh_error.is_none() && offer.download_error.is_none())
+    }
+
+    fn installable_location(&self) -> bool {
+        let (installed, _home) = self.check_location();
+        #[cfg(debug_assertions)]
+        if self.fixture.is_some() && self.workbench_fixture.is_some() {
+            return app_update::checkable_installation(&installed, &_home);
+        }
+        app_update::installable_location(&installed)
     }
 
     fn record(&self, event: diagnostics::Event) {
@@ -254,16 +280,18 @@ struct Offer {
     candidate: Arc<Update>,
     check_id: Option<TraceId>,
     download_id: Option<TraceId>,
+    automatic_discovery: bool,
     refresh_error: Option<&'static str>,
     download_error: Option<FailedDownload>,
 }
 
 impl Offer {
-    fn new(candidate: Update) -> Self {
+    fn new(candidate: Update, automatic_discovery: bool) -> Self {
         Self {
             candidate: Arc::new(candidate),
             check_id: None,
             download_id: None,
+            automatic_discovery,
             refresh_error: None,
             download_error: None,
         }
@@ -338,7 +366,7 @@ impl State {
 
     fn checked(manual: bool, result: app_update::Result<Check>, previous: Option<Cached>) -> Self {
         match result {
-            Ok(Check::Available(candidate)) => Self::Offered(Offer::new(candidate)),
+            Ok(Check::Available(candidate)) => Self::Offered(Offer::new(candidate, !manual)),
             Ok(Check::Current {
                 latest,
                 local_newer,
@@ -550,7 +578,7 @@ impl Delegate {
                         shell.selected_page() == Some(workbench::Page::Updates)
                     }));
             if visible {
-                page.render(&update.view_snapshot(self.ivars().quitting.get(), Instant::now()));
+                self.render_update_page(&update, page);
             }
         }
     }
@@ -563,22 +591,74 @@ impl Delegate {
             && !was_visible
             && let Some(page) = &update.page
         {
-            page.render(&update.view_snapshot(self.ivars().quitting.get(), Instant::now()));
+            self.render_update_page(&update, page);
         }
+    }
+
+    fn render_update_page(&self, update: &UpdateUi, page: &page::Page) {
+        let quitting = self.ivars().quitting.get();
+        let disabled = self.updates_disabled();
+        let (automatic, hours) = self.update_settings(update);
+        page.render_preferences(
+            automatic && !disabled,
+            hours,
+            !quitting && !disabled && update.checkable_location(),
+        );
+        page.render(&update.view_snapshot(quitting, Instant::now()));
     }
 
     fn update_menu(&self) {
         if self.ivars().context_menu_visible.get() {
-            self.render_update_menu();
+            self.render_update_menu(false);
         }
     }
 
     pub(super) fn prepare_update_menu(&self) {
-        self.render_update_menu();
+        self.render_update_menu(true);
+    }
+
+    fn current_menu_offer<'a>(&self, update: &'a UpdateUi) -> Option<(&'a Offer, TraceId)> {
+        if self.updates_disabled()
+            || self.ivars().quitting.get()
+            || !update.schedule.enabled
+            || update.schedule.due(schedule::now())
+        {
+            return None;
+        }
+        let State::Offered(offer) = &update.state else {
+            return None;
+        };
+        let id = offer.check_id?;
+        (offer.refresh_error.is_none()
+            && offer.download_error.is_none()
+            && update.installable_location())
+        .then_some((offer, id))
+    }
+
+    fn menu_offer_id(item: &NSMenuItem) -> Option<TraceId> {
+        item.representedObject()?
+            .downcast::<NSString>()
+            .ok()?
+            .to_string()
+            .parse()
+            .ok()
+    }
+
+    pub(super) fn install_offered_update(&self, item: &NSMenuItem) {
+        let selected = Self::menu_offer_id(item);
+        let current = self
+            .current_menu_offer(&self.ivars().update.borrow())
+            .map(|(_, id)| id);
+        if selected.is_some() && selected == current && self.start_update_download(true) {
+            self.show_workbench_page(workbench::Page::Updates);
+        }
     }
 
     pub(super) fn quick_update_badge_title(&self) -> Option<&'static NSString> {
         use UpdateViewPhase::*;
+        if self.ivars().update.borrow().silent_automatic_offer() {
+            return None;
+        }
         let snapshot = self.update_view_snapshot();
         Some(match snapshot.phase {
             Checking => ns_string!("检查中"),
@@ -595,12 +675,40 @@ impl Delegate {
         })
     }
 
-    fn render_update_menu(&self) {
+    fn render_update_menu(&self, preparing: bool) {
         let update = self.ivars().update.borrow();
+        if let Some(item) = self.ivars().update_install_item.get()
+            && (preparing || !item.isHidden())
+        {
+            let offer = self.current_menu_offer(&update);
+            // Invalidate a displayed selection while AppKit tracks the menu.
+            // Bind a new check ID only when the user opens it again.
+            if preparing && let Some((offer, id)) = offer {
+                item.setTitle(&NSString::from_str(&format!(
+                    "发现新版 v{} · 更新",
+                    offer.candidate.version
+                )));
+                unsafe { item.setRepresentedObject(Some(&***NSString::from_str(&id.to_string()))) };
+                item.setHidden(false);
+                item.setEnabled(true);
+            } else if offer.map(|(_, id)| id) != Self::menu_offer_id(item) || preparing {
+                item.setEnabled(false);
+                item.setHidden(true);
+                unsafe { item.setRepresentedObject(None) };
+            }
+        }
         if let Some(item) = self.ivars().update_item.get() {
             let current = update.running_version();
-            let title = NSString::from_str(&if test_build::active() {
+            let title = NSString::from_str(&if self.updates_disabled() {
                 "软件更新已停用".into()
+            } else if update.silent_automatic_offer()
+                || self
+                    .ivars()
+                    .update_install_item
+                    .get()
+                    .is_some_and(|action| !action.isHidden())
+            {
+                "软件更新…".into()
             } else {
                 update.state.menu_title(&current)
             });
@@ -620,19 +728,22 @@ impl Delegate {
             }
         }
         if let Some(item) = self.ivars().update_auto_item.get() {
-            let state = status_overlay::checked(update.automatic);
+            let state = status_overlay::checked(self.update_settings(&update).0);
             if item.state() != state {
                 item.setState(state);
             }
         }
     }
 
+    pub(super) fn updates_disabled(&self) -> bool {
+        test_build::active() || crate::acceptance::current().is_some()
+    }
+
     pub(super) fn toggle_auto_update(&self) {
-        if test_build::active() {
+        if self.updates_disabled() || self.ivars().quitting.get() {
             return;
         }
-        let (installed, home) = location();
-        if !app_update::checkable_installation(&installed, &home) {
+        if !self.ivars().update.borrow().checkable_location() {
             self.update_message(
                 "当前副本不能自动更新",
                 "请使用应用程序目录中的 VoicePort.app。",
@@ -640,8 +751,8 @@ impl Delegate {
             );
             return;
         }
-        let enabled = !self.ivars().update.borrow().automatic;
-        self.save_automatic_update(enabled);
+        let enabled = self.update_settings(&self.ivars().update.borrow()).0;
+        self.save_automatic_update(!enabled);
     }
 
     fn update_defaults(&self, _update: &UpdateUi) -> Retained<NSUserDefaults> {
@@ -652,14 +763,42 @@ impl Delegate {
         NSUserDefaults::standardUserDefaults()
     }
 
+    fn update_settings(&self, update: &UpdateUi) -> (bool, u8) {
+        if update.initialized {
+            (update.schedule.enabled, update.schedule.hours)
+        } else {
+            let schedule = Schedule::load(&self.update_defaults(update), Duration::ZERO);
+            (schedule.enabled, schedule.hours)
+        }
+    }
+
+    fn initialize_update_schedule(&self, update: &mut UpdateUi, now: Duration) {
+        if !update.initialized {
+            update.schedule = Schedule::load(&self.update_defaults(update), now);
+            update.initialized = true;
+        }
+    }
+
     fn save_automatic_update(&self, enabled: bool) {
+        let now = schedule::now();
         let mut update = self.ivars().update.borrow_mut();
-        self.update_defaults(&update)
-            .setBool_forKey(enabled, &NSString::from_str(AUTO_UPDATE_PREF));
-        update.automatic = enabled;
-        update.next = enabled.then(Instant::now);
+        self.initialize_update_schedule(&mut update, now);
+        let defaults = self.update_defaults(&update);
+        let checking = matches!(update.state, State::Checking { .. });
+        update
+            .schedule
+            .set_enabled(&defaults, enabled, now, checking);
         drop(update);
-        self.update_menu();
+        self.refresh_update_views();
+    }
+
+    fn save_update_interval(&self, hours: u8) {
+        let mut update = self.ivars().update.borrow_mut();
+        self.initialize_update_schedule(&mut update, schedule::now());
+        let defaults = self.update_defaults(&update);
+        update.schedule.set_hours(&defaults, hours);
+        drop(update);
+        self.refresh_update_views();
     }
 
     pub(super) fn start_update_check(&self, manual: bool) {
@@ -732,16 +871,22 @@ impl UpdateUi {
         })
     }
 
-    fn automatic_check_due(&self, now: Instant) -> bool {
-        self.automatic
-            && self.next.is_some_and(|next| next <= now)
-            && self.state.download_failure().is_none()
+    fn automatic_check_due(&self, now: Duration) -> bool {
+        self.schedule.due(now) && self.state.download_failure().is_none()
     }
 }
 
 impl Delegate {
     fn request_update_check(&self, origin: Origin) -> Result<(), (&'static str, &'static str)> {
-        if test_build::active() {
+        self.request_update_check_at(origin, schedule::now())
+    }
+
+    fn request_update_check_at(
+        &self,
+        origin: Origin,
+        now: Duration,
+    ) -> Result<(), (&'static str, &'static str)> {
+        if self.updates_disabled() {
             return Err(("unsupported", app_update::TEST_BUILD_UPDATES_DISABLED));
         }
         let mut update = self.ivars().update.borrow_mut();
@@ -762,15 +907,11 @@ impl Delegate {
             origin,
             &running,
         )));
-        update.next = Some(Instant::now() + CHECK_INTERVAL);
+        self.initialize_update_schedule(&mut update, now);
+        update.schedule.started(now);
         #[cfg(debug_assertions)]
         let fixture = update.fixture.clone();
-        #[cfg(debug_assertions)]
-        let (installed, home) = fixture.as_ref().map_or_else(location, |fixture| {
-            (fixture.installed.clone(), fixture.home.clone())
-        });
-        #[cfg(not(debug_assertions))]
-        let (installed, home) = location();
+        let (installed, home) = update.check_location();
         // Even a synchronous refusal is a new check against the cached result.
         let previous = match std::mem::take(&mut update.state) {
             State::Offered(offer) => Some(Cached::Offer(offer)),
@@ -1187,7 +1328,11 @@ impl Delegate {
     }
 
     pub(super) fn update_tick(&self) {
-        if test_build::active() || self.ivars().quitting.get() {
+        self.update_tick_at(schedule::now());
+    }
+
+    fn update_tick_at(&self, now: Duration) {
+        if self.updates_disabled() || self.ivars().quitting.get() {
             return;
         }
         enum Completion {
@@ -1196,18 +1341,12 @@ impl Delegate {
         }
         let mut update = self.ivars().update.borrow_mut();
         if !update.initialized {
-            update.initialized = true;
-            update.automatic = self
-                .update_defaults(&update)
-                .boolForKey(&NSString::from_str(AUTO_UPDATE_PREF));
-            update
-                .next
-                .get_or_insert_with(|| Instant::now() + FIRST_CHECK);
+            self.initialize_update_schedule(&mut update, now);
             drop(update);
             self.refresh_update_views();
             return;
         }
-        let automatic_due = update.automatic_check_due(Instant::now());
+        let automatic_due = update.automatic_check_due(now);
         let mut refresh_download = false;
         let finished = match &mut update.state {
             State::Checking {
@@ -1247,7 +1386,7 @@ impl Delegate {
             }
             State::Idle | State::Offered(..) | State::Notice(..) if automatic_due => {
                 drop(update);
-                self.start_update_check(false);
+                let _ = self.request_update_check_at(Origin::AutomaticCheck, now);
                 return;
             }
             _ => None,
@@ -1451,11 +1590,10 @@ mod tests {
     #[test]
     fn failed_download_survives_due_automatic_check_and_keeps_lookup_separate() {
         let now = Instant::now();
-        let mut ui = UpdateUi {
-            automatic: true,
-            next: Some(now),
-            ..Default::default()
-        };
+        let schedule_time = Duration::from_secs(12 * 3600);
+        let mut ui = UpdateUi::default();
+        ui.schedule.enabled = true;
+        ui.schedule.started(Duration::ZERO);
         ui.version.set("0.3.13".into()).unwrap();
         let release = app_update::fixture_release_check("0.3.13");
         ui.last_check.record(&release);
@@ -1478,7 +1616,7 @@ mod tests {
         let view = ui.view_snapshot(false, now);
         assert_eq!(view.phase, UpdateViewPhase::DownloadFailed);
         assert_eq!(view.transfer.unwrap().percent, Some(25));
-        assert!(!ui.automatic_check_due(now));
+        assert!(!ui.automatic_check_due(schedule_time));
         assert!(ui.state.can_refresh());
         let State::Offered(offer) = std::mem::take(&mut ui.state) else {
             panic!()
@@ -1494,7 +1632,7 @@ mod tests {
         ui.state = ui.finish_check(true, app_update::fixture_release_check("0.3.13"), None);
         assert_eq!(ui.status_snapshot(false)["state"], "update_available");
         assert!(ui.status_snapshot(false)["reason"].is_null());
-        assert!(ui.automatic_check_due(now));
+        assert!(ui.automatic_check_due(schedule_time));
     }
 
     #[cfg(target_arch = "aarch64")]

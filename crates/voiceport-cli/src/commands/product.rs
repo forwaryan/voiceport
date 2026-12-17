@@ -7,7 +7,8 @@ use voiceport_control::{
     Action, AppRulesRequest, DictionaryImportMode, DictionaryRequest, FileFormat, FileRequest,
     FirstRunCheck, FirstRunRequest, FirstRunStep, GuiJobsRequest, HistoryDelivery, HistoryRequest,
     MicrophoneRequest, ModelMutation, ModelPreview, ModelsRequest, OutputRule, Page,
-    PreferencesRequest, Response, ScenesRequest, ShortcutRequest, UpdateRequest,
+    PreferencesRequest, Response, ScenesRequest, ShortcutRequest, UPDATE_CHECK_INTERVAL_HOURS,
+    UpdateRequest,
 };
 
 pub(super) const GROUPS: &[&str] = &[
@@ -32,6 +33,13 @@ pub(super) fn parse(words: &[&str]) -> Result<Action, Response> {
                 ["auto-check"] => UpdateRequest::AutoCheck { enabled: None },
                 ["auto-check", enabled] => UpdateRequest::AutoCheck {
                     enabled: Some(boolean(enabled)?),
+                },
+                ["auto-check", "interval", hours] => UpdateRequest::AutoCheckInterval {
+                    hours: hours
+                        .parse()
+                        .ok()
+                        .filter(|hours| UPDATE_CHECK_INTERVAL_HOURS.contains(hours))
+                        .ok_or_else(invalid)?,
                 },
                 ["download", id] => UpdateRequest::Download {
                     check_id: id.parse().map_err(|_| invalid())?,

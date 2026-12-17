@@ -71,6 +71,7 @@ fn offline_help_and_invalid_arguments_never_connect() {
             assert!(help.contains("app update check"));
             assert!(help.contains("app update status"));
             assert!(help.contains("app update trace TRACE_ID"));
+            assert!(help.contains("app update auto-check interval HOURS"));
         }
         let output = Command::new(bin)
             .args([
@@ -98,6 +99,7 @@ fn offline_help_and_invalid_arguments_never_connect() {
             vec!["app", "update", "trace"],
             vec!["app", "update", "trace", "invalid", "extra"],
             vec!["app", "update", "check", "--confirm"],
+            vec!["app", "update", "auto-check", "interval", "5"],
             vec!["app", "open", "arbitrary-url"],
             vec!["file", "plan", "relative.wav", "--source", "chatgpt"],
             vec!["history", "list", "--limit", "0"],
@@ -271,6 +273,11 @@ fn real_binaries_and_transport_carry_product_requests_and_mock_receipts() {
             &["app", "update", "auto-check", "off"],
             "update",
             json!({"action":"auto_check", "enabled":false}),
+        ),
+        example(
+            &["app", "update", "auto-check", "interval", "6"],
+            "update",
+            json!({"action":"auto_check_interval", "hours":6}),
         ),
         example(
             &[

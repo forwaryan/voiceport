@@ -52,6 +52,7 @@ status | app status/capabilities/show/open/quit
 app open files (aliases: app open file, file open)
 app open history | app open updates
 app update check/status/plan/auto-check/download/install/cancel-auto-install
+app update auto-check [on|off|interval HOURS] (hours: 1, 6, 12, 24)
 app update trace TRACE_ID (offline macOS diagnostics)
 sources list/show/destination/add/update/remove/select/secret/test
 sources probe ID|--all [--language CODE|auto] [--accept-upload]

@@ -392,6 +392,10 @@ fn verify_download(bytes: &[u8], update: &Update) -> StageResult<()> {
 
 pub(super) type StageResult<T = Staged> = std::result::Result<T, (&'static str, UpdateFailure)>;
 
+pub(super) fn installable_location(destination: &Path) -> bool {
+    install::PersonalInstall::current(destination).is_ok()
+}
+
 pub(super) fn stage(
     home: &Path,
     destination: &Path,

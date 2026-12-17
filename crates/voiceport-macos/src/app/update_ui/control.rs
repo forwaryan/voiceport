@@ -1,11 +1,11 @@
 //! Confirmed update operations for the local App control socket.
 use super::*;
 use serde_json::{Value, json};
-use voiceport_control::UpdateRequest;
+use voiceport_control::{UPDATE_CHECK_INTERVAL_HOURS, UpdateRequest};
 
 impl Delegate {
     pub(in crate::app) fn control_update(&self, request: UpdateRequest) -> Response {
-        let disabled = test_build::active() || crate::acceptance::current().is_some();
+        let disabled = self.updates_disabled();
         let failure = |code, message| {
             let mut response = Response::error(code, message);
             response.data = self.control_update_plan(disabled);
@@ -28,9 +28,16 @@ impl Delegate {
                 if !self.control_update_location_supported() {
                     return failure("unsupported", UNSUPPORTED_LOCATION);
                 }
-                if enabled != self.control_auto_check() {
-                    self.save_automatic_update(enabled);
+                self.save_automatic_update(enabled);
+            }
+            UpdateRequest::AutoCheckInterval { hours } => {
+                if !self.control_update_location_supported() {
+                    return failure("unsupported", UNSUPPORTED_LOCATION);
                 }
+                if !UPDATE_CHECK_INTERVAL_HOURS.contains(&hours) {
+                    return failure("invalid_request", "Choose 1, 6, 12, or 24 hours.");
+                }
+                self.save_update_interval(hours);
             }
             UpdateRequest::Download { check_id } => {
                 if !self.control_update_location_supported() {
@@ -85,28 +92,13 @@ impl Delegate {
     }
 
     fn control_update_location_supported(&self) -> bool {
-        #[cfg(debug_assertions)]
-        if let Some(fixture) = &self.ivars().update.borrow().fixture {
-            return app_update::checkable_installation(&fixture.installed, &fixture.home);
-        }
-        let (installed, home) = location();
-        app_update::checkable_installation(&installed, &home)
-    }
-
-    fn control_auto_check(&self) -> bool {
-        let update = self.ivars().update.borrow();
-        if update.initialized {
-            update.automatic
-        } else {
-            self.update_defaults(&update)
-                .boolForKey(&NSString::from_str(AUTO_UPDATE_PREF))
-        }
+        self.ivars().update.borrow().checkable_location()
     }
 
     fn control_update_plan(&self, disabled: bool) -> Value {
-        let supported = !disabled && self.control_update_location_supported();
-        let automatic = !disabled && self.control_auto_check();
         let update = self.ivars().update.borrow();
+        let supported = !disabled && update.checkable_location();
+        let (automatic, hours) = self.update_settings(&update);
         let (check, download, version, auto_install, plan_state, reason) = match &update.state {
             State::Offered(offer) => (
                 offer.check_id,
@@ -153,7 +145,9 @@ impl Delegate {
             "auto_install_pending": auto_install, "reason": reason,
             "restart_blocked": restart_blocked,
         });
-        data["automatic_checks"] = json!({"enabled": automatic, "supported": supported});
+        data["automatic_checks"] = json!({
+            "enabled": !disabled && automatic, "supported": supported, "interval_hours": hours,
+        });
         data
     }
 

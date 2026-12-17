@@ -1,6 +1,8 @@
 use super::*;
 use serde_json::json;
 
+#[cfg(target_arch = "aarch64")]
+mod scheduled;
 mod trace_copy;
 mod workbench_actions;
 pub(super) use workbench_actions::WorkbenchActions;
@@ -191,6 +193,7 @@ impl Delegate {
         let (downloads, receiver) = mpsc::channel();
         let mut update = self.ivars().update.borrow_mut();
         update.fixture_defaults = Some(defaults);
+        update.initialized = false;
         update.workbench_fixture = Some(WorkbenchActions { downloads });
         update.fixture_handoffs = Some(0);
         receiver
@@ -215,6 +218,8 @@ impl Delegate {
         };
         if snapshot.phase == UpdateViewPhase::Idle {
             workbench_actions::verify(self.mtm());
+            #[cfg(target_arch = "aarch64")]
+            scheduled::verify(self.mtm());
         }
         unsafe { check.performClick(None) };
     }

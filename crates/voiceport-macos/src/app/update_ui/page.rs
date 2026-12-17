@@ -50,6 +50,8 @@ pub(super) struct Page {
     pub(super) install: Retained<NSButton>,
     pub(super) cancel: Retained<NSButton>,
     pub(super) release: Retained<NSButton>,
+    pub(super) auto_check: Retained<NSButton>,
+    pub(super) interval: Retained<NSPopUpButton>,
     _actions: Retained<PageActions>,
     rendered: RefCell<Option<UpdateViewSnapshot>>,
 }
@@ -61,6 +63,26 @@ define_class!(
     struct PageActions;
 
     impl PageActions {
+        #[unsafe(method(setAutoCheck:))]
+        fn set_auto_check(&self, sender: &NSButton) {
+            if let Some(owner) = self.ivars().load() {
+                let enabled = sender.state() == NSControlStateValueOn;
+                owner.control_update(voiceport_control::UpdateRequest::AutoCheck { enabled: Some(enabled) });
+                owner.refresh_update_views();
+            }
+        }
+
+        #[unsafe(method(setCheckInterval:))]
+        fn set_check_interval(&self, sender: &NSPopUpButton) {
+            if let Some(owner) = self.ivars().load()
+                && let Ok(index) = usize::try_from(sender.indexOfSelectedItem())
+                && let Some(&hours) = voiceport_control::UPDATE_CHECK_INTERVAL_HOURS.get(index)
+            {
+                owner.control_update(voiceport_control::UpdateRequest::AutoCheckInterval { hours });
+                owner.refresh_update_views();
+            }
+        }
+
         #[unsafe(method(check:))]
         fn check(&self, _sender: &NSButton) {
             if let Some(owner) = self.ivars().load() {
@@ -117,11 +139,41 @@ impl Page {
             field.setAccessibilityIdentifier(Some(&NSString::from_str(id)));
             field
         };
-        let heading = owner.label(&root, "软件更新", rect(16., top - 42., width, 30.), 22.);
+        let heading = owner.label(&root, "软件更新", rect(16., top - 42., 120., 30.), 22.);
         heading.setFont(Some(&NSFont::systemFontOfSize_weight(22., unsafe {
             NSFontWeightSemibold
         })));
-        heading.setAutoresizingMask(stretch);
+        heading.setAutoresizingMask(anchor);
+        let right = anchor | NSAutoresizingMaskOptions::ViewMinXMargin;
+        let auto_check = unsafe {
+            NSButton::buttonWithTitle_target_action(
+                ns_string!("自动检查更新"),
+                Some(&actions),
+                Some(sel!(setAutoCheck:)),
+                mtm,
+            )
+        };
+        auto_check.setButtonType(NSButtonType::Switch);
+        auto_check.setFrame(rect(frame.size.width - 258., top - 41., 120., 25.));
+        auto_check.setAutoresizingMask(right);
+        auto_check.setAccessibilityIdentifier(Some(ns_string!("voiceport.update.auto-check")));
+        root.addSubview(&auto_check);
+        let interval = NSPopUpButton::initWithFrame_pullsDown(
+            NSPopUpButton::alloc(mtm),
+            rect(frame.size.width - 138., top - 43., 122., 28.),
+            false,
+        );
+        for hours in voiceport_control::UPDATE_CHECK_INTERVAL_HOURS {
+            interval.addItemWithTitle(&NSString::from_str(&format!("每 {hours} 小时")));
+        }
+        unsafe {
+            interval.setTarget(Some(&actions));
+            interval.setAction(Some(sel!(setCheckInterval:)));
+        }
+        interval.setAutoresizingMask(right);
+        interval.setAccessibilityIdentifier(Some(ns_string!("voiceport.update.interval")));
+        interval.setAccessibilityLabel(Some(ns_string!("检查更新间隔")));
+        root.addSubview(&interval);
         let versions = label("voiceport.update.versions", 90., 42., 13.);
         versions.setTextColor(Some(&NSColor::secondaryLabelColor()));
         let status = label("voiceport.update.status", 120., 25., 16.);
@@ -210,6 +262,8 @@ impl Page {
             install,
             cancel,
             release,
+            auto_check,
+            interval,
             _actions: actions,
             rendered: RefCell::new(None),
         };
@@ -272,6 +326,19 @@ impl Page {
         }
         // The debug fixture mounts the page on an offscreen host with no window.
         cfg!(debug_assertions) && unsafe { self.root.superview().is_some() }
+    }
+
+    pub(super) fn render_preferences(&self, automatic: bool, hours: u8, editable: bool) {
+        self.auto_check.setState(status_overlay::checked(automatic));
+        if let Some(index) = voiceport_control::UPDATE_CHECK_INTERVAL_HOURS
+            .iter()
+            .position(|preset| *preset == hours)
+            && self.interval.indexOfSelectedItem() != index as isize
+        {
+            self.interval.selectItemAtIndex(index as isize);
+        }
+        self.auto_check.setEnabled(editable);
+        self.interval.setEnabled(editable);
     }
 
     pub(super) fn render(&self, snapshot: &UpdateViewSnapshot) {
@@ -428,15 +495,24 @@ impl Delegate {
     pub(in crate::app) fn build_update_page(
         &self,
         frame: NSRect,
-    ) -> (Retained<NSView>, [Retained<NSView>; 5]) {
-        let snapshot = self.update_view_snapshot();
+    ) -> (Retained<NSView>, [Retained<NSView>; 7]) {
         let mut update = self.ivars().update.borrow_mut();
-        let page = update.page.get_or_insert_with(|| Page::new(self, frame));
+        update.page.get_or_insert_with(|| Page::new(self, frame));
+        let page = update.page.as_ref().unwrap();
         page.root.setFrame(frame);
-        page.render(&snapshot);
-        let key_views = page
+        self.render_update_page(&update, page);
+        let [check, download, install, cancel, release] = page
             .actions()
             .map(|button| button.clone().into_super().into_super());
+        let key_views = [
+            check,
+            download,
+            install,
+            cancel,
+            release,
+            page.auto_check.clone().into_super().into_super(),
+            page.interval.clone().into_super().into_super().into_super(),
+        ];
         (page.root.clone(), key_views)
     }
 }
