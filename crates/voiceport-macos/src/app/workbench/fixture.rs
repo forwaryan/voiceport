@@ -220,7 +220,7 @@ pub(in crate::app) fn isolated_regression(mtm: MainThreadMarker) {
             clip.scrollToPoint(NSPoint::new(0., bottom));
             scroll.reflectScrolledClipView(&clip);
             assert_eq!(scroll.documentVisibleRect().origin.y, bottom);
-            assert_visible(controls.test_source.get().unwrap());
+            assert_visible(controls.open_sources.get().unwrap());
             assert!(scroll.documentVisibleRect().max().y >= doc.bounds().max().y);
         };
         scroll_to_bottom();
@@ -260,10 +260,32 @@ pub(in crate::app) fn isolated_regression(mtm: MainThreadMarker) {
     }
     owner.select_page(false);
     assert_eq!(shell.ivars().selected.get(), Some(Page::Result));
-    assert!(std::ptr::eq(
-        window,
-        owner.prepare_workbench(Some(Page::Device))
-    ));
+    owner.select_page(true);
+    let controls = owner.ivars();
+    let repair = controls.accessibility.get().unwrap();
+    let status = controls.accessibility_status.get().unwrap();
+    owner.refresh_accessibility_preference(true);
+    assert!(repair.isHidden());
+    assert!(!status.isHidden() && status.isAccessibilityElement() && !status.isEditable());
+    assert_eq!(status.stringValue().to_string(), "已授权");
+    owner.refresh_accessibility_preference(false);
+    assert!(status.isHidden() && !repair.isHidden());
+    assert_eq!(repair.action(), Some(objc2::sel!(requestAccessibility:)));
+    let slots = controls.settings_input_slots.get().unwrap();
+    let device = slots
+        .input_device
+        .subviews()
+        .firstObject()
+        .unwrap()
+        .downcast::<NSButton>()
+        .unwrap();
+    assert!(window.makeFirstResponder(Some(&*device)));
+    unsafe { device.performClick(None) };
+    assert_eq!(shell.ivars().selected.get(), Some(Page::Device));
+    assert!(std::ptr::eq(window, owner.prepare_workbench(None)));
+    println!(
+        "preferences_navigation: microphone link and both authorization presentations verified offscreen"
+    );
     window.close();
     assert!(std::ptr::eq(window, owner.prepare_workbench(None)));
     assert_eq!(shell.ivars().selected.get(), Some(Page::Device));

@@ -1098,7 +1098,10 @@ fn source_fixture(mtm: MainThreadMarker) {
             .firstResponder()
             .is_some_and(|responder| std::ptr::eq(&*responder, picker))
     };
-    assert!(focused(iv.source.get().unwrap()));
+    assert_eq!(
+        iv.workbench.get().unwrap().selected_page(),
+        Some(workbench::Page::Sources)
+    );
     unsafe { panel.repair_shortcut.performClick(None) };
     assert!(focused(iv.shortcut.get().unwrap()));
     assert!(iv.model_manager.borrow().is_none());

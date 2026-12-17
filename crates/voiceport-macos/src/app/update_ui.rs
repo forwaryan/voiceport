@@ -385,6 +385,7 @@ impl State {
         }
     }
 
+    #[cfg(test)]
     fn can_refresh(&self) -> bool {
         matches!(self, Self::Offered(..) | Self::Ready(..))
     }
@@ -568,12 +569,12 @@ impl Delegate {
 
     fn update_menu(&self) {
         if self.ivars().context_menu_visible.get() {
-            self.render_update_menu(false);
+            self.render_update_menu();
         }
     }
 
     pub(super) fn prepare_update_menu(&self) {
-        self.render_update_menu(true);
+        self.render_update_menu();
     }
 
     pub(super) fn quick_update_badge_title(&self) -> Option<&'static NSString> {
@@ -594,7 +595,7 @@ impl Delegate {
         })
     }
 
-    fn render_update_menu(&self, opening: bool) {
+    fn render_update_menu(&self) {
         let update = self.ivars().update.borrow();
         if let Some(item) = self.ivars().update_item.get() {
             let current = update.running_version();
@@ -614,16 +615,6 @@ impl Delegate {
                 item.setToolTip(detail.as_deref());
             }
             let enabled = !self.ivars().quitting.get();
-            if item.isEnabled() != enabled {
-                item.setEnabled(enabled);
-            }
-        }
-        if let Some(item) = self.ivars().update_refresh_item.get() {
-            let enabled = update.state.can_refresh();
-            // Keep the row positions stable while AppKit tracks a selection.
-            if opening && item.isHidden() == enabled {
-                item.setHidden(!enabled);
-            }
             if item.isEnabled() != enabled {
                 item.setEnabled(enabled);
             }
