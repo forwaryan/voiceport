@@ -206,7 +206,11 @@ python3 -I scripts/macos_artifacts.py verify /absolute/attachments \
 
 运行 `voiceport --json app capabilities` 检查当前 App 是否公布 `app_update`，然后用同一控制端点执行 `voiceport --json app update status`。这是进程内快照，包含当前版本、最近一次验证的发行版本、检查结果和当前操作编号。新查询正在运行或失败时，如果仍有上次已知版本，`latest_version_stale` 为 `true`。启动后尚无成功查询时，`latest_version` 为 `null`。快照随 App 退出清除。
 
-需要重新查询时，明确执行一次 `voiceport --json app update check`，随后用 `app update status` 查看结果。退出码 0 表示请求已接收或快照已读取，上次查询结论见 `last_check_state`。下载或验包失败时，`state` 为 `download_failed`，`reason` 给出本次失败原因，`last_check_state` 仍单独反映版本查询结果。忙碌时检查请求返回退出码 4，并带有当前快照。两条命令与 App 的软件更新页共用状态。`app capabilities` 的 `app_open_workbench` 含 `updates` 时，可用 `voiceport app open updates` 直达。该命令只打开页面。用户在页面内确认下载和安装，重启前 App 会检查任务与待保留结果。完整字段见 [CLI 命令参考](../skills/voiceport/references/cli.md#app-commands-macos)。
+需要重新查询时，明确执行一次 `voiceport --json app update check`，随后用 `app update status` 查看结果。退出码 0 表示请求已接收或快照已读取，上次查询结论见 `last_check_state`。下载或验包失败时，`state` 为 `download_failed`，`reason` 给出本次失败原因，`last_check_state` 仍单独反映版本查询结果。忙碌时检查请求返回退出码 4，并带有当前快照。两条命令与 App 的软件更新页共用状态。`app capabilities` 的 `app_open_workbench` 含 `updates` 时，可用 `voiceport app open updates` 直达。该命令只打开页面。可在页面内确认下载和安装，重启前 App 会检查任务与待保留结果。完整字段见 [CLI 命令参考](../skills/voiceport/references/cli.md#app-commands-macos)。
+
+`app update auto-check` 读取自动检查设置，`app update auto-check on|off` 写入并读回。`app update plan` 返回可信候选的 `check_id`，或已暂存下载的 `download_id` 和当前重启阻塞原因。`app update download CHECK_ID` 仅下载、校验和暂存。下载回执指向同一实例的签名与路径检查流程。
+
+保存需要保留的听写、录音和文件结果后，用 `app update install DOWNLOAD_ID --confirm-restart` 安装仍处于就绪状态的同一份更新。若应用忙或仍有结果待处理，该次申请终止，请处理后重新确认。需要在原生界面放弃保留结果时，打开 `app open updates`。要取消某次 GUI 下载携带的自动安装授权，使用 `app update cancel-auto-install DOWNLOAD_ID`，回执中的 `auto_install_pending` 随即变为 `false`。收到 `restart_requested` 后，保留安装 Trace ID 复查实际重启。
 
 ### 用 Trace ID 复查一次更新操作
 

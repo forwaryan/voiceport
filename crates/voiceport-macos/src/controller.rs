@@ -2224,6 +2224,15 @@ impl Controller {
         })
     }
 
+    pub(crate) fn gui_retry_offer(&self) -> Option<(u64, &SessionSource, &str)> {
+        let receipt = self.gui_receipt.as_ref()?;
+        (self.state.accepts(receipt.generation) && self.can_retry_recording()).then_some((
+            receipt.generation,
+            &self.recorded_source,
+            &self.recorded_language,
+        ))
+    }
+
     pub(crate) fn gui_fragment_retained(&self) -> bool {
         self.fragment_generation(self.state.generation())
             && self.recording.is_some()

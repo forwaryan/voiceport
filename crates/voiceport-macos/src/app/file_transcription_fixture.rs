@@ -77,6 +77,53 @@ fn delayed_result(
     Ok(text)
 }
 
+impl Delegate {
+    pub(in crate::app) fn start_cli_file_fixture(&self, paths: &[&Path]) {
+        use crate::local_models::{Entry, Model, ModelKind, SessionSource, WHISPER};
+        let page = self.file_page_with_bounds(rect(0., 0., PAGE_WIDTH, PAGE_HEIGHT));
+        page.fixture.borrow_mut().replace(FixtureChoices::default());
+        self.with_controller(|c| {
+            page.refresh(c);
+            c.language = "en".into();
+            if paths.len() == 1 {
+                c.file_jobs.use_test_transcriber(known_failure);
+            } else {
+                c.source_id = WHISPER.into();
+                c.catalog.entries.push(Entry {
+                    id: WHISPER.into(),
+                    title: "Synthetic local model".into(),
+                    detail: String::new(),
+                    source: Ok(SessionSource::Local(Model {
+                        kind: ModelKind::Whisper,
+                        managed: false,
+                        directory: paths[0].parent().unwrap().to_owned(),
+                        runtime: PathBuf::new(),
+                        encoder: PathBuf::new(),
+                        decoder: PathBuf::new(),
+                        joiner: None,
+                        tokens: PathBuf::new(),
+                    })),
+                });
+                c.file_jobs
+                    .use_test_transcriber(|_, _, _, _| Ok(FileTranscript::plain(TEXT)));
+                page.prepare_sources(c);
+            }
+            page.refresh(c);
+        });
+        let urls: Vec<_> = paths
+            .iter()
+            .map(|path| NSURL::fileURLWithPath(&NSString::from_str(path.to_str().unwrap())))
+            .collect();
+        page.finish_open(self, &NSArray::from_retained_slice(&urls));
+        assert!(page.start.isEnabled());
+        page.start(self);
+    }
+
+    pub(in crate::app) fn complete_cli_file_fixture(&self) {
+        self.with_controller(|c| c.file_jobs.use_test_transcriber(transcribe));
+    }
+}
+
 fn drop_item(url: &NSURL) -> Retained<NSPasteboardItem> {
     let item = NSPasteboardItem::new();
     assert!(

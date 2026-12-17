@@ -17,6 +17,8 @@ fn offline_help_and_invalid_arguments_never_connect() {
             ("app", "app open updates"),
             ("preferences", "preferences set language"),
             ("shortcut", "shortcut set BINDING --confirm"),
+            ("first-run", "first-run check-input"),
+            ("gui-jobs", "gui-jobs file-retry"),
             ("models", "models recommend [--language CODE|auto]"),
             ("microphone", "microphone test-start"),
             ("dictionary", "dictionary set"),
@@ -206,6 +208,73 @@ fn real_binaries_and_transport_carry_product_requests_and_mock_receipts() {
         }
     }
     let examples = [
+        example(
+            &["first-run", "check-input"],
+            "first_run",
+            json!({"action":"check_input"}),
+        ),
+        example(
+            &["first-run", "open", "practice"],
+            "first_run",
+            json!({"action":"open", "step":"practice"}),
+        ),
+        example(
+            &["scenes", "preview", "Synthetic"],
+            "scenes",
+            json!({"action":"preview", "name":"Synthetic"}),
+        ),
+        example(
+            &[
+                "scenes",
+                "apply-plan",
+                "fixture-op",
+                "--confirm",
+                "--accept-upload",
+            ],
+            "scenes",
+            json!({"action":"apply_plan", "operation":"fixture-op", "confirm":true, "accept_upload":true}),
+        ),
+        example(
+            &[
+                "app-rules",
+                "local-source",
+                "com.example.Editor",
+                "Synthetic",
+                "off",
+                "--confirm",
+            ],
+            "app_rules",
+            json!({"action":"set_local_source", "bundle_id":"com.example.Editor", "scene":"Synthetic", "enabled":false, "confirm":true}),
+        ),
+        example(
+            &["app", "update", "auto-check", "off"],
+            "update",
+            json!({"action":"auto_check", "enabled":false}),
+        ),
+        example(
+            &[
+                "app",
+                "update",
+                "install",
+                "ab254146-1b51-4068-b644-d7e940d1e9b1",
+                "--confirm-restart",
+            ],
+            "update",
+            json!({"action":"install", "download_id":"ab254146-1b51-4068-b644-d7e940d1e9b1", "confirm":true}),
+        ),
+        example(&["gui-jobs", "list"], "gui_jobs", json!({"action":"list"})),
+        example(
+            &[
+                "gui-jobs",
+                "file-retry",
+                "ab254146-1b51-4068-b644-d7e940d1e9b1",
+                "fixture-op",
+                "7",
+                "--confirm",
+            ],
+            "gui_jobs",
+            json!({"action":"file_retry", "instance":"ab254146-1b51-4068-b644-d7e940d1e9b1", "operation":"fixture-op", "generation":7, "confirm":true, "accept_upload":false}),
+        ),
         example(&["shortcut", "get"], "shortcut", json!({"action":"get"})),
         example(
             &["shortcut", "validate", "Control+Option+Space"],

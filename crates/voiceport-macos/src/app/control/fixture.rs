@@ -3,6 +3,7 @@ mod audio_start;
 mod dictionary;
 mod history_restart;
 mod latest_output;
+mod operations;
 mod update;
 pub use audio_start::{isolated_audio_start_regression, isolated_performance_baseline};
 pub use dictionary::isolated_dictionary_exchange_regression;
@@ -383,6 +384,7 @@ fn run_control(mtm: MainThreadMarker, cli: &Path, updates_only: bool) {
         println!("PASS update check traces from the page and CLI before and after socket removal");
         return;
     }
+    operations::verify(mtm, cli);
     let call = |words: &[&str], exit| fixture.call(words, exit);
     let capabilities = call(&["app", "capabilities"], 0);
     assert_eq!(
@@ -749,7 +751,17 @@ fn run_control(mtm: MainThreadMarker, cli: &Path, updates_only: bool) {
         HISTORY_TEXT
     );
     assert_eq!(dictation_state(), before);
-    update::verify(&fixture, &folder);
+    // The updater's idle restart assertions require a fresh controller. Keep
+    // this fixture's unexported file results and dictation intact.
+    {
+        let updates = tempfile::tempdir_in("/tmp").unwrap();
+        let folder = updates.path().canonicalize().unwrap();
+        let socket = folder.join("ipc/control.sock");
+        let owner = Delegate::new(mtm);
+        owner.ivars().controller.replace(Some(Controller::new()));
+        owner.bind_control(&socket).unwrap();
+        update::verify(&Fixture { cli, socket, owner }, &folder);
+    }
     assert_eq!(call(&["history", "list"], 0), history);
     assert_eq!(call(&["file", "result", &canonical], 0), result);
     assert_eq!(dictation_state(), before);

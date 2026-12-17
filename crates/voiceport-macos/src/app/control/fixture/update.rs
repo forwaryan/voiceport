@@ -37,7 +37,15 @@ pub(super) fn verify(fixture: &Fixture<'_>, folder: &Path) -> [Value; 6] {
     let capabilities = fixture.call(&["app", "capabilities"], 0);
     assert_eq!(
         capabilities["data"]["app_update"],
-        json!(["check", "status"])
+        json!([
+            "check",
+            "status",
+            "plan",
+            "auto-check",
+            "download",
+            "install",
+            "cancel-auto-install"
+        ])
     );
     assert_eq!(capabilities["data"]["version"], version);
     let cli_version = Command::new(fixture.cli)

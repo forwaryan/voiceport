@@ -268,7 +268,7 @@ impl Input {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Eq, PartialEq)]
 pub(crate) struct Plan {
     pub target: Target,
     source: SessionSource,

@@ -18,7 +18,7 @@ pub(crate) struct Workflows {
     pub(crate) app_rules: crate::dictation_app_rules::AppRules,
 }
 
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
 pub(crate) struct Preset {
     pub(crate) name: String,
     pub(crate) source_id: String,

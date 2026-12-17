@@ -108,6 +108,7 @@ impl Delegate {
             self.refresh();
             return Err("VoicePort is quitting.".into());
         }
+        let defaults = self.workflow_defaults();
         let mut outcome = Ok(());
         if let Some(candidate) = candidate {
             match self.install_hotkey(candidate) {
@@ -116,7 +117,6 @@ impl Delegate {
                     self.ivars().hold_session.set(None);
                     *self.ivars().shortcut_notice.borrow_mut() =
                         Some(format!("已保存：{}", candidate.label()));
-                    let defaults = NSUserDefaults::standardUserDefaults();
                     unsafe {
                         defaults.setObject_forKey(
                             Some(&NSString::from_str(
@@ -147,7 +147,7 @@ impl Delegate {
         // If a different app took it during editing, report the actual failure.
         let needs_restore = self.ivars().hotkey.borrow().is_none()
             && (!test_build::active()
-                || NSUserDefaults::standardUserDefaults()
+                || defaults
                     .objectForKey(ns_string!("dictationShortcut"))
                     .is_some());
         if needs_restore

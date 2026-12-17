@@ -21,6 +21,20 @@ impl FragmentPlan {
 
     pub(super) fn read(c: &Controller) -> Option<Self> {
         let (generation, confirmation, source, language) = c.fragment_offer()?;
+        Self::for_source(generation, confirmation, source, language)
+    }
+
+    pub(super) fn read_gui_retry(c: &Controller) -> Option<Self> {
+        let (generation, source, language) = c.gui_retry_offer()?;
+        Self::for_source(generation, "", source, language)
+    }
+
+    fn for_source(
+        generation: u64,
+        confirmation: &str,
+        source: &SessionSource,
+        language: &str,
+    ) -> Option<Self> {
         let destination = Destination::for_session(source);
         if matches!(
             destination,

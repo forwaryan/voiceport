@@ -302,15 +302,49 @@ fn operation_trace_failures(
         "transcription_failed"
     );
     assert_eq!(rows[position("recovery_available")]["incomplete"], false);
-    owner.with_controller(Controller::retry);
+    let jobs = fixture.call(&["gui-jobs", "list"], 0);
+    let jobs = &jobs["data"];
+    let instance = jobs["instance"].as_str().unwrap();
+    let old_generation = generation.to_string();
+    assert_eq!(jobs["dictation"]["retry"]["generation"], generation);
+    assert_eq!(jobs["dictation"]["retry"]["source"], CHATGPT);
+    assert_eq!(jobs["dictation"]["retry"]["destination"]["kind"], "chatgpt");
+    let retry = [
+        "gui-jobs",
+        "dictation-retry",
+        instance,
+        &old_generation,
+        "--confirm",
+    ];
+    assert_eq!(
+        fixture.call(&retry, 5)["error"]["code"],
+        "confirmation_required"
+    );
+    asr.assert_no_job();
+    let mut confirmed = retry.to_vec();
+    confirmed.push("--accept-upload");
+    let accepted = fixture.call(&confirmed, 0);
+    assert_eq!(accepted["data"]["retry_of_generation"], generation);
     let retried = status();
     let retry = &retried["input"]["trace"];
     assert_eq!(retry["trace_id"], id);
     let retried_generation = retry["generation"].as_u64().unwrap();
     assert!(retried_generation > generation);
+    assert_eq!(accepted["data"]["generation"], retried_generation);
+    assert_eq!(fixture.call(&confirmed, 6)["error"]["code"], "not_found");
     asr.stale_reply(generation);
     until(|| asr.complete(retried_generation));
     phase(fixture, Phase::Ready);
+    let read = fixture.call(
+        &[
+            "gui-jobs",
+            "dictation-result",
+            instance,
+            &retried_generation.to_string(),
+        ],
+        0,
+    );
+    assert_eq!(read["data"]["text"], "Synthetic capture result");
     let retried = export(id);
     let rows = retried["events"].as_array().unwrap();
     assert!(rows.iter().any(|row| row["event"] == "retry_requested" && row["generation"] == retried_generation));
@@ -403,7 +437,67 @@ fn operation_trace_failures(
         "not_found"
     );
     println!(
-        "operation trace: first-frame fault, ASR failure and same-ID retry, cancellation and prior trace, and locked journal degradation passed"
+        "operation trace: first-frame fault, ASR failure and same-ID GUI CLI retry, cancellation and prior trace, and locked journal degradation passed"
+    );
+
+    press(406);
+    phase(fixture, Phase::Recording);
+    sampled(fixture);
+    let before = backend.counts().0;
+    let fail = backend.block_next_open();
+    backend.set_default(2);
+    backend.disconnect(1);
+    until(|| backend.counts().0 == before + 1);
+    fail.send(false).unwrap();
+    phase(fixture, Phase::Failed);
+    released(fixture);
+    let offer = fixture.call(&["gui-jobs", "list"], 0);
+    let fragment = &offer["data"]["dictation"]["fragment"];
+    let generation = fragment["generation"].as_u64().unwrap().to_string();
+    let token = fragment["token"].as_str().unwrap();
+    assert_eq!(fragment["source"], CHATGPT);
+    assert_eq!(fragment["requires_accept_upload"], true);
+    let mut args = vec![
+        "gui-jobs",
+        "dictation-fragment",
+        instance,
+        &generation,
+        token,
+        "--confirm",
+    ];
+    assert_eq!(
+        fixture.call(&args, 5)["error"]["code"],
+        "confirmation_required"
+    );
+    args.push("--accept-upload");
+    args[4] = "stale";
+    assert_eq!(fixture.call(&args, 6)["error"]["code"], "not_found");
+    asr.assert_no_job();
+    args[4] = token;
+    let accepted = fixture.call(&args, 0);
+    let generation = accepted["data"]["generation"].as_u64().unwrap();
+    let language = fragment["language"].as_str().unwrap();
+    until(|| {
+        asr.complete_checked(
+            generation,
+            true,
+            if language == "auto" { "" } else { language },
+        )
+    });
+    phase(fixture, Phase::Ready);
+    let read = fixture.call(
+        &[
+            "gui-jobs",
+            "dictation-result",
+            instance,
+            &generation.to_string(),
+        ],
+        0,
+    );
+    assert_eq!(read["data"]["text"], "Synthetic capture result");
+    assert_eq!(fixture.call(&args, 6)["error"]["code"], "not_found");
+    println!(
+        "GUI fragment: pinned route, stale token, upload consent, panel-only recovery and explicit result passed"
     );
 }
 

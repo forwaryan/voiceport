@@ -1,6 +1,7 @@
 use super::*;
 
 pub(super) struct Batch {
+    id: uuid::Uuid,
     plan: Plan,
     rows: Vec<Row>,
     started: bool,
@@ -70,6 +71,7 @@ impl Batch {
             })
             .collect();
         Self {
+            id: uuid::Uuid::new_v4(),
             plan,
             rows,
             started: false,
@@ -80,6 +82,29 @@ impl Batch {
         self.rows
             .iter()
             .filter_map(|row| Some((row.operation()?, row.path.as_path())))
+    }
+
+    pub(super) fn owns_job(&self, id: &str) -> bool {
+        self.rows.iter().any(|row| row.operation() == Some(id))
+    }
+
+    pub(super) fn job_snapshot(&self, jobs: &service::Jobs) -> serde_json::Value {
+        use serde_json::json;
+        let rows = self
+            .rows
+            .iter()
+            .enumerate()
+            .map(|(row, entry)| {
+                let state = entry.display_state(jobs);
+                let error = match &entry.state {
+                    RowState::Failed(error) => Some(error.code),
+                    _ => None,
+                };
+                json!({"row": row, "state": state, "status": entry.status(jobs), "error": error})
+            })
+            .collect::<Vec<_>>();
+        json!({"kind": "batch", "batch": self.id, "started": self.started, "target": self.plan.target,
+            "rows": rows, "next": "app open files"})
     }
 
     pub(super) fn successful_results<'a>(

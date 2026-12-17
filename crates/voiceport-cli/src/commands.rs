@@ -51,7 +51,7 @@ const HELP: &str = "voiceport [--json] [--socket ABSOLUTE_PATH] COMMAND
 status | app status/capabilities/show/open/quit
 app open files (aliases: app open file, file open)
 app open history | app open updates
-app update check/status
+app update check/status/plan/auto-check/download/install/cancel-auto-install
 app update trace TRACE_ID (offline macOS diagnostics)
 sources list/show/destination/add/update/remove/select/secret/test
 sources probe ID|--all [--language CODE|auto] [--accept-upload]
@@ -61,13 +61,15 @@ dictation start/stop/retry/fragment/transcribe-fragment/cancel/result/gui-result
 dictation trace TRACE_ID (offline macOS diagnostics)
 preferences get/set
 shortcut get/validate/set
+first-run status/check-input/open
+gui-jobs list/dictation-result/dictation-retry/dictation-fragment/file-status/file-result/file-retry
 microphone list/status/select/test-start/test-stop/open
 models recommend [--language CODE|auto] [--preview any|live|after-stop]
 models list/details/refresh/open/download/update/import/remove/install-engine/start/status/cancel
 dictionary show/set/preview/import/import-preview/import-apply/import-cancel/export (post-transcription replacements)
 dictionary output show/set/preview
-scenes list/add/remove/apply
-app-rules list/enable/set/remove/match
+scenes list/add/remove/apply/preview/apply-plan
+app-rules list/enable/set/remove/match/preview/local-source
 history list/show/clear/settings
 file open/sources/plan/start/status/result/cancel/export
 transcribe-local AUDIO [AUDIO ...] --model ID [--language CODE|auto]
@@ -456,7 +458,16 @@ fn contextual_help(args: &[String]) -> Option<String> {
         ),
         "app update" => (
             "app update",
-            &["check", "status", "trace"],
+            &[
+                "check",
+                "status",
+                "trace",
+                "plan",
+                "auto-check",
+                "download",
+                "install",
+                "cancel-auto-install",
+            ],
             "App commands (macOS)",
         ),
         "sources" => (
@@ -500,6 +511,24 @@ fn contextual_help(args: &[String]) -> Option<String> {
             "Dictation and test operations",
         ),
         "preferences" => ("preferences", &["get", "set"], "Preferences"),
+        "gui-jobs" => (
+            "gui-jobs",
+            &[
+                "list",
+                "dictation-result",
+                "dictation-retry",
+                "dictation-fragment",
+                "file-status",
+                "file-result",
+                "file-retry",
+            ],
+            "GUI jobs",
+        ),
+        "first-run" => (
+            "first-run",
+            &["status", "check-input", "open"],
+            "First-run checks",
+        ),
         "shortcut" => ("shortcut", &["get", "validate", "set"], "Shortcut"),
         "microphone" => (
             "microphone",
@@ -554,12 +583,20 @@ fn contextual_help(args: &[String]) -> Option<String> {
         ),
         "scenes" => (
             "scenes",
-            &["list", "add", "remove", "apply"],
+            &["list", "add", "remove", "apply", "preview", "apply-plan"],
             "Dictionary and scenes",
         ),
         "app-rules" => (
             "app-rules",
-            &["list", "enable", "set", "remove", "match"],
+            &[
+                "list",
+                "enable",
+                "set",
+                "remove",
+                "match",
+                "preview",
+                "local-source",
+            ],
             "Application output rules",
         ),
         "history" => (
