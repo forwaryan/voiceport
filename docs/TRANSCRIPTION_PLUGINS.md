@@ -6,7 +6,7 @@ VoicePort 的一个插件定义一种接入方式；一个来源保存该插件�
 
 ## 使用
 
-打开「设置 → 管理来源…」，进入原生「插件与转写来源」窗口。点击「添加转写方式…」，按手头的材料选择：有兼容转写 API 的地址、模型名和密钥时直接连接并填表，无需导入文件；已有插件作者提供的 VoicePort `.json` 清单且适配器已安装时，选择导入本地插件。只有官网、GitHub 链接、zip 或模型文件不能直接导入，需确认兼容 API 或向作者索取清单和适配器。
+打开「转写来源 → 管理来源…」，进入原生「插件与转写来源」窗口。点击「添加转写方式…」，按手头的材料选择：有兼容转写 API 的地址、模型名和密钥时直接连接并填表，无需导入文件；已有插件作者提供的 VoicePort `.json` 清单且适配器已安装时，选择导入本地插件。只有官网、GitHub 链接、zip 或模型文件不能直接导入，需确认兼容 API 或向作者索取清单和适配器。
 
 不确定怎么接入时，在同一选择页点击「用 AI 帮我接入…」，可查看并复制给 AI 的说明；它包含当前 App 的 CLI 路径和离线指南入口，不执行插件、不读凭据或更改来源。独立可分发的 [voiceport-plugins Skill](../skills/voiceport-plugins/SKILL.md) 与 [三个接入例子](../skills/voiceport-plugins/references/examples.md) 随 App 打包，也可用 `voiceport skills get plugins` / `voiceport skills get plugin-examples` 读取。复制后附上服务文档，AI 先判断兼容 API 是否足够，再给出填写表或适配器与清单。
 

@@ -101,6 +101,9 @@ struct Controls {
     destination: Retained<NSTextField>,
     permission: Retained<NSTextField>,
     apply: Retained<NSButton>,
+    refresh: Retained<NSButton>,
+    manage: Retained<NSButton>,
+    test: Retained<NSButton>,
 }
 
 #[derive(Default)]
@@ -205,6 +208,32 @@ impl Page {
         apply.setAccessibilityIdentifier(Some(ns_string!("voiceport.sources.apply")));
         apply.setEnabled(false);
         page.addSubview(&apply);
+        let refresh = owner.button(&page, "刷新", sel!(refreshModels:), 0., height - 388., 66.);
+        let manage = owner.button(
+            &page,
+            "管理来源…",
+            sel!(manageSources:),
+            74.,
+            height - 388.,
+            104.,
+        );
+        let test = owner.button(
+            &page,
+            "测试各来源连通性与耗时…",
+            sel!(testSource:),
+            186.,
+            height - 388.,
+            202.,
+        );
+        for (button, id) in [
+            (&refresh, ns_string!("voiceport.sources.refresh")),
+            (&manage, ns_string!("voiceport.sources.manage")),
+            (&test, ns_string!("voiceport.sources.test")),
+        ] {
+            button.setAccessibilityIdentifier(Some(id));
+            button.setAutoresizingMask(NSAutoresizingMaskOptions::ViewMinYMargin);
+            button.setEnabled(false);
+        }
 
         let views: [&NSView; 7] = [
             &title,
@@ -229,6 +258,9 @@ impl Page {
             destination,
             permission,
             apply,
+            refresh,
+            manage,
+            test,
         });
         page.refresh_from(owner);
         page
@@ -238,8 +270,25 @@ impl Page {
         self.ivars().controls.get().expect("source page controls")
     }
 
-    pub(super) fn key_views(&self) -> [&NSView; 2] {
-        [&self.controls().source, &self.controls().apply]
+    pub(super) fn key_views(&self) -> [&NSView; 5] {
+        let controls = self.controls();
+        [
+            &controls.source,
+            &controls.apply,
+            &controls.refresh,
+            &controls.manage,
+            &controls.test,
+        ]
+    }
+
+    pub(super) fn preview_source(&self, owner: &Delegate, id: &str) {
+        self.refresh_from(owner);
+        if picker::select_id(&self.controls().source, id) {
+            self.refresh_from(owner);
+            if let Some(window) = self.window() {
+                window.makeFirstResponder(Some(&*self.controls().source));
+            }
+        }
     }
 
     fn refresh_from(&self, owner: &Delegate) {
@@ -303,6 +352,15 @@ impl Page {
         );
         set_text(&controls.permission, permission);
         controls.source.setEnabled(!rows.display.is_empty());
+        controls
+            .refresh
+            .setEnabled(idle && !controller.busy() && !controller.discovering());
+        controls
+            .manage
+            .setEnabled(idle && !controller.busy() && !controller.discovering());
+        controls
+            .test
+            .setEnabled((idle || controller.source_tests.busy()) && !controller.discovering());
         controls.apply.setEnabled(
             idle && choice
                 .as_ref()
@@ -400,7 +458,7 @@ impl Delegate {
         });
     }
 
-    /// Legacy selectors can use the same review path while they are still present.
+    /// The quick switch uses the same source review as the workbench.
     pub(super) fn request_dictation_source(&self, id: &str) {
         let choice = self
             .ivars()

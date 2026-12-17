@@ -8,68 +8,8 @@ struct FieldControl {
     input: Retained<NSTextField>,
     remove: Option<Retained<NSButton>>,
 }
-pub(in crate::app) enum Host {
-    Library(Retained<library::Library>),
-    Models(Retained<model_manager::Manager>),
-}
-impl Host {
-    fn owner(&self) -> &Delegate {
-        match self {
-            Self::Library(h) => h.owner(),
-            Self::Models(h) => h.owner(),
-        }
-    }
-    fn window(&self) -> &NSWindow {
-        match self {
-            Self::Library(h) => h.window(),
-            Self::Models(h) => h.window(),
-        }
-    }
-    fn path(&self) -> &std::path::Path {
-        match self {
-            Self::Library(h) => h.path(),
-            Self::Models(h) => h.cloud_path(),
-        }
-    }
-    fn store(&self) -> Result<Store, String> {
-        match self {
-            Self::Library(h) => Ok(h.store()),
-            Self::Models(h) => h.cloud_store(),
-        }
-    }
-    fn ready(&self) -> bool {
-        match self {
-            Self::Library(h) => h.ready(),
-            Self::Models(h) => h.cloud_ready(),
-        }
-    }
-    fn writing(&self) -> bool {
-        match self {
-            Self::Library(h) => h.writing(),
-            Self::Models(h) => h.cloud_writing(),
-        }
-    }
-    fn begin_write(&self) -> bool {
-        match self {
-            Self::Library(h) => h.begin_write(),
-            Self::Models(h) => h.cloud_begin_write(),
-        }
-    }
-    fn finished(&self, token: u64) {
-        match self {
-            Self::Library(h) => h.editor_finished(token),
-            Self::Models(h) => h.cloud_editor_finished(),
-        }
-    }
-    fn reconcile(&self, result: Result<(), String>, adding: bool) {
-        match self {
-            Self::Library(h) => h.reconcile(result, adding, None),
-            Self::Models(h) => h.cloud_reconcile(result),
-        }
-    }
-}
 pub(in crate::app) struct EditorState {
-    host: Host,
+    host: Retained<library::Library>,
     preset: Option<crate::cloud_models::Preset>,
     plugin: Manifest,
     old: Option<Source>,
@@ -138,7 +78,7 @@ impl Editor {
             .endSheet_returnCode(window, NSModalResponseCancel);
         window.orderOut(None);
         // Break Library -> Editor -> Library only after the sheet has ended.
-        iv.host.finished(iv.token);
+        iv.host.editor_finished(iv.token);
     }
     fn save(&self) {
         let keep_alive = self.retain();
@@ -187,13 +127,7 @@ impl Editor {
             iv.enabled.get().unwrap().state() == NSControlStateValueOn,
             &values,
         );
-        let mut store = match iv.host.store() {
-            Ok(store) => store,
-            Err(error) => {
-                self.message(&error, true);
-                return;
-            }
-        };
+        let mut store = iv.host.store();
         if let Err(message) = draft::validate_with_pending(&store, iv.index, &source, &pending) {
             self.message(
                 &format!("{message} 请修改后再次保存；已填写内容仍保留。"),
@@ -219,7 +153,7 @@ impl Editor {
         });
         // Transactions can fail after committing. Reload before deciding what is
         // editable again; the library reports the original error and blocks stale writes.
-        iv.host.reconcile(result, iv.index.is_none());
+        iv.host.reconcile(result, iv.index.is_none(), None);
         self.finish();
     }
     fn button(
@@ -279,33 +213,10 @@ pub(super) fn show(
     index: Option<usize>,
     plugin: Manifest,
     token: u64,
-) -> Retained<Editor> {
-    show_host(Host::Library(library.retain()), index, plugin, token, None)
-}
-pub(in crate::app) fn show_cloud(
-    manager: &model_manager::Manager,
-    index: Option<usize>,
-    preset: crate::cloud_models::Preset,
-) -> Retained<Editor> {
-    let plugin = Store::default()
-        .plugin(crate::plugins::HTTP)
-        .expect("built-in HTTP");
-    show_host(
-        Host::Models(manager.retain()),
-        index,
-        plugin,
-        0,
-        Some(preset),
-    )
-}
-fn show_host(
-    host: Host,
-    index: Option<usize>,
-    plugin: Manifest,
-    token: u64,
     preset: Option<crate::cloud_models::Preset>,
 ) -> Retained<Editor> {
-    let old = index.and_then(|i| host.store().ok()?.sources.get(i).cloned());
+    let old = index.and_then(|i| library.store().sources.get(i).cloned());
+    let host = library.retain();
     let mtm = host.owner().mtm();
     let editor = Editor::alloc(mtm).set_ivars(EditorState {
         host,

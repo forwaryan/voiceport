@@ -92,7 +92,7 @@ python3 -I "$SKILL_DIR/scripts/prepare_example.py" --directory "$HOME/VoicePort-
 
 ### 导入后仍要配置来源
 
-1. 打开设置 → 管理来源… → 添加转写方式… → 导入本地插件…，选择生成器返回的 `plugin.json`。
+1. 打开转写来源 → 管理来源… → 添加转写方式… → 导入本地插件…，选择生成器返回的 `plugin.json`。
 2. 核对清单来源、插件 ID、Python 路径和脚本参数。接受后仅保存清单，不执行程序。
 3. 在定位到的“示例 JSON 音频接口（需对应服务）”卡片点击“配置此插件…”。
 4. 填来源名称、你实际运行的 JSON ASR 完整 endpoint、实际模型 ID；需要 Bearer 时由用户填写 API Key。不要使用例一/例二的 multipart endpoint。

@@ -37,7 +37,18 @@ pub(in crate::app) fn native(mtm: MainThreadMarker) {
     let page = Page::build(&owner, rect(0., 0., 572., 408.));
     let controls = page.controls();
     assert!(page.window().is_none());
-    let [picker, apply] = page.key_views();
+    let [picker, apply, refresh, manage, test] = page.key_views();
+    for (view, action) in [
+        (refresh, sel!(refreshModels:)),
+        (manage, sel!(manageSources:)),
+        (test, sel!(testSource:)),
+    ] {
+        let button = view.downcast_ref::<NSButton>().unwrap();
+        assert_eq!(button.action(), Some(action));
+        assert!(button.isEnabled());
+        assert!(button.frame().size.width >= button.cell().unwrap().cellSize().width);
+        assert!(button.frame().origin.y >= 0.);
+    }
     assert_eq!(picker.frame(), controls.source.frame());
     assert_eq!(apply.frame(), controls.apply.frame());
     assert!(
@@ -60,7 +71,7 @@ pub(in crate::app) fn native(mtm: MainThreadMarker) {
         });
     };
     let title_a = controls.source.titleOfSelectedItem().unwrap();
-    select("team-b");
+    page.preview_source(&owner, "team-b");
     assert_ne!(controls.source.titleOfSelectedItem().unwrap(), title_a);
     assert_eq!(
         picker::selected_id(&controls.source).as_deref(),
@@ -86,6 +97,11 @@ pub(in crate::app) fn native(mtm: MainThreadMarker) {
             .unwrap()
             .source_id,
         "team-a"
+    );
+    page.preview_source(&owner, "absent-model");
+    assert_eq!(
+        picker::selected_id(&controls.source).as_deref(),
+        Some("team-b")
     );
     select("disabled");
     assert!(!controls.apply.isEnabled());

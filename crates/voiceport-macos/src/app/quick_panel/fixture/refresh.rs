@@ -65,6 +65,21 @@ pub(super) fn run(mtm: MainThreadMarker, cli: &Path) {
     ));
     d.ivars().controller.replace(Some(controller));
     d.build_context_menu();
+    let menu = d.ivars().context_menu.get().unwrap();
+    assert!(menu.itemArray().iter().all(|item| {
+        item.action() != Some(sel!(refreshVoicePortUpdate:))
+            && !item.title().to_string().contains("重贴")
+    }));
+    assert_eq!(
+        d.ivars().update_item.get().unwrap().action(),
+        Some(sel!(updateVoicePort:))
+    );
+    if !test_build::active() {
+        assert_eq!(
+            d.ivars().update_auto_item.get().unwrap().action(),
+            Some(sel!(toggleAutoUpdate:))
+        );
+    }
     let panel = d.ivars().quick_panel.get_or_init(|| d.build_quick_panel());
     d.with_controller(|c| {
         c.automatic = false;
@@ -402,11 +417,23 @@ fn source_switch(
         Delegate::load_controller_preferences(&defaults.store).source_id,
         PARAFORMER
     );
-    let settings = source_page::Page::build(d, rect(0., 0., 572., 408.));
-    let picker = settings.key_views()[0]
-        .retain()
-        .downcast::<NSPopUpButton>()
-        .unwrap();
+    let settings_window = d.prepare_workbench(Some(workbench::Page::Settings));
+    assert!(!settings_window.isVisible());
+    let iv = d.ivars();
+    let current = iv.source_current.get().unwrap().stringValue();
+    assert!(current.to_string().contains(title(PARAFORMER)));
+    let source_link = iv.open_sources.get().unwrap();
+    assert!(settings_window.makeFirstResponder(Some(source_link)));
+    unsafe { source_link.performClick(None) };
+    assert_eq!(
+        iv.workbench.get().unwrap().selected_page(),
+        Some(workbench::Page::Sources)
+    );
+    let keys = iv.source_page.get().unwrap().key_views();
+    for pair in keys.windows(2) {
+        assert_eq!(unsafe { pair[0].nextKeyView() }.as_deref(), Some(pair[1]));
+    }
+    let picker = keys[0].retain().downcast::<NSPopUpButton>().unwrap();
     assert_eq!(picker::selected_id(&picker).as_deref(), Some(PARAFORMER));
     assert_eq!(
         cli_call(d, cli, socket, &["status"], 0)["data"]["source"],
@@ -463,6 +490,6 @@ fn source_switch(
     d.prepare_quick_panel();
     assert_eq!(panel.disclosure.title().to_string(), "切换来源：ChatGPT");
     println!(
-        "source switch: native menu item, stale selection, isolated preferences, settings picker, CLI parity and next synthetic dictation passed"
+        "source switch: native menu item, stale selection, isolated preferences, settings summary and link, sidebar picker, CLI parity and next synthetic dictation passed"
     );
 }

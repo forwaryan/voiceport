@@ -29,7 +29,7 @@ struct Detail {
 pub(super) struct History {
     pub(super) view: Retained<NSView>,
     disclosure: Retained<NSButton>,
-    clear: Retained<NSButton>,
+    open_all: Retained<NSButton>,
     empty: Retained<NSTextField>,
     expanded: Cell<bool>,
     rows: RefCell<Vec<Row>>,
@@ -53,21 +53,11 @@ define_class!(
                 owner.refresh();
             }
         }
-        #[unsafe(method(clearQuickHistory:))]
-        fn clear(&self, sender: &NSButton) {
+        #[unsafe(method(openAllQuickHistory:))]
+        fn open_all(&self, sender: &NSButton) {
             let Some(owner) = self.ivars().load() else { return; };
             let Some(history) = owner.active_quick_history() else { return; };
-            if history.expanded.get() && sender.isEnabled() && std::ptr::eq(&*history.clear, sender) {
-                owner.with_controller(|c| {
-                    if c.clear_recent_dictations().is_ok() {
-                        sender.setTitle(ns_string!("清空"));
-                        focus_if_current(sender, &history.disclosure);
-                    } else {
-                        sender.setTitle(ns_string!("清空失败"));
-                    }
-                });
-                owner.refresh();
-            }
+            history.open_all(&owner, sender);
         }
         #[unsafe(method(selectQuickHistory:))]
         fn select(&self, sender: &NSButton) {
@@ -114,25 +104,24 @@ impl History {
             "最近听写",
             sel!(toggleQuickHistory:),
             "disclosure",
-            rect(16., 5., 178., 28.),
+            rect(16., 5., 172., 28.),
         );
         disclosure.setAlignment(NSTextAlignment::Left);
-        let clear = button(
+        let open_all = button(
             d,
             &view,
             &actions,
-            "清空",
-            sel!(clearQuickHistory:),
-            "clear",
-            rect(WIDTH - 88., 5., 72., 28.),
+            "查看全部听写",
+            sel!(openAllQuickHistory:),
+            "open-all",
+            rect(WIDTH - 124., 5., 108., 28.),
         );
-        clear.setAccessibilityLabel(Some(ns_string!("清空最近听写")));
         let empty = d.caption(&view, "暂无听写记录", rect(23., 6., WIDTH - 46., 19.));
         view.setHidden(true);
         Self {
             view,
             disclosure,
-            clear,
+            open_all,
             empty,
             expanded: Cell::new(false),
             rows: RefCell::new(Vec::new()),
@@ -245,10 +234,10 @@ impl History {
             y = ROW;
         }
         self.empty.setHidden(!expanded || !rows.is_empty());
-        self.clear.setHidden(!expanded);
-        self.clear
-            .setEnabled(unlocked && c.can_clear_recent_dictations());
-        self.clear.setFrameOrigin(NSPoint::new(WIDTH - 88., y + 4.));
+        self.open_all.setHidden(!expanded);
+        self.open_all.setEnabled(unlocked);
+        self.open_all
+            .setFrameOrigin(NSPoint::new(WIDTH - 124., y + 4.));
         self.disclosure.setEnabled(unlocked);
         self.disclosure.setFrameOrigin(NSPoint::new(16., y + 4.));
         let title = if expanded {
@@ -269,7 +258,7 @@ impl History {
         }
         views.push(self.disclosure.clone().into_super().into_super());
         if self.expanded.get() {
-            views.push(self.clear.clone().into_super().into_super());
+            views.push(self.open_all.clone().into_super().into_super());
             let detail = self.detail.borrow();
             for row in self.rows.borrow().iter() {
                 views.push(row.button.clone().into_super().into_super());
@@ -280,6 +269,12 @@ impl History {
                     views.push(detail.text.clone().into_super().into_super());
                 }
             }
+        }
+    }
+
+    fn open_all(&self, d: &Delegate, sender: &NSButton) {
+        if self.expanded.get() && sender.isEnabled() && std::ptr::eq(&*self.open_all, sender) {
+            d.show_workbench_page(workbench::Page::History);
         }
     }
 

@@ -25,7 +25,7 @@ impl Action {
             Self::Add => "添加转写方式…",
             Self::Source => "更换来源",
             Self::Language => "调整语言",
-            Self::Refresh => "重新检查来源",
+            Self::Refresh => "打开转写来源…",
             Self::AppRule => "检查应用规则…",
             Self::Checks => "首次使用与自检…",
         }
