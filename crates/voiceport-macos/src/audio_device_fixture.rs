@@ -284,7 +284,7 @@ impl Backend {
     }
 
     #[cfg(test)]
-    pub(in crate::audio) fn deliver_pcm(&self, rate: f64, frames: u32, sample: f32) {
+    pub(crate) fn deliver_pcm(&self, rate: f64, frames: u32, sample: f32) {
         let tap = self.0.current_tap.lock().unwrap().upgrade().unwrap();
         let format = unsafe {
             AVAudioFormat::initStandardFormatWithSampleRate_channels(

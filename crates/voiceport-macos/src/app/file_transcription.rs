@@ -230,8 +230,9 @@ impl Page {
         let batch_hint = owner.caption(
             &area,
             "批量转写须先选 VoicePort 本机模型。",
-            rect(24., 418., 524., 18.),
+            rect(150., 407., 398., 18.),
         );
+        batch_hint.setAccessibilityElement(true);
         batch_hint.setAccessibilityIdentifier(Some(ns_string!("voiceport.file.batch-requirement")));
         let choose = owner.button(
             &area,
@@ -241,7 +242,7 @@ impl Page {
             385.,
             120.,
         );
-        let file_label = owner.label(&area, FILE_HINT, rect(150., 391., 398., 22.), 13.);
+        let file_label = owner.label(&area, FILE_HINT, rect(150., 385., 398., 20.), 13.);
         file_label.setLineBreakMode(NSLineBreakMode::ByTruncatingMiddle);
         file_label.setMaximumNumberOfLines(1);
         file_label.setAccessibilityIdentifier(Some(ns_string!("voiceport.file.selection")));
@@ -371,7 +372,8 @@ impl Page {
         for view in fixed_width {
             view.setAutoresizingMask(NSAutoresizingMaskOptions::ViewMinYMargin);
         }
-        let flexible_width: [&NSView; 6] = [
+        let flexible_width: [&NSView; 7] = [
+            &batch_hint,
             &file_label,
             &source,
             &destination,

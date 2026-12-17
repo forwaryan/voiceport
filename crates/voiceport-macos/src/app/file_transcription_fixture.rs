@@ -449,8 +449,56 @@ fn gguf_selection(app: &NSApplication) {
     );
 }
 
+fn batch_hint_before_chooser(mtm: MainThreadMarker) {
+    let owner = Delegate::new(mtm);
+    let window = owner.prepare_workbench(Some(workbench::Page::Files));
+    window.setContentSize(window.contentMinSize());
+    let root = window.contentView().unwrap();
+    root.layoutSubtreeIfNeeded();
+    let page = owner.ivars().file_page.get().unwrap();
+    let hint = page
+        .view
+        .subviews()
+        .iter()
+        .filter_map(|view| view.downcast::<NSTextField>().ok())
+        .find(|field| {
+            NSAccessibility::accessibilityIdentifier(&**field).as_deref()
+                == Some(ns_string!("voiceport.file.batch-requirement"))
+        })
+        .expect("batch prerequisite next to the chooser");
+    assert!(!window.isVisible() && window.attachedSheet().is_none());
+    assert!(page.selection.borrow().is_none() && page.batch.borrow().is_none());
+    assert!(!page.choose.isHiddenOrHasHiddenAncestor());
+    assert!(!hint.isHiddenOrHasHiddenAncestor() && hint.isAccessibilityElement());
+    assert!(
+        hint.stringValue()
+            .to_string()
+            .contains("VoicePort 本机模型")
+    );
+    let text = hint.cell().unwrap().cellSize();
+    let frame = hint.frame();
+    assert!(text.width <= frame.size.width && text.height <= frame.size.height);
+    assert!(frame.min().x > page.choose.frame().max().x);
+    assert!(frame.min().y > page.file_label.frame().max().y);
+    for (frame, bounds) in [
+        (frame, page.view.bounds()),
+        (
+            root.convertRect_fromView(hint.bounds(), Some(&hint)),
+            root.bounds(),
+        ),
+    ] {
+        assert!(frame.min().x >= bounds.min().x && frame.min().y >= bounds.min().y);
+        assert!(frame.max().x <= bounds.max().x && frame.max().y <= bounds.max().y);
+    }
+    window.close();
+    println!(
+        "PASS batch prerequisite is fully readable before the chooser at minimum workbench size"
+    );
+}
+
 pub fn isolated_file_transcription_regression(mtm: MainThreadMarker) {
     let app = NSApplication::sharedApplication(mtm);
+    batch_hint_before_chooser(mtm);
     gguf_selection(&app);
     if std::env::args_os()
         .nth(1)

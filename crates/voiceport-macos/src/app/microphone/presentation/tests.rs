@@ -253,9 +253,7 @@ fn level_test_ignores_cached_permission_and_opens_the_current_system_route() {
     });
     assert!(c.microphone_test_status().contains("Synthetic input 2"));
     assert!(c.microphone_route().is_none());
-    assert!(!c.microphone_test_display_is_stale(Instant::now()));
     let stale_at = Instant::now() + Duration::from_secs(1);
-    assert!(c.microphone_test_display_is_stale(stale_at));
     let operation = c.last_microphone_test_id().unwrap().to_owned();
     let running = test_result(&c, Some(&operation), None, Instant::now());
     assert!(running.contains("测试麦克风：Synthetic input 2") && running.contains("峰值："));
@@ -270,4 +268,81 @@ fn level_test_ignores_cached_permission_and_opens_the_current_system_route() {
     );
     asr.assert_no_job();
     assert!(!root.path().join(NAMESPACE).exists());
+}
+
+#[test]
+fn keeps_the_tested_route_separate_from_zero_silent_and_stale_samples() {
+    let (_root, mut c, backend, asr) = rig();
+    for (frames, value, expected) in [
+        (0, 0.0, "未收到有效采样"),
+        (32, 0.0, "最后一次读数 · 峰值：静音（已收到采样）"),
+        (32, 0.5, "最后一次读数 · 峰值：-6 dBFS"),
+    ] {
+        backend.set_samples(frames, value);
+        c.start_microphone_test();
+        until(|| {
+            c.poll();
+            c.microphone_test_measuring()
+        });
+        let operation = c.last_microphone_test_id().unwrap().to_owned();
+        let live = test_result(&c, Some(&operation), None, Instant::now());
+        assert!(live.contains("测试麦克风：Synthetic input 1"), "{live}");
+        if frames == 0 {
+            assert!(
+                live.contains("等待有效采样") && !live.contains("最后一次读数"),
+                "{live}"
+            );
+        }
+        c.stop_microphone_test();
+        let stopped = test_result(
+            &c,
+            Some(&operation),
+            None,
+            Instant::now() + Duration::from_secs(2),
+        );
+        assert!(
+            stopped.contains("测试麦克风：Synthetic input 1"),
+            "{stopped}"
+        );
+        assert!(stopped.contains(expected), "{stopped}");
+        assert!(
+            stopped.contains("最后一次读数") == (frames > 0),
+            "{stopped}"
+        );
+        assert!(
+            stopped.contains("电平测试已停止") && stopped.contains("重新测试"),
+            "{stopped}"
+        );
+        until(|| !c.audio_input_busy());
+    }
+
+    backend.set_samples(0, 0.0);
+    c.start_microphone_test();
+    until(|| {
+        c.poll();
+        c.microphone_test_measuring()
+    });
+    let operation = c.last_microphone_test_id().unwrap().to_owned();
+    backend.deliver_pcm(48_000.0, 32, 0.5);
+    until(|| {
+        c.poll();
+        c.microphone_test_status().contains("-6 dBFS")
+    });
+    until(|| {
+        c.poll();
+        c.microphone_test_status().contains("等待有效采样")
+            && test_result(&c, Some(&operation), None, Instant::now()).contains("读数已过期")
+    });
+    // The worker kept reporting the route after PCM ceased. The display must
+    // age the sample, not the latest worker status update.
+    assert!(c.microphone_test_status().contains("等待有效采样"));
+    c.stop_microphone_test();
+    let stopped = test_result(&c, Some(&operation), None, Instant::now());
+    assert!(
+        stopped.contains("Synthetic input 1") && stopped.contains("读数已过期 · 峰值：-6 dBFS"),
+        "{stopped}"
+    );
+    assert!(!stopped.contains("未收到有效采样"));
+    until(|| !c.audio_input_busy());
+    asr.assert_no_job();
 }

@@ -19,9 +19,18 @@ use std::{
 const DURATION: Duration = Duration::from_secs(10);
 const STALE: Duration = Duration::from_millis(500);
 
-#[derive(Default)]
-struct Level(Option<(Instant, f64)>);
-impl Level {
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) enum Sample {
+    #[default]
+    Waiting,
+    Peak {
+        at: Instant,
+        value: f64,
+    },
+    Unavailable,
+}
+
+impl Sample {
     fn observe(&mut self, buffer: &AVAudioPCMBuffer, now: Instant) {
         let Ok(pcm) = pcm_samples(buffer, MAXIMUM_TAP_FRAMES as usize) else {
             return;
@@ -39,17 +48,30 @@ impl Level {
                 peak = peak.max(sample.abs());
             }
         }
-        self.0 = Some((now, peak.min(1.0)));
+        *self = Self::Peak {
+            at: now,
+            value: peak.min(1.0),
+        };
     }
 
-    fn text(&self, now: Instant) -> String {
-        match self
-            .0
-            .filter(|(at, _)| now.saturating_duration_since(*at) <= STALE)
-        {
-            Some((_, 0.0)) => "峰值：静音（已收到采样）".into(),
-            Some((_, peak)) => format!("峰值：{:.0} dBFS", 20.0 * peak.log10()),
-            None => "峰值：等待有效采样…".into(),
+    pub(crate) fn is_stale_at(self, now: Instant) -> bool {
+        matches!(self, Self::Peak { at, .. } if now.saturating_duration_since(at) > STALE)
+    }
+
+    pub(crate) fn text(self) -> String {
+        match self {
+            Self::Waiting => "峰值：等待有效采样…".into(),
+            Self::Unavailable => "峰值：不可用".into(),
+            Self::Peak { value: 0.0, .. } => "峰值：静音（已收到采样）".into(),
+            Self::Peak { value, .. } => format!("峰值：{:.0} dBFS", 20.0 * value.log10()),
+        }
+    }
+
+    fn detail(self, now: Instant) -> String {
+        if self.is_stale_at(now) {
+            Self::Waiting.text()
+        } else {
+            self.text()
         }
     }
 }
@@ -61,10 +83,22 @@ pub(crate) struct Fault {
 }
 
 impl Fault {
+    pub(crate) fn timeout_detail(self) -> Option<&'static str> {
+        match (self.stage, self.reason) {
+            ("opening", "timeout") => Some("打开麦克风超时，测试未开始。"),
+            ("admitting", "timeout") => Some("接入麦克风采样超时，测试未开始。"),
+            ("checking_input", "timeout") => Some("测试期间检查输入超时，测试已停止。"),
+            _ => None,
+        }
+    }
+
     pub(crate) fn next_step(self) -> &'static str {
-        match self.reason {
-            "permission_denied" => "在「首次使用与自检」修复麦克风权限，再重新测试。",
-            "disconnected" | "input_unavailable" | "input_unverified" => {
+        match (self.stage, self.reason) {
+            (_, "permission_denied") => "在「首次使用与自检」修复麦克风权限，再重新测试。",
+            ("opening", "timeout") => "待音频输入释放后刷新设备，重新选择麦克风再测。",
+            ("admitting", "timeout") => "关闭正在使用麦克风的其他应用，再重新测试。",
+            ("checking_input", "timeout") => "检查麦克风连接和系统输入电平，再重新测试。",
+            (_, "disconnected" | "input_unavailable" | "input_unverified") => {
                 "确认麦克风已连接，刷新设备并重新选择后再测。"
             }
             _ => "待系统释放音频输入后重新测试；如仍失败，请尝试另一支麦克风。",
@@ -75,12 +109,12 @@ impl Fault {
 #[derive(Clone, Debug)]
 pub(crate) struct Reading {
     pub route: String,
-    pub peak: String,
+    pub sample: Sample,
 }
 
 impl Reading {
-    fn detail(&self) -> String {
-        format!("{} · {}", self.route, self.peak)
+    fn detail(&self, now: Instant) -> String {
+        format!("{} · {}", self.route, self.sample.detail(now))
     }
 }
 
@@ -143,7 +177,7 @@ impl JobState {
 struct LevelTest {
     input: OpenInput,
     route: Route,
-    level: Arc<Mutex<Level>>,
+    level: Arc<Mutex<Sample>>,
     until: Instant,
     startup_deadline: Instant,
     state: Arc<JobState>,
@@ -165,7 +199,7 @@ impl LevelTest {
         let check = || check_startup(&state, startup_deadline);
         let initial = OpenInput::select(preferred, &check)
             .map_err(|error| End::startup("opening", error, startup_deadline))?;
-        let level = Arc::new(Mutex::new(Level::default()));
+        let level = Arc::new(Mutex::new(Sample::default()));
         let verify = || {
             Recorder::check_microphone()?;
             check()
@@ -268,13 +302,13 @@ impl LevelTest {
             };
             return Err(End::fault("checking_input", reason, detail));
         }
-        let peak = self
+        let sample = self
             .level
             .lock()
-            .map_or_else(|_| "峰值：不可用".into(), |level| level.text(now));
+            .map_or(Sample::Unavailable, |level| *level);
         Ok(Reading {
             route: self.route.summary(),
-            peak,
+            sample,
         })
     }
 }
@@ -354,11 +388,6 @@ impl Job {
         self.last_update.is_some()
     }
 
-    pub fn display_is_stale(&self, now: Instant) -> bool {
-        self.last_update
-            .is_some_and(|updated| now.saturating_duration_since(updated) > STALE)
-    }
-
     pub fn status(&mut self, now: Instant) -> Result<Option<String>, End> {
         match self.result.try_recv() {
             Ok(end) => return Err(end),
@@ -381,7 +410,7 @@ impl Job {
             self.deadline = *updated + WAIT;
             if now < self.deadline {
                 self.last_update = Some(*updated);
-                return Ok(Some(reading.detail()));
+                return Ok(Some(reading.detail(*updated)));
             }
         }
         if now >= self.deadline {
@@ -432,7 +461,7 @@ mod tests {
             assert!(first_status.is_ok(), "{preferred:?}: {first_status:?}");
             let reading = test.status(Instant::now()).unwrap();
             assert!(test.state.revalidated());
-            assert!(reading.peak.contains("-18 dBFS"), "{reading:?}");
+            assert!(reading.sample.text().contains("-18 dBFS"), "{reading:?}");
             let finished = test.status(test.until).unwrap_err();
             assert!(finished.fault.is_none());
             assert_eq!(finished.detail, "电平测试已结束。");
@@ -475,7 +504,7 @@ mod tests {
                 "repeated_notice" => backend.notify_engine_configuration(),
                 "after_first_frame" => {
                     let reading = test.status(Instant::now()).unwrap();
-                    assert!(reading.peak.contains("-18 dBFS"));
+                    assert!(reading.sample.text().contains("-18 dBFS"));
                 }
                 _ => unreachable!(),
             }
@@ -494,13 +523,57 @@ mod tests {
     }
 
     #[test]
+    fn distinguishes_open_and_input_check_timeouts_without_changing_cli_receipts() {
+        use super::*;
+
+        let now = Instant::now();
+        for (last_update, stage, message, next_step) in [
+            (None, "opening", "打开麦克风超时", "刷新设备"),
+            (
+                Some(now - WAIT),
+                "checking_input",
+                "检查输入超时",
+                "系统输入电平",
+            ),
+        ] {
+            let (_done, result) = mpsc::sync_channel(1);
+            let mut job = Job {
+                id: String::new(),
+                state: Arc::default(),
+                status: Arc::default(),
+                result,
+                deadline: now,
+                last_update,
+            };
+            let end = job.status(now).unwrap_err();
+            assert_eq!(end.detail, "等待麦克风测试超时。");
+            let fault = end.fault.unwrap();
+            assert_eq!(fault.stage, stage);
+            assert_eq!(fault.reason, "timeout");
+            assert!(fault.timeout_detail().unwrap().contains(message));
+            assert!(fault.next_step().contains(next_step));
+        }
+        let admitting = Fault {
+            stage: "admitting",
+            reason: "timeout",
+        };
+        assert!(
+            admitting
+                .timeout_detail()
+                .unwrap()
+                .contains("接入麦克风采样超时")
+        );
+        assert!(admitting.next_step().contains("其他应用"));
+    }
+
+    #[test]
     fn reports_direct_peak_distinguishing_silence_no_frames_and_stale_readings() {
         use super::*;
 
         let now = Instant::now();
         let (_, buffer) = super::super::tests::synthetic_buffer(48_000., 2, 8);
-        let mut level = Level::default();
-        assert_eq!(level.text(now), "峰值：等待有效采样…");
+        let mut level = Sample::default();
+        assert_eq!(level.text(), "峰值：等待有效采样…");
         unsafe {
             let data = buffer.floatChannelData();
             assert!(!data.is_null());
@@ -509,15 +582,15 @@ mod tests {
             }
         }
         level.observe(&buffer, now);
-        assert_eq!(level.text(now), "峰值：静音（已收到采样）");
+        assert_eq!(level.text(), "峰值：静音（已收到采样）");
         // A louder value on the second channel must not be hidden by mixing.
         unsafe {
             *(*buffer.floatChannelData().add(1)).as_ptr().add(4) = -0.5;
         }
         level.observe(&buffer, now);
-        assert_eq!(level.text(now), "峰值：-6 dBFS");
+        assert_eq!(level.text(), "峰值：-6 dBFS");
         assert_eq!(
-            level.text(now + STALE + Duration::from_millis(1)),
+            level.detail(now + STALE + Duration::from_millis(1)),
             "峰值：等待有效采样…"
         );
     }
