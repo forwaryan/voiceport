@@ -16,6 +16,8 @@
 
 - **同日返修**　[PR #196 的 8fa10fa 版](https://github.com/forwaryan/voiceport/pull/196/commits/8fa10fad9e69386c91601a1bdb25805f7f768b97) 已通过上述四种样本对照，但首份电平状态晚到时，前台仍把接入及首次输入检查超时报成打开超时；有效 PCM 已送达但尚未刷新状态时，立即停止仍误报无采样。用合成 gate 独立阻塞设备打开、接入和首次输入检查，核对终态先于后台释放，迟到事件不改终态；用同一 gate 将送样和状态刷新隔开，在两者之间停止，并核对停止后送样及下一轮零帧不改写读数。[定向回归](../crates/voiceport-macos/src/app/microphone/presentation/tests.rs)在修复前复现两项失败，修复后两项均通过。
 
+- **首帧与设备归属**　[PR #196 的 838ce33 版](https://github.com/forwaryan/voiceport/pull/196/commits/838ce33a2e96d425bc4d84dd5ed16b069f56e4c7) 在 tap 安装后才发布设备摘要。独评在两者之间送入有效 PCM 并停止，后台已测得 `−6 dBFS`，终态仍显示设备未确认且未收到采样。返修在 tap 解锁前发布已验设备，使后续回调更新同一份读数。[合成回归](../crates/voiceport-macos/src/app/microphone/presentation/tests.rs)在首次状态前停止，核对峰值、静音、零帧、过期、接入失败和取消，并在释放后复核迟到采样及旧操作 ID。
+
 ## 快捷键目标要跨越解析、等待和拒写三个阶段核对（2026-12-15）
 
 - **规则**　从首次解析窗口开始，分别在空搜索结束后、准备期间和投递已拒绝后改变目标。在没有预览、没有额外测试引用时，分别核对提示、复制、请求、接收和结果保留。

@@ -170,8 +170,7 @@ impl Stage {
 #[derive(Default)]
 struct Meter {
     stage: Stage,
-    route: Option<String>,
-    sample: Sample,
+    reading: Option<Reading>,
 }
 
 #[derive(Default)]
@@ -212,7 +211,10 @@ impl JobState {
             && !self.cancelled()
         {
             meter.stage = stage;
-            meter.route = route;
+            meter.reading = route.map(|route| Reading {
+                route,
+                sample: Sample::Waiting,
+            });
         }
     }
 
@@ -222,8 +224,9 @@ impl JobState {
         if matches!(sample, Sample::Peak { .. })
             && let Ok(mut meter) = self.meter.try_lock()
             && !self.cancelled()
+            && let Some(reading) = &mut meter.reading
         {
-            meter.sample = sample;
+            reading.sample = sample;
         }
     }
 
@@ -234,15 +237,10 @@ impl JobState {
         let meter = self.meter.lock();
         let revalidated = self.cancel();
         let stopped_at = Instant::now();
-        let reading = meter.ok().and_then(|meter| {
-            Some((
-                Reading {
-                    route: meter.route.clone()?,
-                    sample: meter.sample,
-                },
-                stopped_at,
-            ))
-        });
+        let reading = meter
+            .ok()
+            .and_then(|meter| meter.reading.clone())
+            .map(|reading| (reading, stopped_at));
         (revalidated, reading)
     }
 }
@@ -280,15 +278,23 @@ impl LevelTest {
             .admit(&verify, |route, input| {
                 let accepting = state.clone();
                 let callback = state.clone();
-                input.attach(
+                let summary = route.summary();
+                input.attach_consumer(
                     route,
                     &verify,
                     move || !accepting.cancelled(),
-                    move |buffer| callback.observe(buffer),
+                    false,
+                    || state.enter(Stage::CheckingInput, Some(summary)),
+                    move |buffer, _| callback.observe(buffer),
                 )
             })
             .map_err(|error| End::startup("admitting", error, startup_deadline))?;
-        state.enter(Stage::CheckingInput, Some(route.summary()));
+        // Exercise stopping after the callback can run and before the first
+        // worker status can be published.
+        #[cfg(test)]
+        if let Some(backend) = super::devices::fixture::current() {
+            backend.after_first_frame_write();
+        }
         Ok(Self {
             input,
             route,
@@ -370,15 +376,16 @@ impl LevelTest {
             };
             return Err(End::fault("checking_input", reason, detail));
         }
-        let sample = self
+        let reading = self
             .state
             .meter
             .lock()
-            .map_or(Sample::Unavailable, |meter| meter.sample);
-        Ok(Reading {
+            .ok()
+            .and_then(|meter| meter.reading.clone());
+        Ok(reading.unwrap_or_else(|| Reading {
             route: self.route.summary(),
-            sample,
-        })
+            sample: Sample::Unavailable,
+        }))
     }
 }
 

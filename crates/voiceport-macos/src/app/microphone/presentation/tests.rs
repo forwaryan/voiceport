@@ -479,3 +479,119 @@ fn stopping_preserves_pcm_before_the_next_status_and_excludes_late_frames() {
     assert_eq!(backend.counts(), (2, 2, 2, 2));
     asr.assert_no_job();
 }
+
+#[test]
+fn stop_after_attachment_preserves_the_first_sample_and_its_route() {
+    let (_root, mut c, backend, asr) = rig();
+    backend.set_samples(0, 0.0);
+    let mut previous = None;
+    for (frames, value, age, expected) in [
+        (32, 0.5, 0, "最后一次读数 · 峰值：-6 dBFS"),
+        (0, 0.5, 0, "采样：未收到有效采样"),
+        (32, 0.0, 0, "最后一次读数 · 峰值：静音（已收到采样）"),
+        (32, 0.5, 550, "采样：读数已过期 · 峰值：-6 dBFS"),
+    ] {
+        let (resume, entered) = backend.block_first_frame_write();
+        let (opened, started, attached, released) = backend.counts();
+        c.start_microphone_test();
+        let operation = c.last_microphone_test_id().unwrap().to_owned();
+        entered.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert_eq!(
+            backend.counts(),
+            (opened + 1, started + 1, attached + 1, released)
+        );
+        assert!(c.microphone_test_running() && c.audio_input_busy());
+        assert!(!c.microphone_test_measuring());
+        assert!(
+            c.microphone_test_reading(Some(&operation), Instant::now())
+                .is_none()
+        );
+        if let Some(old) = previous.as_deref() {
+            assert_ne!(old, operation);
+            assert!(
+                c.microphone_test_reading(Some(old), Instant::now())
+                    .is_none()
+            );
+        }
+
+        backend.deliver_pcm(48_000.0, frames, value);
+        std::thread::sleep(Duration::from_millis(age));
+        c.stop_microphone_test();
+        let stopped = test_result(&c, Some(&operation), None, Instant::now());
+        assert!(!c.microphone_test_running() && c.audio_input_busy());
+        backend.deliver_pcm(48_000.0, 32, 1.0);
+        resume.send(()).unwrap();
+        until(|| !c.audio_input_busy());
+        c.poll();
+        assert_eq!(
+            backend.counts(),
+            (opened + 1, started + 1, attached + 1, released + 1)
+        );
+        assert_eq!(
+            stopped,
+            test_result(
+                &c,
+                Some(&operation),
+                None,
+                Instant::now() + Duration::from_secs(2)
+            )
+        );
+        assert!(stopped.contains(expected), "{stopped}");
+        assert!(
+            stopped.contains("测试麦克风：Synthetic input 1"),
+            "{stopped}"
+        );
+        assert!(stopped.contains("电平测试已停止"), "{stopped}");
+        assert!(c.microphone_test_fault(Some(&operation)).is_none());
+        previous = Some(operation);
+    }
+    asr.assert_no_job();
+}
+
+#[test]
+fn unadmitted_input_never_supplies_a_route_or_sample() {
+    for cancel in [false, true] {
+        let (_root, mut c, backend, asr) = rig();
+        let open = backend.block_next_open();
+        c.start_microphone_test();
+        let operation = c.last_microphone_test_id().unwrap().to_owned();
+        until(|| backend.counts().0 == 1);
+        let (resume, entered) = backend.block_next_final_default_id();
+        open.send(true).unwrap();
+        entered.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert_eq!(backend.counts(), (1, 1, 0, 0));
+        backend.deliver_pcm(48_000.0, 32, 0.5);
+        if cancel {
+            c.stop_microphone_test();
+            assert!(c.audio_input_busy());
+            backend.deliver_pcm(48_000.0, 32, 1.0);
+        } else {
+            backend.set_default(2);
+            assert!(backend.notify_default_changed());
+        }
+        resume.send(()).unwrap();
+        until(|| {
+            c.poll();
+            !c.audio_input_busy() && !c.microphone_test_running()
+        });
+        assert_eq!(backend.counts(), (1, 1, 0, 1));
+        assert!(
+            c.microphone_test_reading(Some(&operation), Instant::now())
+                .is_none()
+        );
+        let stopped = test_result(&c, Some(&operation), None, Instant::now());
+        assert!(stopped.contains("测试麦克风：尚未确认"), "{stopped}");
+        assert!(stopped.contains("采样：未收到有效采样"), "{stopped}");
+        let fault = serde_json::to_value(c.microphone_test_fault(Some(&operation))).unwrap();
+        if cancel {
+            assert!(fault.is_null());
+            assert!(stopped.contains("电平测试已停止"), "{stopped}");
+        } else {
+            assert_eq!(
+                fault,
+                serde_json::json!({"stage":"admitting","reason":"input_unavailable"})
+            );
+        }
+        asr.assert_no_job();
+    }
+}
