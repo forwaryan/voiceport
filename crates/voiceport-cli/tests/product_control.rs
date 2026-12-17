@@ -18,7 +18,13 @@ fn offline_help_and_invalid_arguments_never_connect() {
             ("preferences", "preferences set language"),
             ("shortcut", "shortcut set BINDING --confirm"),
             ("first-run", "first-run check-input"),
+            ("first-run", "first-run trial start"),
+            ("first-run", "first-run practice result OPERATION"),
             ("gui-jobs", "gui-jobs file-retry"),
+            (
+                "gui-jobs",
+                "gui-jobs batch-retry INSTANCE BATCH REVISION --confirm",
+            ),
             ("models", "models recommend [--language CODE|auto]"),
             ("microphone", "microphone test-start"),
             ("dictionary", "dictionary set"),
@@ -219,6 +225,21 @@ fn real_binaries_and_transport_carry_product_requests_and_mock_receipts() {
             json!({"action":"open", "step":"practice"}),
         ),
         example(
+            &["first-run", "trial", "start"],
+            "first_run",
+            json!({"action":"start", "check":"trial"}),
+        ),
+        example(
+            &[
+                "first-run",
+                "practice",
+                "result",
+                "ab254146-1b51-4068-b644-d7e940d1e9b1",
+            ],
+            "first_run",
+            json!({"action":"result", "check":"practice", "operation":"ab254146-1b51-4068-b644-d7e940d1e9b1"}),
+        ),
+        example(
             &["scenes", "preview", "Synthetic"],
             "scenes",
             json!({"action":"preview", "name":"Synthetic"}),
@@ -274,6 +295,18 @@ fn real_binaries_and_transport_carry_product_requests_and_mock_receipts() {
             ],
             "gui_jobs",
             json!({"action":"file_retry", "instance":"ab254146-1b51-4068-b644-d7e940d1e9b1", "operation":"fixture-op", "generation":7, "confirm":true, "accept_upload":false}),
+        ),
+        example(
+            &[
+                "gui-jobs",
+                "batch-retry",
+                "ab254146-1b51-4068-b644-d7e940d1e9b1",
+                "ba043fc0-7c13-4d62-a98c-0a9dfb607be9",
+                "5a892648-77d3-44aa-86bd-64ca43e8d43e",
+                "--confirm",
+            ],
+            "gui_jobs",
+            json!({"action":"batch_retry", "instance":"ab254146-1b51-4068-b644-d7e940d1e9b1", "batch":"ba043fc0-7c13-4d62-a98c-0a9dfb607be9", "revision":"5a892648-77d3-44aa-86bd-64ca43e8d43e", "confirm":true}),
         ),
         example(&["shortcut", "get"], "shortcut", json!({"action":"get"})),
         example(

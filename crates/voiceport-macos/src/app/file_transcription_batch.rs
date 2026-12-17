@@ -1,7 +1,8 @@
 use super::*;
 
 pub(super) struct Batch {
-    id: uuid::Uuid,
+    id: voiceport_control::trace::TraceId,
+    revision: voiceport_control::trace::TraceId,
     plan: Plan,
     rows: Vec<Row>,
     started: bool,
@@ -15,6 +16,7 @@ struct Row {
 
 enum RowState {
     Queued,
+    Retry(Input),
     Operation(String),
     Failed(service::Error),
     Cancelled,
@@ -41,7 +43,7 @@ impl Row {
 
     fn display_state(&self, jobs: &service::Jobs) -> Option<State> {
         match self.state {
-            RowState::Queued => None,
+            RowState::Queued | RowState::Retry(_) => None,
             RowState::Operation(_) => Some(self.status(jobs).map_or(State::Failed, |s| s.state)),
             RowState::Failed(_) => Some(State::Failed),
             RowState::Cancelled => Some(State::Cancelled),
@@ -71,7 +73,8 @@ impl Batch {
             })
             .collect();
         Self {
-            id: uuid::Uuid::new_v4(),
+            id: voiceport_control::trace::TraceId::new_v4(),
+            revision: voiceport_control::trace::TraceId::new_v4(),
             plan,
             rows,
             started: false,
@@ -88,6 +91,26 @@ impl Batch {
         self.rows.iter().any(|row| row.operation() == Some(id))
     }
 
+    fn retry_input(row: &Row, jobs: &service::Jobs) -> Option<Input> {
+        let status = row.status(jobs)?;
+        if status.state != State::Failed {
+            return None;
+        }
+        let input = jobs.batch_retry_input(&status.operation)?;
+        input.verify_path(&row.path).ok()?;
+        Some(input)
+    }
+
+    fn settled(&self, jobs: &service::Jobs) -> bool {
+        self.started
+            && self.rows.iter().all(|row| {
+                matches!(
+                    row.display_state(jobs),
+                    Some(State::Ready | State::Failed | State::Cancelled)
+                )
+            })
+    }
+
     pub(super) fn job_snapshot(&self, jobs: &service::Jobs) -> serde_json::Value {
         use serde_json::json;
         let rows = self
@@ -100,11 +123,12 @@ impl Batch {
                     RowState::Failed(error) => Some(error.code),
                     _ => None,
                 };
-                json!({"row": row, "state": state, "status": entry.status(jobs), "error": error})
+                json!({"row": row, "state": state, "status": entry.status(jobs), "error": error,
+                    "retry_possible": Self::retry_input(entry, jobs).is_some()})
             })
             .collect::<Vec<_>>();
-        json!({"kind": "batch", "batch": self.id, "started": self.started, "target": self.plan.target,
-            "rows": rows, "next": "app open files"})
+        json!({"kind": "batch", "batch": self.id, "revision": self.revision, "started": self.started,
+            "settled": self.settled(jobs), "target": self.plan.target, "rows": rows, "next": "app open files"})
     }
 
     pub(super) fn successful_results<'a>(
@@ -127,6 +151,7 @@ impl Batch {
             }
         }
         self.started = true;
+        self.revision = voiceport_control::trace::TraceId::new_v4();
         self.advance(controller);
     }
 
@@ -138,13 +163,24 @@ impl Batch {
             .rows
             .iter_mut()
             .enumerate()
-            .find(|(_, row)| matches!(row.state, RowState::Queued))
+            .find(|(_, row)| matches!(row.state, RowState::Queued | RowState::Retry(_)))
         {
-            let launch = self.plan.verify_source(&controller.catalog).and_then(|()| {
-                controller
-                    .file_jobs
-                    .start_local_path(index, row.path.clone(), self.plan.clone())
-            });
+            let launch =
+                self.plan.verify_source(&controller.catalog).and_then(
+                    |()| match std::mem::replace(&mut row.state, RowState::Queued) {
+                        RowState::Retry(input) => controller.file_jobs.retry_local_path(
+                            index,
+                            row.path.clone(),
+                            input,
+                            self.plan.clone(),
+                        ),
+                        _ => controller.file_jobs.start_local_path(
+                            index,
+                            row.path.clone(),
+                            self.plan.clone(),
+                        ),
+                    },
+                );
             row.state = match launch {
                 Ok(status) => RowState::Operation(status.operation),
                 Err(error) => RowState::Failed(error),
@@ -153,15 +189,16 @@ impl Batch {
             controller.file_jobs.set_batch_pending(
                 self.rows
                     .iter()
-                    .any(|row| matches!(row.state, RowState::Queued)),
+                    .any(|row| matches!(row.state, RowState::Queued | RowState::Retry(_))),
             );
         }
     }
 
     pub(super) fn cancel(&mut self, jobs: &mut service::Jobs) {
         self.started = true;
+        self.revision = voiceport_control::trace::TraceId::new_v4();
         for row in &mut self.rows {
-            if matches!(row.state, RowState::Queued) {
+            if matches!(row.state, RowState::Queued | RowState::Retry(_)) {
                 row.state = RowState::Cancelled;
             } else if let Some(status) = row.status(jobs)
                 && status.state == State::Working
@@ -237,6 +274,83 @@ fn gguf_batch_keeps_load_failure_for_next_row_retry_and_prepared_file() {
 }
 
 impl Page {
+    pub(in crate::app) fn retry_cli_batch(
+        &self,
+        c: &mut Controller,
+        id: voiceport_control::trace::TraceId,
+        revision: voiceport_control::trace::TraceId,
+        confirm: bool,
+        locked: bool,
+    ) -> voiceport_control::Response {
+        use serde_json::json;
+        use voiceport_control::Response;
+        let mut slot = self.batch.borrow_mut();
+        let Some(batch) = slot.as_mut().filter(|batch| batch.id == id) else {
+            return Response::error("not_found", "The GUI batch is no longer selected.");
+        };
+        let refusal = |code, message| {
+            let mut response = Response::error(code, message);
+            response.data = json!({"files": batch.job_snapshot(&c.file_jobs)});
+            response
+        };
+        if batch.revision != revision {
+            return refusal(
+                "not_found",
+                "The batch revision changed. Read gui-jobs list again.",
+            );
+        }
+        if locked || c.busy() || !batch.settled(&c.file_jobs) {
+            return refusal("busy", "Only an idle, settled GUI batch may be retried.");
+        }
+        if batch.plan.target.destination != service::Destination::OnDevice
+            || self.plan.borrow().as_ref() != Some(&batch.plan)
+            || picker::selected_id(&self.source).as_deref()
+                != Some(batch.plan.target.source.as_str())
+        {
+            return refusal(
+                "unsupported",
+                "Select the batch's original local source in the App before retrying.",
+            );
+        }
+        if let Err(error) = batch.plan.verify_source(&c.catalog) {
+            return refusal(error.code, error.message);
+        }
+        let rows: Vec<_> = batch
+            .rows
+            .iter()
+            .enumerate()
+            .filter_map(|(index, row)| {
+                Batch::retry_input(row, &c.file_jobs).map(|input| (index, input))
+            })
+            .collect();
+        if rows.is_empty() {
+            return refusal(
+                "unsupported",
+                "No failed row has a retained original file. Review the batch in the App.",
+            );
+        }
+        if !confirm {
+            return refusal(
+                "confirmation_required",
+                "Review the eligible rows and confirm with --confirm.",
+            );
+        }
+        let indices: Vec<_> = rows.iter().map(|(index, _)| *index).collect();
+        for (index, input) in rows {
+            batch.rows[index].state = RowState::Retry(input);
+        }
+        batch.revision = voiceport_control::trace::TraceId::new_v4();
+        // Use the GUI queue, admission and worker; do not claim a CLI file job.
+        batch.advance(c);
+        let response = Response::ok(
+            json!({"retry_of_revision": revision, "retried_rows": indices,
+            "files": batch.job_snapshot(&c.file_jobs)}),
+        );
+        drop(slot);
+        self.refresh(c);
+        response
+    }
+
     pub(super) fn accept_batch(&self, owner: &Delegate, paths: Vec<PathBuf>, plan: Plan) {
         let batch = Batch::new(paths, plan);
         self.selection.borrow_mut().take();

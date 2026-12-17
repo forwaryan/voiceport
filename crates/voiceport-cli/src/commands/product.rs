@@ -5,7 +5,7 @@ use std::{
 };
 use voiceport_control::{
     Action, AppRulesRequest, DictionaryImportMode, DictionaryRequest, FileFormat, FileRequest,
-    FirstRunRequest, FirstRunStep, GuiJobsRequest, HistoryDelivery, HistoryRequest,
+    FirstRunCheck, FirstRunRequest, FirstRunStep, GuiJobsRequest, HistoryDelivery, HistoryRequest,
     MicrophoneRequest, ModelMutation, ModelPreview, ModelsRequest, OutputRule, Page,
     PreferencesRequest, Response, ScenesRequest, ShortcutRequest, UpdateRequest,
 };
@@ -89,6 +89,13 @@ pub(super) fn parse(words: &[&str]) -> Result<Action, Response> {
             request: match rest {
                 ["status"] => FirstRunRequest::Status,
                 ["check-input"] => FirstRunRequest::CheckInput,
+                [check, "start"] => FirstRunRequest::Start {
+                    check: first_run_check(check)?,
+                },
+                [check, "result", operation] => FirstRunRequest::Result {
+                    check: first_run_check(check)?,
+                    operation: operation.parse().map_err(|_| invalid())?,
+                },
                 ["open", step] => FirstRunRequest::Open {
                     step: match *step {
                         "permissions" => FirstRunStep::Permissions,
@@ -189,6 +196,14 @@ pub(super) fn parse(words: &[&str]) -> Result<Action, Response> {
     })
 }
 
+fn first_run_check(value: &str) -> Result<FirstRunCheck, Response> {
+    match value {
+        "trial" => Ok(FirstRunCheck::Trial),
+        "practice" => Ok(FirstRunCheck::Practice),
+        _ => Err(invalid()),
+    }
+}
+
 fn gui_jobs(words: &[&str]) -> Result<GuiJobsRequest, Response> {
     use GuiJobsRequest::*;
     if words == ["list"] {
@@ -200,6 +215,14 @@ fn gui_jobs(words: &[&str]) -> Result<GuiJobsRequest, Response> {
     let instance = instance.parse().map_err(|_| invalid())?;
     let generation = |value: &str| value.parse().ok().filter(|n| *n > 0).ok_or_else(invalid);
     Ok(match (*verb, rest) {
+        ("batch-retry", [batch, revision, tail @ ..]) if matches!(tail, [] | ["--confirm"]) => {
+            BatchRetry {
+                instance,
+                batch: batch.parse().map_err(|_| invalid())?,
+                revision: revision.parse().map_err(|_| invalid())?,
+                confirm: !tail.is_empty(),
+            }
+        }
         ("dictation-result", [g, tail @ ..]) if tail.is_empty() || *tail == ["--original"] => {
             DictationResult {
                 instance,

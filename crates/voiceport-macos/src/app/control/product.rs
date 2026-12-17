@@ -17,8 +17,8 @@ use objc2::DefinedClass;
 use objc2_foundation::NSBundle;
 use serde_json::{Value, json};
 use voiceport_control::{
-    AppRulesRequest, DictionaryRequest, FirstRunStep, MicrophoneRequest, OutputRule, Page,
-    PreferencesRequest, RecordingMode, ScenesRequest, ShortcutRequest, TranscriptionState,
+    AppRulesRequest, DictionaryRequest, FirstRunCheck, FirstRunStep, MicrophoneRequest, OutputRule,
+    Page, PreferencesRequest, RecordingMode, ScenesRequest, ShortcutRequest, TranscriptionState,
     UpdateRequest,
 };
 
@@ -45,6 +45,7 @@ impl ScenePlan {
 pub(super) enum Window {
     Page(Page),
     FirstRun(FirstRunStep),
+    FirstRunStart(FirstRunCheck),
     Update(UpdateRequest),
     ApplyScene(String),
 }
@@ -62,6 +63,10 @@ impl Delegate {
             }
             Window::Update(request) => {
                 pending.respond(self.control_update(request));
+                return;
+            }
+            Window::FirstRunStart(check) => {
+                pending.respond(self.start_first_run_check(check));
                 return;
             }
             Window::FirstRun(step) => {
@@ -901,8 +906,8 @@ pub(super) fn capabilities() -> Response {
         "user_scope":"effective_user", "platform":"macos",
         "app_update":updates,
         "shortcut":["get","validate","set"],
-        "first_run":["status","check-input","open"],
-        "gui_jobs":["list","dictation-result","dictation-retry","dictation-fragment","file-status","file-result","file-retry"],
+        "first_run":["status","check-input","open","trial","practice"],
+        "gui_jobs":["list","dictation-result","dictation-retry","dictation-fragment","file-status","file-result","file-retry","batch-retry"],
         "scenes_plan":["preview","apply-plan"],
         "app_rule_local_source":["preview","local-source"],
         "app_open_workbench":[Page::File, Page::History, Page::Updates],

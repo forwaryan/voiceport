@@ -45,6 +45,12 @@ pub enum PreferencesRequest {
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum GuiJobsRequest {
     List,
+    BatchRetry {
+        instance: super::trace::TraceId,
+        batch: super::trace::TraceId,
+        revision: super::trace::TraceId,
+        confirm: bool,
+    },
     DictationResult {
         instance: super::trace::TraceId,
         generation: u64,
@@ -106,7 +112,23 @@ pub enum UpdateRequest {
 pub enum FirstRunRequest {
     Status,
     CheckInput,
-    Open { step: FirstRunStep },
+    Open {
+        step: FirstRunStep,
+    },
+    Start {
+        check: FirstRunCheck,
+    },
+    Result {
+        check: FirstRunCheck,
+        operation: super::trace::TraceId,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FirstRunCheck {
+    Trial,
+    Practice,
 }
 
 #[derive(Clone, Copy, Deserialize, Serialize)]

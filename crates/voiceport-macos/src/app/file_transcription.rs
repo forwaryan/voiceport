@@ -623,7 +623,7 @@ impl Page {
             let selection = selection.as_mut().ok_or(SINGLE_FILE)?;
             controller
                 .start_prepared_file(selection.input.clone(), plan.clone(), accept_upload)
-                .map(|status| {
+                .inspect(|status| {
                     selection.attempted = true;
                     controller.file_jobs.keep_for_page(&status.operation);
                     self.operation.replace(Some(PageOperation {
@@ -632,7 +632,6 @@ impl Page {
                         plan,
                     }));
                     self.displayed_error.set(None);
-                    status
                 })
         };
         match &launch {

@@ -14,7 +14,8 @@ impl Delegate {
         let instance = *control.gui_instance.get_or_init(TraceId::new_v4);
         let requested = match &request {
             List => None,
-            DictationResult { instance, .. }
+            BatchRetry { instance, .. }
+            | DictationResult { instance, .. }
             | DictationRetry { instance, .. }
             | DictationFragment { instance, .. }
             | FileStatus { instance, .. }
@@ -47,6 +48,14 @@ impl Delegate {
                 })),
                 "files": page.map(|page| page.gui_job_snapshot(&c.file_jobs)),
             })),
+            BatchRetry {
+                batch,
+                revision,
+                confirm,
+                ..
+            } => page.map_or_else(missing, |page| {
+                page.retry_cli_batch(c, batch, revision, confirm, locked)
+            }),
             DictationResult {
                 generation,
                 original,

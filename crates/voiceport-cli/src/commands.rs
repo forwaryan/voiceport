@@ -61,8 +61,8 @@ dictation start/stop/retry/fragment/transcribe-fragment/cancel/result/gui-result
 dictation trace TRACE_ID (offline macOS diagnostics)
 preferences get/set
 shortcut get/validate/set
-first-run status/check-input/open
-gui-jobs list/dictation-result/dictation-retry/dictation-fragment/file-status/file-result/file-retry
+first-run status/check-input/open/trial/practice
+gui-jobs list/dictation-result/dictation-retry/dictation-fragment/file-status/file-result/file-retry/batch-retry
 microphone list/status/select/test-start/test-stop/open
 models recommend [--language CODE|auto] [--preview any|live|after-stop]
 models list/details/refresh/open/download/update/import/remove/install-engine/start/status/cancel
@@ -446,6 +446,7 @@ fn contextual_help(args: &[String]) -> Option<String> {
     let (group, rest) = match path {
         ["app", "update", rest @ ..] => ("app update", rest),
         ["dictionary", "output", rest @ ..] => ("dictionary output", rest),
+        ["first-run", "trial" | "practice", "start" | "result"] => ("first-run", &[][..]),
         [group, rest @ ..] => (*group, rest),
         [] => return None,
     };
@@ -521,12 +522,13 @@ fn contextual_help(args: &[String]) -> Option<String> {
                 "file-status",
                 "file-result",
                 "file-retry",
+                "batch-retry",
             ],
             "GUI jobs",
         ),
         "first-run" => (
             "first-run",
-            &["status", "check-input", "open"],
+            &["status", "check-input", "open", "trial", "practice"],
             "First-run checks",
         ),
         "shortcut" => ("shortcut", &["get", "validate", "set"], "Shortcut"),

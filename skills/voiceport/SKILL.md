@@ -15,7 +15,7 @@ Choose the command for the question:
 | --- | --- | --- |
 | Learn this installed version's commands | `--help`, `sources --help`, `skills get cli` | Offline, version-matched instructions |
 | Identify the running App and its configuration | `status`, `app capabilities`, `sources list`, `sources destination ID` | Instance, supported groups, and sanitized audio destination |
-| Practice recording and transcription | `first-run status/check-input/open`, `status --expect-bundle ABSOLUTE_APP` | The user focuses the practice control and uses Space in their selected hold or toggle mode. Verify the global shortcut through ordinary dictation. |
+| Run first-use checks | `first-run status`, `first-run check-input`, `first-run trial start`, `first-run practice start` | The user operates the trial button or focused Space control. Use the matching `result OPERATION` command for the outcome. Verify the global shortcut through ordinary dictation. |
 | Inspect App updates | `app update check/status/plan/auto-check/download/install/cancel-auto-install/trace` | Save the download `data.trace.trace_id` before installing. Query any `data.install_ids` separately. The [offline trace](references/operation-trace.md) remains readable after exit. Use the reviewed check or download ID. Restart requires `--confirm-restart` and preserved results. |
 | Inspect or change the input device and settings | `microphone list/status/select`, `models list`, `preferences get/set` | Available devices, saved selection and active route, models, language, shortcut registration and delivery preferences |
 | Suggest a local model | `models recommend [--language CODE\|auto] [--preview any\|live\|after-stop]` | Read-only recommendation based on language, preview mode and download size. A null result means no compatible model. |
@@ -25,7 +25,7 @@ Choose the command for the question:
 | Copy or repaste an existing GUI result | `dictation copy-last`, `dictation paste-last --target-pid PID --target-bundle ID` | Explicit clipboard or focused-field action with content-free receipts |
 | Examine recent GUI dictation | `history list`, `history show ID`, `app open history` | Locally retained metadata with source and optional Bundle ID. Filter by application, query or delivery. Read the selected text only on request. |
 | Read the current GUI dictation after a specific attempt | `dictation gui-result GENERATION [--original]` | Explicit text read tied to the generation in `status`, including its delivery receipt |
-| Read or recover GUI-owned work | `gui-jobs list` | Use the same instance and generation. Read text or act only on the requested receipt. |
+| Read or recover GUI-owned work | `gui-jobs list` | Use the same instance and generation for a job, or the same batch and revision for a confirmed `gui-jobs batch-retry`. |
 | Transcribe a file locally without the App | `transcribe-local AUDIO --model ID` | Final text from one explicitly chosen installed model; no socket, network, or download |
 | Transcribe and export a chosen audio file using the App | `app open files`, `file sources/plan/start/status/result/export` | Reviewable source/destination, operation ID, explicit text and new export file |
 | Check a QQ installation | `qq doctor [--qq ABSOLUTE_APP_PATH]` | Read-only installation report; inspect `data.blockers`, not just exit 0; no bridge or transcription proof |

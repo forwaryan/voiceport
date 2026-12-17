@@ -12,7 +12,7 @@ pub use dictation::{
 mod product;
 pub use product::{
     AppRulesRequest, DictionaryImportMode, DictionaryRequest, FileFormat, FileRequest,
-    FirstRunRequest, FirstRunStep, GuiJobsRequest, HistoryDelivery, HistoryRequest,
+    FirstRunCheck, FirstRunRequest, FirstRunStep, GuiJobsRequest, HistoryDelivery, HistoryRequest,
     MicrophoneRequest, ModelMutation, ModelPreview, ModelsRequest, OutputRule, Page,
     PreferencesRequest, RecordingMode, ScenesRequest, ShortcutRequest, UpdateRequest,
 };

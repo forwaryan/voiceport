@@ -10,11 +10,12 @@ use std::{
     time::{Duration, Instant},
 };
 use voiceport_control::{
-    Response,
+    FirstRunCheck, Response,
     readiness::{self, Hotkey, Permission},
 };
 
 mod field;
+mod operations;
 mod practice;
 
 use practice::Practice;
@@ -138,6 +139,7 @@ pub(super) struct Panel {
     result: Retained<NSTextField>,
     updated: Cell<Option<Instant>>,
     input_check: Cell<Option<Result<(), &'static str>>>,
+    checks: operations::Checks,
 }
 
 impl Panel {
@@ -306,6 +308,7 @@ impl Panel {
             result,
             updated: Cell::new(None),
             input_check: Cell::new(None),
+            checks: operations::Checks::default(),
         }
     }
 
@@ -538,6 +541,7 @@ impl Delegate {
         if !panel.is_own_window(notification) {
             return false;
         }
+        self.with_controller(|c| panel.checks.cancel(c));
         self.first_run_practice_lost_focus("");
         panel.practice.notice.set(None);
         self.with_controller(Controller::close_first_run_trial);
@@ -569,9 +573,17 @@ impl Delegate {
                 TrialAction::Wait(_) => {}
                 TrialAction::Stop => c.stop(),
                 TrialAction::Start => {
+                    if !panel.checks.allow_native_start(
+                        c,
+                        FirstRunCheck::Trial,
+                        self.ivars().shortcut_mode.get(),
+                    ) {
+                        return;
+                    }
                     if let Err(reason) = start_trial(c) {
                         repair = Some(TrialAction::Models(reason));
                     }
+                    panel.checks.native_started(c, FirstRunCheck::Trial);
                 }
                 _ => {
                     c.close_first_run_trial();
@@ -632,6 +644,10 @@ impl Delegate {
             "pid": std::process::id(), "source": c.source_id,
             "source_configured": c.catalog.snapshot(&c.source_id).is_ok(), "login_file_metadata": login,
             "readiness": self.first_run_readiness(c, microphone, speech, c.accessibility_trusted()),
+            "checks": {
+                "trial": panel.and_then(|panel| panel.checks.snapshot(c, FirstRunCheck::Trial, None)),
+                "practice": panel.and_then(|panel| panel.checks.snapshot(c, FirstRunCheck::Practice, None)),
+            },
             "native_input": panel.and_then(|panel| panel.input_check.get()).map(|result| match result {
                 Ok(()) => json!({"state": "passed"}),
                 Err(reason) => json!({"state": "failed", "reason": reason}),

@@ -78,7 +78,7 @@ fn delayed_result(
 }
 
 impl Delegate {
-    pub(in crate::app) fn start_cli_file_fixture(&self, paths: &[&Path]) {
+    pub(in crate::app) fn select_cli_file_fixture(&self, paths: &[&Path]) {
         use crate::local_models::{Entry, Model, ModelKind, SessionSource, WHISPER};
         let page = self.file_page_with_bounds(rect(0., 0., PAGE_WIDTH, PAGE_HEIGHT));
         page.fixture.borrow_mut().replace(FixtureChoices::default());
@@ -104,8 +104,25 @@ impl Delegate {
                         tokens: PathBuf::new(),
                     })),
                 });
-                c.file_jobs
-                    .use_test_transcriber(|_, _, _, _| Ok(FileTranscript::plain(TEXT)));
+                c.file_jobs.use_test_transcriber(|_, audio, cancel, _| {
+                    match fs::read(audio).unwrap().last() {
+                        Some(127) => {
+                            return Err(service::Error::new(
+                                "transcription_error",
+                                "合成来源失败。",
+                            ));
+                        }
+                        Some(126) => {
+                            let deadline = Instant::now() + Duration::from_secs(5);
+                            while !cancel.is_cancelled() {
+                                assert!(Instant::now() < deadline);
+                                std::thread::sleep(Duration::from_millis(4));
+                            }
+                        }
+                        _ => {}
+                    }
+                    Ok(FileTranscript::plain(TEXT))
+                });
                 page.prepare_sources(c);
             }
             page.refresh(c);
@@ -116,11 +133,37 @@ impl Delegate {
             .collect();
         page.finish_open(self, &NSArray::from_retained_slice(&urls));
         assert!(page.start.isEnabled());
-        page.start(self);
+    }
+
+    pub(in crate::app) fn start_cli_file_fixture(&self) {
+        self.ivars().file_page.get().unwrap().start(self);
+    }
+
+    pub(in crate::app) fn cancel_cli_batch_fixture(&self) {
+        let page = self.ivars().file_page.get().unwrap();
+        self.with_controller(|c| {
+            page.batch
+                .borrow_mut()
+                .as_mut()
+                .unwrap()
+                .cancel(&mut c.file_jobs)
+        });
     }
 
     pub(in crate::app) fn complete_cli_file_fixture(&self) {
-        self.with_controller(|c| c.file_jobs.use_test_transcriber(transcribe));
+        let page = self.ivars().file_page.get().unwrap();
+        self.with_controller(|c| {
+            if page.batch.borrow().is_some() {
+                c.file_jobs.use_test_transcriber(|plan, audio, _, _| {
+                    assert_eq!(plan.target.destination, service::Destination::OnDevice);
+                    assert_eq!(plan.target.language, "en");
+                    assert_eq!(fs::read(audio).unwrap().last(), Some(&127));
+                    Ok(FileTranscript::plain(TEXT))
+                });
+            } else {
+                c.file_jobs.use_test_transcriber(transcribe);
+            }
+        });
     }
 }
 

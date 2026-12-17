@@ -602,6 +602,19 @@ impl Delegate {
                 request: FirstRunRequest::CheckInput,
             } => self.check_isolated_input(),
             Action::FirstRun {
+                request: FirstRunRequest::Result { check, operation },
+            } => self.first_run_check_result(c, check, operation),
+            Action::FirstRun {
+                request: FirstRunRequest::Start { check },
+            } => {
+                if unavailable || c.busy() {
+                    busy()
+                } else {
+                    control.window = Some((product::Window::FirstRunStart(check), pending));
+                    return;
+                }
+            }
+            Action::FirstRun {
                 request: FirstRunRequest::Open { step },
             } => {
                 if self.ivars().quitting.get() {

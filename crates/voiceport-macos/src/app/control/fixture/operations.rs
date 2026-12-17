@@ -429,7 +429,8 @@ fn verify_file_jobs(fixture: &Fixture<'_>, root: &Path) {
     let audio = crate::plugin_runtime::sample();
     fs::write(&file, &audio).unwrap();
     let owner = &fixture.owner;
-    owner.start_cli_file_fixture(&[&file]);
+    owner.select_cli_file_fixture(&[&file]);
+    owner.start_cli_file_fixture();
     let read = || {
         owner.refresh_file_page();
         fixture.call(&["gui-jobs", "list"], 0)["data"].clone()
@@ -505,7 +506,8 @@ fn verify_file_jobs(fixture: &Fixture<'_>, root: &Path) {
 
     let changed_file = root.join("private-changed-input.wav");
     fs::write(&changed_file, &audio).unwrap();
-    owner.start_cli_file_fixture(&[&changed_file]);
+    owner.select_cli_file_fixture(&[&changed_file]);
+    owner.start_cli_file_fixture();
     let failed = wait(&|files| files["status"]["state"] == "failed");
     let previous = &failed["files"]["status"];
     let operation = previous["operation"].as_str().unwrap();
@@ -533,8 +535,59 @@ fn verify_file_jobs(fixture: &Fixture<'_>, root: &Path) {
 
     let bad_file = root.join("private-batch-input.wav");
     fs::write(&bad_file, b"invalid audio").unwrap();
-    owner.start_cli_file_fixture(&[&bad_file, &file]);
-    let batch = wait(&|files| files["rows"][1]["state"] == "ready");
+    let retry_file = root.join("private-retry.wav");
+    let replaced_file = root.join("private-replaced.wav");
+    let mut failing_audio = audio.clone();
+    *failing_audio.last_mut().unwrap() = 127;
+    fs::write(&retry_file, &failing_audio).unwrap();
+    fs::write(&replaced_file, &failing_audio).unwrap();
+    let cancelled_file = root.join("cancelled.wav");
+    let mut cancelled_audio = audio.clone();
+    *cancelled_audio.last_mut().unwrap() = 126;
+    fs::write(&cancelled_file, &cancelled_audio).unwrap();
+    owner.select_cli_file_fixture(&[
+        &bad_file,
+        &retry_file,
+        &replaced_file,
+        &file,
+        &cancelled_file,
+    ]);
+    let selected = read();
+    let id = selected["files"]["batch"].as_str().unwrap();
+    let retry_batch = |instance, id, revision, confirm, exit| {
+        let mut args = vec!["gui-jobs", "batch-retry", instance, id, revision];
+        if confirm {
+            args.push("--confirm");
+        }
+        fixture.call(&args, exit)
+    };
+    assert_eq!(selected["files"]["settled"], false);
+    assert_eq!(
+        retry_batch(
+            instance,
+            id,
+            selected["files"]["revision"].as_str().unwrap(),
+            true,
+            4
+        )["error"]["code"],
+        "busy"
+    );
+    owner.start_cli_file_fixture();
+    let active = fixture.call(&["gui-jobs", "list"], 0);
+    assert_eq!(active["data"]["files"]["settled"], false);
+    assert_eq!(
+        retry_batch(
+            instance,
+            id,
+            active["data"]["files"]["revision"].as_str().unwrap(),
+            true,
+            4
+        )["error"]["code"],
+        "busy"
+    );
+    wait(&|files| files["rows"][3]["state"] == "ready");
+    owner.cancel_cli_batch_fixture();
+    let batch = wait(&|files| files["settled"] == true);
     assert!(!batch.to_string().contains("private-batch-input"));
     assert_eq!(batch["files"]["rows"][0]["state"], "failed");
     let row = &batch["files"]["rows"][0]["status"];
@@ -553,7 +606,76 @@ fn verify_file_jobs(fixture: &Fixture<'_>, root: &Path) {
     );
     assert_eq!(refused["data"]["next"], "app open files");
     assert_eq!(read(), batch);
+    let files = &batch["files"];
+    let revision = files["revision"].as_str().unwrap();
+    let foreign = "ba043fc0-7c13-4d62-a98c-0a9dfb607be9";
+    assert_eq!(
+        retry_batch(foreign, id, revision, true, 1)["error"]["code"],
+        "instance_mismatch"
+    );
+    assert_eq!(
+        retry_batch(instance, foreign, revision, true, 6)["error"]["code"],
+        "not_found"
+    );
+    assert_eq!(
+        retry_batch(instance, id, foreign, true, 6)["error"]["code"],
+        "not_found"
+    );
+    assert_eq!(
+        retry_batch(instance, id, revision, false, 5)["error"]["code"],
+        "confirmation_required"
+    );
+    assert_eq!(files["rows"][4]["state"], "cancelled");
+    assert_eq!(files["rows"][1]["retry_possible"], true);
+    assert_eq!(files["rows"][2]["retry_possible"], true);
+    assert_eq!(files["rows"][0]["retry_possible"], false);
+
+    let mut local_entry = None;
+    owner.with_controller(|c| local_entry = c.catalog.entries.pop());
+    assert_eq!(
+        retry_batch(instance, id, revision, true, 1)["error"]["code"],
+        "source_changed"
+    );
+    owner.with_controller(|c| c.catalog.entries.push(local_entry.take().unwrap()));
+
+    fs::rename(&replaced_file, root.join("previous.wav")).unwrap();
+    fs::write(&replaced_file, &failing_audio).unwrap();
+    assert_eq!(read()["files"]["rows"][2]["retry_possible"], false);
+    owner.complete_cli_file_fixture();
+    let accepted = retry_batch(instance, id, revision, true, 0);
+    assert_eq!(accepted["data"]["retry_of_revision"], revision);
+    assert_eq!(accepted["data"]["retried_rows"], json!([1]));
+    let settled = wait(&|files| files["settled"] == true);
+    let retried = &settled["files"];
+    assert_eq!(retried["rows"][1]["state"], "ready");
+    assert_ne!(retried["revision"], revision);
+    assert_ne!(
+        retried["rows"][1]["status"]["operation"],
+        files["rows"][1]["status"]["operation"]
+    );
+    assert_eq!(retried["rows"][0], files["rows"][0]);
+    assert_eq!(retried["rows"][2]["status"], files["rows"][2]["status"]);
+    assert_eq!(
+        &retried["rows"].as_array().unwrap()[3..],
+        &files["rows"].as_array().unwrap()[3..]
+    );
+    assert_eq!(
+        retry_batch(instance, id, revision, true, 6)["error"]["code"],
+        "not_found"
+    );
+    let revision = retried["revision"].as_str().unwrap();
+    assert_eq!(
+        retry_batch(instance, id, revision, true, 7)["error"]["code"],
+        "unsupported"
+    );
+    let row = &retried["rows"][1]["status"];
+    let operation = row["operation"].as_str().unwrap();
+    assert_eq!(
+        fixture.call(&["file", "result", operation], 6)["error"]["code"],
+        "not_found"
+    );
+    assert_eq!(fs::read(&retry_file).unwrap(), failing_audio);
     println!(
-        "PASS GUI file receipt isolation, confirmed single retry, failed batch row refusal and original input preservation"
+        "PASS GUI file receipt isolation, confirmed single and failed-only batch retry, original input/configuration and untouched rows"
     );
 }
