@@ -2185,8 +2185,9 @@ impl Controller {
     }
     pub(crate) fn stop_microphone_test(&mut self) {
         if let Some(test) = self.microphone_test.take() {
-            self.microphone_test_revalidated = test.cancel();
-            self.microphone_test_reading = test.reading().map(|reading| (reading, Instant::now()));
+            let (revalidated, reading) = test.stop();
+            self.microphone_test_revalidated = revalidated;
+            self.microphone_test_reading = reading;
             self.microphone_test_status = "电平测试已停止。".into();
         }
     }

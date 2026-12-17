@@ -149,35 +149,107 @@ impl End {
 const CANCELLED: u8 = 1;
 const REVALIDATED: u8 = 2;
 
+#[derive(Clone, Copy, Default)]
+enum Stage {
+    #[default]
+    Opening,
+    Admitting,
+    CheckingInput,
+}
+
+impl Stage {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Opening => "opening",
+            Self::Admitting => "admitting",
+            Self::CheckingInput => "checking_input",
+        }
+    }
+}
+
 #[derive(Default)]
-struct JobState(AtomicU8);
+struct Meter {
+    stage: Stage,
+    route: Option<String>,
+    sample: Sample,
+}
+
+#[derive(Default)]
+struct JobState {
+    flags: AtomicU8,
+    meter: Mutex<Meter>,
+}
 
 impl JobState {
     fn cancelled(&self) -> bool {
-        self.0.load(Ordering::Acquire) & CANCELLED != 0
+        self.flags.load(Ordering::Acquire) & CANCELLED != 0
     }
 
     fn revalidated(&self) -> bool {
-        self.0.load(Ordering::Acquire) & REVALIDATED != 0
+        self.flags.load(Ordering::Acquire) & REVALIDATED != 0
     }
 
     fn mark_revalidated(&self) {
         // Publish success and cancel through the same atomic so that stopping
         // a job can take a final snapshot without racing a later publication.
         let _ = self
-            .0
+            .flags
             .compare_exchange(0, REVALIDATED, Ordering::AcqRel, Ordering::Acquire);
     }
 
     fn cancel(&self) -> bool {
-        self.0.fetch_or(CANCELLED, Ordering::AcqRel) & REVALIDATED != 0
+        self.flags.fetch_or(CANCELLED, Ordering::AcqRel) & REVALIDATED != 0
+    }
+
+    fn stage(&self) -> Stage {
+        self.meter
+            .lock()
+            .map_or(Stage::Opening, |meter| meter.stage)
+    }
+
+    fn enter(&self, stage: Stage, route: Option<String>) {
+        if let Ok(mut meter) = self.meter.lock()
+            && !self.cancelled()
+        {
+            meter.stage = stage;
+            meter.route = route;
+        }
+    }
+
+    fn observe(&self, buffer: &AVAudioPCMBuffer) {
+        let mut sample = Sample::Waiting;
+        sample.observe(buffer, Instant::now());
+        if matches!(sample, Sample::Peak { .. })
+            && let Ok(mut meter) = self.meter.try_lock()
+            && !self.cancelled()
+        {
+            meter.sample = sample;
+        }
+    }
+
+    fn stop(&self) -> (bool, Option<(Reading, Instant)>) {
+        // Only short in-memory updates hold this lock. In particular, PCM
+        // scanning and native input operations stay outside it. Cancellation
+        // and the callback's final write are ordered by the same lock.
+        let meter = self.meter.lock();
+        let revalidated = self.cancel();
+        let stopped_at = Instant::now();
+        let reading = meter.ok().and_then(|meter| {
+            Some((
+                Reading {
+                    route: meter.route.clone()?,
+                    sample: meter.sample,
+                },
+                stopped_at,
+            ))
+        });
+        (revalidated, reading)
     }
 }
 
 struct LevelTest {
     input: OpenInput,
     route: Route,
-    level: Arc<Mutex<Sample>>,
     until: Instant,
     startup_deadline: Instant,
     state: Arc<JobState>,
@@ -199,31 +271,27 @@ impl LevelTest {
         let check = || check_startup(&state, startup_deadline);
         let initial = OpenInput::select(preferred, &check)
             .map_err(|error| End::startup("opening", error, startup_deadline))?;
-        let level = Arc::new(Mutex::new(Sample::default()));
+        state.enter(Stage::Admitting, None);
         let verify = || {
             Recorder::check_microphone()?;
             check()
         };
         let (route, input, ()) = initial
             .admit(&verify, |route, input| {
-                let output = level.clone();
-                let state = state.clone();
+                let accepting = state.clone();
+                let callback = state.clone();
                 input.attach(
                     route,
                     &verify,
-                    move || !state.cancelled(),
-                    move |buffer| {
-                        if let Ok(mut level) = output.try_lock() {
-                            level.observe(buffer, Instant::now());
-                        }
-                    },
+                    move || !accepting.cancelled(),
+                    move |buffer| callback.observe(buffer),
                 )
             })
             .map_err(|error| End::startup("admitting", error, startup_deadline))?;
+        state.enter(Stage::CheckingInput, Some(route.summary()));
         Ok(Self {
             input,
             route,
-            level,
             until: Instant::now() + DURATION,
             startup_deadline,
             state,
@@ -303,9 +371,10 @@ impl LevelTest {
             return Err(End::fault("checking_input", reason, detail));
         }
         let sample = self
-            .level
+            .state
+            .meter
             .lock()
-            .map_or(Sample::Unavailable, |level| *level);
+            .map_or(Sample::Unavailable, |meter| meter.sample);
         Ok(Reading {
             route: self.route.summary(),
             sample,
@@ -372,8 +441,8 @@ impl Job {
         self.state.revalidated()
     }
 
-    pub fn cancel(&self) -> bool {
-        self.state.cancel()
+    pub fn stop(&self) -> (bool, Option<(Reading, Instant)>) {
+        self.state.stop()
     }
 
     pub fn reading(&self) -> Option<Reading> {
@@ -393,11 +462,7 @@ impl Job {
             Ok(end) => return Err(end),
             Err(TryRecvError::Disconnected) => {
                 return Err(End::fault(
-                    if self.measuring() {
-                        "checking_input"
-                    } else {
-                        "opening"
-                    },
+                    self.state.stage().name(),
                     "worker_ended",
                     "麦克风测试已结束。",
                 ));
@@ -415,11 +480,7 @@ impl Job {
         }
         if now >= self.deadline {
             return Err(End::fault(
-                if self.measuring() {
-                    "checking_input"
-                } else {
-                    "opening"
-                },
+                self.state.stage().name(),
                 "timeout",
                 "等待麦克风测试超时。",
             ));
@@ -430,7 +491,7 @@ impl Job {
 
 impl Drop for Job {
     fn drop(&mut self) {
-        self.cancel();
+        self.state.cancel();
     }
 }
 
@@ -527,10 +588,16 @@ mod tests {
         use super::*;
 
         let now = Instant::now();
-        for (last_update, stage, message, next_step) in [
-            (None, "opening", "打开麦克风超时", "刷新设备"),
+        for (phase, stage, message, next_step) in [
+            (Stage::Opening, "opening", "打开麦克风超时", "刷新设备"),
             (
-                Some(now - WAIT),
+                Stage::Admitting,
+                "admitting",
+                "接入麦克风采样超时",
+                "其他应用",
+            ),
+            (
+                Stage::CheckingInput,
                 "checking_input",
                 "检查输入超时",
                 "系统输入电平",
@@ -543,8 +610,9 @@ mod tests {
                 status: Arc::default(),
                 result,
                 deadline: now,
-                last_update,
+                last_update: None,
             };
+            job.state.enter(phase, None);
             let end = job.status(now).unwrap_err();
             assert_eq!(end.detail, "等待麦克风测试超时。");
             let fault = end.fault.unwrap();
@@ -553,17 +621,6 @@ mod tests {
             assert!(fault.timeout_detail().unwrap().contains(message));
             assert!(fault.next_step().contains(next_step));
         }
-        let admitting = Fault {
-            stage: "admitting",
-            reason: "timeout",
-        };
-        assert!(
-            admitting
-                .timeout_detail()
-                .unwrap()
-                .contains("接入麦克风采样超时")
-        );
-        assert!(admitting.next_step().contains("其他应用"));
     }
 
     #[test]

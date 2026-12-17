@@ -346,3 +346,136 @@ fn keeps_the_tested_route_separate_from_zero_silent_and_stale_samples() {
     until(|| !c.audio_input_busy());
     asr.assert_no_job();
 }
+
+#[test]
+fn watchdog_reports_the_blocked_stage_before_the_worker_releases_input() {
+    let mut misreported = Vec::new();
+    for (stage, expected, next, counts, released) in [
+        ("opening", "打开麦克风超时", "刷新设备", (0, 0, 0, 0), 0),
+        (
+            "admitting",
+            "接入麦克风采样超时",
+            "其他应用",
+            (1, 1, 0, 0),
+            1,
+        ),
+        (
+            "checking_input",
+            "检查输入超时",
+            "系统输入电平",
+            (1, 1, 1, 0),
+            1,
+        ),
+    ] {
+        let (_root, mut c, backend, asr) = rig();
+        c.microphone_uid = (stage != "opening").then(|| "fixture-1".into());
+        let (resume, entered) = match stage {
+            "opening" => backend.block_next_default_query(),
+            "admitting" => backend.block_next_explicit_attach(),
+            _ => backend.block_next_samples(),
+        };
+        c.start_microphone_test();
+        let operation = c.last_microphone_test_id().unwrap().to_owned();
+        entered.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert_eq!(backend.counts(), counts);
+        assert!(!c.microphone_test_measuring());
+
+        let deadline = Instant::now() + Duration::from_secs(7);
+        while c.microphone_test_running() && Instant::now() < deadline {
+            c.poll();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!c.microphone_test_running());
+        assert!(c.audio_input_busy());
+        assert_eq!(activity(&c), Activity::Releasing);
+        assert_eq!(
+            c.microphone_test_detail(Some(&operation)),
+            Some("等待麦克风测试超时。")
+        );
+        let fault = serde_json::to_value(c.microphone_test_fault(Some(&operation))).unwrap();
+        let report = test_result(&c, Some(&operation), None, Instant::now());
+
+        resume.send(()).unwrap();
+        until(|| !c.audio_input_busy());
+        c.poll();
+        assert_eq!(backend.counts(), (counts.0, counts.1, counts.2, released));
+        assert_eq!(activity(&c), Activity::Idle);
+        assert_eq!(
+            report,
+            test_result(&c, Some(&operation), None, Instant::now())
+        );
+        assert_eq!(
+            fault,
+            serde_json::to_value(c.microphone_test_fault(Some(&operation))).unwrap()
+        );
+        assert!(!c.microphone_test_revalidated(Some(&operation)));
+        asr.assert_no_job();
+        if fault != serde_json::json!({"stage":stage,"reason":"timeout"})
+            || !report.contains(expected)
+            || !report.contains(next)
+        {
+            misreported.push((stage, fault, report));
+        }
+    }
+    assert!(
+        misreported.is_empty(),
+        "wrong watchdog stage(s): {misreported:?}"
+    );
+}
+
+#[test]
+fn stopping_preserves_pcm_before_the_next_status_and_excludes_late_frames() {
+    let (_root, mut c, backend, asr) = rig();
+    backend.set_samples(0, 0.0);
+    c.start_microphone_test();
+    let operation = c.last_microphone_test_id().unwrap().to_owned();
+    until(|| {
+        c.poll();
+        c.microphone_test_measuring() && c.microphone_test_status().contains("等待有效采样")
+    });
+    let (resume, entered) = backend.block_next_samples();
+    entered.recv_timeout(Duration::from_secs(3)).unwrap();
+    backend.deliver_pcm(48_000.0, 32, 0.5);
+    c.poll();
+    assert!(c.microphone_test_status().contains("等待有效采样"));
+    c.stop_microphone_test();
+    assert!(!c.microphone_test_running());
+    assert!(c.audio_input_busy());
+    let report = test_result(&c, Some(&operation), None, Instant::now());
+    backend.deliver_pcm(48_000.0, 32, 1.0);
+    resume.send(()).unwrap();
+    until(|| !c.audio_input_busy());
+    c.poll();
+    assert_eq!(backend.counts(), (1, 1, 1, 1));
+    assert_eq!(
+        report,
+        test_result(
+            &c,
+            Some(&operation),
+            None,
+            Instant::now() + Duration::from_secs(2)
+        )
+    );
+    assert!(report.contains("测试麦克风：Synthetic input 1"), "{report}");
+    assert!(report.contains("电平测试已停止"), "{report}");
+    assert!(report.contains("最后一次读数 · 峰值：-6 dBFS"), "{report}");
+
+    c.start_microphone_test();
+    let next = c.last_microphone_test_id().unwrap().to_owned();
+    assert_ne!(next, operation);
+    until(|| {
+        c.poll();
+        c.microphone_test_measuring()
+    });
+    c.stop_microphone_test();
+    let report = test_result(&c, Some(&next), None, Instant::now());
+    assert!(report.contains("未收到有效采样"), "{report}");
+    assert!(!report.contains("最后一次读数"), "{report}");
+    assert!(
+        c.microphone_test_reading(Some(&operation), Instant::now())
+            .is_none()
+    );
+    until(|| !c.audio_input_busy());
+    assert_eq!(backend.counts(), (2, 2, 2, 2));
+    asr.assert_no_job();
+}
