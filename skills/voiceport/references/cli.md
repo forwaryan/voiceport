@@ -91,6 +91,12 @@ These actions use the eligible result still visible in the App, with a fallback 
 - `preferences set recording-ready-cue on|off` controls the macOS App's recording-ready sound (default off). Ordinary dictation started from the App or its shortcut requests the system alert once, after the first nonempty audio frame and only while the original recording is still active. No cue for CLI recordings, cancelled starts, or input recovery. Speakers can feed the cue back into the microphone; use headphones or disable it to avoid that. [More about microphone settings](https://github.com/forwaryan/voiceport/blob/main/docs/MICROPHONE.md).
 - `app open shortcut` requires a real keypress and explicit Save in the native recorder. Read `preferences get` after saving to verify the binding and registration.
 
+## Shortcut
+
+- `shortcut get` reads the saved physical binding, native registration status, and presets.
+- `shortcut validate BINDING` returns the normalized candidate and current binding without registering the candidate. Use `default`, `alternative`, or a combination such as `Control+Option+Space`. See the [supported keys and registration behavior](https://github.com/forwaryan/voiceport/blob/main/docs/USAGE.md#自定义快捷键).
+- `shortcut set BINDING --confirm` attempts native registration while idle. Read `data.binding` and `data.registration` on success or failure. After an unknown result, use `shortcut get` to read back the active binding.
+
 ## Microphone
 
 - `microphone list` shows CoreAudio input devices (`uid`, `name`, `label`) and the saved `preferred_uid`. `microphone select --system` uses macOS's default input for future starts. `microphone select --device UID` uses the exact reported device UID. VoicePort keeps its own preference.

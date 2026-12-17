@@ -43,6 +43,14 @@ pub enum PreferencesRequest {
 
 #[derive(Deserialize, Serialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ShortcutRequest {
+    Get,
+    Validate { binding: String },
+    Set { binding: String, confirm: bool },
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum MicrophoneRequest {
     List,
     Status,

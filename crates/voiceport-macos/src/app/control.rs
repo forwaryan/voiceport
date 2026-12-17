@@ -592,6 +592,12 @@ impl Delegate {
                 }
             }
             Action::Capabilities => product::capabilities(),
+            Action::Shortcut { request } => {
+                let busy = unavailable || c.busy();
+                drop(slot);
+                pending.respond(self.control_shortcut(request, busy));
+                return;
+            }
             Action::UpdateCheck => self.control_update_check(),
             Action::UpdateStatus => Response::ok(self.update_snapshot()),
             Action::CopyLastDictation | Action::PasteLastDictation { .. } if locked || c.busy() => {

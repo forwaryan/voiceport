@@ -11,13 +11,13 @@ use crate::{
     dictation_workflows::{Preset, Workflows},
     local_models::SessionSource,
     model_library::ALL_MODELS as MODELS,
-    shortcut::ShortcutMode,
+    shortcut::{Shortcut, ShortcutMode},
 };
 use objc2::DefinedClass;
 use serde_json::{Value, json};
 use voiceport_control::{
     AppRulesRequest, DictionaryRequest, MicrophoneRequest, OutputRule, Page, PreferencesRequest,
-    RecordingMode, ScenesRequest, TranscriptionState,
+    RecordingMode, ScenesRequest, ShortcutRequest, TranscriptionState,
 };
 
 pub(super) enum Window {
@@ -112,6 +112,64 @@ impl Delegate {
             }
         };
         pending.respond(response);
+    }
+
+    pub(super) fn control_shortcut(&self, request: ShortcutRequest, locked: bool) -> Response {
+        let binding = |shortcut: Shortcut| {
+            json!({
+                "label": shortcut.label(), "key_code": shortcut.key_code(),
+                "modifiers": shortcut.modifiers(),
+            })
+        };
+        let current = || {
+            json!({
+                "binding": binding(self.ivars().shortcut_binding.get()),
+                "registration": self.hotkey_registration(),
+                "presets": {
+                    "default": binding(Shortcut::DEFAULT),
+                    "alternative": binding(Shortcut::ALTERNATIVE),
+                },
+            })
+        };
+        let (input, confirm) = match request {
+            ShortcutRequest::Get => return Response::ok(current()),
+            ShortcutRequest::Validate { binding } => (binding, None),
+            ShortcutRequest::Set { binding, confirm } => (binding, Some(confirm)),
+        };
+        let failure = |code, message| {
+            let mut response = err(code, message);
+            response.data = current();
+            response
+        };
+        let candidate = match Shortcut::parse_binding(&input) {
+            Ok(candidate) => candidate,
+            Err(message) => return failure("invalid_request", message),
+        };
+        let Some(confirm) = confirm else {
+            let mut data = current();
+            data["candidate"] = binding(candidate);
+            data["state"] = json!("validated");
+            return Response::ok(data);
+        };
+        if !confirm {
+            let mut response = failure(
+                "confirmation_required",
+                "Confirm the shortcut change with --confirm.",
+            );
+            response.data["candidate"] = binding(candidate);
+            return response;
+        }
+        if locked {
+            return failure("busy", "The current App operation blocks shortcut changes.");
+        }
+        match self.finish_shortcut_change(Some(candidate)) {
+            Ok(()) => {
+                let mut data = current();
+                data["state"] = json!("applied");
+                Response::ok(data)
+            }
+            Err(message) => failure("shortcut_registration_failed", &message),
+        }
     }
 
     pub(super) fn control_preferences(
@@ -568,6 +626,7 @@ pub(super) fn capabilities() -> Response {
         "control_schema":voiceport_control::VERSION, "version":env!("CARGO_PKG_VERSION"),
         "user_scope":"effective_user", "platform":"macos",
         "app_update":updates,
+        "shortcut":["get","validate","set"],
         "app_open_workbench":[Page::File, Page::History, Page::Updates],
         "history_filters":["query","delivery","application"],
         "history_pagination":{"offset":true,"default_limit":20,"max_limit":100},
@@ -575,7 +634,7 @@ pub(super) fn capabilities() -> Response {
         "dictionary_output":["show","set","preview"],
         "dictation_output":["copy-last","paste-last"],
         "dictation_recovery":["fragment","transcribe-fragment"],
-        "groups":["app","status","sources","plugins","dictation","preferences","microphone","models","dictionary","scenes","app-rules","history","file"],
+        "groups":["app","status","sources","plugins","dictation","preferences","shortcut","microphone","models","dictionary","scenes","app-rules","history","file"],
     }))
 }
 

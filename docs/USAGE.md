@@ -74,6 +74,8 @@ open "$HOME/Applications/VoicePort.app" --args --show-window
 
 保存后立即生效，并在下次启动时恢复。菜单栏提示会同步更新。快捷键注册冲突会显示在设置中，可点击换一组。
 
+通过 CLI 可用 `shortcut get` 查询当前绑定及系统注册状态。`shortcut validate BINDING` 检查并返回规范键位，测试占用要到实际注册时完成。`BINDING` 可用 `default`、`alternative` 或 `Control+Option+Space` 这样的组合。方向键使用 `←`、`→`、`↓`、`↑`，带空格或 shell 特殊字符的组合请加引号。`shortcut set BINDING --confirm` 在空闲时尝试注册，只有系统接受后才保存。失败回执包含当前绑定和注册状态；命令中断后可重新查询。
+
 ## 来源管理与测试
 
 在「设置 → 来源与模型 → 管理来源…」中添加、编辑、删除 HTTP 来源或导入插件；也可通过快捷面板的「添加转写方式…」进入。

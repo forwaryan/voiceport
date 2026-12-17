@@ -6,11 +6,12 @@ use std::{
 use voiceport_control::{
     Action, AppRulesRequest, DictionaryImportMode, DictionaryRequest, FileFormat, FileRequest,
     HistoryDelivery, HistoryRequest, MicrophoneRequest, ModelMutation, ModelPreview, ModelsRequest,
-    OutputRule, Page, PreferencesRequest, Response, ScenesRequest,
+    OutputRule, Page, PreferencesRequest, Response, ScenesRequest, ShortcutRequest,
 };
 
 pub(super) const GROUPS: &[&str] = &[
     "preferences",
+    "shortcut",
     "microphone",
     "models",
     "dictionary",
@@ -55,6 +56,27 @@ pub(super) fn parse(words: &[&str]) -> Result<Action, Response> {
         },
         ["preferences", rest @ ..] => Action::Preferences {
             request: preferences(rest)?,
+        },
+        ["shortcut", rest @ ..] => Action::Shortcut {
+            request: match rest {
+                ["get"] => ShortcutRequest::Get,
+                ["validate", binding] if positional(binding) && binding.len() <= 96 => {
+                    ShortcutRequest::Validate {
+                        binding: (*binding).into(),
+                    }
+                }
+                ["set", binding, tail @ ..]
+                    if positional(binding)
+                        && binding.len() <= 96
+                        && (tail.is_empty() || tail == ["--confirm"]) =>
+                {
+                    ShortcutRequest::Set {
+                        binding: (*binding).into(),
+                        confirm: !tail.is_empty(),
+                    }
+                }
+                _ => return Err(invalid()),
+            },
         },
         ["microphone", "open"] => Action::Open {
             page: Page::Microphone,

@@ -60,6 +60,7 @@ plugins list/show/import
 dictation start/stop/retry/fragment/transcribe-fragment/cancel/result/gui-result/copy-last/paste-last
 dictation trace TRACE_ID (offline macOS diagnostics)
 preferences get/set
+shortcut get/validate/set
 microphone list/status/select/test-start/test-stop/open
 models recommend [--language CODE|auto] [--preview any|live|after-stop]
 models list/details/refresh/open/download/update/import/remove/install-engine/start/status/cancel
@@ -499,6 +500,7 @@ fn contextual_help(args: &[String]) -> Option<String> {
             "Dictation and test operations",
         ),
         "preferences" => ("preferences", &["get", "set"], "Preferences"),
+        "shortcut" => ("shortcut", &["get", "validate", "set"], "Shortcut"),
         "microphone" => (
             "microphone",
             &[

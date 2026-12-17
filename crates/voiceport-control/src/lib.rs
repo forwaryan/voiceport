@@ -13,7 +13,7 @@ mod product;
 pub use product::{
     AppRulesRequest, DictionaryImportMode, DictionaryRequest, FileFormat, FileRequest,
     HistoryDelivery, HistoryRequest, MicrophoneRequest, ModelMutation, ModelPreview, ModelsRequest,
-    OutputRule, Page, PreferencesRequest, RecordingMode, ScenesRequest,
+    OutputRule, Page, PreferencesRequest, RecordingMode, ScenesRequest, ShortcutRequest,
 };
 pub mod readiness;
 pub mod trace;
@@ -118,6 +118,9 @@ pub enum Action {
     },
     Preferences {
         request: PreferencesRequest,
+    },
+    Shortcut {
+        request: ShortcutRequest,
     },
     Microphone {
         request: MicrophoneRequest,

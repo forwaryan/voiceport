@@ -16,6 +16,7 @@ fn offline_help_and_invalid_arguments_never_connect() {
             ("app", "app open history"),
             ("app", "app open updates"),
             ("preferences", "preferences set language"),
+            ("shortcut", "shortcut set BINDING --confirm"),
             ("models", "models recommend [--language CODE|auto]"),
             ("microphone", "microphone test-start"),
             ("dictionary", "dictionary set"),
@@ -205,6 +206,22 @@ fn real_binaries_and_transport_carry_product_requests_and_mock_receipts() {
         }
     }
     let examples = [
+        example(&["shortcut", "get"], "shortcut", json!({"action":"get"})),
+        example(
+            &["shortcut", "validate", "Control+Option+Space"],
+            "shortcut",
+            json!({"action":"validate", "binding":"Control+Option+Space"}),
+        ),
+        example(
+            &["shortcut", "set", "alternative"],
+            "shortcut",
+            json!({"action":"set", "binding":"alternative", "confirm":false}),
+        ),
+        example(
+            &["shortcut", "set", "Command+←", "--confirm"],
+            "shortcut",
+            json!({"action":"set", "binding":"Command+←", "confirm":true}),
+        ),
         Example {
             args: &["app", "capabilities"],
             wire: json!({"command":"capabilities"}),
