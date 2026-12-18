@@ -174,13 +174,31 @@ pub(in crate::app) fn verify_restored_history(
     let window = owner.ivars().window.get().unwrap();
     let page = owner.ivars().history_page.get().unwrap();
     page.refresh_from_owner();
+    let all = cli_entries.as_array().unwrap();
     assert_eq!(
         serde_json::to_value(&*page.ivars().entries.borrow()).unwrap(),
-        serde_json::json!(&cli_entries.as_array().unwrap()[..PAGE_SIZE])
+        serde_json::json!(all)
     );
     let controls = page.controls();
-    assert!(controls.rows.iter().all(|row| !row.isHidden()));
-    assert!(!controls.previous.isEnabled() && controls.next.isEnabled());
+    assert!(
+        controls
+            .rows
+            .iter()
+            .take(all.len())
+            .all(|row| !row.isHidden())
+    );
+    assert!(
+        controls
+            .rows
+            .iter()
+            .skip(all.len())
+            .all(|row| row.isHidden())
+    );
+    assert!(!controls.previous.isEnabled() && !controls.next.isEnabled());
+    assert_eq!(
+        controls.position.stringValue().to_string(),
+        format!("第 1 / 1 页  ·  共 {} 条", all.len())
+    );
     click(&controls.rows[1]);
     let long = controls.text.string().to_string();
     assert!(long.len() > voiceport_control::MAX_FRAME && long.ends_with("末尾检索标记"));
@@ -191,19 +209,7 @@ pub(in crate::app) fn verify_restored_history(
         });
         assert!(copy.is_some_and(|(generation, text)| generation.is_none() && text == long));
     }
-    for n in [1, 2] {
-        click(&controls.next);
-        assert!(controls.detail.isHidden() && controls.copy.isHidden());
-        let expected =
-            &cli_entries.as_array().unwrap()[n * PAGE_SIZE..((n + 1) * PAGE_SIZE).min(13)];
-        assert_eq!(
-            serde_json::to_value(&*page.ivars().entries.borrow()).unwrap(),
-            serde_json::json!(expected)
-        );
-        assert!(controls.previous.isEnabled());
-        assert_eq!(controls.next.isEnabled(), n == 1);
-    }
-    click(&controls.rows[2]);
+    click(&controls.rows[12]);
     assert_eq!(controls.text.string().to_string(), "Restart fixture 0");
     controls
         .application
@@ -217,7 +223,7 @@ pub(in crate::app) fn verify_restored_history(
         .setStringValue(ns_string!("  RESTART fixture  "));
     apply_filter(&controls.search);
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
-    while !controls.next.isEnabled() {
+    while page.ivars().entries.borrow().len() != 6 {
         assert!(
             std::time::Instant::now() < deadline,
             "background search did not return"
@@ -225,9 +231,12 @@ pub(in crate::app) fn verify_restored_history(
         std::thread::sleep(std::time::Duration::from_millis(2));
         page.refresh_from_owner();
     }
-    click(&controls.next);
-    assert_eq!(page.ivars().entries.borrow().len(), 1);
-    click(&controls.rows[0]);
+    assert!(!controls.previous.isEnabled() && !controls.next.isEnabled());
+    assert_eq!(
+        controls.position.stringValue().to_string(),
+        "第 1 / 1 页  ·  共 6 条"
+    );
+    click(&controls.rows[5]);
     assert_eq!(controls.text.string().to_string(), "Restart fixture 0");
     controls.search.setStringValue(ns_string!(""));
     apply_filter(&controls.search);
@@ -235,13 +244,13 @@ pub(in crate::app) fn verify_restored_history(
     apply_filter(&controls.application);
     controls.delivery.selectItemAtIndex(0);
     apply_filter(&controls.delivery);
-    assert!(!controls.previous.isEnabled() && controls.next.isEnabled());
+    assert!(!controls.previous.isEnabled() && !controls.next.isEnabled());
     assert_eq!(
         controls.position.stringValue().to_string(),
-        "第 1 / 3 页  ·  共 13 条"
+        "第 1 / 1 页  ·  共 13 条"
     );
     println!(
-        "PASS restored native history: three pages match CLI, long body copy, combined search and reset"
+        "PASS restored native history: one page matches CLI, long body copy, combined search and reset"
     );
     click(&controls.rows[0]);
     assert_eq!(controls.text.string().to_string(), body);
@@ -279,66 +288,51 @@ pub(in crate::app) fn capture_pages(mtm: MainThreadMarker, output: &Path) {
     let window = owner.ivars().window.get().unwrap();
     let content = window.contentView().unwrap();
     page.refresh_from_owner();
-    for n in 0..3 {
-        assert_eq!(controls.previous.isEnabled(), n > 0);
-        assert_eq!(controls.next.isEnabled(), n < 2);
-        assert_eq!(
-            &*page.ivars().entries.borrow(),
-            &expected[n * PAGE_SIZE..((n + 1) * PAGE_SIZE).min(13)]
-        );
-        click(&controls.rows[0]);
-        assert!(
-            controls
-                .text
-                .string()
-                .to_string()
-                .starts_with(&format!("第 {} 条", 13 - n * PAGE_SIZE))
-        );
-        capture_view(
-            window,
-            &content,
-            &output.join(format!("history-{}.png", n + 1)),
-        );
-        if n < 2 {
-            click(&controls.next);
-            assert!(controls.detail.isHidden() && controls.text.string().is_empty());
-        }
-    }
-    click(&controls.previous);
-    assert_eq!(page.ivars().page.get(), 1);
-    click(&controls.rows[4]);
+    assert!(!controls.previous.isEnabled() && !controls.next.isEnabled());
+    assert_eq!(&*page.ivars().entries.borrow(), &expected);
+    assert!(controls.rows.iter().take(13).all(|row| !row.isHidden()));
+    assert!(controls.rows.iter().skip(13).all(|row| row.isHidden()));
     assert_eq!(
-        page.ivars().selection.borrow().as_deref(),
-        Some(expected[9].id.as_str())
+        controls.position.stringValue().to_string(),
+        "第 1 / 1 页  ·  共 13 条"
     );
+    capture_view(window, &content, &output.join("history-1.png"));
+    click(&controls.rows[0]);
+    assert!(controls.text.string().to_string().starts_with("第 13 条"));
+    capture_view(window, &content, &output.join("history-2.png"));
     std::mem::swap(
         owner.ivars().controller.borrow_mut().as_mut().unwrap(),
         &mut source.controller,
     );
     let (g, _) = source.begin(true, false);
-    source.finish(g, "翻页时到达的新听写");
+    source.finish(g, "新到达的听写");
     std::mem::swap(
         owner.ivars().controller.borrow_mut().as_mut().unwrap(),
         &mut source.controller,
     );
     page.refresh_from_owner();
-    assert!(controls.detail.isHidden() && controls.copy.isHidden());
     assert_eq!(
         controls.position.stringValue().to_string(),
-        "第 2 / 3 页  ·  共 14 条"
+        "第 1 / 1 页  ·  共 14 条"
     );
+    assert_eq!(page.ivars().entries.borrow().len(), 14);
+    assert!(!controls.detail.isHidden());
+    assert!(controls.text.string().to_string().starts_with("第 13 条"));
+    click(&controls.rows[1]);
+    assert!(controls.detail.isHidden() && page.ivars().selection.borrow().is_none());
+    capture_view(window, &content, &output.join("history-3.png"));
     controls
         .application
         .selectItemWithTitle(ns_string!("com.example.Notes"));
     apply_filter(&controls.application);
-    click(&controls.next);
-    click(&controls.rows[0]);
-    let selected_body = controls.text.string().to_string();
-    assert!(!selected_body.is_empty());
     assert_eq!(
         controls.position.stringValue().to_string(),
-        "第 2 / 2 页  ·  共 7 条"
+        "第 1 / 1 页  ·  共 7 条"
     );
+    assert_eq!(page.ivars().entries.borrow().len(), 7);
+    click(&controls.rows[1]);
+    let selected_body = controls.text.string().to_string();
+    assert!(!selected_body.is_empty());
     assert_eq!(controls.clear.title().to_string(), "清空全部历史");
     page.clear_with(&controls.clear, |alert| {
         let scope = alert.informativeText().to_string();
@@ -351,7 +345,7 @@ pub(in crate::app) fn capture_pages(mtm: MainThreadMarker, output: &Path) {
     assert_eq!(controls.text.string().to_string(), selected_body);
     assert_eq!(
         controls.position.stringValue().to_string(),
-        "第 2 / 2 页  ·  共 7 条"
+        "第 1 / 1 页  ·  共 7 条"
     );
     assert_eq!(
         controls
@@ -393,9 +387,7 @@ pub(in crate::app) fn capture_pages(mtm: MainThreadMarker, output: &Path) {
     );
     assert!(!window.isVisible() && !window.isKeyWindow());
     window.close();
-    println!(
-        "PASS native history buttons 1→2→3→2, selection after insertion and empty after clear"
-    );
+    println!("PASS native history one page of 13, selection after insertion and empty after clear");
 }
 
 pub(in crate::app) fn run(mtm: MainThreadMarker, output: &Path) {
@@ -600,14 +592,38 @@ pub(in crate::app) fn run(mtm: MainThreadMarker, output: &Path) {
         );
         assert_eq!(controls.text.string().to_string(), "第一条🙂");
     }
-    let (sixth, _) = source.begin(true, false);
-    source.finish(sixth, &"a".repeat(16 * 1024 + 1));
+    for index in 6..=PAGE_SIZE {
+        let (generation, _) = source.begin(true, false);
+        source.finish(generation, &format!("第 {index} 条"));
+        page.refresh(&source.controller);
+        assert_eq!(
+            controls.rows.iter().filter(|row| !row.isHidden()).count(),
+            index
+        );
+        assert_eq!(
+            page.ivars().selection.borrow().as_deref(),
+            Some(first_id.as_str())
+        );
+        assert_eq!(controls.text.string().to_string(), "第一条🙂");
+    }
+    assert_eq!(
+        controls.position.stringValue().to_string(),
+        "第 1 / 1 页  ·  共 20 条"
+    );
+    assert!(!controls.previous.isEnabled() && !controls.next.isEnabled());
+    let (overflow, _) = source.begin(true, false);
+    source.finish(overflow, &"a".repeat(16 * 1024 + 1));
     page.refresh(&source.controller);
     assert_eq!(page.ivars().entries.borrow().len(), PAGE_SIZE);
     assert_eq!(
         controls.rows.iter().filter(|row| !row.isHidden()).count(),
         PAGE_SIZE
     );
+    assert_eq!(
+        controls.position.stringValue().to_string(),
+        "第 1 / 2 页  ·  共 21 条"
+    );
+    assert!(!controls.previous.isEnabled() && controls.next.isEnabled());
     assert!(
         source
             .controller
@@ -623,6 +639,21 @@ pub(in crate::app) fn run(mtm: MainThreadMarker, output: &Path) {
     );
     assert!(!controls.copy.isHidden());
     with_controller(&owner, &mut source, || {
+        click(&controls.next);
+        assert_eq!(page.ivars().page.get(), 1);
+        assert_eq!(page.ivars().entries.borrow().len(), 1);
+        assert_eq!(
+            controls.position.stringValue().to_string(),
+            "第 2 / 2 页  ·  共 21 条"
+        );
+        assert!(controls.previous.isEnabled() && !controls.next.isEnabled());
+        assert!(controls.detail.isHidden() && controls.text.string().is_empty());
+        click(&controls.rows[0]);
+        assert_eq!(controls.text.string().to_string(), "第一条🙂");
+        click(&controls.previous);
+        assert_eq!(page.ivars().page.get(), 0);
+        assert_eq!(page.ivars().entries.borrow().len(), PAGE_SIZE);
+        assert!(controls.detail.isHidden());
         controls.delivery.selectItemAtIndex(4);
         apply_filter(&controls.delivery);
         controls.search.setStringValue(ns_string!("第二条"));
