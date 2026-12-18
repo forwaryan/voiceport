@@ -29,61 +29,37 @@ mod tests;
 
 pub(crate) const PREVIEW_ROWS: usize = 5;
 
-/// Byte length of the longest extended-grapheme-aligned prefix within `limit`.
-fn grapheme_prefix_len(text: &str, limit: usize) -> usize {
-    let mut end = 0;
-    for (index, grapheme) in text.grapheme_indices(true) {
-        let next = index + grapheme.len();
-        if next > limit {
-            break;
-        }
-        end = next;
-    }
-    end
-}
-
-/// Final grapheme-aligned cut within `limit` once `text` contains a grapheme
-/// boundary at or after `limit`; `None` means more input could extend the
-/// cluster crossing the limit.
-fn final_grapheme_cut(text: &str, limit: usize) -> Option<usize> {
-    let mut end = 0;
-    for (index, grapheme) in text.grapheme_indices(true) {
-        if index >= limit {
-            return Some(end);
-        }
-        let next = index + grapheme.len();
-        if next <= limit {
-            end = next;
-        }
-    }
-    None
-}
-
-fn collapsed_preview(text: &str, limit: usize) -> String {
+/// Collapses whitespace and truncates to `limit` bytes on extended grapheme
+/// cluster boundaries. `complete` is false for a bounded prefix of a longer
+/// body; a prefix with no non-whitespace text is then unreadable, not blank.
+fn preview_from_text(text: &str, limit: usize, complete: bool) -> Option<String> {
     let mut preview = String::new();
+    let mut has_content = false;
     for word in text.split_whitespace() {
+        has_content = true;
         if !preview.is_empty() {
             if preview.len() >= limit {
                 break;
             }
             preview.push(' ');
         }
-        let remaining = limit.saturating_sub(preview.len());
-        if word.len() <= remaining {
-            preview.push_str(word);
-            if preview.len() >= limit {
-                break;
+        for grapheme in word.graphemes(true) {
+            if preview.len() + grapheme.len() > limit {
+                if preview.ends_with(' ') {
+                    preview.pop();
+                }
+                return (!preview.is_empty()).then_some(preview);
             }
-        } else {
-            let end = grapheme_prefix_len(word, remaining);
-            preview.push_str(&word[..end]);
-            break;
+            preview.push_str(grapheme);
         }
+    }
+    if !has_content {
+        return complete.then(String::new);
     }
     if preview.ends_with(' ') {
         preview.pop();
     }
-    preview
+    Some(preview)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -574,7 +550,7 @@ impl Controller {
                 continue;
             };
             if let Some(text) = &entry.text {
-                previews[index] = Some(collapsed_preview(text, limit));
+                previews[index] = preview_from_text(text, limit, true);
             } else if entry.metadata.text_available {
                 missing.push((index, *id));
             }

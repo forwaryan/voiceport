@@ -1,8 +1,6 @@
 //! Private profile history. The in-memory index and the `entries` table contain
 //! metadata only. Bodies are immutable and looked up by stable ID on demand.
-use super::{
-    Entry, SaveEntry, final_grapheme_cut, grapheme_prefix_len, order, sanitize, sqlite::Database,
-};
+use super::{Entry, SaveEntry, order, preview_from_text, sanitize, sqlite::Database};
 use crate::file_acl::has_no_extended_acl;
 use serde::Deserialize;
 use std::{
@@ -16,6 +14,7 @@ use std::{
     },
     path::{Path, PathBuf},
 };
+use unicode_segmentation::UnicodeSegmentation;
 use uuid::Uuid;
 
 #[cfg(test)]
@@ -582,65 +581,23 @@ fn merge_legacy(db: &Database, entry: &Entry, replay: bool) -> io::Result<()> {
     Ok(())
 }
 
-const PREVIEW_SCAN_BYTES: usize = 64 * 1024;
-const PREVIEW_CHUNK_BYTES: usize = 4096;
-
-fn finish_preview(mut preview: String, end: usize) -> String {
-    preview.truncate(end);
-    if preview.ends_with(' ') {
-        preview.pop();
-    }
-    preview
-}
+const PREVIEW_READ_BYTES: usize = 4 * 1024;
 
 fn preview_from_store(db: &Database, id: &str, limit: usize) -> Option<String> {
-    let mut preview = String::new();
-    let mut pending_space = false;
-    let mut offset = 0usize;
-    let mut scanned = 0usize;
-    loop {
-        let chunk = PREVIEW_CHUNK_BYTES.max(limit);
-        let (part, total) = db.text_chunk(id, offset, chunk).ok().flatten()?;
-        if part.is_empty() && offset < total {
-            return None;
-        }
-        for ch in part.chars() {
-            if ch.is_whitespace() {
-                if preview.len() >= limit {
-                    let end = grapheme_prefix_len(&preview, limit);
-                    return Some(finish_preview(preview, end));
-                }
-                pending_space = !preview.is_empty();
-                continue;
-            }
-            if pending_space {
-                if preview.len() >= limit {
-                    let end = grapheme_prefix_len(&preview, limit);
-                    return Some(finish_preview(preview, end));
-                }
-                preview.push(' ');
-                pending_space = false;
-            }
-            preview.push(ch);
-            if preview.len() >= limit
-                && let Some(end) = final_grapheme_cut(&preview, limit)
-            {
-                return Some(finish_preview(preview, end));
-            }
-        }
-        offset += part.len();
-        scanned += part.len();
-        if offset >= total {
-            let end = grapheme_prefix_len(&preview, limit);
-            return Some(finish_preview(preview, end));
-        }
-        if scanned >= PREVIEW_SCAN_BYTES {
-            return (!preview.is_empty()).then(|| {
-                let end = grapheme_prefix_len(&preview, limit);
-                finish_preview(preview, end)
-            });
-        }
-    }
+    let (part, total) = db.text_chunk(id, 0, PREVIEW_READ_BYTES).ok().flatten()?;
+    let complete = part.len() >= total;
+    let text = if complete {
+        part.as_str()
+    } else {
+        // A bounded read can end inside a grapheme cluster; drop its last
+        // cluster so a partial cluster is never shown.
+        let end = part
+            .grapheme_indices(true)
+            .next_back()
+            .map_or(0, |(index, _)| index);
+        &part[..end]
+    };
+    preview_from_text(text, limit, complete)
 }
 
 fn new_id() -> String {

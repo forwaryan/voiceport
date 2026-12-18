@@ -203,3 +203,93 @@ fn history_previews_truncate_on_grapheme_boundaries() {
         vec![Some("a".repeat(255))]
     );
 }
+
+#[test]
+fn history_previews_reject_oversized_first_grapheme() {
+    let combining = format!("a{}", "\u{301}".repeat(200));
+    let zwj_chain = vec!["👨"; 40].join("\u{200D}");
+    let profile = tempfile::tempdir().unwrap();
+    let store = Store::for_sources(&profile.path().join("sources.json")).unwrap();
+    let epoch = store.begin_dictation().unwrap();
+    let stored_combining_id = uuid::Uuid::new_v4().to_string();
+    let stored_zwj_id = uuid::Uuid::new_v4().to_string();
+    let stored_combining = stored_entry(epoch.clone(), &stored_combining_id, &combining);
+    let stored_zwj = stored_entry(epoch, &stored_zwj_id, &zwj_chain);
+    store
+        .flush([&stored_combining, &stored_zwj].into_iter(), &[])
+        .unwrap();
+
+    let mut controller = Controller::new();
+    controller.recent_dictations = RecentDictations::open(store);
+    assert_eq!(
+        controller.history_previews(&[&stored_combining_id], 256),
+        vec![None]
+    );
+    assert_eq!(
+        controller.history_previews(&[&stored_zwj_id], 256),
+        vec![None]
+    );
+
+    let memory_combining_id = "memory-combining".to_owned();
+    controller.recent_dictations.entries.push_back(Entry {
+        generation: None,
+        awaiting_delivery: false,
+        clear_id: None,
+        pending_save: None,
+        metadata: metadata(&memory_combining_id),
+        completion_order: None,
+        text: Some(combining),
+        possible_duplicate: false,
+        repasted: false,
+    });
+    let memory_zwj_id = "memory-zwj".to_owned();
+    controller.recent_dictations.entries.push_back(Entry {
+        generation: None,
+        awaiting_delivery: false,
+        clear_id: None,
+        pending_save: None,
+        metadata: metadata(&memory_zwj_id),
+        completion_order: None,
+        text: Some(zwj_chain),
+        possible_duplicate: false,
+        repasted: false,
+    });
+    assert_eq!(
+        controller.history_previews(&[&memory_combining_id], 256),
+        vec![None]
+    );
+    assert_eq!(
+        controller.history_previews(&[&memory_zwj_id], 256),
+        vec![None]
+    );
+}
+
+#[test]
+fn history_previews_handle_long_single_grapheme_clusters_quickly() {
+    let combining = format!("a{}", "\u{301}".repeat(32_768));
+    let zwj_chain = vec!["👨"; 8_000].join("\u{200D}");
+    let mut controller = Controller::new();
+    for (id, text) in [("memory-combining", combining), ("memory-zwj", zwj_chain)] {
+        controller.recent_dictations.entries.push_back(Entry {
+            generation: None,
+            awaiting_delivery: false,
+            clear_id: None,
+            pending_save: None,
+            metadata: metadata(id),
+            completion_order: None,
+            text: Some(text),
+            possible_duplicate: false,
+            repasted: false,
+        });
+    }
+    let started = std::time::Instant::now();
+    assert_eq!(
+        controller.history_previews(&["memory-combining", "memory-zwj"], 256),
+        vec![None, None]
+    );
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(1),
+        "long single grapheme previews took {:?}",
+        started.elapsed()
+    );
+}
