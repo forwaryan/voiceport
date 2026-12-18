@@ -22,7 +22,33 @@ use store::{ClearId, Store};
 #[path = "recent_dictations/fixture.rs"]
 pub(crate) mod fixture;
 
+#[cfg(test)]
+#[path = "recent_dictations/tests.rs"]
+mod tests;
+
 pub(crate) const PREVIEW_ROWS: usize = 5;
+
+fn collapsed_preview(text: &str, limit: usize) -> String {
+    let mut preview = String::new();
+    for word in text.split_whitespace() {
+        if !preview.is_empty() {
+            if preview.len() >= limit {
+                break;
+            }
+            preview.push(' ');
+        }
+        preview.push_str(word);
+        if preview.len() >= limit {
+            break;
+        }
+    }
+    let end = preview.floor_char_boundary(limit.min(preview.len()));
+    preview.truncate(end);
+    if preview.ends_with(' ') {
+        preview.pop();
+    }
+    preview
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -512,8 +538,7 @@ impl Controller {
                 continue;
             };
             if let Some(text) = &entry.text {
-                let end = text.floor_char_boundary(limit.min(text.len()));
-                previews[index] = Some(text[..end].to_owned());
+                previews[index] = Some(collapsed_preview(text, limit));
             } else if entry.metadata.text_available {
                 missing.push((index, *id));
             }

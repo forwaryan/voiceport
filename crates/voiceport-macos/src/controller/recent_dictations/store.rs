@@ -405,12 +405,7 @@ impl Store {
             return vec![None; ids.len()];
         };
         ids.iter()
-            .map(|id| {
-                db.text_chunk(id, 0, limit)
-                    .ok()
-                    .flatten()
-                    .map(|(part, _)| part)
-            })
+            .map(|id| preview_from_store(&db, id, limit))
             .collect()
     }
 
@@ -583,6 +578,47 @@ fn merge_legacy(db: &Database, entry: &Entry, replay: bool) -> io::Result<()> {
         )?;
     }
     Ok(())
+}
+
+const PREVIEW_SCAN_BYTES: usize = 64 * 1024;
+const PREVIEW_CHUNK_BYTES: usize = 512;
+
+fn preview_from_store(db: &Database, id: &str, limit: usize) -> Option<String> {
+    let mut preview = String::new();
+    let mut pending_space = false;
+    let mut offset = 0usize;
+    let mut scanned = 0usize;
+    loop {
+        let chunk = PREVIEW_CHUNK_BYTES.max(limit);
+        let (part, total) = db.text_chunk(id, offset, chunk).ok().flatten()?;
+        if part.is_empty() && offset < total {
+            return None;
+        }
+        for ch in part.chars() {
+            if ch.is_whitespace() {
+                pending_space = !preview.is_empty();
+                continue;
+            }
+            if pending_space {
+                preview.push(' ');
+                pending_space = false;
+            }
+            preview.push(ch);
+            if preview.len() >= limit {
+                let end = preview.floor_char_boundary(limit);
+                preview.truncate(end);
+                if preview.ends_with(' ') {
+                    preview.pop();
+                }
+                return Some(preview);
+            }
+        }
+        offset += part.len();
+        scanned += part.len();
+        if offset >= total || scanned >= PREVIEW_SCAN_BYTES {
+            return Some(preview);
+        }
+    }
 }
 
 fn new_id() -> String {

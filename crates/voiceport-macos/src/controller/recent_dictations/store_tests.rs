@@ -446,3 +446,30 @@ fn previews_trim_utf8_boundaries_and_report_missing_ids() {
     fs::remove_file(dir.path().join(DATABASE)).unwrap();
     assert_eq!(store.previews(&[&id], 16), vec![None]);
 }
+
+#[test]
+fn previews_collapse_whitespace_before_truncating() {
+    let (_profile, store) = profile();
+    let epoch = store.begin_dictation().unwrap();
+    let spaced = entry(&epoch, &format!("{}正文🙂", " \n\t".repeat(120)));
+    let spaced_id = spaced.metadata.id.clone();
+    let blank = entry(&epoch, &" \u{3000}\n\t".repeat(200));
+    let blank_id = blank.metadata.id.clone();
+    store.flush([&spaced, &blank].into_iter(), &[]).unwrap();
+    assert_eq!(
+        store.previews(&[&spaced_id], 6),
+        vec![Some("正文".to_owned())]
+    );
+    assert_eq!(
+        store.previews(&[&spaced_id], 256),
+        vec![Some("正文🙂".to_owned())]
+    );
+    assert_eq!(store.previews(&[&blank_id], 16), vec![Some(String::new())]);
+    let spaced_words = entry(&epoch, "第一\u{3000}\u{3000}第二");
+    let spaced_words_id = spaced_words.metadata.id.clone();
+    store.flush([&spaced_words].into_iter(), &[]).unwrap();
+    assert_eq!(
+        store.previews(&[&spaced_words_id], 256),
+        vec![Some("第一 第二".to_owned())]
+    );
+}

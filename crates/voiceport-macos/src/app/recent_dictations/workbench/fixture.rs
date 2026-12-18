@@ -26,6 +26,31 @@ fn click(button: &NSButton) {
     unsafe { button.performClick(None) };
 }
 
+fn set_hovered(row: &NSButton, hovered: bool) {
+    let _: () = unsafe { msg_send![row, setHovered: hovered] };
+}
+
+fn is_hovered(row: &NSButton) -> bool {
+    unsafe { msg_send![row, isHovered] }
+}
+
+fn enter_exit_event(kind: NSEventType) -> Retained<NSEvent> {
+    unsafe {
+        NSEvent::enterExitEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_trackingNumber_userData(
+            kind,
+            NSPoint::ZERO,
+            NSEventModifierFlags::empty(),
+            0.,
+            0,
+            None,
+            0,
+            0,
+            std::ptr::null_mut(),
+        )
+    }
+    .unwrap()
+}
+
 fn row_title(controls: &Controls, index: usize) -> String {
     format!(
         "{}\n{}",
@@ -346,13 +371,85 @@ pub(in crate::app) fn capture_pages(mtm: MainThreadMarker, output: &Path) {
             && first_title.contains("未投递"),
         "{first_title:?}"
     );
+    let hover_row = &controls.rows[1];
+    hover_row.updateTrackingAreas();
+    hover_row.updateTrackingAreas();
+    let areas = hover_row.trackingAreas();
+    assert_eq!(areas.len(), 1, "row must keep one tracking area");
+    let area = areas.objectAtIndex(0);
+    let options = area.options();
+    assert!(options.contains(NSTrackingAreaOptions::MouseEnteredAndExited));
+    assert!(options.contains(NSTrackingAreaOptions::ActiveInKeyWindow));
+    assert!(options.contains(NSTrackingAreaOptions::InVisibleRect));
+    let area_owner = area.owner().unwrap();
+    let hover_any: &AnyObject = hover_row;
+    assert!(std::ptr::eq(&*area_owner, hover_any));
+    assert!(!is_hovered(hover_row));
+    hover_row.mouseEntered(&enter_exit_event(NSEventType::MouseEntered));
+    assert!(is_hovered(hover_row));
+    hover_row.mouseExited(&enter_exit_event(NSEventType::MouseExited));
+    assert!(!is_hovered(hover_row));
+    set_hovered(hover_row, true);
+    assert!(is_hovered(hover_row));
+    capture_view(window, &content, &output.join("history-hover.png"));
+    set_hovered(hover_row, false);
+    assert!(!is_hovered(hover_row));
     capture_view(window, &content, &output.join("history-1.png"));
+    assert_ne!(
+        std::fs::read(output.join("history-hover.png")).unwrap(),
+        std::fs::read(output.join("history-1.png")).unwrap(),
+        "hover row must render differently from normal"
+    );
+    set_hovered(hover_row, true);
     click(&controls.rows[0]);
+    assert!(is_hovered(hover_row), "selection must not clear hover");
+    assert_eq!(controls.rows[0].state(), NSControlStateValueOn);
+    set_hovered(hover_row, false);
     assert!(controls.text.string().to_string().starts_with("第 13 条"));
     assert_eq!(controls.list.frame().size.height, 182.);
     assert_eq!(controls.detail.frame().size.height, 66.);
     assert_eq!(controls.context.frame().size.height, 30.);
     assert!(controls.list.frame().origin.y >= controls.context.frame().max().y + 8.);
+    assert_eq!(controls.context.maximumNumberOfLines(), 2);
+    assert_eq!(
+        controls.context.lineBreakMode(),
+        NSLineBreakMode::ByTruncatingTail
+    );
+    assert!(
+        controls
+            .context
+            .cell()
+            .is_some_and(|cell| cell.truncatesLastVisibleLine())
+    );
+    assert_eq!(
+        controls.context.toolTip().unwrap().to_string(),
+        controls.context.stringValue().to_string()
+    );
+    let long_context = context_text(
+        &format!("应用：com.example.{}", "LongBundle".repeat(30)),
+        &"很长的来源名称".repeat(30),
+        &NSFont::systemFontOfSize(11.),
+        controls.context.bounds().size.width,
+    );
+    assert_eq!(long_context.lines().count(), 2);
+    assert!(
+        long_context.lines().all(|line| line.ends_with('…')),
+        "{long_context:?}"
+    );
+    let original_context = controls.context.stringValue();
+    controls
+        .context
+        .setStringValue(&NSString::from_str(&long_context));
+    let context_size = controls
+        .context
+        .cell()
+        .unwrap()
+        .cellSizeForBounds(controls.context.bounds());
+    assert!(
+        context_size.height <= controls.context.bounds().size.height,
+        "{context_size:?}"
+    );
+    controls.context.setStringValue(&original_context);
     capture_view(window, &content, &output.join("history-2.png"));
     std::mem::swap(
         owner.ivars().controller.borrow_mut().as_mut().unwrap(),
@@ -381,12 +478,17 @@ pub(in crate::app) fn capture_pages(mtm: MainThreadMarker, output: &Path) {
     assert_eq!(controls.list_document.frame().size.height, 14. * ROW_PITCH);
     capture_view(window, &content, &output.join("history-4.png"));
     let tenth = page.ivars().entries.borrow()[10].id.clone();
+    set_hovered(&controls.rows[10], true);
     click(&controls.rows[10]);
     assert_eq!(
         page.ivars().selection.borrow().as_deref(),
         Some(tenth.as_str())
     );
     assert!(controls.list.contentView().bounds().origin.y > 0.);
+    assert!(
+        !is_hovered(&controls.rows[10]),
+        "scrolling must clear stale hover"
+    );
     assert_eq!(
         controls.text.string().to_string(),
         "第 4 条合成听写。今天整理了会议记录，明天继续核对细节。"
@@ -395,7 +497,12 @@ pub(in crate::app) fn capture_pages(mtm: MainThreadMarker, output: &Path) {
     click(&controls.rows[10]);
     assert!(controls.detail.isHidden() && page.ivars().selection.borrow().is_none());
     assert_eq!(controls.list.frame().size.height, 290.);
+    set_hovered(&controls.rows[10], true);
     page.scroll_list_to_top();
+    assert!(
+        !is_hovered(&controls.rows[10]),
+        "returning to the top must clear stale hover"
+    );
     capture_view(window, &content, &output.join("history-3.png"));
     controls
         .application
@@ -714,6 +821,13 @@ pub(in crate::app) fn run(mtm: MainThreadMarker, output: &Path) {
         preview.ends_with('…') && preview.chars().count() < 256,
         "{preview:?}"
     );
+    let label = NSAccessibility::accessibilityLabel(&*controls.rows[0])
+        .unwrap()
+        .to_string();
+    assert!(
+        label.starts_with(&format!("{}，", "a".repeat(PREVIEW_BYTES))),
+        "{label:?}"
+    );
     assert!(
         lines.next().is_some_and(|line| line.contains("未投递")),
         "{title:?}"
@@ -760,8 +874,10 @@ pub(in crate::app) fn run(mtm: MainThreadMarker, output: &Path) {
         apply_filter(&controls.search);
         click(&controls.rows[0]);
         assert_eq!(controls.text.string().to_string(), "第二条");
+        set_hovered(&controls.rows[0], true);
         page.setHidden(true);
     });
+    assert!(!is_hovered(&controls.rows[0]));
     assert!(controls.text.string().is_empty() && controls.detail.isHidden());
     assert!(controls.search.stringValue().is_empty());
     assert_eq!(controls.delivery.indexOfSelectedItem(), 0);

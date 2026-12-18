@@ -1,0 +1,133 @@
+use super::*;
+
+fn metadata(id: &str) -> RecentDictationMetadata {
+    RecentDictationMetadata {
+        id: id.to_owned(),
+        created_at_unix_ms: 1000,
+        text_available: true,
+        delivery: Default::default(),
+        method: None,
+        failure_stage: None,
+        application_bundle_id: None,
+        source: None,
+    }
+}
+
+fn stored_entry(clear_id: ClearId, id: &str, body: &str) -> Entry {
+    Entry {
+        generation: None,
+        awaiting_delivery: false,
+        clear_id: Some(clear_id),
+        pending_save: Some(SaveEntry::Insert),
+        metadata: metadata(id),
+        completion_order: None,
+        text: Some(body.to_owned()),
+        possible_duplicate: false,
+        repasted: false,
+    }
+}
+
+#[test]
+fn history_previews_collapse_whitespace_and_trim_utf8_boundaries() {
+    let profile = tempfile::tempdir().unwrap();
+    let store = Store::for_sources(&profile.path().join("sources.json")).unwrap();
+    let epoch = store.begin_dictation().unwrap();
+    let stored_id = uuid::Uuid::new_v4().to_string();
+    let spaced_id = uuid::Uuid::new_v4().to_string();
+    let blank_id = uuid::Uuid::new_v4().to_string();
+    let stored = stored_entry(epoch.clone(), &stored_id, "汉字🙂abc");
+    let spaced = stored_entry(
+        epoch.clone(),
+        &spaced_id,
+        &format!("{}正文🙂", " \n\t".repeat(120)),
+    );
+    let blank = stored_entry(epoch, &blank_id, &" \n\t".repeat(200));
+    store
+        .flush([&stored, &spaced, &blank].into_iter(), &[])
+        .unwrap();
+
+    let mut controller = Controller::new();
+    controller.recent_dictations = RecentDictations::open(store);
+    assert_eq!(
+        controller.history_previews(&[&stored_id], 4),
+        vec![Some("汉".to_owned())]
+    );
+    assert_eq!(
+        controller.history_previews(&[&stored_id], 5),
+        vec![Some("汉".to_owned())]
+    );
+    assert_eq!(
+        controller.history_previews(&[&stored_id], 6),
+        vec![Some("汉字".to_owned())]
+    );
+    assert_eq!(
+        controller.history_previews(&[&stored_id], 9),
+        vec![Some("汉字".to_owned())]
+    );
+    assert_eq!(
+        controller.history_previews(&[&stored_id], 10),
+        vec![Some("汉字🙂".to_owned())]
+    );
+    assert_eq!(
+        controller.history_previews(&[&stored_id], 256),
+        vec![Some("汉字🙂abc".to_owned())]
+    );
+    assert_eq!(controller.history_previews(&["missing"], 16), vec![None]);
+    assert_eq!(
+        controller.history_previews(&[&stored_id, "missing"], 5),
+        vec![Some("汉".to_owned()), None]
+    );
+    assert_eq!(
+        controller.history_previews(&[&spaced_id], 6),
+        vec![Some("正文".to_owned())]
+    );
+    assert_eq!(
+        controller.history_previews(&[&spaced_id], 256),
+        vec![Some("正文🙂".to_owned())]
+    );
+    assert_eq!(
+        controller.history_previews(&[&blank_id], 16),
+        vec![Some(String::new())]
+    );
+
+    let memory_id = "memory".to_owned();
+    controller.recent_dictations.entries.push_back(Entry {
+        generation: None,
+        awaiting_delivery: false,
+        clear_id: None,
+        pending_save: None,
+        metadata: metadata(&memory_id),
+        completion_order: None,
+        text: Some(format!("{}内存正文🙂", " \n".repeat(200))),
+        possible_duplicate: false,
+        repasted: false,
+    });
+    assert_eq!(
+        controller.history_previews(&[&memory_id], 6),
+        vec![Some("内存".to_owned())]
+    );
+    assert_eq!(
+        controller.history_previews(&[&memory_id], 256),
+        vec![Some("内存正文🙂".to_owned())]
+    );
+    assert_eq!(
+        controller.history_previews(&[&memory_id], 4),
+        vec![Some("内".to_owned())]
+    );
+    let blank_memory = "blank-memory".to_owned();
+    controller.recent_dictations.entries.push_back(Entry {
+        generation: None,
+        awaiting_delivery: false,
+        clear_id: None,
+        pending_save: None,
+        metadata: metadata(&blank_memory),
+        completion_order: None,
+        text: Some(" \n\t".repeat(200)),
+        possible_duplicate: false,
+        repasted: false,
+    });
+    assert_eq!(
+        controller.history_previews(&[&blank_memory], 16),
+        vec![Some(String::new())]
+    );
+}
