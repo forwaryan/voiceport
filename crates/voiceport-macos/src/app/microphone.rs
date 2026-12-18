@@ -33,7 +33,7 @@ pub(super) fn set_preference(c: &mut Controller, uid: Option<String>) {
     c.microphone_uid = uid;
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Tone {
     Neutral,
     Accent,
@@ -241,7 +241,7 @@ impl Panel {
         let (tone, placeholder) = system_tone(&system_label, &system_value);
         set_row(&ui.system, &system_label, &system_value, tone, placeholder);
         let (permission_label, permission_value) = catalog.permission_parts(now);
-        let (tone, placeholder) = permission_tone(&permission_value);
+        let (tone, placeholder) = permission_tone(&permission_label, &permission_value);
         set_row(
             &ui.permission,
             &permission_label,
@@ -318,12 +318,16 @@ fn system_tone(label: &str, value: &str) -> (Tone, bool) {
     }
 }
 
-fn permission_tone(value: &str) -> (Tone, bool) {
-    match value {
-        "已允许" => (Tone::Good, false),
-        "已拒绝，可在系统设置中更改" => (Tone::Bad, false),
-        "尚未授权" | "受系统限制" => (Tone::Warning, false),
-        _ => (Tone::Neutral, true),
+fn permission_tone(label: &str, value: &str) -> (Tone, bool) {
+    if label.contains("旧快照") || value.starts_with("无法确认") {
+        (Tone::Warning, false)
+    } else {
+        match value {
+            "已允许" => (Tone::Good, false),
+            "已拒绝，可在系统设置中更改" => (Tone::Bad, false),
+            "尚未授权" | "受系统限制" => (Tone::Warning, false),
+            _ => (Tone::Neutral, true),
+        }
     }
 }
 
@@ -423,6 +427,10 @@ fn card(owner: &Delegate, root: &NSView, frame: NSRect, id: &NSString) -> Retain
     card
 }
 
+const STATUS_LABEL_WIDTH: f64 = 132.;
+const STATUS_DOT_GAP: f64 = 4.;
+const STATUS_VALUE_GAP: f64 = 6.;
+
 fn status_row(
     owner: &Delegate,
     card: &NSView,
@@ -432,20 +440,27 @@ fn status_row(
     label: &str,
     id: &NSString,
 ) -> Row {
-    let label_field = owner.label(card, label, rect(x, y + 4., 96., 16.), 12.);
+    let label_field = owner.label(card, label, rect(x, y + 4., STATUS_LABEL_WIDTH, 16.), 12.);
     label_field.setTextColor(Some(&NSColor::secondaryLabelColor()));
     label_field.setUsesSingleLineMode(true);
     label_field.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
     label_field.setMaximumNumberOfLines(1);
     label_field.setAccessibilityElement(false);
-    let dot = NSBox::initWithFrame(NSBox::alloc(owner.mtm()), rect(x + 100., y + 8., 8., 8.));
+    let dot_x = x + STATUS_LABEL_WIDTH + STATUS_DOT_GAP;
+    let dot = NSBox::initWithFrame(NSBox::alloc(owner.mtm()), rect(dot_x, y + 8., 8., 8.));
     dot.setBoxType(NSBoxType::Custom);
     dot.setTitlePosition(NSTitlePosition::NoTitle);
     dot.setBorderWidth(0.);
     dot.setCornerRadius(4.);
     dot.setAccessibilityElement(false);
     card.addSubview(&dot);
-    let value = owner.label(card, "", rect(x + 114., y + 3., width - 114., 18.), 13.);
+    let value_x = dot_x + 8. + STATUS_VALUE_GAP;
+    let value = owner.label(
+        card,
+        "",
+        rect(value_x, y + 3., width - (value_x - x), 18.),
+        13.,
+    );
     value.setUsesSingleLineMode(true);
     value.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
     value.setMaximumNumberOfLines(1);
@@ -490,8 +505,9 @@ pub(super) fn build(owner: &Delegate, frame: NSRect) -> Retained<Panel> {
     heading.setAutoresizingMask(top_wide);
 
     let card_width = width - 32.;
-    let section_heading = |parent: &NSView, text: &str, y: f64| {
-        let heading = owner.label(parent, text, rect(16., y, card_width - 32., 16.), 13.);
+    let heading_width = card_width - 32.;
+    let section_heading = |parent: &NSView, text: &str, y: f64, width: f64| {
+        let heading = owner.label(parent, text, rect(16., y, width, 16.), 13.);
         heading.setFont(Some(&NSFont::systemFontOfSize_weight(13., unsafe {
             NSFontWeightSemibold
         })));
@@ -507,7 +523,7 @@ pub(super) fn build(owner: &Delegate, frame: NSRect) -> Retained<Panel> {
         ns_string!("voiceport.microphone.device-card"),
     );
     card1.setAutoresizingMask(top_wide);
-    let _ = section_heading(&card1, "输入设备", card1_height - 22.);
+    let _ = section_heading(&card1, "输入设备", card1_height - 22., heading_width);
     let selection = owner.popup(
         &card1,
         &[],
@@ -532,7 +548,7 @@ pub(super) fn build(owner: &Delegate, frame: NSRect) -> Retained<Panel> {
     inventory.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
     inventory.setMaximumNumberOfLines(1);
 
-    let card2_height = 138.;
+    let card2_height = 127.;
     let card2_top = height - 40. - card1_height - 8.;
     let card2 = card(
         owner,
@@ -541,13 +557,13 @@ pub(super) fn build(owner: &Delegate, frame: NSRect) -> Retained<Panel> {
         ns_string!("voiceport.microphone.status-card"),
     );
     card2.setAutoresizingMask(top_wide);
-    let _ = section_heading(&card2, "当前状态", card2_height - 24.);
+    let _ = section_heading(&card2, "当前状态", card2_height - 22., heading_width);
     let row_width = card_width - 32.;
     let system = status_row(
         owner,
         &card2,
         16.,
-        86.,
+        77.,
         row_width,
         "系统默认输入",
         ns_string!("voiceport.microphone.system-input"),
@@ -556,7 +572,7 @@ pub(super) fn build(owner: &Delegate, frame: NSRect) -> Retained<Panel> {
         owner,
         &card2,
         16.,
-        60.,
+        53.,
         row_width,
         "麦克风授权",
         ns_string!("voiceport.microphone.permission"),
@@ -565,7 +581,7 @@ pub(super) fn build(owner: &Delegate, frame: NSRect) -> Retained<Panel> {
         owner,
         &card2,
         16.,
-        34.,
+        29.,
         row_width,
         "音频状态",
         ns_string!("voiceport.microphone.activity"),
@@ -574,13 +590,13 @@ pub(super) fn build(owner: &Delegate, frame: NSRect) -> Retained<Panel> {
         owner,
         &card2,
         16.,
-        8.,
+        5.,
         row_width,
         "实际录音输入",
         ns_string!("voiceport.microphone.actual-route"),
     );
 
-    let card3_height = 118.;
+    let card3_height = 129.;
     let card3_top = card2_top - card2_height - 8.;
     let card3 = card(
         owner,
@@ -589,20 +605,20 @@ pub(super) fn build(owner: &Delegate, frame: NSRect) -> Retained<Panel> {
         ns_string!("voiceport.microphone.test-card"),
     );
     card3.setAutoresizingMask(wide);
-    let _ = section_heading(&card3, "电平测试", 87.);
+    let _ = section_heading(&card3, "电平测试", 99., heading_width - 160.);
     let test = owner.button(
         &card3,
         "测试电平 · 10 秒",
         sel!(testMicrophoneLevel:),
         card_width - 168.,
-        79.,
+        91.,
         152.,
     );
     test.setAutoresizingMask(Mask::ViewMinXMargin);
     test.setAccessibilityIdentifier(Some(ns_string!("voiceport.microphone.test")));
-    let level = owner.label(&card3, "", rect(16., 8., card_width - 32., 68.), 12.);
+    let level = owner.label(&card3, "", rect(16., 7., card_width - 32., 80.), 12.);
     level.setAutoresizingMask(wide);
-    level.setMaximumNumberOfLines(4);
+    level.setMaximumNumberOfLines(5);
     level.setAccessibilityIdentifier(Some(ns_string!("voiceport.microphone.level")));
     unsafe {
         selection.setTarget(Some(&*panel));
@@ -626,4 +642,63 @@ pub(super) fn build(owner: &Delegate, frame: NSRect) -> Retained<Panel> {
         })
         .ok();
     panel
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn status_tones_cover_stale_unknown_and_stopping_states() {
+        assert_eq!(
+            system_tone("系统默认输入（旧快照）", "Synthetic input 1"),
+            (Tone::Warning, false)
+        );
+        assert_eq!(
+            system_tone("系统默认输入", "无法确认。读取失败"),
+            (Tone::Warning, false)
+        );
+        assert_eq!(
+            system_tone("系统默认输入", "尚未确认"),
+            (Tone::Neutral, true)
+        );
+        assert_eq!(
+            system_tone("系统默认输入", "Synthetic input 1"),
+            (Tone::Accent, false)
+        );
+        assert_eq!(
+            permission_tone("麦克风授权（旧快照）", "已允许"),
+            (Tone::Warning, false)
+        );
+        assert_eq!(
+            permission_tone("麦克风授权", "无法确认"),
+            (Tone::Warning, false)
+        );
+        assert_eq!(permission_tone("麦克风授权", "已允许"), (Tone::Good, false));
+        assert_eq!(
+            permission_tone("麦克风授权", "已拒绝，可在系统设置中更改"),
+            (Tone::Bad, false)
+        );
+        assert_eq!(
+            permission_tone("麦克风授权", "尚未授权"),
+            (Tone::Warning, false)
+        );
+        assert_eq!(
+            permission_tone("麦克风授权", "受系统限制"),
+            (Tone::Warning, false)
+        );
+        assert_eq!(
+            permission_tone("麦克风授权", "尚未确认"),
+            (Tone::Neutral, true)
+        );
+        assert_eq!(
+            actual_tone("停止前的录音输入", "Synthetic input 1"),
+            (Tone::Warning, false)
+        );
+        assert_eq!(
+            actual_tone("实际录音输入", "当前无录音输入"),
+            (Tone::Neutral, true)
+        );
+        assert_eq!(activity_tone(&Activity::Stopping), (Tone::Warning, false));
+    }
 }
