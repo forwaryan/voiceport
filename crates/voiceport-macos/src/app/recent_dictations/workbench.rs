@@ -4,9 +4,27 @@ use crate::controller::recent_dictations::{ApplicationFilter, search::HistorySea
 use objc2::{Message, rc::Weak};
 use voiceport_control::HistoryDelivery;
 
-const PAGE_SIZE: usize = 5;
+const PAGE_SIZE: usize = 20;
+const ROW_HEIGHT: f64 = 28.;
+const ROW_PITCH: f64 = 29.;
+const LIST_TOP_INSET: f64 = 102.;
+const LIST_BOTTOM_INSET: f64 = 16.;
+const LIST_DETAIL_HEIGHT: f64 = 144.;
 const ALL_APPLICATIONS: &str = "所有应用";
 const UNKNOWN_APPLICATION: &str = "应用未知";
+
+define_class!(
+    #[unsafe(super = NSView)]
+    #[thread_kind = MainThreadOnly]
+    struct RowList;
+
+    impl RowList {
+        #[unsafe(method(isFlipped))]
+        fn is_flipped(&self) -> bool {
+            true
+        }
+    }
+);
 
 const DELIVERY_FILTERS: [(Option<HistoryDelivery>, &str); 6] = [
     (None, "所有投递状态"),
@@ -34,6 +52,8 @@ struct Controls {
     delivery: Retained<NSPopUpButton>,
     application: Retained<NSPopUpButton>,
     empty: Retained<NSTextField>,
+    list: Retained<NSScrollView>,
+    list_document: Retained<RowList>,
     rows: [Retained<NSButton>; PAGE_SIZE],
     context: Retained<NSTextField>,
     detail: Retained<NSScrollView>,
@@ -112,6 +132,7 @@ define_class!(
                     iv.rendered.borrow_mut().take();
                 }
                 self.refresh(c);
+                self.scroll_list_to_top();
             }
         }
 
@@ -127,6 +148,7 @@ define_class!(
             self.ivars().selection.borrow_mut().take();
             self.hide_detail();
             self.refresh_from_owner();
+            self.scroll_list_to_top();
             if !sender.isEnabled() && self.has_focus(sender) {
                 self.focus(&self.controls().rows[0]);
             }
@@ -257,17 +279,44 @@ impl HistoryPage {
         page.addSubview(&search);
         page.addSubview(&application);
         page.addSubview(&delivery);
+        let list = NSScrollView::initWithFrame(
+            NSScrollView::alloc(mtm),
+            rect(
+                16.,
+                LIST_BOTTOM_INSET,
+                width - 32.,
+                height - LIST_TOP_INSET - LIST_BOTTOM_INSET,
+            ),
+        );
+        list.setDrawsBackground(false);
+        list.setHasVerticalScroller(true);
+        list.setAutohidesScrollers(true);
+        list.setBorderType(NSBorderType::NoBorder);
+        list.setAutoresizingMask(top | wide);
+        let list_document: Retained<RowList> = unsafe {
+            msg_send![
+                RowList::alloc(mtm),
+                initWithFrame: rect(
+                    0.,
+                    0.,
+                    width - 32.,
+                    height - LIST_TOP_INSET - LIST_BOTTOM_INSET,
+                )
+            ]
+        };
+        list.setDocumentView(Some(&list_document));
+        page.addSubview(&list);
         let empty = owner.label(&page, "", rect(16., height - 130., width - 32., 24.), 13.);
         empty.setTextColor(Some(&NSColor::secondaryLabelColor()));
         empty.setAutoresizingMask(top | wide);
         let rows = std::array::from_fn(|index| {
-            let row = page.button(
+            let row = page.button_in(
+                &list_document,
                 "",
                 sel!(selectWorkbenchDictation:),
                 &format!("row-{index}"),
-                rect(16., height - 130. - 29. * index as f64, width - 32., 28.),
+                rect(0., index as f64 * ROW_PITCH, width - 32., ROW_HEIGHT),
             );
-            row.setAutoresizingMask(top | wide);
             row.setButtonType(NSButtonType::PushOnPushOff);
             row.setAlignment(NSTextAlignment::Left);
             row.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
@@ -325,6 +374,8 @@ impl HistoryPage {
             delivery,
             application,
             empty,
+            list,
+            list_document,
             rows,
             context,
             detail,
@@ -332,6 +383,7 @@ impl HistoryPage {
             copy,
             feedback,
         });
+        page.layout_rows();
         page.refresh_from_owner();
         page
     }
@@ -358,6 +410,17 @@ impl HistoryPage {
         id: &str,
         frame: NSRect,
     ) -> Retained<NSButton> {
+        self.button_in(self, title, action, id, frame)
+    }
+
+    fn button_in(
+        &self,
+        parent: &NSView,
+        title: &str,
+        action: objc2::runtime::Sel,
+        id: &str,
+        frame: NSRect,
+    ) -> Retained<NSButton> {
         let button = unsafe {
             NSButton::buttonWithTitle_target_action(
                 &NSString::from_str(title),
@@ -370,8 +433,53 @@ impl HistoryPage {
         button.setAccessibilityIdentifier(Some(&NSString::from_str(&format!(
             "voiceport.workbench.history.{id}"
         ))));
-        self.addSubview(&button);
+        parent.addSubview(&button);
         button
+    }
+
+    fn layout_rows(&self) {
+        let controls = self.controls();
+        let bounds = self.bounds().size;
+        let height = if controls.detail.isHidden() {
+            bounds.height - LIST_TOP_INSET - LIST_BOTTOM_INSET
+        } else {
+            LIST_DETAIL_HEIGHT
+        };
+        let frame = rect(
+            16.,
+            bounds.height - LIST_TOP_INSET - height,
+            bounds.width - 32.,
+            height,
+        );
+        if controls.list.frame() != frame {
+            controls.list.setFrame(frame);
+        }
+        let count = controls.rows.iter().filter(|row| !row.isHidden()).count();
+        let width = controls.list.contentSize().width;
+        let document = rect(0., 0., width, (count as f64 * ROW_PITCH).max(height));
+        if controls.list_document.frame() != document {
+            controls.list_document.setFrame(document);
+        }
+        for (index, row) in controls.rows.iter().enumerate() {
+            let frame = rect(0., index as f64 * ROW_PITCH, width, ROW_HEIGHT);
+            if row.frame() != frame {
+                row.setFrame(frame);
+            }
+        }
+        let max_y = (document.size.height - height).max(0.);
+        let clip = controls.list.contentView();
+        let origin = clip.bounds().origin;
+        if origin.y > max_y {
+            clip.scrollToPoint(NSPoint::new(origin.x, max_y));
+            controls.list.reflectScrolledClipView(&clip);
+        }
+    }
+
+    fn scroll_list_to_top(&self) {
+        let controls = self.controls();
+        let clip = controls.list.contentView();
+        clip.scrollToPoint(NSPoint::ZERO);
+        controls.list.reflectScrolledClipView(&clip);
     }
 
     fn controls(&self) -> &Controls {
@@ -593,6 +701,7 @@ impl HistoryPage {
                 }
             }
             *entries = summaries;
+            self.layout_rows();
         }
         controls.empty.setHidden(!entries.is_empty());
         let empty_text = if let Some(notice) = notice {
@@ -660,6 +769,7 @@ impl HistoryPage {
                 )));
             controls.detail.setHidden(false);
             controls.copy.setHidden(text.is_none());
+            self.layout_rows();
         }
         let can_copy = !controls.copy.isHidden() && !c.busy() && !self.ivars().copy_attempted.get();
         if !can_copy && self.has_focus(&controls.copy) {
@@ -714,6 +824,7 @@ impl HistoryPage {
             controls.delivery.selectItemAtIndex(0);
         }
         self.refresh_applications(&[]);
+        self.scroll_list_to_top();
     }
 
     pub(in crate::app) fn clear_display(&self) {
@@ -731,6 +842,7 @@ impl HistoryPage {
         controls.position.setStringValue(ns_string!(""));
         self.ivars().selection.borrow_mut().take();
         self.hide_detail();
+        self.layout_rows();
     }
 
     fn hide_detail(&self) {
@@ -745,6 +857,7 @@ impl HistoryPage {
         controls.detail.setHidden(true);
         controls.copy.setHidden(true);
         controls.feedback.setStringValue(ns_string!(""));
+        self.layout_rows();
     }
 
     fn select_row(&self, c: &Controller, sender: &NSButton) {
@@ -760,11 +873,16 @@ impl HistoryPage {
         let Some(id) = id.filter(|id| c.recent_dictation_metadata(id).is_some()) else {
             return;
         };
+        let index = entries.iter().position(|summary| &summary.id == id);
         let reselect = self.ivars().selection.borrow().as_ref() == Some(id);
         self.hide_detail();
         self.ivars().copy_attempted.set(false);
         *self.ivars().selection.borrow_mut() = (!reselect).then(|| id.clone());
         self.refresh_selection(c, &entries);
+        if let Some(index) = index {
+            let row = &controls.rows[index];
+            row.scrollRectToVisible(row.bounds());
+        }
     }
 
     fn copy_with(
@@ -816,6 +934,7 @@ impl HistoryPage {
     fn focus(&self, view: &NSView) {
         if let Some(window) = self.window() {
             window.makeFirstResponder(Some(view));
+            view.scrollRectToVisible(view.bounds());
         }
     }
 }
