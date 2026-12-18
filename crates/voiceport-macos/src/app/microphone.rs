@@ -8,6 +8,9 @@ use std::time::Instant;
 mod presentation;
 use presentation::{Activity, Catalog, Choice};
 
+#[cfg(debug_assertions)]
+pub(in crate::app) mod fixture;
+
 pub(super) fn preference(defaults: &NSUserDefaults) -> Option<String> {
     defaults
         .stringForKey(ns_string!("microphoneDeviceUID"))
@@ -30,15 +33,31 @@ pub(super) fn set_preference(c: &mut Controller, uid: Option<String>) {
     c.microphone_uid = uid;
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Tone {
+    Neutral,
+    Accent,
+    Good,
+    Warning,
+    Bad,
+}
+
+struct Row {
+    label: Retained<NSTextField>,
+    dot: Retained<NSBox>,
+    value: Retained<NSTextField>,
+    style: Cell<Option<(Tone, bool)>>,
+}
+
 struct Controls {
     root: Retained<NSView>,
     selection: Retained<NSPopUpButton>,
     refresh: Retained<NSButton>,
     inventory: Retained<NSTextField>,
-    system: Retained<NSTextField>,
-    permission: Retained<NSTextField>,
-    activity: Retained<NSTextField>,
-    actual: Retained<NSTextField>,
+    system: Row,
+    permission: Row,
+    activity: Row,
+    actual: Row,
     test: Retained<NSButton>,
     level: Retained<NSTextField>,
 }
@@ -51,6 +70,7 @@ pub(super) struct State {
     rows: RefCell<Vec<Choice>>,
     test_id: RefCell<Option<String>>,
     test_start_error: RefCell<Option<String>>,
+    level_idle: Cell<Option<bool>>,
 }
 
 define_class!(
@@ -163,12 +183,16 @@ impl Panel {
             }
             return;
         }
+        self.refresh_visible(&owner, was_visible);
+    }
+
+    fn refresh_visible(&self, owner: &Delegate, was_visible: bool) {
         let ui = self.controls();
         let slot = owner.ivars().controller.borrow();
         let Some(c) = slot.as_ref() else {
             return;
         };
-        let allowed = selection_allowed(&owner);
+        let allowed = selection_allowed(owner);
         let mut catalog = self.ivars().catalog.borrow_mut();
         if !was_visible {
             catalog.request();
@@ -213,16 +237,50 @@ impl Panel {
         let route = c.microphone_route();
         let activity = Activity::read(c, catalog.reading(), route.is_some());
         set_label(&ui.inventory, &catalog.note(now));
-        set_label(&ui.system, &catalog.system(now));
-        set_label(&ui.permission, &catalog.permission(now));
-        set_label(&ui.activity, activity.label());
-        set_label(&ui.actual, &activity.actual(route.as_deref()));
+        let (system_label, system_value) = catalog.system_parts(now);
+        let (tone, placeholder) = system_tone(&system_label, &system_value);
+        set_row(&ui.system, &system_label, &system_value, tone, placeholder);
+        let (permission_label, permission_value) = catalog.permission_parts(now);
+        let (tone, placeholder) = permission_tone(&permission_value);
+        set_row(
+            &ui.permission,
+            &permission_label,
+            &permission_value,
+            tone,
+            placeholder,
+        );
+        let (activity_label, activity_value) = activity.parts();
+        let (tone, placeholder) = activity_tone(&activity);
+        set_row(
+            &ui.activity,
+            activity_label,
+            activity_value,
+            tone,
+            placeholder,
+        );
+        let (actual_label, actual_value) = activity.actual_parts(route.as_deref());
+        let (tone, placeholder) = actual_tone(actual_label, &actual_value);
+        set_row(&ui.actual, actual_label, &actual_value, tone, placeholder);
         let test_id = self.ivars().test_id.borrow();
         let start_error = self.ivars().test_start_error.borrow();
-        set_label(
+        set_level(
             &ui.level,
             &presentation::test_result(c, test_id.as_deref(), start_error.as_deref(), now),
+            &self.ivars().level_idle,
         );
+    }
+
+    #[cfg(debug_assertions)]
+    pub(super) fn fixture_refresh(&self, request: bool) -> bool {
+        let Some(owner) = self.ivars().owner.load() else {
+            return false;
+        };
+        if request {
+            self.ivars().catalog.borrow_mut().request();
+        }
+        let was_visible = self.ivars().was_visible.replace(true);
+        self.refresh_visible(&owner, was_visible);
+        !self.ivars().catalog.borrow().requested()
     }
 
     pub(super) fn close(&self) {
@@ -240,11 +298,164 @@ pub(super) fn selection_allowed(owner: &Delegate) -> bool {
         && !owner.ivars().control.borrow().preparing()
 }
 
+fn tone_color(tone: Tone) -> Retained<NSColor> {
+    match tone {
+        Tone::Neutral => NSColor::secondaryLabelColor(),
+        Tone::Accent => NSColor::controlAccentColor(),
+        Tone::Good => NSColor::systemGreenColor(),
+        Tone::Warning => NSColor::systemOrangeColor(),
+        Tone::Bad => NSColor::systemRedColor(),
+    }
+}
+
+fn system_tone(label: &str, value: &str) -> (Tone, bool) {
+    if label.contains("旧快照") || value.starts_with("无法确认") {
+        (Tone::Warning, false)
+    } else if value == "尚未确认" {
+        (Tone::Neutral, true)
+    } else {
+        (Tone::Accent, false)
+    }
+}
+
+fn permission_tone(value: &str) -> (Tone, bool) {
+    match value {
+        "已允许" => (Tone::Good, false),
+        "已拒绝，可在系统设置中更改" => (Tone::Bad, false),
+        "尚未授权" | "受系统限制" => (Tone::Warning, false),
+        _ => (Tone::Neutral, true),
+    }
+}
+
+fn activity_tone(activity: &Activity) -> (Tone, bool) {
+    match activity {
+        Activity::Idle => (Tone::Neutral, true),
+        Activity::Recording | Activity::Testing => (Tone::Good, false),
+        Activity::Reading | Activity::Opening | Activity::TestOpening => (Tone::Accent, false),
+        Activity::Permission
+        | Activity::Recovering
+        | Activity::Stopping
+        | Activity::Releasing
+        | Activity::OtherWork => (Tone::Warning, false),
+    }
+}
+
+fn actual_tone(label: &str, value: &str) -> (Tone, bool) {
+    if value == "当前无录音输入" {
+        (Tone::Neutral, true)
+    } else if value.starts_with("等待替代设备") || label == "停止前的录音输入" {
+        (Tone::Warning, false)
+    } else {
+        (Tone::Good, false)
+    }
+}
+
 fn set_label(control: &NSTextField, value: &str) {
     if control.stringValue().to_string() != value {
         let value = NSString::from_str(value);
         control.setStringValue(&value);
         control.setToolTip(Some(&value));
+    }
+}
+
+fn set_row(row: &Row, label: &str, value: &str, tone: Tone, placeholder: bool) {
+    if row.label.stringValue().to_string() != label {
+        row.label.setStringValue(&NSString::from_str(label));
+    }
+    if row.value.stringValue().to_string() != value {
+        row.value.setStringValue(&NSString::from_str(value));
+    }
+    let full = format!("{label}：{value}");
+    if row
+        .value
+        .toolTip()
+        .is_none_or(|tip| tip.to_string() != full)
+    {
+        let text = NSString::from_str(&full);
+        row.value.setToolTip(Some(&text));
+        row.value.setAccessibilityLabel(Some(&text));
+    }
+    let style = (tone, placeholder);
+    if row.style.get() != Some(style) {
+        row.style.set(Some(style));
+        row.dot.setFillColor(&tone_color(tone));
+        let color = if placeholder {
+            NSColor::secondaryLabelColor()
+        } else {
+            NSColor::labelColor()
+        };
+        row.value.setTextColor(Some(&color));
+    }
+}
+
+fn set_level(control: &NSTextField, value: &str, idle_state: &Cell<Option<bool>>) {
+    if control.stringValue().to_string() != value {
+        let text = NSString::from_str(value);
+        control.setStringValue(&text);
+        control.setToolTip(Some(&text));
+        control.setAccessibilityLabel(Some(&text));
+    }
+    let idle = value == presentation::TEST_DESCRIPTION;
+    if idle_state.get() != Some(idle) {
+        idle_state.set(Some(idle));
+        control.setFont(Some(&NSFont::systemFontOfSize(if idle {
+            11.
+        } else {
+            12.
+        })));
+        let color = if idle {
+            NSColor::secondaryLabelColor()
+        } else {
+            NSColor::labelColor()
+        };
+        control.setTextColor(Some(&color));
+    }
+}
+
+fn card(owner: &Delegate, root: &NSView, frame: NSRect, id: &NSString) -> Retained<NSView> {
+    let card = NSView::initWithFrame(NSView::alloc(owner.mtm()), frame);
+    card.setAccessibilityElement(false);
+    card.setAccessibilityIdentifier(Some(id));
+    root.addSubview(&card);
+    let surface = owner.surface(&card, card.bounds());
+    surface.setAccessibilityElement(false);
+    surface.setAutoresizingMask(Mask::ViewWidthSizable | Mask::ViewHeightSizable);
+    card
+}
+
+fn status_row(
+    owner: &Delegate,
+    card: &NSView,
+    x: f64,
+    y: f64,
+    width: f64,
+    label: &str,
+    id: &NSString,
+) -> Row {
+    let label_field = owner.label(card, label, rect(x, y + 4., 96., 16.), 12.);
+    label_field.setTextColor(Some(&NSColor::secondaryLabelColor()));
+    label_field.setUsesSingleLineMode(true);
+    label_field.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
+    label_field.setMaximumNumberOfLines(1);
+    label_field.setAccessibilityElement(false);
+    let dot = NSBox::initWithFrame(NSBox::alloc(owner.mtm()), rect(x + 100., y + 8., 8., 8.));
+    dot.setBoxType(NSBoxType::Custom);
+    dot.setTitlePosition(NSTitlePosition::NoTitle);
+    dot.setBorderWidth(0.);
+    dot.setCornerRadius(4.);
+    dot.setAccessibilityElement(false);
+    card.addSubview(&dot);
+    let value = owner.label(card, "", rect(x + 114., y + 3., width - 114., 18.), 13.);
+    value.setUsesSingleLineMode(true);
+    value.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
+    value.setMaximumNumberOfLines(1);
+    value.setAccessibilityIdentifier(Some(id));
+    value.setAutoresizingMask(Mask::ViewWidthSizable);
+    Row {
+        label: label_field,
+        dot,
+        value,
+        style: Cell::new(None),
     }
 }
 
@@ -258,64 +469,140 @@ pub(super) fn build(owner: &Delegate, frame: NSRect) -> Retained<Panel> {
         rows: RefCell::default(),
         test_id: RefCell::default(),
         test_start_error: RefCell::default(),
+        level_idle: Cell::new(None),
     });
     let panel: Retained<Panel> = unsafe { msg_send![super(panel), init] };
     let root = NSView::initWithFrame(NSView::alloc(mtm), frame);
     root.setAutoresizingMask(Mask::ViewWidthSizable | Mask::ViewHeightSizable);
-    let top = frame.size.height - 358.;
     let width = frame.size.width;
-    let wide = Mask::ViewMinYMargin | Mask::ViewWidthSizable;
+    let height = frame.size.height;
+    let wide = Mask::ViewWidthSizable;
+    let top_wide = Mask::ViewMinYMargin | wide;
     let heading = owner.label(
         &root,
         "听写输入偏好",
-        rect(24., top + 316., width - 48., 24.),
-        15.,
+        rect(16., height - 32., width - 32., 22.),
+        17.,
     );
-    heading.setAutoresizingMask(wide);
-    let selection = owner.popup(
+    heading.setFont(Some(&NSFont::systemFontOfSize_weight(17., unsafe {
+        NSFontWeightSemibold
+    })));
+    heading.setAutoresizingMask(top_wide);
+
+    let card_width = width - 32.;
+    let section_heading = |parent: &NSView, text: &str, y: f64| {
+        let heading = owner.label(parent, text, rect(16., y, card_width - 32., 16.), 13.);
+        heading.setFont(Some(&NSFont::systemFontOfSize_weight(13., unsafe {
+            NSFontWeightSemibold
+        })));
+        heading.setAutoresizingMask(wide);
+        heading
+    };
+
+    let card1_height = 80.;
+    let card1 = card(
+        owner,
         &root,
+        rect(16., height - 40. - card1_height, card_width, card1_height),
+        ns_string!("voiceport.microphone.device-card"),
+    );
+    card1.setAutoresizingMask(top_wide);
+    let _ = section_heading(&card1, "输入设备", card1_height - 22.);
+    let selection = owner.popup(
+        &card1,
         &[],
         sel!(chooseMicrophone:),
-        rect(22., top + 278., width - 166., 30.),
+        rect(16., 24., card_width - 152., 30.),
     );
     selection.setAutoresizingMask(wide);
     selection.setAccessibilityLabel(Some(ns_string!("听写麦克风偏好")));
     selection.setAccessibilityIdentifier(Some(ns_string!("voiceport.microphone.preference")));
     let refresh = owner.button(
-        &root,
+        &card1,
         "刷新设备",
         sel!(refreshMicrophones:),
-        width - 136.,
-        top + 278.,
+        card_width - 128.,
+        23.,
         112.,
     );
-    refresh.setAutoresizingMask(Mask::ViewMinYMargin | Mask::ViewMinXMargin);
-    let inventory = owner.caption(&root, "", rect(24., top + 242., width - 48., 32.));
+    refresh.setAutoresizingMask(Mask::ViewMinXMargin);
+    let inventory = owner.caption(&card1, "", rect(16., 6., card_width - 32., 14.));
     inventory.setAutoresizingMask(wide);
-    let status = |y, id: &NSString| {
-        let label = owner.label(&root, "", rect(24., top + y, width - 48., 31.), 12.);
-        label.setAutoresizingMask(wide);
-        label.setAccessibilityIdentifier(Some(id));
-        label.setMaximumNumberOfLines(2);
-        label
-    };
-    let system = status(208., ns_string!("voiceport.microphone.system-input"));
-    let permission = status(175., ns_string!("voiceport.microphone.permission"));
-    let activity = status(142., ns_string!("voiceport.microphone.activity"));
-    let actual = status(109., ns_string!("voiceport.microphone.actual-route"));
-    let test = owner.button(
+    inventory.setUsesSingleLineMode(true);
+    inventory.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
+    inventory.setMaximumNumberOfLines(1);
+
+    let card2_height = 138.;
+    let card2_top = height - 40. - card1_height - 8.;
+    let card2 = card(
+        owner,
         &root,
+        rect(16., card2_top - card2_height, card_width, card2_height),
+        ns_string!("voiceport.microphone.status-card"),
+    );
+    card2.setAutoresizingMask(top_wide);
+    let _ = section_heading(&card2, "当前状态", card2_height - 24.);
+    let row_width = card_width - 32.;
+    let system = status_row(
+        owner,
+        &card2,
+        16.,
+        86.,
+        row_width,
+        "系统默认输入",
+        ns_string!("voiceport.microphone.system-input"),
+    );
+    let permission = status_row(
+        owner,
+        &card2,
+        16.,
+        60.,
+        row_width,
+        "麦克风授权",
+        ns_string!("voiceport.microphone.permission"),
+    );
+    let activity = status_row(
+        owner,
+        &card2,
+        16.,
+        34.,
+        row_width,
+        "音频状态",
+        ns_string!("voiceport.microphone.activity"),
+    );
+    let actual = status_row(
+        owner,
+        &card2,
+        16.,
+        8.,
+        row_width,
+        "实际录音输入",
+        ns_string!("voiceport.microphone.actual-route"),
+    );
+
+    let card3_height = 118.;
+    let card3_top = card2_top - card2_height - 8.;
+    let card3 = card(
+        owner,
+        &root,
+        rect(16., card3_top - card3_height, card_width, card3_height),
+        ns_string!("voiceport.microphone.test-card"),
+    );
+    card3.setAutoresizingMask(wide);
+    let _ = section_heading(&card3, "电平测试", 87.);
+    let test = owner.button(
+        &card3,
         "测试电平 · 10 秒",
         sel!(testMicrophoneLevel:),
-        20.,
-        top + 67.,
+        card_width - 168.,
+        79.,
         152.,
     );
-    test.setAutoresizingMask(Mask::ViewMinYMargin);
+    test.setAutoresizingMask(Mask::ViewMinXMargin);
     test.setAccessibilityIdentifier(Some(ns_string!("voiceport.microphone.test")));
-    let level = owner.label(&root, "", rect(24., top - 27., width - 48., 91.), 12.);
+    let level = owner.label(&card3, "", rect(16., 8., card_width - 32., 68.), 12.);
     level.setAutoresizingMask(wide);
-    level.setMaximumNumberOfLines(5);
+    level.setMaximumNumberOfLines(4);
     level.setAccessibilityIdentifier(Some(ns_string!("voiceport.microphone.level")));
     unsafe {
         selection.setTarget(Some(&*panel));
