@@ -400,6 +400,20 @@ impl Store {
         self.database(false)?.text_chunk(id, offset, limit)
     }
 
+    pub(super) fn previews(&self, ids: &[&str], limit: usize) -> Vec<Option<String>> {
+        let Ok(db) = self.database(false) else {
+            return vec![None; ids.len()];
+        };
+        ids.iter()
+            .map(|id| {
+                db.text_chunk(id, 0, limit)
+                    .ok()
+                    .flatten()
+                    .map(|(part, _)| part)
+            })
+            .collect()
+    }
+
     pub(super) fn scan(&self, row: impl FnMut(&str, &str) -> io::Result<()>) -> io::Result<()> {
         self.database(false)?
             .query(c"SELECT id, body FROM bodies", &[], row)

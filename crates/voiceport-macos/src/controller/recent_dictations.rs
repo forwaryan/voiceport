@@ -504,6 +504,33 @@ impl Controller {
             .text_chunk(id, offset, limit)
     }
 
+    pub(crate) fn history_previews(&self, ids: &[&str], limit: usize) -> Vec<Option<String>> {
+        let mut previews = vec![None; ids.len()];
+        let mut missing = Vec::new();
+        for (index, id) in ids.iter().enumerate() {
+            let Some(entry) = self.recent_dictation_entry(id) else {
+                continue;
+            };
+            if let Some(text) = &entry.text {
+                let end = text.floor_char_boundary(limit.min(text.len()));
+                previews[index] = Some(text[..end].to_owned());
+            } else if entry.metadata.text_available {
+                missing.push((index, *id));
+            }
+        }
+        if !missing.is_empty()
+            && let Some(store) = &self.recent_dictations.store
+        {
+            let missing_ids: Vec<&str> = missing.iter().map(|(_, id)| *id).collect();
+            for ((index, _), preview) in
+                missing.into_iter().zip(store.previews(&missing_ids, limit))
+            {
+                previews[index] = preview;
+            }
+        }
+        previews
+    }
+
     pub(crate) fn recent_dictation_for_copy(&self, id: &str) -> Option<(Option<u64>, String)> {
         let entry = self.recent_dictation_entry(id)?;
         Some((entry.generation, self.read_recent_dictation(id)?))

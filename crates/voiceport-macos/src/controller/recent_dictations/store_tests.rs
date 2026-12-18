@@ -420,3 +420,29 @@ fn chunk_distinguishes_deleted_id_from_missing_body_and_file() {
     fs::remove_file(dir.path().join(DATABASE)).unwrap();
     assert!(store.text_chunk(id, 3, 3).is_err());
 }
+
+#[test]
+fn previews_trim_utf8_boundaries_and_report_missing_ids() {
+    let (dir, store) = profile();
+    let row = entry(&store.begin_dictation().unwrap(), "汉字🙂abc");
+    let id = row.metadata.id.clone();
+    store.flush([&row].into_iter(), &[]).unwrap();
+    assert_eq!(store.previews(&[&id], 4), vec![Some("汉".to_owned())]);
+    assert_eq!(store.previews(&[&id], 5), vec![Some("汉".to_owned())]);
+    assert_eq!(store.previews(&[&id], 6), vec![Some("汉字".to_owned())]);
+    assert_eq!(store.previews(&[&id], 9), vec![Some("汉字".to_owned())]);
+    assert_eq!(store.previews(&[&id], 10), vec![Some("汉字🙂".to_owned())]);
+    assert_eq!(
+        store.previews(&[&id], 256),
+        vec![Some("汉字🙂abc".to_owned())]
+    );
+    assert_eq!(store.previews(&["missing"], 16), vec![None]);
+    assert_eq!(
+        store.previews(&[&id, "missing"], 5),
+        vec![Some("汉".to_owned()), None]
+    );
+    store.clear().unwrap();
+    assert_eq!(store.previews(&[&id], 16), vec![None]);
+    fs::remove_file(dir.path().join(DATABASE)).unwrap();
+    assert_eq!(store.previews(&[&id], 16), vec![None]);
+}

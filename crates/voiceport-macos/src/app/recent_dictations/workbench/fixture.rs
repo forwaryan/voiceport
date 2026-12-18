@@ -26,6 +26,14 @@ fn click(button: &NSButton) {
     unsafe { button.performClick(None) };
 }
 
+fn row_title(controls: &Controls, index: usize) -> String {
+    format!(
+        "{}\n{}",
+        controls.row_previews[index].stringValue(),
+        controls.row_metas[index].stringValue()
+    )
+}
+
 fn apply_filter(control: &NSControl) {
     assert!(unsafe { control.sendAction_to(control.action(), control.target().as_deref()) });
 }
@@ -71,6 +79,11 @@ fn check_upgraded_workbench(mtm: MainThreadMarker, defaults: &NSUserDefaults, ou
     let controls = page.controls();
     page.refresh_from_owner();
     assert!(!controls.rows[0].isHidden());
+    let title = row_title(controls, 0);
+    assert!(
+        title.starts_with(body) && title.contains("未投递"),
+        "{title:?}"
+    );
     assert!(!contains_control(
         page,
         ns_string!("voiceport.workbench.history.keep")
@@ -194,6 +207,22 @@ pub(in crate::app) fn verify_restored_history(
             .skip(all.len())
             .all(|row| row.isHidden())
     );
+    let confirmed_title = row_title(controls, 0);
+    assert!(
+        confirmed_title.starts_with("Restart fixture confirmed 聽寫 🙂")
+            && confirmed_title.contains("已确认"),
+        "{confirmed_title:?}"
+    );
+    let long_title = row_title(controls, 1);
+    assert!(
+        long_title.starts_with("长篇听写，逐字核对🙂") && long_title.contains("未投递"),
+        "{long_title:?}"
+    );
+    let oldest_title = row_title(controls, 12);
+    assert!(
+        oldest_title.starts_with("Restart fixture 0") && oldest_title.contains("已确认"),
+        "{oldest_title:?}"
+    );
     assert!(!controls.previous.isEnabled() && !controls.next.isEnabled());
     assert_eq!(
         controls.position.stringValue().to_string(),
@@ -296,9 +325,34 @@ pub(in crate::app) fn capture_pages(mtm: MainThreadMarker, output: &Path) {
         controls.position.stringValue().to_string(),
         "第 1 / 1 页  ·  共 13 条"
     );
+    assert_eq!(controls.list.frame().size.height, 290.);
+    assert_eq!(controls.list_document.frame().size.height, 13. * ROW_PITCH);
+    let first_title = row_title(controls, 0);
+    let row_view: &NSView = &controls.rows[0];
+    assert!(
+        controls.rows[0]
+            .hitTest(NSPoint::new(20., 10.))
+            .is_some_and(|hit| std::ptr::eq(&*hit, row_view)),
+        "row preview label must pass clicks to its button"
+    );
+    assert!(
+        controls.rows[0]
+            .hitTest(NSPoint::new(20., 25.))
+            .is_some_and(|hit| std::ptr::eq(&*hit, row_view)),
+        "row meta label must pass clicks to its button"
+    );
+    assert!(
+        first_title.starts_with("第 13 条合成听写。今天整理了会议记录，明天继续核对细节。")
+            && first_title.contains("未投递"),
+        "{first_title:?}"
+    );
     capture_view(window, &content, &output.join("history-1.png"));
     click(&controls.rows[0]);
     assert!(controls.text.string().to_string().starts_with("第 13 条"));
+    assert_eq!(controls.list.frame().size.height, 182.);
+    assert_eq!(controls.detail.frame().size.height, 66.);
+    assert_eq!(controls.context.frame().size.height, 30.);
+    assert!(controls.list.frame().origin.y >= controls.context.frame().max().y + 8.);
     capture_view(window, &content, &output.join("history-2.png"));
     std::mem::swap(
         owner.ivars().controller.borrow_mut().as_mut().unwrap(),
@@ -318,8 +372,30 @@ pub(in crate::app) fn capture_pages(mtm: MainThreadMarker, output: &Path) {
     assert_eq!(page.ivars().entries.borrow().len(), 14);
     assert!(!controls.detail.isHidden());
     assert!(controls.text.string().to_string().starts_with("第 13 条"));
-    click(&controls.rows[1]);
+    let new_title = row_title(controls, 0);
+    assert!(
+        new_title.starts_with("新到达的听写") && new_title.contains("未投递"),
+        "{new_title:?}"
+    );
+    assert_eq!(controls.list.frame().size.height, 182.);
+    assert_eq!(controls.list_document.frame().size.height, 14. * ROW_PITCH);
+    capture_view(window, &content, &output.join("history-4.png"));
+    let tenth = page.ivars().entries.borrow()[10].id.clone();
+    click(&controls.rows[10]);
+    assert_eq!(
+        page.ivars().selection.borrow().as_deref(),
+        Some(tenth.as_str())
+    );
+    assert!(controls.list.contentView().bounds().origin.y > 0.);
+    assert_eq!(
+        controls.text.string().to_string(),
+        "第 4 条合成听写。今天整理了会议记录，明天继续核对细节。"
+    );
+    capture_view(window, &content, &output.join("history-5.png"));
+    click(&controls.rows[10]);
     assert!(controls.detail.isHidden() && page.ivars().selection.borrow().is_none());
+    assert_eq!(controls.list.frame().size.height, 290.);
+    page.scroll_list_to_top();
     capture_view(window, &content, &output.join("history-3.png"));
     controls
         .application
@@ -476,7 +552,11 @@ pub(in crate::app) fn run(mtm: MainThreadMarker, output: &Path) {
     source.finish(first, "第一条🙂");
     page.refresh(&source.controller);
     let first_id = page.ivars().entries.borrow()[0].id.clone();
-    assert!(controls.rows[0].title().to_string().contains("等待确认"));
+    let title = row_title(controls, 0);
+    assert!(
+        title.starts_with("第一条🙂") && title.contains("等待确认"),
+        "{title:?}"
+    );
     assert!(!controls.rows[0].isHidden() && controls.rows[1].isHidden());
     assert!(controls.detail.isHidden());
     assert!(window.makeFirstResponder(Some(&controls.rows[0])));
@@ -497,7 +577,11 @@ pub(in crate::app) fn run(mtm: MainThreadMarker, output: &Path) {
     source.poll();
     page.refresh(&source.controller);
     assert_eq!(page.ivars().entries.borrow()[0].id, first_id);
-    assert!(controls.rows[0].title().to_string().contains("已确认"));
+    let title = row_title(controls, 0);
+    assert!(
+        title.starts_with("第一条🙂") && title.contains("已确认"),
+        "{title:?}"
+    );
     assert_eq!(controls.text.string().to_string(), "第一条🙂");
     assert_eq!(target.borrow().writes, 1);
 
@@ -547,7 +631,11 @@ pub(in crate::app) fn run(mtm: MainThreadMarker, output: &Path) {
         unsafe { cancel.performClick(Some(&controls.search)) };
         assert!(controls.search.stringValue().is_empty());
         assert_eq!(page.ivars().entries.borrow()[0].id, first_id);
-        assert!(!controls.rows[0].title().to_string().contains("第一条"));
+        let title = row_title(controls, 0);
+        assert!(
+            title.starts_with("第一条🙂") && title.contains("已确认"),
+            "{title:?}"
+        );
         assert!(controls.detail.isHidden() && controls.copy.isHidden());
 
         controls.delivery.selectItemAtIndex(4);
@@ -619,6 +707,18 @@ pub(in crate::app) fn run(mtm: MainThreadMarker, output: &Path) {
         controls.rows.iter().filter(|row| !row.isHidden()).count(),
         PAGE_SIZE
     );
+    let title = row_title(controls, 0);
+    let mut lines = title.lines();
+    let preview = lines.next().unwrap();
+    assert!(
+        preview.ends_with('…') && preview.chars().count() < 256,
+        "{preview:?}"
+    );
+    assert!(
+        lines.next().is_some_and(|line| line.contains("未投递")),
+        "{title:?}"
+    );
+    assert!(lines.next().is_none(), "{title:?}");
     assert_eq!(
         controls.position.stringValue().to_string(),
         "第 1 / 2 页  ·  共 21 条"
@@ -698,7 +798,7 @@ pub(in crate::app) fn run(mtm: MainThreadMarker, output: &Path) {
     receiver.borrow_mut().confirm = false;
     source.finish(confirming, "清空前等待确认");
     page.refresh(&source.controller);
-    assert!(controls.rows[0].title().to_string().contains("等待确认"));
+    assert!(row_title(controls, 0).contains("等待确认"));
     with_controller(&owner, &mut source, || {
         page.clear_with(&controls.clear, |_| NSAlertSecondButtonReturn)
     });
@@ -802,7 +902,7 @@ pub(in crate::app) fn run(mtm: MainThreadMarker, output: &Path) {
     with_controller(&owner, &mut source, || {
         controls.delivery.selectItemAtIndex(5);
         apply_filter(&controls.delivery);
-        assert!(controls.rows[0].title().to_string().contains("等待确认"));
+        assert!(row_title(controls, 0).contains("等待确认"));
         click(&controls.rows[0]);
         assert_eq!(controls.text.string().to_string(), "等待中的写入");
     });
@@ -816,7 +916,7 @@ pub(in crate::app) fn run(mtm: MainThreadMarker, output: &Path) {
         for (filter, label) in [(2, "明确失败"), (3, "结果不明")] {
             controls.delivery.selectItemAtIndex(filter);
             apply_filter(&controls.delivery);
-            assert!(controls.rows[0].title().to_string().contains(label));
+            assert!(row_title(controls, 0).contains(label));
             assert!(!controls.rows[0].isHidden() && controls.rows[1].isHidden());
         }
     });
