@@ -60,6 +60,7 @@ pub fn isolated_shortcut_regression(mtm: MainThreadMarker) {
     {
         workbench::isolated_regression(mtm);
         source_page::fixture::native(mtm);
+        microphone::fixture::native(mtm);
         dictation_workflows::isolated_dictionary_preview(mtm);
         menu_surface::isolated_recovery_regression(mtm);
     }
@@ -1543,6 +1544,16 @@ pub fn run() {
             eprintln!("{error}");
             std::process::exit(1);
         }
+        return;
+    }
+    #[cfg(debug_assertions)]
+    if let [flag, directory] = arguments.as_slice()
+        && flag == "--device-fixture"
+    {
+        let mtm = MainThreadMarker::new().expect("fixture starts on the main thread");
+        objc2::rc::autoreleasepool(|_| {
+            microphone::fixture::run(mtm, std::path::Path::new(directory))
+        });
         return;
     }
     #[cfg(debug_assertions)]

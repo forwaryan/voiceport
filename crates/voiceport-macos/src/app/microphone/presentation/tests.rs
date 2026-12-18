@@ -595,3 +595,35 @@ fn unadmitted_input_never_supplies_a_route_or_sample() {
         asr.assert_no_job();
     }
 }
+
+#[test]
+fn structured_parts_join_to_the_same_status_text() {
+    let (_root, c, _backend, _asr) = rig();
+    let mut catalog = Catalog::default();
+    read(&mut catalog, &c);
+    let now = Instant::now();
+    let (label, value) = catalog.system_parts(now);
+    assert_eq!(format!("{label}：{value}"), catalog.system(now));
+    let (label, value) = catalog.permission_parts(now);
+    assert_eq!(format!("{label}：{value}"), catalog.permission(now));
+    for activity in [
+        Activity::Idle,
+        Activity::Reading,
+        Activity::Permission,
+        Activity::Opening,
+        Activity::Recording,
+        Activity::Recovering,
+        Activity::Stopping,
+        Activity::TestOpening,
+        Activity::Testing,
+        Activity::Releasing,
+        Activity::OtherWork,
+    ] {
+        let (label, value) = activity.parts();
+        assert_eq!(format!("{label}：{value}"), activity.label());
+        for route in [None, Some("Synthetic input 1 · 042896DC")] {
+            let (label, value) = activity.actual_parts(route);
+            assert_eq!(format!("{label}：{value}"), activity.actual(route));
+        }
+    }
+}

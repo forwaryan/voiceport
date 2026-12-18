@@ -28,6 +28,8 @@ python3 -I -B scripts/verify_native_ui.py \
 
 离屏夹具检查 AppKit 的 `nextKeyView`、`previousKeyView` 和 first responder。主机打开「键盘导航」时，另用原生按键导航路径检查正反遍历和禁用项的跳过。日志记录该设置的实际状态。调试二进制的 `--quick-panel-readiness-fixture OUTPUT_DIR [VOICEPORT_CLI]` 运行同一组快捷面板场景及结果截图。完整入口还会运行工作台历史的原生搜索与筛选场景。可将 `VOICEPORT_QUICK_PANEL_READINESS_DIR` 指向另一个预先创建的空目录，保存额外的就绪状态合成 PNG。
 
+输入设备页另有独立离屏入口：调试二进制 `--device-fixture OUTPUT_DIR` 使用合成音频设备快照和 `Prohibited` 策略，在未展示的工作台窗口中核对三组卡片边界与间距、控件归属与对齐、状态文本与无障碍标签、键路顺序，并输出浅色、深色和最小窗口三张 `workbench-device-*.png`。该入口会通过合成音频后端启动并停止一次合成录音以核对停止中的标签、路由和提示色，临时切换合成权限为拒绝再恢复，检查长文本在 5 行电平结果区内完整显示，并断言各状态圆点颜色、标题与按钮不重叠及最长标签不截断；这些操作不访问真实麦克风或宿主权限。浅色 PNG 由未展示窗口的内容视图离屏渲染，页面背景为透明，直接查看时需先合成到白色或深色背景。该入口不属于 `verify_native_ui.py` 的固定场景集合。
+
 ## 读回证据
 
 每次在打印的 `.voiceport/evidence/native-ui.*` 新目录写入 `report.json`、输入清单、逐项 stdout/stderr、截图和 `deck.md`。报告记录 HEAD、对应 tree、候选产品输入摘要、工具链、实际执行二进制 SHA-256、命令、退出和进程组清理。输入和执行件在运行边界复核。图像记录包含 PNG 尺寸、文件大小和 SHA-256。`passed` 表示本轮执行和证据一致性检查通过。打开 `deck.md` 核对文字、截断、视口、控件状态及旧版画面，PNG 对照标记用于定位变化。历史日期、系统外观和像素密度会影响文件摘要。

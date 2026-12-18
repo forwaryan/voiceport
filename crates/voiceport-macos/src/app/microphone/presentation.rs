@@ -9,6 +9,7 @@ use crate::{
 use std::time::{Duration, Instant};
 
 const SNAPSHOT_AGE: Duration = Duration::from_secs(15);
+pub(super) const TEST_DESCRIPTION: &str = "只测量峰值，不保存音频或转写。";
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) enum Choice {
@@ -150,8 +151,13 @@ impl Catalog {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn system(&self, now: Instant) -> String {
-        self.row("系统默认输入", now, |snapshot| {
+        join_parts(self.system_parts(now))
+    }
+
+    pub(super) fn system_parts(&self, now: Instant) -> (String, String) {
+        self.row_parts("系统默认输入", now, |snapshot| {
             match &snapshot.system {
                 Ok(device) => device.label(),
                 Err(error) => format!("无法确认。{error}"),
@@ -159,8 +165,13 @@ impl Catalog {
         })
     }
 
+    #[cfg(test)]
     pub(super) fn permission(&self, now: Instant) -> String {
-        self.row("麦克风授权", now, |snapshot| {
+        join_parts(self.permission_parts(now))
+    }
+
+    pub(super) fn permission_parts(&self, now: Instant) -> (String, String) {
+        self.row_parts("麦克风授权", now, |snapshot| {
             match snapshot.permission {
                 "authorized" => "已允许",
                 "notDetermined" => "尚未授权",
@@ -172,18 +183,23 @@ impl Catalog {
         })
     }
 
-    fn row(
+    fn row_parts(
         &self,
         label: &str,
         now: Instant,
         value: impl FnOnce(&InputSnapshot) -> String,
-    ) -> String {
+    ) -> (String, String) {
         match &self.snapshot {
-            Some(snapshot) if self.current(now) => format!("{label}：{}", value(snapshot)),
-            Some(snapshot) => format!("{label}（旧快照）：{}", value(snapshot)),
-            None => format!("{label}：尚未确认"),
+            Some(snapshot) if self.current(now) => (label.into(), value(snapshot)),
+            Some(snapshot) => (format!("{label}（旧快照）"), value(snapshot)),
+            None => (label.into(), "尚未确认".into()),
         }
     }
+}
+
+#[cfg(test)]
+fn join_parts((label, value): (String, String)) -> String {
+    format!("{label}：{value}")
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -209,7 +225,7 @@ pub(super) fn test_result(
 ) -> String {
     let detail = c.microphone_test_detail(operation).or(start_error);
     let Some(detail) = detail else {
-        return "只测量峰值，不保存音频或转写。".into();
+        return TEST_DESCRIPTION.into();
     };
     use crate::audio::level::{Fault, Sample};
 
@@ -270,6 +286,7 @@ impl Activity {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn label(&self) -> &'static str {
         match self {
             Self::Idle => "音频状态：空闲",
@@ -286,12 +303,34 @@ impl Activity {
         }
     }
 
+    pub(super) fn parts(&self) -> (&'static str, &'static str) {
+        match self {
+            Self::Idle => ("音频状态", "空闲"),
+            Self::Reading => ("音频状态", "正在检查设备"),
+            Self::Permission => ("音频状态", "等待麦克风权限"),
+            Self::Opening => ("音频状态", "正在打开麦克风"),
+            Self::Recording => ("音频状态", "正在录音"),
+            Self::Recovering => ("音频状态", "输入已断开，正在尝试恢复"),
+            Self::Stopping => ("音频状态", "正在停止录音并释放输入"),
+            Self::TestOpening => ("音频状态", "正在打开电平测试"),
+            Self::Testing => ("音频状态", "正在测试电平"),
+            Self::Releasing => ("音频状态", "后台音频槽仍被占用"),
+            Self::OtherWork => ("音频状态", "VoicePort 正在处理其他任务"),
+        }
+    }
+
+    #[cfg(test)]
     pub(super) fn actual(&self, route: Option<&str>) -> String {
+        let (label, value) = self.actual_parts(route);
+        format!("{label}：{value}")
+    }
+
+    pub(super) fn actual_parts(&self, route: Option<&str>) -> (&'static str, String) {
         match (self, route) {
-            (Self::Recording, Some(route)) => format!("实际录音输入：{route}"),
-            (Self::Stopping, Some(route)) => format!("停止前的录音输入：{route}"),
-            (Self::Recovering, _) => "实际录音输入：等待替代设备通过检查".into(),
-            _ => "实际录音输入：当前无录音输入".into(),
+            (Self::Recording, Some(route)) => ("实际录音输入", route.to_owned()),
+            (Self::Stopping, Some(route)) => ("停止前的录音输入", route.to_owned()),
+            (Self::Recovering, _) => ("实际录音输入", "等待替代设备通过检查".into()),
+            _ => ("实际录音输入", "当前无录音输入".into()),
         }
     }
 }
