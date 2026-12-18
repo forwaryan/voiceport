@@ -727,32 +727,10 @@ impl Delegate {
                 item.setEnabled(enabled);
             }
         }
-        if let Some(item) = self.ivars().update_auto_item.get() {
-            let state = status_overlay::checked(self.update_settings(&update).0);
-            if item.state() != state {
-                item.setState(state);
-            }
-        }
     }
 
     pub(super) fn updates_disabled(&self) -> bool {
         test_build::active() || crate::acceptance::current().is_some()
-    }
-
-    pub(super) fn toggle_auto_update(&self) {
-        if self.updates_disabled() || self.ivars().quitting.get() {
-            return;
-        }
-        if !self.ivars().update.borrow().checkable_location() {
-            self.update_message(
-                "当前副本不能自动更新",
-                "请使用应用程序目录中的 VoicePort.app。",
-                true,
-            );
-            return;
-        }
-        let enabled = self.update_settings(&self.ivars().update.borrow()).0;
-        self.save_automatic_update(!enabled);
     }
 
     fn update_defaults(&self, _update: &UpdateUi) -> Retained<NSUserDefaults> {

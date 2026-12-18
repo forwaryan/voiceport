@@ -196,7 +196,6 @@ struct Ivars {
     menu_state: OnceCell<Retained<NSMenuItem>>,
     menu_recovery: RefCell<Option<(menu_surface::Recovery, Retained<NSMenuItem>)>>,
     menu_shortcut: OnceCell<Retained<NSMenuItem>>,
-    menu_cancel: OnceCell<Retained<NSMenuItem>>,
     menu_copy: OnceCell<Retained<NSMenuItem>>,
     menu_output_notice: OnceCell<Retained<NSMenuItem>>,
     overlay: RefCell<status_overlay::Overlay>,
@@ -204,7 +203,6 @@ struct Ivars {
     update: RefCell<update_ui::UpdateUi>,
     update_item: OnceCell<Retained<NSMenuItem>>,
     update_install_item: OnceCell<Retained<NSMenuItem>>,
-    update_auto_item: OnceCell<Retained<NSMenuItem>>,
     update_commit: RefCell<Option<std::process::ChildStdin>>,
     acceptance_stage: RefCell<Option<tempfile::TempDir>>,
     status_appearance: Cell<Option<StatusAppearance>>,
@@ -608,8 +606,6 @@ define_class!(
         }
         #[unsafe(method(refreshVoicePortUpdate:))]
         fn refresh_voiceport_action(&self, _sender: Option<&AnyObject>) { self.start_update_check(true); }
-        #[unsafe(method(toggleAutoUpdate:))]
-        fn toggle_auto_update_action(&self, _sender: Option<&AnyObject>) { self.toggle_auto_update(); }
         #[unsafe(method(pollKeyboardDelivery:))]
         fn poll_keyboard_delivery(&self, timer: &NSTimer) {
             let iv = self.ivars();
@@ -797,30 +793,14 @@ impl Delegate {
         menu.addItem(&NSMenuItem::separatorItem(mtm));
         for (title, action, symbol) in [
             ("打开结果与设置…", sel!(showWindow:), "macwindow"),
-            ("音频文件转写…", sel!(showFileTranscription:), "waveform"),
-            (
-                "转写来源…",
-                sel!(showSources:),
-                "waveform.badge.magnifyingglass",
-            ),
-            (
-                "首次使用与自检…",
-                sel!(showFirstRunChecks:),
-                "checkmark.circle",
-            ),
-            ("语音模型…", sel!(manageModels:), "internaldrive"),
-            ("麦克风设置…", sel!(microphoneSettings:), "mic"),
             ("开始听写", sel!(toggle:), "mic"),
             ("复制最近听写", sel!(copyText:), "doc.on.doc"),
-            ("取消听写", sel!(cancel:), "xmark.circle"),
         ] {
             let item = self.menu_item(title, action, "");
             item.setImage(symbol_image(symbol, 15.).as_deref());
             menu.addItem(&item);
             if action == sel!(toggle:) {
                 let _ = self.ivars().menu_toggle.set(item);
-            } else if action == sel!(cancel:) {
-                let _ = self.ivars().menu_cancel.set(item);
             } else if action == sel!(copyText:) {
                 let _ = self.ivars().menu_copy.set(item);
             }
@@ -847,9 +827,6 @@ impl Delegate {
             install.setEnabled(false);
             menu.addItem(&install);
             let _ = self.ivars().update_install_item.set(install);
-            let automatic = self.menu_item("自动检查更新", sel!(toggleAutoUpdate:), "");
-            menu.addItem(&automatic);
-            let _ = self.ivars().update_auto_item.set(automatic);
         }
         menu.addItem(&NSMenuItem::separatorItem(mtm));
         menu.addItem(&self.menu_item(&format!("退出 {name}"), sel!(terminate:), ""));
