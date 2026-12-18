@@ -455,7 +455,24 @@ fn previews_collapse_whitespace_before_truncating() {
     let spaced_id = spaced.metadata.id.clone();
     let blank = entry(&epoch, &" \u{3000}\n\t".repeat(200));
     let blank_id = blank.metadata.id.clone();
-    store.flush([&spaced, &blank].into_iter(), &[]).unwrap();
+    let near_cap = entry(
+        &epoch,
+        &format!("{}扫描正文", " ".repeat(PREVIEW_SCAN_BYTES - 32)),
+    );
+    let near_cap_id = near_cap.metadata.id.clone();
+    let over_cap = entry(
+        &epoch,
+        &format!("{}超限正文", " ".repeat(PREVIEW_SCAN_BYTES + 16)),
+    );
+    let over_cap_id = over_cap.metadata.id.clone();
+    let blank_over_cap = entry(&epoch, &" ".repeat(PREVIEW_SCAN_BYTES + 16));
+    let blank_over_cap_id = blank_over_cap.metadata.id.clone();
+    store
+        .flush(
+            [&spaced, &blank, &near_cap, &over_cap, &blank_over_cap].into_iter(),
+            &[],
+        )
+        .unwrap();
     assert_eq!(
         store.previews(&[&spaced_id], 6),
         vec![Some("正文".to_owned())]
@@ -465,6 +482,12 @@ fn previews_collapse_whitespace_before_truncating() {
         vec![Some("正文🙂".to_owned())]
     );
     assert_eq!(store.previews(&[&blank_id], 16), vec![Some(String::new())]);
+    assert_eq!(
+        store.previews(&[&near_cap_id], 16),
+        vec![Some("扫描正文".to_owned())]
+    );
+    assert_eq!(store.previews(&[&over_cap_id], 16), vec![None]);
+    assert_eq!(store.previews(&[&blank_over_cap_id], 16), vec![None]);
     let spaced_words = entry(&epoch, "第一\u{3000}\u{3000}第二");
     let spaced_words_id = spaced_words.metadata.id.clone();
     store.flush([&spaced_words].into_iter(), &[]).unwrap();

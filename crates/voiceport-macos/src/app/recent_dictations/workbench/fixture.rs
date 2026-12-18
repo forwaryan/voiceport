@@ -477,6 +477,39 @@ pub(in crate::app) fn capture_pages(mtm: MainThreadMarker, output: &Path) {
     assert_eq!(controls.list.frame().size.height, 182.);
     assert_eq!(controls.list_document.frame().size.height, 14. * ROW_PITCH);
     capture_view(window, &content, &output.join("history-4.png"));
+    let clip = controls.list.contentView();
+    assert!(clip.postsBoundsChangedNotifications());
+    assert_eq!(page.ivars().scroll_y.get(), 0.);
+    set_hovered(&controls.rows[0], true);
+    clip.scrollToPoint(NSPoint::new(0., 120.));
+    controls.list.reflectScrolledClipView(&clip);
+    assert_eq!(clip.bounds().origin.y, 120.);
+    assert_eq!(page.ivars().scroll_y.get(), 120.);
+    assert!(
+        !is_hovered(&controls.rows[0]),
+        "clip bounds change must clear stale hover"
+    );
+    set_hovered(&controls.rows[0], true);
+    clip.scrollToPoint(NSPoint::new(0., 240.));
+    controls.list.reflectScrolledClipView(&clip);
+    assert_eq!(page.ivars().scroll_y.get(), 240.);
+    assert!(!is_hovered(&controls.rows[0]));
+    set_hovered(&controls.rows[0], true);
+    page.scroll_list_to_top();
+    assert_eq!(page.ivars().scroll_y.get(), 0.);
+    assert!(
+        !is_hovered(&controls.rows[0]),
+        "returning to the top after scrolling must clear stale hover"
+    );
+    set_hovered(&controls.rows[0], true);
+    page.focus(&controls.rows[10]);
+    assert!(clip.bounds().origin.y > 0.);
+    assert_eq!(page.ivars().scroll_y.get(), clip.bounds().origin.y);
+    assert!(
+        !is_hovered(&controls.rows[0]),
+        "focus scrollRectToVisible must clear stale hover"
+    );
+    page.scroll_list_to_top();
     let tenth = page.ivars().entries.borrow()[10].id.clone();
     set_hovered(&controls.rows[10], true);
     click(&controls.rows[10]);

@@ -2,7 +2,7 @@
 use super::*;
 use crate::controller::recent_dictations::{ApplicationFilter, search::HistorySearch};
 use objc2::{AnyThread, Message, rc::Weak, runtime::AnyObject};
-use objc2_foundation::NSDictionary;
+use objc2_foundation::{NSDictionary, NSNotification, NSNotificationCenter};
 use unicode_segmentation::UnicodeSegmentation;
 use voiceport_control::HistoryDelivery;
 
@@ -24,11 +24,17 @@ const ALL_APPLICATIONS: &str = "所有应用";
 const UNKNOWN_APPLICATION: &str = "应用未知";
 
 fn preview_text(summary: &RecentDictationMetadata, preview: Option<&str>) -> String {
-    let text = preview
-        .map(|text| text.split_whitespace().collect::<Vec<_>>().join(" "))
-        .filter(|text| !text.is_empty());
-    match text {
-        Some(text) => text,
+    match preview {
+        Some(text) => {
+            let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+            if !text.is_empty() {
+                text
+            } else if summary.text_available {
+                "空白正文".to_owned()
+            } else {
+                "旧版未保留正文".to_owned()
+            }
+        }
         None if summary.text_available => "无法读取正文".to_owned(),
         None => "旧版未保留正文".to_owned(),
     }
@@ -412,6 +418,11 @@ define_class!(
                 }
             });
         }
+
+        #[unsafe(method(historyClipBoundsDidChange:))]
+        fn clip_bounds_did_change(&self, _notification: &NSNotification) {
+            self.sync_scroll_hover();
+        }
     }
 );
 
@@ -664,6 +675,17 @@ impl HistoryPage {
             copy,
             feedback,
         });
+        let clip = page.controls().list.contentView();
+        clip.setPostsBoundsChangedNotifications(true);
+        let observer: &AnyObject = &page;
+        unsafe {
+            NSNotificationCenter::defaultCenter().addObserver_selector_name_object(
+                observer,
+                sel!(historyClipBoundsDidChange:),
+                Some(NSViewBoundsDidChangeNotification),
+                Some(&*clip),
+            );
+        }
         page.layout_rows();
         page.refresh_from_owner();
         page
@@ -1266,6 +1288,26 @@ impl HistoryPage {
         if let Some(window) = self.window() {
             window.makeFirstResponder(Some(view));
             view.scrollRectToVisible(view.bounds());
+            if self.ivars().controls.get().is_some() {
+                self.sync_scroll_hover();
+            }
+        }
+    }
+}
+
+impl Drop for HistoryPage {
+    fn drop(&mut self) {
+        let Some(controls) = self.ivars().controls.get() else {
+            return;
+        };
+        let clip = controls.list.contentView();
+        let observer: &AnyObject = self;
+        unsafe {
+            NSNotificationCenter::defaultCenter().removeObserver_name_object(
+                observer,
+                Some(NSViewBoundsDidChangeNotification),
+                Some(&*clip),
+            );
         }
     }
 }
@@ -1293,7 +1335,8 @@ mod tests {
             preview_text(&summary(true), Some("  第一行\n\t第二段   尾  ")),
             "第一行 第二段 尾"
         );
-        assert_eq!(preview_text(&summary(true), Some(" \n\t ")), "无法读取正文");
+        assert_eq!(preview_text(&summary(true), Some(" \n\t ")), "空白正文");
+        assert_eq!(preview_text(&summary(true), Some("")), "空白正文");
         assert_eq!(preview_text(&summary(false), Some("")), "旧版未保留正文");
         assert_eq!(preview_text(&summary(true), None), "无法读取正文");
         assert_eq!(preview_text(&summary(false), None), "旧版未保留正文");

@@ -581,7 +581,7 @@ fn merge_legacy(db: &Database, entry: &Entry, replay: bool) -> io::Result<()> {
 }
 
 const PREVIEW_SCAN_BYTES: usize = 64 * 1024;
-const PREVIEW_CHUNK_BYTES: usize = 512;
+const PREVIEW_CHUNK_BYTES: usize = 4096;
 
 fn preview_from_store(db: &Database, id: &str, limit: usize) -> Option<String> {
     let mut preview = String::new();
@@ -615,8 +615,11 @@ fn preview_from_store(db: &Database, id: &str, limit: usize) -> Option<String> {
         }
         offset += part.len();
         scanned += part.len();
-        if offset >= total || scanned >= PREVIEW_SCAN_BYTES {
+        if offset >= total {
             return Some(preview);
+        }
+        if scanned >= PREVIEW_SCAN_BYTES {
+            return (!preview.is_empty()).then_some(preview);
         }
     }
 }

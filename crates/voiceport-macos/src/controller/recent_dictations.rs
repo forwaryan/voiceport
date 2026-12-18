@@ -37,8 +37,10 @@ fn collapsed_preview(text: &str, limit: usize) -> String {
             }
             preview.push(' ');
         }
-        preview.push_str(word);
-        if preview.len() >= limit {
+        let remaining = limit.saturating_sub(preview.len());
+        let end = word.floor_char_boundary(remaining.min(word.len()));
+        preview.push_str(&word[..end]);
+        if end < word.len() || preview.len() >= limit {
             break;
         }
     }
