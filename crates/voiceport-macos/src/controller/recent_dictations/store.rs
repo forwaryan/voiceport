@@ -1,6 +1,8 @@
 //! Private profile history. The in-memory index and the `entries` table contain
 //! metadata only. Bodies are immutable and looked up by stable ID on demand.
-use super::{Entry, SaveEntry, order, sanitize, sqlite::Database};
+use super::{
+    Entry, SaveEntry, final_grapheme_cut, grapheme_prefix_len, order, sanitize, sqlite::Database,
+};
 use crate::file_acl::has_no_extended_acl;
 use serde::Deserialize;
 use std::{
@@ -583,6 +585,14 @@ fn merge_legacy(db: &Database, entry: &Entry, replay: bool) -> io::Result<()> {
 const PREVIEW_SCAN_BYTES: usize = 64 * 1024;
 const PREVIEW_CHUNK_BYTES: usize = 4096;
 
+fn finish_preview(mut preview: String, end: usize) -> String {
+    preview.truncate(end);
+    if preview.ends_with(' ') {
+        preview.pop();
+    }
+    preview
+}
+
 fn preview_from_store(db: &Database, id: &str, limit: usize) -> Option<String> {
     let mut preview = String::new();
     let mut pending_space = false;
@@ -596,30 +606,39 @@ fn preview_from_store(db: &Database, id: &str, limit: usize) -> Option<String> {
         }
         for ch in part.chars() {
             if ch.is_whitespace() {
+                if preview.len() >= limit {
+                    let end = grapheme_prefix_len(&preview, limit);
+                    return Some(finish_preview(preview, end));
+                }
                 pending_space = !preview.is_empty();
                 continue;
             }
             if pending_space {
+                if preview.len() >= limit {
+                    let end = grapheme_prefix_len(&preview, limit);
+                    return Some(finish_preview(preview, end));
+                }
                 preview.push(' ');
                 pending_space = false;
             }
             preview.push(ch);
-            if preview.len() >= limit {
-                let end = preview.floor_char_boundary(limit);
-                preview.truncate(end);
-                if preview.ends_with(' ') {
-                    preview.pop();
-                }
-                return Some(preview);
+            if preview.len() >= limit
+                && let Some(end) = final_grapheme_cut(&preview, limit)
+            {
+                return Some(finish_preview(preview, end));
             }
         }
         offset += part.len();
         scanned += part.len();
         if offset >= total {
-            return Some(preview);
+            let end = grapheme_prefix_len(&preview, limit);
+            return Some(finish_preview(preview, end));
         }
         if scanned >= PREVIEW_SCAN_BYTES {
-            return (!preview.is_empty()).then_some(preview);
+            return (!preview.is_empty()).then(|| {
+                let end = grapheme_prefix_len(&preview, limit);
+                finish_preview(preview, end)
+            });
         }
     }
 }

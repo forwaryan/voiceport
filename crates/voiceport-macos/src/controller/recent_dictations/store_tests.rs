@@ -496,3 +496,30 @@ fn previews_collapse_whitespace_before_truncating() {
         vec![Some("第一 第二".to_owned())]
     );
 }
+
+#[test]
+fn previews_truncate_on_grapheme_boundaries_across_chunks() {
+    const FAMILY: &str = "👨‍👩‍👧‍👦";
+    let (_profile, store) = profile();
+    let epoch = store.begin_dictation().unwrap();
+    let prefix = " ".repeat(PREVIEW_CHUNK_BYTES - 255);
+    let families = entry(&epoch, &format!("{prefix}{}", FAMILY.repeat(11)));
+    let families_id = families.metadata.id.clone();
+    let combining = entry(&epoch, &format!("{prefix}{}e\u{301}", "a".repeat(255)));
+    let combining_id = combining.metadata.id.clone();
+    store
+        .flush([&families, &combining].into_iter(), &[])
+        .unwrap();
+    assert_eq!(
+        store.previews(&[&families_id], 256),
+        vec![Some(FAMILY.repeat(10))]
+    );
+    assert_eq!(
+        store.previews(&[&families_id], 249),
+        vec![Some(FAMILY.repeat(9))]
+    );
+    assert_eq!(
+        store.previews(&[&combining_id], 256),
+        vec![Some("a".repeat(255))]
+    );
+}

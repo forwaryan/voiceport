@@ -131,3 +131,75 @@ fn history_previews_collapse_whitespace_and_trim_utf8_boundaries() {
         vec![Some(String::new())]
     );
 }
+
+#[test]
+fn history_previews_truncate_on_grapheme_boundaries() {
+    const FAMILY: &str = "👨‍👩‍👧‍👦";
+    let families = FAMILY.repeat(11);
+    assert_eq!(families.len(), 275);
+    let combining = format!("{}e\u{301}", "a".repeat(255));
+    assert_eq!(combining.len(), 258);
+
+    let profile = tempfile::tempdir().unwrap();
+    let store = Store::for_sources(&profile.path().join("sources.json")).unwrap();
+    let epoch = store.begin_dictation().unwrap();
+    let stored_families_id = uuid::Uuid::new_v4().to_string();
+    let stored_combining_id = uuid::Uuid::new_v4().to_string();
+    let stored_families = stored_entry(epoch.clone(), &stored_families_id, &families);
+    let stored_combining = stored_entry(epoch, &stored_combining_id, &combining);
+    store
+        .flush([&stored_families, &stored_combining].into_iter(), &[])
+        .unwrap();
+
+    let mut controller = Controller::new();
+    controller.recent_dictations = RecentDictations::open(store);
+    assert_eq!(
+        controller.history_previews(&[&stored_families_id], 256),
+        vec![Some(FAMILY.repeat(10))]
+    );
+    assert_eq!(
+        controller.history_previews(&[&stored_families_id], 249),
+        vec![Some(FAMILY.repeat(9))]
+    );
+    assert_eq!(
+        controller.history_previews(&[&stored_combining_id], 256),
+        vec![Some("a".repeat(255))]
+    );
+
+    let memory_families_id = "memory-families".to_owned();
+    controller.recent_dictations.entries.push_back(Entry {
+        generation: None,
+        awaiting_delivery: false,
+        clear_id: None,
+        pending_save: None,
+        metadata: metadata(&memory_families_id),
+        completion_order: None,
+        text: Some(families),
+        possible_duplicate: false,
+        repasted: false,
+    });
+    let memory_combining_id = "memory-combining".to_owned();
+    controller.recent_dictations.entries.push_back(Entry {
+        generation: None,
+        awaiting_delivery: false,
+        clear_id: None,
+        pending_save: None,
+        metadata: metadata(&memory_combining_id),
+        completion_order: None,
+        text: Some(combining),
+        possible_duplicate: false,
+        repasted: false,
+    });
+    assert_eq!(
+        controller.history_previews(&[&memory_families_id], 256),
+        vec![Some(FAMILY.repeat(10))]
+    );
+    assert_eq!(
+        controller.history_previews(&[&memory_families_id], 249),
+        vec![Some(FAMILY.repeat(9))]
+    );
+    assert_eq!(
+        controller.history_previews(&[&memory_combining_id], 256),
+        vec![Some("a".repeat(255))]
+    );
+}

@@ -8,6 +8,7 @@ use std::{
     io,
     time::{Duration, Instant, SystemTime},
 };
+use unicode_segmentation::UnicodeSegmentation;
 use voiceport_control::{DeliveryReceipt, DeliveryState, HistoryDelivery};
 
 #[path = "recent_dictations/search.rs"]
@@ -28,6 +29,36 @@ mod tests;
 
 pub(crate) const PREVIEW_ROWS: usize = 5;
 
+/// Byte length of the longest extended-grapheme-aligned prefix within `limit`.
+fn grapheme_prefix_len(text: &str, limit: usize) -> usize {
+    let mut end = 0;
+    for (index, grapheme) in text.grapheme_indices(true) {
+        let next = index + grapheme.len();
+        if next > limit {
+            break;
+        }
+        end = next;
+    }
+    end
+}
+
+/// Final grapheme-aligned cut within `limit` once `text` contains a grapheme
+/// boundary at or after `limit`; `None` means more input could extend the
+/// cluster crossing the limit.
+fn final_grapheme_cut(text: &str, limit: usize) -> Option<usize> {
+    let mut end = 0;
+    for (index, grapheme) in text.grapheme_indices(true) {
+        if index >= limit {
+            return Some(end);
+        }
+        let next = index + grapheme.len();
+        if next <= limit {
+            end = next;
+        }
+    }
+    None
+}
+
 fn collapsed_preview(text: &str, limit: usize) -> String {
     let mut preview = String::new();
     for word in text.split_whitespace() {
@@ -38,14 +69,17 @@ fn collapsed_preview(text: &str, limit: usize) -> String {
             preview.push(' ');
         }
         let remaining = limit.saturating_sub(preview.len());
-        let end = word.floor_char_boundary(remaining.min(word.len()));
-        preview.push_str(&word[..end]);
-        if end < word.len() || preview.len() >= limit {
+        if word.len() <= remaining {
+            preview.push_str(word);
+            if preview.len() >= limit {
+                break;
+            }
+        } else {
+            let end = grapheme_prefix_len(word, remaining);
+            preview.push_str(&word[..end]);
             break;
         }
     }
-    let end = preview.floor_char_boundary(limit.min(preview.len()));
-    preview.truncate(end);
     if preview.ends_with(' ') {
         preview.pop();
     }
