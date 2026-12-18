@@ -779,7 +779,7 @@ impl Controller {
     fn observe_shortcut_at(&self, now: Instant, display: impl FnOnce() -> bool) {
         if let Some(pin) = self.shortcut_focus.upgrade() {
             let mark = matches!(self.state.phase, Phase::Permissions | Phase::Recording)
-                && self.delivery.target_hint() == crate::status_overlay::TargetHint::Field;
+                && self.delivery.target_hint(false) == crate::status_overlay::TargetHint::Field;
             pin.observe(now, display(), mark);
         } else if let Some(watch) = &self.shortcut_watch {
             watch.observe(now, display());
@@ -846,7 +846,8 @@ impl Controller {
                 } else if pin.as_ref().is_some_and(|pin| pin.invalidated()) {
                     TargetHint::Unavailable
                 } else {
-                    self.delivery.target_hint()
+                    self.delivery
+                        .target_hint(snapshot.focus.is_some_and(|f| f.same_field))
                 });
             }
         }
@@ -3404,7 +3405,7 @@ impl Controller {
     fn update_paste_warning(&mut self) {
         if self.state.phase == Phase::Recording
             && self.message == crate::delivery::PASTE_RECORDING
-            && (self.delivery.target_hint() == crate::status_overlay::TargetHint::Unavailable
+            && (self.delivery.target_hint(false) == crate::status_overlay::TargetHint::Unavailable
                 || self
                     .shortcut_focus
                     .upgrade()
@@ -4150,6 +4151,169 @@ pub(crate) mod stop_failure_regression {
             assert!(visibility.observe(cancelled, enabled).is_none());
             assert!(visibility.observe(snapshot, enabled).is_none());
             assert_eq!((counts.get(), fixture.readback()), ((0, 0), initial));
+        }
+    }
+
+    fn shortcut_terminal_hint() {
+        use crate::delivery::AcceptanceFixture;
+        use crate::status_overlay::{CaptureStage, Stage, TargetHint, Visibility};
+        use std::{cell::Cell, rc::Rc};
+        use voiceport_control::DeliveryState;
+
+        let interval = Duration::from_millis(300);
+        for case in [
+            "editor",
+            "terminal",
+            "terminal-late",
+            "terminal-switched",
+            "clipboard",
+            "clipboard-late",
+            "clipboard-switched",
+            "clipboard-window",
+            "missing",
+        ] {
+            let clipboard = case.starts_with("clipboard");
+            let editor = case == "editor";
+            let app = ApplicationTarget {
+                pid: crate::acceptance::tests::preferences().orca_pid,
+                bundle: if clipboard {
+                    "com.example.Editor"
+                } else {
+                    crate::acceptance::ORCA
+                }
+                .into(),
+            };
+            let fixture = match case {
+                "clipboard-window" => AcceptanceFixture::missing_field(false, false),
+                _ if clipboard => AcceptanceFixture::compatible_receiver(),
+                _ => AcceptanceFixture::orca_receiver(!editor),
+            };
+            if editor {
+                fixture.field_bounds(100., 100., 400., 60.);
+            }
+            let late = case.ends_with("-late");
+            let preparing = late || case == "missing";
+            let has_field = !preparing && case != "clipboard-window";
+            fixture.show_field(has_field);
+            let before = fixture.readback();
+            let paste = Rc::new(Cell::new((0, 0)));
+            let mut c = Controller::new();
+            let (generation, _) = c
+                .prepare_gui_start(
+                    GuiStartOrigin::Shortcut(Some(&app)),
+                    None,
+                    |delivery, _, original| {
+                        fixture.begin_shortcut(delivery, original, paste.clone())
+                    },
+                    |_| None,
+                )
+                .unwrap();
+            assert_eq!(c.delivery.preparing_input(), preparing);
+            c.capture_started(generation, false, None, None);
+            let mut now = Instant::now();
+            c.observe_shortcut_at(now, || true);
+            let mut snapshot = c.overlay_snapshot();
+            if preparing {
+                assert_eq!(snapshot.hint, Some(TargetHint::Unconfirmed));
+                if late {
+                    fixture.show_field(true);
+                    now += interval;
+                    c.observe_shortcut_at(now, || true);
+                    assert_eq!(c.overlay_snapshot().hint, Some(TargetHint::Unconfirmed));
+                    c.poll_delivery();
+                    snapshot = c.overlay_snapshot();
+                    assert!(!c.delivery.preparing_input());
+                }
+            }
+            let hint = match case {
+                "editor" => TargetHint::Field,
+                "missing" | "clipboard-window" => TargetHint::Unconfirmed,
+                _ => TargetHint::Located,
+            };
+            assert_eq!(snapshot.hint, Some(hint), "{case}");
+            let focus = snapshot.focus.unwrap();
+            assert_eq!(focus.same_field, has_field || late);
+            assert_eq!(focus.field.is_some(), editor);
+            assert!(focus.caret.is_none());
+            if matches!(case, "terminal" | "clipboard") {
+                fixture.show_field(false);
+                now += interval;
+                c.observe_shortcut_at(now, || true);
+                assert_eq!(c.overlay_snapshot().hint, Some(TargetHint::Unconfirmed));
+                fixture.show_field(true);
+                now += interval;
+                c.observe_shortcut_at(now, || true);
+                assert_eq!(c.overlay_snapshot().hint, Some(TargetHint::Located));
+            }
+            if case.ends_with("-switched") {
+                let mut visibility = Visibility::default();
+                assert_eq!(
+                    visibility.observe(snapshot, true),
+                    Some(Stage::Capture(CaptureStage::Recording))
+                );
+                fixture.change_focus();
+                c.observe_shortcut_at(now + interval, || true);
+                assert!(visibility.observe(c.overlay_snapshot(), true).is_none());
+                fixture.show_field(true);
+                c.observe_shortcut_at(now + 2 * interval, || true);
+                assert!(c.overlay_snapshot().stage.is_none());
+                assert!(visibility.observe(snapshot, true).is_none());
+            }
+            assert_eq!(fixture.readback(), before);
+            assert!(c.state.transcribe());
+            c.active = Some(ActiveJob {
+                generation,
+                cancel: CancellationToken::new(),
+                custody: Custody::default(),
+                _recording: None,
+            });
+            let (jobs, _incoming) = mpsc::sync_channel(1);
+            let (outgoing, results) = mpsc::channel();
+            c.worker = Some(Worker { jobs, results });
+            outgoing
+                .send(Completion {
+                    generation,
+                    elapsed: None,
+                    result: Ok("测".into()),
+                })
+                .unwrap();
+            c.poll();
+            c.poll_delivery();
+            let receipt = c.delivery.receipt();
+            let (text, posts, clipboard_text) = fixture.readback();
+            assert_eq!(clipboard_text, before.2);
+            match case {
+                "terminal" | "terminal-late" => {
+                    assert_eq!(receipt.state, DeliveryState::Submitted);
+                    assert_eq!(receipt.submitted_operations, 1);
+                    assert_eq!(receipt.confirmed_operations, 0);
+                    assert_eq!((text, posts), (format!("{}测", before.0), 1));
+                    assert_eq!(paste.get(), (0, 0));
+                }
+                "clipboard" | "clipboard-late" | "clipboard-window" => {
+                    assert_eq!(receipt.state, DeliveryState::Submitted);
+                    assert_eq!(receipt.submitted_operations, 1);
+                    assert_eq!(receipt.confirmed_operations, 0);
+                    assert_eq!((text, posts), (before.0, 0));
+                    assert_eq!(paste.get(), (1, 1));
+                }
+                "editor" => {
+                    assert_eq!(receipt.state, DeliveryState::Confirmed);
+                    assert_eq!(receipt.confirmed_operations, 1);
+                    assert_eq!((text.as_str(), posts), ("测", 1));
+                    assert_eq!(paste.get(), (0, 0));
+                }
+                _ => {
+                    assert_eq!(receipt.submitted_operations, 0);
+                    assert_eq!((text, posts), (before.0, 0));
+                    assert_eq!(paste.get(), (0, 0));
+                }
+            }
+            assert!(
+                matches!(c.visible_transcript, Some(VisibleTranscript::Final(g)) if g == generation)
+            );
+            assert_eq!(c.transcript, "测");
+            println!("shortcut-terminal-hint: {case} passed");
         }
     }
 
@@ -5761,6 +5925,7 @@ pub(crate) mod stop_failure_regression {
             "cli-session" => cli_start_stop_uses_pinned_policy_without_devices(),
             "orca-input-routes" => crate::delivery::AcceptanceFixture::verify_orca_routes(),
             "orca-long-dictation" => long_dictation(),
+            "shortcut-terminal-hint" => shortcut_terminal_hint(),
             "acceptance-start-stop" => {
                 for case in [
                     "stop-and-feedback",

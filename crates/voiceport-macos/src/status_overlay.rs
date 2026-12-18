@@ -56,6 +56,7 @@ impl Stage {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum TargetHint {
     Field,
+    Located,
     Unconfirmed,
     Unavailable,
     Protected,
@@ -68,6 +69,7 @@ impl TargetHint {
     pub(crate) fn text(self) -> &'static str {
         match self {
             Self::Field => "已定位当前输入框，请保持光标位置",
+            Self::Located => "已定位输入位置，请保持当前焦点",
             Self::Unconfirmed => "未能确认输入位置，文字可能无法自动写入",
             Self::Unavailable => "无法自动写入，请从面板复制或点好输入框后重试",
             Self::Protected => "安全输入受保护，文字仅保留在面板",
@@ -80,6 +82,7 @@ impl TargetHint {
     pub(crate) fn compact(self) -> &'static str {
         match self {
             Self::Field => "已定位当前输入框",
+            Self::Located => "已定位输入位置",
             Self::Unconfirmed => "位置未确认，可能写不进",
             Self::Unavailable => "无法自动写入，可复制结果",
             Self::Protected => "安全输入，仅保留结果",

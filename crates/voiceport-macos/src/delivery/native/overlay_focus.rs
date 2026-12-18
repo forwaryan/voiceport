@@ -19,6 +19,7 @@ pub(crate) struct Geometry {
     pub window: Option<CGRect>,
     pub caret: Option<CGRect>,
     pub matched: bool,
+    pub same_field: bool,
 }
 
 /// Only the monitor owns delivery state. The GUI shares a passive view of the
@@ -238,9 +239,12 @@ impl ShortcutFocus {
         if !display {
             return;
         }
-        let matched = current.is_some()
+        // A compatible route can identify its original control even without
+        // a usable caret or screen rectangle.
+        let same_field = field.is_some()
             && !self.invalidated()
             && (self.watch.window.get().is_none() || window.is_some());
+        let matched = same_field && current.is_some();
         let bounds = |owner: &OwnedCf| focus::bounds_rect(|key| read(owner, key, deadline));
         let field_bounds = field.as_ref().and_then(bounds);
         // A preview can release the monitor before this sample is painted.
@@ -250,6 +254,7 @@ impl ShortcutFocus {
         }
         let mut geometry = Geometry {
             matched,
+            same_field,
             field: field_bounds,
             ..Geometry::default()
         };

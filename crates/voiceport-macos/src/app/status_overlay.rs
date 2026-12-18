@@ -798,7 +798,10 @@ impl Panel {
             if *label.stringValue() != *text {
                 label.setStringValue(&text);
                 label.setAccessibilityLabel(Some(&text));
-                let warning = !matches!(hint, TargetHint::Field | TargetHint::PanelOnly);
+                let warning = !matches!(
+                    hint,
+                    TargetHint::Field | TargetHint::Located | TargetHint::PanelOnly
+                );
                 let font = if warning {
                     NSFont::boldSystemFontOfSize(12.)
                 } else {

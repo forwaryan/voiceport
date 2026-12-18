@@ -149,6 +149,7 @@ fn main() {
             "acceptance-window-changed",
             "orca-input-routes",
             "orca-long-dictation",
+            "shortcut-terminal-hint",
             "acceptance-start-stop",
             "gui-delivery",
             "final-delivery-fast",

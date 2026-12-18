@@ -484,7 +484,7 @@ impl Fixture {
                 })
             );
             assert_eq!(
-                delivery.target_hint(),
+                delivery.target_hint(true),
                 if moved {
                     crate::status_overlay::TargetHint::Unavailable
                 } else {
@@ -586,7 +586,7 @@ impl Fixture {
             assert!(!delivery.preparing_input());
             assert_eq!(delivery.failure_stage().is_none(), expected, "{change}");
             assert_eq!(
-                delivery.target_hint(),
+                delivery.target_hint(true),
                 if expected {
                     crate::status_overlay::TargetHint::Field
                 } else {
@@ -727,11 +727,11 @@ impl Fixture {
                 let mut delivery = fixture.begin();
                 use crate::status_overlay::TargetHint;
                 assert_eq!(
-                    delivery.target_hint(),
-                    if terminal {
-                        TargetHint::Unconfirmed
-                    } else {
-                        TargetHint::Field
+                    delivery.target_hint(true),
+                    match (terminal, label) {
+                        (true, "Terminal input") => TargetHint::Located,
+                        (true, _) => TargetHint::Unconfirmed,
+                        (false, _) => TargetHint::Field,
                     }
                 );
                 let count = if role == "AXTextArea" {
@@ -949,6 +949,12 @@ impl Fixture {
         } else {
             Self::field("PRIVATE_BOT", "AXTextArea", true, true)
         }
+    }
+
+    pub(crate) fn compatible_receiver() -> Self {
+        let fixture = Self::field("兼容框", "AXGroup", false, true);
+        STATE.with_borrow_mut(|s| s.as_mut().unwrap().bundle = "com.example.Editor");
+        fixture
     }
 
     pub(crate) fn capture_into(&self, delivery: &mut Delivery) -> Result<(), String> {
