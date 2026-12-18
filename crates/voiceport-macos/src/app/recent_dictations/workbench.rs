@@ -1,17 +1,86 @@
 //! Native workbench page for recent dictations.
 use super::*;
 use crate::controller::recent_dictations::{ApplicationFilter, search::HistorySearch};
-use objc2::{Message, rc::Weak};
+use objc2::{AnyThread, Message, rc::Weak, runtime::AnyObject};
+use objc2_foundation::{NSDictionary, NSNotification, NSNotificationCenter};
+use unicode_segmentation::UnicodeSegmentation;
 use voiceport_control::HistoryDelivery;
 
 const PAGE_SIZE: usize = 20;
-const ROW_HEIGHT: f64 = 28.;
-const ROW_PITCH: f64 = 29.;
+const ROW_HEIGHT: f64 = 38.;
+const ROW_PITCH: f64 = 40.;
+const ROW_TEXT_INSET: f64 = 28.;
+const ROW_LABEL_X: f64 = 12.;
+const PREVIEW_BYTES: usize = 256;
 const LIST_TOP_INSET: f64 = 102.;
 const LIST_BOTTOM_INSET: f64 = 16.;
-const LIST_DETAIL_HEIGHT: f64 = 144.;
+const DETAIL_BODY_Y: f64 = 16.;
+const DETAIL_BODY_HEIGHT: f64 = 66.;
+const DETAIL_HEADER_Y: f64 = 86.;
+const DETAIL_HEADER_HEIGHT: f64 = 30.;
+const DETAIL_PANEL_HEIGHT: f64 = DETAIL_HEADER_Y + DETAIL_HEADER_HEIGHT - DETAIL_BODY_Y;
+const DETAIL_GAP: f64 = 8.;
 const ALL_APPLICATIONS: &str = "所有应用";
 const UNKNOWN_APPLICATION: &str = "应用未知";
+
+fn preview_text(summary: &RecentDictationMetadata, preview: Option<&str>) -> String {
+    match preview {
+        Some(text) => {
+            let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+            if !text.is_empty() {
+                text
+            } else if summary.text_available {
+                "空白正文".to_owned()
+            } else {
+                "旧版未保留正文".to_owned()
+            }
+        }
+        None if summary.text_available => "无法读取正文".to_owned(),
+        None => "旧版未保留正文".to_owned(),
+    }
+}
+
+fn attributed_width(text: &str, attrs: &NSDictionary<NSString, AnyObject>) -> f64 {
+    let size = unsafe { NSString::from_str(text).sizeWithAttributes(Some(attrs)) };
+    size.width
+}
+
+fn fit_preview_with(text: &str, width: f64, measure: impl Fn(&str) -> f64) -> String {
+    if text.is_empty() {
+        return String::new();
+    }
+    if measure(text) <= width {
+        return text.to_owned();
+    }
+    let mut boundaries: Vec<usize> = text
+        .grapheme_indices(true)
+        .map(|(index, _)| index)
+        .collect();
+    boundaries.push(text.len());
+    let (mut low, mut high) = (0, boundaries.len() - 1);
+    while low + 1 < high {
+        let mid = (low + high) / 2;
+        if measure(&format!("{}…", &text[..boundaries[mid]])) <= width {
+            low = mid;
+        } else {
+            high = mid;
+        }
+    }
+    format!("{}…", &text[..boundaries[low]])
+}
+
+fn fit_preview(text: &str, font: &NSFont, width: f64) -> String {
+    let attrs = unsafe {
+        NSDictionary::<NSString, AnyObject>::from_slices(&[NSFontAttributeName], &[font])
+    };
+    fit_preview_with(text, width, |candidate| attributed_width(candidate, &attrs))
+}
+
+fn context_text(application: &str, source: &str, font: &NSFont, width: f64) -> String {
+    let application = fit_preview(application, font, width);
+    let source = fit_preview(&format!("实际来源：{source}"), font, width);
+    format!("{application}\n{source}")
+}
 
 define_class!(
     #[unsafe(super = NSView)]
@@ -25,6 +94,177 @@ define_class!(
         }
     }
 );
+
+// Lets clicks on row text fall through to the enclosing button.
+define_class!(
+    #[unsafe(super = NSTextField)]
+    #[thread_kind = MainThreadOnly]
+    struct PassThroughLabel;
+
+    impl PassThroughLabel {
+        #[unsafe(method(hitTest:))]
+        fn hit_test(&self, _point: NSPoint) -> *mut NSView {
+            std::ptr::null_mut()
+        }
+    }
+);
+
+const ROW_RADIUS: f64 = 10.;
+
+struct RowHover {
+    hovered: Cell<bool>,
+    tracking: RefCell<Option<Retained<NSTrackingArea>>>,
+}
+
+// Draws the full-height row background that the stock push-button bezel
+// cannot stretch to fit two lines.
+define_class!(
+    #[unsafe(super = NSButton)]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = RowHover]
+    struct RowButton;
+
+    impl RowButton {
+        #[unsafe(method(drawRect:))]
+        fn draw_rect(&self, dirty: NSRect) {
+            let _: () = unsafe { msg_send![super(self), drawRect: dirty] };
+            let selected = self.state() == NSControlStateValueOn;
+            let highlighted = self.isHighlighted();
+            let hovered = self.ivars().hovered.get();
+            let fill = if selected {
+                NSColor::selectedContentBackgroundColor().colorWithAlphaComponent(
+                    if highlighted {
+                        0.36
+                    } else if hovered {
+                        0.32
+                    } else {
+                        0.26
+                    },
+                )
+            } else if highlighted {
+                NSColor::labelColor().colorWithAlphaComponent(0.14)
+            } else if hovered {
+                NSColor::labelColor().colorWithAlphaComponent(0.12)
+            } else {
+                NSColor::labelColor().colorWithAlphaComponent(0.08)
+            };
+            let path = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
+                self.bounds(),
+                ROW_RADIUS,
+                ROW_RADIUS,
+            );
+            fill.setFill();
+            path.fill();
+        }
+
+        #[unsafe(method(updateTrackingAreas))]
+        fn update_tracking_areas(&self) {
+            let _: () = unsafe { msg_send![super(self), updateTrackingAreas] };
+            let mut tracking = self.ivars().tracking.borrow_mut();
+            if let Some(area) = tracking.take() {
+                self.removeTrackingArea(&area);
+            }
+            let options = NSTrackingAreaOptions::MouseEnteredAndExited
+                | NSTrackingAreaOptions::ActiveInKeyWindow
+                | NSTrackingAreaOptions::InVisibleRect;
+            let area = unsafe {
+                NSTrackingArea::initWithRect_options_owner_userInfo(
+                    NSTrackingArea::alloc(),
+                    self.bounds(),
+                    options,
+                    Some(self),
+                    None,
+                )
+            };
+            self.addTrackingArea(&area);
+            *tracking = Some(area);
+        }
+
+        #[unsafe(method(mouseEntered:))]
+        fn mouse_entered(&self, _event: &NSEvent) {
+            self.set_hovered(true);
+        }
+
+        #[unsafe(method(mouseExited:))]
+        fn mouse_exited(&self, _event: &NSEvent) {
+            self.set_hovered(false);
+        }
+
+        #[unsafe(method(viewDidHide))]
+        fn view_did_hide(&self) {
+            let _: () = unsafe { msg_send![super(self), viewDidHide] };
+            self.set_hovered(false);
+        }
+
+        #[unsafe(method(setHovered:))]
+        fn set_hovered_selector(&self, hovered: bool) {
+            self.set_hovered(hovered);
+        }
+
+        #[unsafe(method(isHovered))]
+        fn is_hovered_selector(&self) -> bool {
+            self.ivars().hovered.get()
+        }
+
+        #[unsafe(method(focusRingMaskBounds))]
+        fn focus_ring_mask_bounds(&self) -> NSRect {
+            self.bounds()
+        }
+
+        #[unsafe(method(drawFocusRingMask))]
+        fn draw_focus_ring_mask(&self) {
+            let path = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
+                self.bounds(),
+                ROW_RADIUS,
+                ROW_RADIUS,
+            );
+            NSColor::blackColor().setFill();
+            path.fill();
+        }
+    }
+);
+
+impl RowButton {
+    fn new(mtm: MainThreadMarker, frame: NSRect) -> Retained<Self> {
+        let row = Self::alloc(mtm).set_ivars(RowHover {
+            hovered: Cell::new(false),
+            tracking: RefCell::new(None),
+        });
+        unsafe { msg_send![super(row), initWithFrame: frame] }
+    }
+
+    fn set_hovered(&self, hovered: bool) {
+        if self.ivars().hovered.replace(hovered) != hovered {
+            let view: &NSView = self;
+            view.setNeedsDisplay(true);
+        }
+    }
+}
+
+fn row_label(
+    mtm: MainThreadMarker,
+    row: &NSButton,
+    frame: NSRect,
+    size: f64,
+    color: &NSColor,
+) -> Retained<PassThroughLabel> {
+    let label: Retained<PassThroughLabel> =
+        unsafe { msg_send![PassThroughLabel::alloc(mtm), initWithFrame: frame] };
+    label.setBezeled(false);
+    label.setDrawsBackground(false);
+    label.setEditable(false);
+    label.setSelectable(false);
+    label.setRefusesFirstResponder(true);
+    label.setFont(Some(&NSFont::systemFontOfSize(size)));
+    label.setTextColor(Some(color));
+    label.setAlignment(NSTextAlignment::Left);
+    label.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
+    label.setUsesSingleLineMode(true);
+    label.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
+    label.setAccessibilityElement(false);
+    row.addSubview(&label);
+    label
+}
 
 const DELIVERY_FILTERS: [(Option<HistoryDelivery>, &str); 6] = [
     (None, "所有投递状态"),
@@ -55,6 +295,8 @@ struct Controls {
     list: Retained<NSScrollView>,
     list_document: Retained<RowList>,
     rows: [Retained<NSButton>; PAGE_SIZE],
+    row_previews: [Retained<PassThroughLabel>; PAGE_SIZE],
+    row_metas: [Retained<PassThroughLabel>; PAGE_SIZE],
     context: Retained<NSTextField>,
     detail: Retained<NSScrollView>,
     text: Retained<NSTextView>,
@@ -83,6 +325,7 @@ pub(in crate::app) struct Ivars {
     applications_revision: Cell<Option<u64>>,
     search: RefCell<Option<HistorySearch>>,
     clear_feedback: RefCell<Option<(u64, String)>>,
+    scroll_y: Cell<f64>,
 }
 
 define_class!(
@@ -175,6 +418,11 @@ define_class!(
                 }
             });
         }
+
+        #[unsafe(method(historyClipBoundsDidChange:))]
+        fn clip_bounds_did_change(&self, _notification: &NSNotification) {
+            self.sync_scroll_hover();
+        }
     }
 );
 
@@ -192,6 +440,7 @@ impl HistoryPage {
             applications_revision: Cell::new(None),
             search: RefCell::new(None),
             clear_feedback: RefCell::new(None),
+            scroll_y: Cell::new(0.),
         });
         let page: Retained<Self> = unsafe { msg_send![super(page), initWithFrame: frame] };
         let width = frame.size.width;
@@ -310,34 +559,69 @@ impl HistoryPage {
         empty.setTextColor(Some(&NSColor::secondaryLabelColor()));
         empty.setAutoresizingMask(top | wide);
         let rows = std::array::from_fn(|index| {
-            let row = page.button_in(
-                &list_document,
-                "",
-                sel!(selectWorkbenchDictation:),
-                &format!("row-{index}"),
+            let row = RowButton::new(
+                mtm,
                 rect(0., index as f64 * ROW_PITCH, width - 32., ROW_HEIGHT),
             );
+            row.setTitle(ns_string!(""));
+            row.setBordered(false);
             row.setButtonType(NSButtonType::PushOnPushOff);
             row.setAlignment(NSTextAlignment::Left);
             row.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
+            unsafe {
+                row.setTarget(Some(&*page));
+                row.setAction(Some(sel!(selectWorkbenchDictation:)));
+            }
+            row.setAccessibilityIdentifier(Some(&NSString::from_str(&format!(
+                "voiceport.workbench.history.row-{index}"
+            ))));
             row.setHidden(true);
-            row
+            list_document.addSubview(&row);
+            row.into_super()
         });
-        let context = owner.caption(&page, "", rect(16., height - 284., width - 32., 34.));
-        context.setAutoresizingMask(top | wide);
+        let row_width = width - 32. - 2. * ROW_LABEL_X;
+        let row_previews = std::array::from_fn(|index| {
+            row_label(
+                mtm,
+                &rows[index],
+                rect(ROW_LABEL_X, 3., row_width, 17.),
+                13.,
+                &NSColor::labelColor(),
+            )
+        });
+        let row_metas = std::array::from_fn(|index| {
+            row_label(
+                mtm,
+                &rows[index],
+                rect(ROW_LABEL_X, 20., row_width, 15.),
+                11.,
+                &NSColor::secondaryLabelColor(),
+            )
+        });
+        let context = owner.caption(
+            &page,
+            "",
+            rect(16., DETAIL_HEADER_Y, width - 272., DETAIL_HEADER_HEIGHT),
+        );
+        context.setAutoresizingMask(wide | NSAutoresizingMaskOptions::ViewMaxYMargin);
+        context.setMaximumNumberOfLines(2);
+        context.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
+        context.setUsesSingleLineMode(false);
+        if let Some(cell) = context.cell() {
+            cell.setTruncatesLastVisibleLine(true);
+        }
         context.setHidden(true);
-        let detail_height = height - 334.;
         let detail = NSScrollView::initWithFrame(
             NSScrollView::alloc(mtm),
-            rect(16., 48., width - 32., detail_height),
+            rect(16., DETAIL_BODY_Y, width - 32., DETAIL_BODY_HEIGHT),
         );
-        detail.setAutoresizingMask(wide | NSAutoresizingMaskOptions::ViewHeightSizable);
+        detail.setAutoresizingMask(wide | NSAutoresizingMaskOptions::ViewMaxYMargin);
         detail.setHasVerticalScroller(true);
         detail.setAutohidesScrollers(true);
         detail.setBorderType(NSBorderType::BezelBorder);
         let text = NSTextView::initWithFrame(
             NSTextView::alloc(mtm),
-            rect(0., 0., detail.contentSize().width, detail_height),
+            rect(0., 0., detail.contentSize().width, DETAIL_BODY_HEIGHT),
         );
         text.setAutoresizingMask(wide);
         text.setEditable(false);
@@ -358,12 +642,18 @@ impl HistoryPage {
             "复制",
             sel!(copyWorkbenchDictation:),
             "copy",
-            rect(16., 12., 84., 28.),
+            rect(width - 100., 88., 84., 26.),
         );
         copy.setAccessibilityLabel(Some(ns_string!("复制这条听写")));
+        copy.setAutoresizingMask(
+            NSAutoresizingMaskOptions::ViewMinXMargin | NSAutoresizingMaskOptions::ViewMaxYMargin,
+        );
         copy.setHidden(true);
-        let feedback = owner.caption(&page, "", rect(112., 17., width - 128., 18.));
-        feedback.setAutoresizingMask(wide);
+        let feedback = owner.caption(&page, "", rect(width - 248., 92., 140., 18.));
+        feedback.setAlignment(NSTextAlignment::Right);
+        feedback.setAutoresizingMask(
+            NSAutoresizingMaskOptions::ViewMinXMargin | NSAutoresizingMaskOptions::ViewMaxYMargin,
+        );
         let _ = page.ivars().controls.set(Controls {
             previous,
             next,
@@ -377,12 +667,25 @@ impl HistoryPage {
             list,
             list_document,
             rows,
+            row_previews,
+            row_metas,
             context,
             detail,
             text,
             copy,
             feedback,
         });
+        let clip = page.controls().list.contentView();
+        clip.setPostsBoundsChangedNotifications(true);
+        let observer: &AnyObject = &page;
+        unsafe {
+            NSNotificationCenter::defaultCenter().addObserver_selector_name_object(
+                observer,
+                sel!(historyClipBoundsDidChange:),
+                Some(NSViewBoundsDidChangeNotification),
+                Some(&*clip),
+            );
+        }
         page.layout_rows();
         page.refresh_from_owner();
         page
@@ -443,7 +746,7 @@ impl HistoryPage {
         let height = if controls.detail.isHidden() {
             bounds.height - LIST_TOP_INSET - LIST_BOTTOM_INSET
         } else {
-            LIST_DETAIL_HEIGHT
+            bounds.height - LIST_TOP_INSET - LIST_BOTTOM_INSET - DETAIL_PANEL_HEIGHT - DETAIL_GAP
         };
         let frame = rect(
             16.,
@@ -473,6 +776,7 @@ impl HistoryPage {
             clip.scrollToPoint(NSPoint::new(origin.x, max_y));
             controls.list.reflectScrolledClipView(&clip);
         }
+        self.sync_scroll_hover();
     }
 
     fn scroll_list_to_top(&self) {
@@ -480,6 +784,21 @@ impl HistoryPage {
         let clip = controls.list.contentView();
         clip.scrollToPoint(NSPoint::ZERO);
         controls.list.reflectScrolledClipView(&clip);
+        self.sync_scroll_hover();
+    }
+
+    fn sync_scroll_hover(&self) {
+        let origin = self.controls().list.contentView().bounds().origin;
+        if self.ivars().scroll_y.replace(origin.y) != origin.y {
+            self.clear_row_hover();
+        }
+    }
+
+    fn clear_row_hover(&self) {
+        for row in &self.controls().rows {
+            let row: &NSButton = row;
+            let _: () = unsafe { msg_send![row, setHovered: false] };
+        }
     }
 
     fn controls(&self) -> &Controls {
@@ -671,6 +990,11 @@ impl HistoryPage {
                 .iter()
                 .zip(&controls.rows)
                 .find_map(|(entry, row)| self.has_focus(row).then_some(&entry.id));
+            let ids: Vec<&str> = summaries
+                .iter()
+                .map(|summary| summary.id.as_str())
+                .collect();
+            let previews = c.history_previews(&ids, PREVIEW_BYTES);
             for (index, row) in controls.rows.iter().enumerate() {
                 let summary = summaries.get(index);
                 if summary != entries.get(index) {
@@ -686,9 +1010,22 @@ impl HistoryPage {
                             (HistoryDelivery::Uncertain, _) => "结果不明",
                             _ => status,
                         };
-                        row.setTitle(&NSString::from_str(&format!("{date} · {status}")));
+                        let summary_text = preview_text(
+                            summary,
+                            previews.get(index).and_then(|preview| preview.as_deref()),
+                        );
+                        let width = row.bounds().size.width - ROW_TEXT_INSET;
+                        let preview =
+                            fit_preview(&summary_text, &NSFont::systemFontOfSize(13.), width);
+                        let meta = format!("{date} · {status}");
+                        controls.row_previews[index].setStringValue(&NSString::from_str(&preview));
+                        controls.row_metas[index].setStringValue(&NSString::from_str(&meta));
+                        let label = format!("{summary_text}，{meta}");
+                        row.setAccessibilityLabel(Some(&NSString::from_str(&label)));
                     } else {
-                        row.setTitle(ns_string!(""));
+                        controls.row_previews[index].setStringValue(ns_string!(""));
+                        controls.row_metas[index].setStringValue(ns_string!(""));
+                        row.setAccessibilityLabel(None);
                     }
                 }
                 row.setHidden(summary.is_none());
@@ -701,6 +1038,7 @@ impl HistoryPage {
                 }
             }
             *entries = summaries;
+            self.clear_row_hover();
             self.layout_rows();
         }
         controls.empty.setHidden(!entries.is_empty());
@@ -732,6 +1070,8 @@ impl HistoryPage {
             };
             if row.state() != state {
                 row.setState(state);
+                let view: &NSView = row;
+                view.setNeedsDisplay(true);
             }
             if row.isAccessibilityExpanded() != selected {
                 row.setAccessibilityExpanded(selected);
@@ -753,9 +1093,18 @@ impl HistoryPage {
                 |id| format!("应用：{id}"),
             );
             let source = entry.source.as_deref().unwrap_or("来源未知");
-            let context = NSString::from_str(&format!("{application}\n实际来源：{source}"));
+            let full_context = format!("{application}\n实际来源：{source}");
+            let width = controls.context.bounds().size.width;
+            let context = NSString::from_str(&context_text(
+                &application,
+                source,
+                &NSFont::systemFontOfSize(11.),
+                width,
+            ));
             controls.context.setStringValue(&context);
-            controls.context.setToolTip(Some(&context));
+            controls
+                .context
+                .setToolTip(Some(&NSString::from_str(&full_context)));
             controls.context.setHidden(false);
             let text = c.read_recent_dictation(&entry.id);
             controls
@@ -832,10 +1181,13 @@ impl HistoryPage {
         let controls = self.controls();
         self.ivars().clear_feedback.borrow_mut().take();
         self.ivars().entries.borrow_mut().clear();
-        for row in &controls.rows {
-            row.setTitle(ns_string!(""));
+        for (index, row) in controls.rows.iter().enumerate() {
+            controls.row_previews[index].setStringValue(ns_string!(""));
+            controls.row_metas[index].setStringValue(ns_string!(""));
+            row.setAccessibilityLabel(None);
             row.setHidden(true);
         }
+        self.clear_row_hover();
         controls.clear.setEnabled(false);
         controls.previous.setEnabled(false);
         controls.next.setEnabled(false);
@@ -882,6 +1234,7 @@ impl HistoryPage {
         if let Some(index) = index {
             let row = &controls.rows[index];
             row.scrollRectToVisible(row.bounds());
+            self.sync_scroll_hover();
         }
     }
 
@@ -935,6 +1288,119 @@ impl HistoryPage {
         if let Some(window) = self.window() {
             window.makeFirstResponder(Some(view));
             view.scrollRectToVisible(view.bounds());
+            if self.ivars().controls.get().is_some() {
+                self.sync_scroll_hover();
+            }
         }
+    }
+}
+
+impl Drop for HistoryPage {
+    fn drop(&mut self) {
+        let Some(controls) = self.ivars().controls.get() else {
+            return;
+        };
+        let clip = controls.list.contentView();
+        let observer: &AnyObject = self;
+        unsafe {
+            NSNotificationCenter::defaultCenter().removeObserver_name_object(
+                observer,
+                Some(NSViewBoundsDidChangeNotification),
+                Some(&*clip),
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn summary(text_available: bool) -> RecentDictationMetadata {
+        RecentDictationMetadata {
+            id: "id".to_owned(),
+            created_at_unix_ms: 0,
+            text_available,
+            delivery: Default::default(),
+            method: None,
+            failure_stage: None,
+            application_bundle_id: None,
+            source: None,
+        }
+    }
+
+    #[test]
+    fn preview_text_collapses_whitespace_and_falls_back_when_unavailable() {
+        assert_eq!(
+            preview_text(&summary(true), Some("  第一行\n\t第二段   尾  ")),
+            "第一行 第二段 尾"
+        );
+        assert_eq!(preview_text(&summary(true), Some(" \n\t ")), "空白正文");
+        assert_eq!(preview_text(&summary(true), Some("")), "空白正文");
+        assert_eq!(preview_text(&summary(false), Some("")), "旧版未保留正文");
+        assert_eq!(preview_text(&summary(true), None), "无法读取正文");
+        assert_eq!(preview_text(&summary(false), None), "旧版未保留正文");
+    }
+
+    fn font_attrs(font: &NSFont) -> Retained<NSDictionary<NSString, AnyObject>> {
+        unsafe { NSDictionary::<NSString, AnyObject>::from_slices(&[NSFontAttributeName], &[font]) }
+    }
+
+    #[test]
+    fn fit_preview_handles_empty_narrow_and_grapheme_boundaries() {
+        let measure = |candidate: &str| candidate.graphemes(true).count() as f64 * 10.;
+        assert_eq!(fit_preview_with("", 0., measure), "");
+        assert_eq!(fit_preview_with("abc", 30., measure), "abc");
+        assert_eq!(fit_preview_with("abc", 0., measure), "…");
+        assert_eq!(fit_preview_with("e\u{301}xy", 25., measure), "e\u{301}…");
+        assert_eq!(fit_preview_with("👨‍👩‍👧‍👦abc", 25., measure), "👨‍👩‍👧‍👦…");
+        assert_eq!(fit_preview_with("👨‍👩‍👧‍👦abc", 15., measure), "…");
+    }
+
+    #[test]
+    fn fit_preview_measures_with_appkit_font_without_splitting_graphemes() {
+        let font = NSFont::systemFontOfSize(13.);
+        let attrs = font_attrs(&font);
+        assert_eq!(fit_preview("", &font, 0.), "");
+        assert_eq!(fit_preview("短", &font, 1000.), "短");
+        assert_eq!(fit_preview("很长的一段文字", &font, 0.), "…");
+        let combining_width = attributed_width("e\u{301}…", &attrs) + 0.5;
+        assert_eq!(
+            fit_preview("e\u{301}👨‍👩‍👧‍👦", &font, combining_width),
+            "e\u{301}…"
+        );
+        let family_width = attributed_width("👨‍👩‍👧‍👦…", &attrs) + 0.5;
+        assert_eq!(fit_preview("👨‍👩‍👧‍👦abc", &font, family_width), "👨‍👩‍👧‍👦…");
+    }
+
+    #[test]
+    fn preview_text_collapses_whitespace_before_fitting() {
+        let font = NSFont::systemFontOfSize(13.);
+        let attrs = font_attrs(&font);
+        let collapsed = preview_text(&summary(true), Some("  第一行\n\t第二段   尾  "));
+        assert_eq!(collapsed, "第一行 第二段 尾");
+        let width = attributed_width("第一行…", &attrs) + 0.5;
+        assert_eq!(fit_preview(&collapsed, &font, width), "第一行…");
+    }
+
+    #[test]
+    fn context_text_truncates_each_header_line_within_compact_height() {
+        let font = NSFont::systemFontOfSize(11.);
+        let width = 244.;
+        let context = context_text(
+            &format!("应用：com.example.{}", "LongBundle".repeat(30)),
+            &"很长的来源名称".repeat(30),
+            &font,
+            width,
+        );
+        let lines: Vec<&str> = context.lines().collect();
+        assert_eq!(lines.len(), 2);
+        assert!(lines.iter().all(|line| line.ends_with('…')), "{context:?}");
+        let attrs = font_attrs(&font);
+        assert!(
+            lines
+                .iter()
+                .all(|line| attributed_width(line, &attrs) <= width)
+        );
     }
 }

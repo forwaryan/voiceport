@@ -13,7 +13,7 @@ pub(super) fn row_presentation(
     let date = NSDateFormatter::localizedStringFromDate_dateStyle_timeStyle(
         &date,
         NSDateFormatterStyle::ShortStyle,
-        NSDateFormatterStyle::MediumStyle,
+        NSDateFormatterStyle::ShortStyle,
     );
     let receipt = summary.delivery;
     let status = match (receipt.state, receipt.stopped) {

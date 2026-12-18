@@ -420,3 +420,207 @@ fn chunk_distinguishes_deleted_id_from_missing_body_and_file() {
     fs::remove_file(dir.path().join(DATABASE)).unwrap();
     assert!(store.text_chunk(id, 3, 3).is_err());
 }
+
+#[test]
+fn previews_trim_utf8_boundaries_and_report_missing_ids() {
+    let (dir, store) = profile();
+    let row = entry(&store.begin_dictation().unwrap(), "汉字🙂abc");
+    let id = row.metadata.id.clone();
+    store.flush([&row].into_iter(), &[]).unwrap();
+    assert_eq!(store.previews(&[&id], 4), vec![Some("汉".to_owned())]);
+    assert_eq!(store.previews(&[&id], 5), vec![Some("汉".to_owned())]);
+    assert_eq!(store.previews(&[&id], 6), vec![Some("汉字".to_owned())]);
+    assert_eq!(store.previews(&[&id], 9), vec![Some("汉字".to_owned())]);
+    assert_eq!(store.previews(&[&id], 10), vec![Some("汉字🙂".to_owned())]);
+    assert_eq!(
+        store.previews(&[&id], 256),
+        vec![Some("汉字🙂abc".to_owned())]
+    );
+    assert_eq!(store.previews(&["missing"], 16), vec![None]);
+    assert_eq!(
+        store.previews(&[&id, "missing"], 5),
+        vec![Some("汉".to_owned()), None]
+    );
+    store.clear().unwrap();
+    assert_eq!(store.previews(&[&id], 16), vec![None]);
+    fs::remove_file(dir.path().join(DATABASE)).unwrap();
+    assert_eq!(store.previews(&[&id], 16), vec![None]);
+}
+
+#[test]
+fn previews_collapse_whitespace_before_truncating() {
+    let (_profile, store) = profile();
+    let epoch = store.begin_dictation().unwrap();
+    let spaced = entry(&epoch, &format!("{}正文🙂", " \n\t".repeat(120)));
+    let spaced_id = spaced.metadata.id.clone();
+    let blank = entry(&epoch, &" \u{3000}\n\t".repeat(200));
+    let blank_id = blank.metadata.id.clone();
+    let near_budget = entry(
+        &epoch,
+        &format!("{}扫描正文", " ".repeat(PREVIEW_READ_BYTES - 32)),
+    );
+    let near_budget_id = near_budget.metadata.id.clone();
+    let over_budget = entry(
+        &epoch,
+        &format!("{}超限正文", " ".repeat(PREVIEW_READ_BYTES + 16)),
+    );
+    let over_budget_id = over_budget.metadata.id.clone();
+    let blank_over_budget = entry(&epoch, &" ".repeat(PREVIEW_READ_BYTES + 16));
+    let blank_over_budget_id = blank_over_budget.metadata.id.clone();
+    store
+        .flush(
+            [
+                &spaced,
+                &blank,
+                &near_budget,
+                &over_budget,
+                &blank_over_budget,
+            ]
+            .into_iter(),
+            &[],
+        )
+        .unwrap();
+    assert_eq!(
+        store.previews(&[&spaced_id], 6),
+        vec![Some("正文".to_owned())]
+    );
+    assert_eq!(
+        store.previews(&[&spaced_id], 256),
+        vec![Some("正文🙂".to_owned())]
+    );
+    assert_eq!(store.previews(&[&blank_id], 16), vec![Some(String::new())]);
+    assert_eq!(
+        store.previews(&[&near_budget_id], 16),
+        vec![Some("扫描正文".to_owned())]
+    );
+    assert_eq!(store.previews(&[&over_budget_id], 16), vec![None]);
+    assert_eq!(store.previews(&[&blank_over_budget_id], 16), vec![None]);
+    let spaced_words = entry(&epoch, "第一\u{3000}\u{3000}第二");
+    let spaced_words_id = spaced_words.metadata.id.clone();
+    store.flush([&spaced_words].into_iter(), &[]).unwrap();
+    assert_eq!(
+        store.previews(&[&spaced_words_id], 256),
+        vec![Some("第一 第二".to_owned())]
+    );
+}
+
+#[test]
+fn previews_truncate_on_grapheme_boundaries() {
+    const FAMILY: &str = "👨‍👩‍👧‍👦";
+    let (_profile, store) = profile();
+    let epoch = store.begin_dictation().unwrap();
+    let families = entry(&epoch, &FAMILY.repeat(11));
+    let families_id = families.metadata.id.clone();
+    let combining = entry(&epoch, &format!("{}e\u{301}", "a".repeat(255)));
+    let combining_id = combining.metadata.id.clone();
+    store
+        .flush([&families, &combining].into_iter(), &[])
+        .unwrap();
+    assert_eq!(
+        store.previews(&[&families_id], 256),
+        vec![Some(FAMILY.repeat(10))]
+    );
+    assert_eq!(
+        store.previews(&[&families_id], 249),
+        vec![Some(FAMILY.repeat(9))]
+    );
+    assert_eq!(
+        store.previews(&[&combining_id], 256),
+        vec![Some("a".repeat(255))]
+    );
+}
+
+#[test]
+fn previews_reject_oversized_first_grapheme() {
+    const FAMILY: &str = "👨‍👩‍👧‍👦";
+    let (_profile, store) = profile();
+    let epoch = store.begin_dictation().unwrap();
+    let combining = entry(&epoch, &format!("a{}", "\u{301}".repeat(200)));
+    let combining_id = combining.metadata.id.clone();
+    let zwj_chain = entry(&epoch, &vec!["👨"; 40].join("\u{200D}"));
+    let zwj_chain_id = zwj_chain.metadata.id.clone();
+    let family = entry(&epoch, FAMILY);
+    let family_id = family.metadata.id.clone();
+    store
+        .flush([&combining, &zwj_chain, &family].into_iter(), &[])
+        .unwrap();
+    assert_eq!(store.previews(&[&combining_id], 256), vec![None]);
+    assert_eq!(store.previews(&[&zwj_chain_id], 256), vec![None]);
+    assert_eq!(store.previews(&[&family_id], 10), vec![None]);
+}
+
+#[test]
+fn previews_do_not_split_graphemes_at_read_budget() {
+    const FAMILY: &str = "👨‍👩‍👧‍👦";
+    let (_profile, store) = profile();
+    let epoch = store.begin_dictation().unwrap();
+    let family = entry(
+        &epoch,
+        &format!("{}{FAMILY}", " ".repeat(PREVIEW_READ_BYTES - 4)),
+    );
+    let family_id = family.metadata.id.clone();
+    let combining = entry(
+        &epoch,
+        &format!("{}e\u{301}", " ".repeat(PREVIEW_READ_BYTES - 1)),
+    );
+    let combining_id = combining.metadata.id.clone();
+    let prefixed = entry(
+        &epoch,
+        &format!("ab{}{FAMILY}", " ".repeat(PREVIEW_READ_BYTES - 6)),
+    );
+    let prefixed_id = prefixed.metadata.id.clone();
+    store
+        .flush([&family, &combining, &prefixed].into_iter(), &[])
+        .unwrap();
+    assert_eq!(store.previews(&[&family_id], 256), vec![None]);
+    assert_eq!(store.previews(&[&combining_id], 256), vec![None]);
+    assert_eq!(
+        store.previews(&[&prefixed_id], 256),
+        vec![Some("ab".to_owned())]
+    );
+}
+
+#[test]
+fn previews_stop_at_read_budget() {
+    let (_profile, store) = profile();
+    let epoch = store.begin_dictation().unwrap();
+    let after_incomplete = entry(
+        &epoch,
+        &format!("前文{}🙂后文", " ".repeat(PREVIEW_READ_BYTES - 8)),
+    );
+    let after_incomplete_id = after_incomplete.metadata.id.clone();
+    let only_incomplete = entry(
+        &epoch,
+        &format!("{}🙂后文", " ".repeat(PREVIEW_READ_BYTES - 2)),
+    );
+    let only_incomplete_id = only_incomplete.metadata.id.clone();
+    store
+        .flush([&after_incomplete, &only_incomplete].into_iter(), &[])
+        .unwrap();
+    assert_eq!(
+        store.previews(&[&after_incomplete_id], 256),
+        vec![Some("前文".to_owned())]
+    );
+    assert_eq!(store.previews(&[&only_incomplete_id], 256), vec![None]);
+}
+
+#[test]
+fn previews_handle_long_single_grapheme_clusters_quickly() {
+    let (_profile, store) = profile();
+    let epoch = store.begin_dictation().unwrap();
+    let combining = entry(&epoch, &format!("a{}", "\u{301}".repeat(32_768)));
+    let combining_id = combining.metadata.id.clone();
+    let zwj_chain = entry(&epoch, &vec!["👨"; 8_000].join("\u{200D}"));
+    let zwj_chain_id = zwj_chain.metadata.id.clone();
+    store
+        .flush([&combining, &zwj_chain].into_iter(), &[])
+        .unwrap();
+    let started = std::time::Instant::now();
+    assert_eq!(store.previews(&[&combining_id], 256), vec![None]);
+    assert_eq!(store.previews(&[&zwj_chain_id], 256), vec![None]);
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(1),
+        "long single grapheme previews took {:?}",
+        started.elapsed()
+    );
+}
