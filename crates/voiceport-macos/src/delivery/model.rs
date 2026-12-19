@@ -1020,6 +1020,11 @@ pub trait TerminalTarget {
     fn idle(&mut self) -> Result<(), Failure> {
         self.current()
     }
+    /// Revalidate and wait if the original insertion point is still settling.
+    fn ready(&mut self) -> Result<bool, Failure> {
+        self.current()?;
+        Ok(true)
+    }
     /// Revalidates for each Unicode event chunk. No Delete or Return events.
     fn post(&mut self, text: &str) -> Result<(), Failure>;
     fn end(&mut self);
@@ -1040,6 +1045,9 @@ impl<T: TerminalTarget + ?Sized> TerminalTarget for Box<T> {
     }
     fn idle(&mut self) -> Result<(), Failure> {
         (**self).idle()
+    }
+    fn ready(&mut self) -> Result<bool, Failure> {
+        (**self).ready()
     }
     fn post(&mut self, text: &str) -> Result<(), Failure> {
         (**self).post(text)
@@ -1188,7 +1196,9 @@ impl<T: TerminalTarget> Terminal<T> {
                 self.target.idle()?;
                 return Ok(false);
             }
-            self.check()?;
+            if !self.target.ready()? {
+                return Ok(false);
+            }
             if let Some(chunk) = self.pending.pop_front() {
                 self.last_check = DeliveryCheck::Submission;
                 self.receipt.attempting();

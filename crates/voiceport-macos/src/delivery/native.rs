@@ -955,7 +955,7 @@ fn captured_target(
     };
     // The explicit action takes its initial selection snapshot in the owned
     // span or keyboard session. Do not read a second, replaceable baseline here.
-    if !repaste {
+    let initial = if !repaste {
         let initial = target.read()?;
         // A validated empty snapshot necessarily has a 0/0 selection. Drafts
         // and selected text keep the normal final-only web keyboard readback.
@@ -972,7 +972,10 @@ fn captured_target(
                 KeyboardPacing::Chunked,
             ));
         }
-    }
+        Some(initial)
+    } else {
+        None
+    };
     if target.field != OrcaField::Editor {
         // Record the branch already taken. Revalidations must neither change
         // the capture evidence nor perform an extra AX query for diagnostics.
@@ -991,10 +994,13 @@ fn captured_target(
                 },
             }
         };
+        let expected = initial.filter(|_| target.field == OrcaField::Terminal);
         let mut terminal = OrcaTerminal {
             target,
             route,
             comparison: None,
+            expected,
+            pending: None,
             sent: String::new(),
             echoed: false,
         };
@@ -1524,6 +1530,8 @@ fn selection_range(value: &OwnedCf) -> Result<TextRange, Failure> {
 }
 
 impl NativeTarget {
+    // AX reads text and range independently. The caller must check that they
+    // form a valid pair before using the snapshot for any write.
     fn raw_snapshot(&self) -> Result<Snapshot, Failure> {
         self.validate()?;
         let require_empty = self
@@ -1717,6 +1725,9 @@ struct OrcaTerminal {
     target: NativeTarget,
     route: DeliveryRoute,
     comparison: Option<(SnapshotComparison, Option<usize>)>,
+    // Explicit terminals pin the last matching snapshot and one outstanding edit.
+    expected: Option<Snapshot>,
+    pending: Option<(Snapshot, Instant)>,
     sent: String,
     echoed: bool,
 }
@@ -1735,16 +1746,76 @@ impl TerminalTarget for OrcaTerminal {
     }
 
     fn current(&mut self) -> Result<(), Failure> {
+        self.ready().map(|_| ())
+    }
+
+    fn ready(&mut self) -> Result<bool, Failure> {
         self.target
             .monitor
             .as_ref()
             .ok_or(Failure::Monitor)?
             .check("terminal")?;
-        let snapshot = self.target.read()?;
+        let snapshot = if self.pending.is_some() {
+            self.target.raw_snapshot()?
+        } else {
+            self.target.read()?
+        };
         self.target.check_field()?;
+        if let Some(before) = &self.expected {
+            let comparison = snapshot.compared_with(before);
+            let unchanged = comparison == SnapshotComparison::Unchanged;
+            if let Some((next, deadline)) = &self.pending {
+                let timed_out = Instant::now() >= *deadline;
+                let exact = snapshot == *next;
+                let text_matched = snapshot.text == next.text;
+                // AX may mix old and new attributes. An exact mix can wait
+                // even if that range would split a scalar in the sampled text.
+                let waiting = unchanged
+                    || (text_matched && snapshot.selection == before.selection)
+                    || (comparison == SnapshotComparison::SelectionChanged
+                        && snapshot.selection == next.selection);
+                if exact || !waiting {
+                    model::byte_range(&snapshot.text, snapshot.selection)
+                        .ok_or(Failure::Selection)?;
+                }
+                if exact {
+                    if timed_out {
+                        self.comparison = Some((SnapshotComparison::Matched, None));
+                        return Err(Failure::ReadbackTimeout);
+                    }
+                    if let Some(pin) = self.target.shortcut() {
+                        pin.confirmed(snapshot.selection);
+                    }
+                    self.expected = Some(snapshot);
+                    self.pending = None;
+                    return Ok(true);
+                }
+                if waiting && !timed_out {
+                    return Ok(false);
+                }
+                self.comparison = Some((
+                    if text_matched && !unchanged {
+                        SnapshotComparison::TextMatchedSelectionDiffers
+                    } else {
+                        comparison
+                    },
+                    None,
+                ));
+                return Err(if waiting {
+                    Failure::ReadbackTimeout
+                } else {
+                    Failure::Ownership
+                });
+            }
+            if !unchanged {
+                self.comparison = Some((comparison, None));
+                return Err(Failure::Ownership);
+            }
+            return Ok(true);
+        }
         // An unmarked xterm helper can stay empty. If a field does echo, it
         // must retain exactly our prefix with the caret at its end from then on.
-        if !self.allows_preview() && (self.echoed || !snapshot.text.is_empty()) {
+        if self.echoed || !snapshot.text.is_empty() {
             if snapshot.text != self.sent
                 || snapshot.selection.length != 0
                 || snapshot.selection.location != self.sent.encode_utf16().count()
@@ -1765,7 +1836,7 @@ impl TerminalTarget for OrcaTerminal {
             }
             self.echoed = true;
         }
-        Ok(())
+        Ok(true)
     }
 
     fn idle(&mut self) -> Result<(), Failure> {
@@ -1794,13 +1865,25 @@ impl TerminalTarget for OrcaTerminal {
     }
 
     fn post(&mut self, raw: &str) -> Result<(), Failure> {
-        self.current()?;
+        if !self.ready()? {
+            return Err(Failure::ReadbackTimeout);
+        }
+        let mut next = self.expected.clone();
+        if let Some(next) = &mut next {
+            let bytes = model::byte_range(&next.text, next.selection).ok_or(Failure::Selection)?;
+            next.text.replace_range(bytes, raw);
+            next.selection.location += raw.encode_utf16().count();
+            next.selection.length = 0;
+        }
         self.post_events(raw)?;
-        // Terminal transport has no readback guarantee. Keep its own echo checks.
         if let Some(pin) = self.target.shortcut() {
             pin.submitted();
         }
-        if !self.allows_preview() {
+        // This snapshot only guards continuation. Posting does not establish
+        // that the terminal or its program received the event.
+        if let Some(next) = next {
+            self.pending = Some((next, Instant::now() + READBACK_TIMEOUT));
+        } else {
             self.sent.push_str(raw);
         }
         Ok(())
