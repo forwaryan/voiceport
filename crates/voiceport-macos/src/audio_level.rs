@@ -15,6 +15,9 @@ use std::{
     },
     time::{Duration, Instant},
 };
+use voiceport_control::trace::operations::{
+    self, Outcome as TraceOutcome, Reason as TraceReason, Stage as TraceStage,
+};
 
 const DURATION: Duration = Duration::from_secs(10);
 const STALE: Duration = Duration::from_millis(500);
@@ -149,7 +152,7 @@ impl End {
 const CANCELLED: u8 = 1;
 const REVALIDATED: u8 = 2;
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum Stage {
     #[default]
     Opening,
@@ -177,6 +180,40 @@ struct Meter {
 struct JobState {
     flags: AtomicU8,
     meter: Mutex<Meter>,
+    trace: Option<operations::Trace>,
+    ended: std::sync::atomic::AtomicBool,
+}
+
+fn trace_stage(stage: Stage) -> TraceStage {
+    match stage {
+        Stage::Opening => TraceStage::Opening,
+        Stage::Admitting => TraceStage::Admitting,
+        Stage::CheckingInput => TraceStage::CheckingInput,
+    }
+}
+
+fn trace_stage_name(name: &str) -> TraceStage {
+    match name {
+        "opening" => TraceStage::Opening,
+        "admitting" => TraceStage::Admitting,
+        "checking_input" => TraceStage::CheckingInput,
+        _ => TraceStage::Working,
+    }
+}
+
+fn trace_reason(reason: &str) -> TraceReason {
+    match reason {
+        "permission_denied" => TraceReason::PermissionDenied,
+        "timeout" => TraceReason::Timeout,
+        "disconnected" => TraceReason::Disconnected,
+        "reconfigured" => TraceReason::Reconfigured,
+        "engine_stopped" => TraceReason::EngineStopped,
+        "format_changed" => TraceReason::FormatChanged,
+        "input_unverified" => TraceReason::InputUnverified,
+        "input_unavailable" => TraceReason::InputUnavailable,
+        "worker_ended" => TraceReason::WorkerEnded,
+        _ => TraceReason::Unknown,
+    }
 }
 
 impl JobState {
@@ -191,9 +228,14 @@ impl JobState {
     fn mark_revalidated(&self) {
         // Publish success and cancel through the same atomic so that stopping
         // a job can take a final snapshot without racing a later publication.
-        let _ = self
+        if self
             .flags
-            .compare_exchange(0, REVALIDATED, Ordering::AcqRel, Ordering::Acquire);
+            .compare_exchange(0, REVALIDATED, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+            && let Some(trace) = &self.trace
+        {
+            trace.stage(TraceStage::Revalidated, None, None);
+        }
     }
 
     fn cancel(&self) -> bool {
@@ -210,12 +252,47 @@ impl JobState {
         if let Ok(mut meter) = self.meter.lock()
             && !self.cancelled()
         {
+            let changed = meter.stage != stage;
             meter.stage = stage;
             meter.reading = route.map(|route| Reading {
                 route,
                 sample: Sample::Waiting,
             });
+            drop(meter);
+            if changed && let Some(trace) = &self.trace {
+                trace.stage(trace_stage(stage), None, None);
+            }
         }
+    }
+
+    fn finish(
+        &self,
+        outcome: TraceOutcome,
+        stage: Option<TraceStage>,
+        reason: Option<TraceReason>,
+    ) {
+        if let Some(trace) = &self.trace {
+            if !self.ended.swap(true, Ordering::AcqRel) {
+                trace.finished(outcome, stage, reason, None);
+            }
+        } else {
+            self.ended.store(true, Ordering::Release);
+        }
+    }
+
+    fn finish_end(&self, end: &End) {
+        match &end.fault {
+            Some(fault) => self.finish(
+                TraceOutcome::Failed,
+                Some(trace_stage_name(fault.stage)),
+                Some(trace_reason(fault.reason)),
+            ),
+            None => self.finish(TraceOutcome::Completed, Some(TraceStage::Ready), None),
+        }
+    }
+
+    fn finished(&self) -> bool {
+        self.ended.load(Ordering::Acquire)
     }
 
     fn observe(&self, buffer: &AVAudioPCMBuffer) {
@@ -408,9 +485,21 @@ pub(crate) struct Job {
 }
 
 impl Job {
+    #[cfg(test)]
     pub fn start(lane: &Lane, preferred: Option<String>) -> Result<Self, String> {
+        Self::start_with_trace(lane, preferred, None)
+    }
+
+    pub(crate) fn start_with_trace(
+        lane: &Lane,
+        preferred: Option<String>,
+        trace: Option<operations::Trace>,
+    ) -> Result<Self, String> {
         let (done, result) = mpsc::sync_channel(1);
-        let state = Arc::new(JobState::default());
+        let state = Arc::new(JobState {
+            trace,
+            ..JobState::default()
+        });
         let status = Arc::new(Mutex::new(None));
         let snapshot = status.clone();
         let worker_state = state.clone();
@@ -451,7 +540,15 @@ impl Job {
     }
 
     pub fn stop(&self) -> (bool, Option<(Reading, Instant)>) {
-        self.state.stop()
+        let result = self.state.stop();
+        if !self.state.finished() {
+            self.state.finish(
+                TraceOutcome::Cancelled,
+                Some(TraceStage::Stopping),
+                Some(TraceReason::Cancelled),
+            );
+        }
+        result
     }
 
     pub fn reading(&self) -> Option<Reading> {
@@ -468,13 +565,18 @@ impl Job {
 
     pub fn status(&mut self, now: Instant) -> Result<Option<String>, End> {
         match self.result.try_recv() {
-            Ok(end) => return Err(end),
+            Ok(end) => {
+                self.state.finish_end(&end);
+                return Err(end);
+            }
             Err(TryRecvError::Disconnected) => {
-                return Err(End::fault(
+                let end = End::fault(
                     self.state.stage().name(),
                     "worker_ended",
                     "麦克风测试已结束。",
-                ));
+                );
+                self.state.finish_end(&end);
+                return Err(end);
             }
             Err(TryRecvError::Empty) => {}
         }
@@ -499,7 +601,9 @@ impl Job {
                 self.state.cancel();
                 reservation.release();
             }
-            return Err(End::fault(stage.name(), "timeout", "等待麦克风测试超时。"));
+            let end = End::fault(stage.name(), "timeout", "等待麦克风测试超时。");
+            self.state.finish_end(&end);
+            return Err(end);
         }
         Ok(None)
     }

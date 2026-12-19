@@ -20,6 +20,9 @@ use std::{
         mpsc::{self, Receiver, TryRecvError},
     },
 };
+use voiceport_control::trace::operations::{
+    self, Operation, Outcome, Reason, Route, Stage, TraceId,
+};
 use voiceport_core::{
     CancellationToken, TranscriptionClient,
     audio::{MAXIMUM_AUDIO_BYTES, MAXIMUM_LOCAL_FILES},
@@ -37,6 +40,18 @@ pub(crate) enum Destination {
     ChatGpt,
     Http { origin: String, loopback: bool },
     ExternalProgram,
+}
+
+fn destination_route(destination: &Destination) -> Route {
+    match destination {
+        Destination::OnDevice => Route::OnDevice,
+        Destination::ChatGpt => Route::ChatGpt,
+        Destination::Http { loopback: true, .. } => Route::HttpLoopback,
+        Destination::Http {
+            loopback: false, ..
+        } => Route::HttpRemote,
+        Destination::ExternalProgram => Route::ExternalProgram,
+    }
 }
 
 impl Destination {
@@ -82,6 +97,7 @@ pub(crate) enum State {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub(crate) struct Status {
     pub operation: String,
+    pub trace_id: TraceId,
     pub generation: u64,
     pub state: State,
     #[serde(flatten)]
@@ -772,14 +788,27 @@ fn check_cancel(cancel: &CancellationToken) -> Result<(), Error> {
 }
 
 type WorkResult = (Result<FileTranscript, Error>, Option<Input>);
+type WorkCompletion = (WorkResult, bool);
 
 struct Active {
     status: Status,
     batch_row: Option<usize>,
-    receiver: Receiver<(u64, WorkResult)>,
-    completion: Option<WorkResult>,
+    receiver: Receiver<(u64, WorkCompletion)>,
+    completion: Option<WorkCompletion>,
     cancel: CancellationToken,
     custody: Custody,
+    trace: operations::Trace,
+    cancel_traced: bool,
+    cleanup_traced: bool,
+    finished_traced: bool,
+}
+impl Active {
+    fn finish(&mut self, outcome: Outcome, stage: Option<Stage>, reason: Option<Reason>) {
+        if !self.finished_traced {
+            self.trace.finished(outcome, stage, reason, None);
+            self.finished_traced = true;
+        }
+    }
 }
 
 struct Completed {
@@ -787,6 +816,7 @@ struct Completed {
     transcript: Option<FileTranscript>,
     exported: bool,
     retry_input: Option<Input>,
+    trace: operations::Trace,
 }
 
 #[derive(Default)]
@@ -797,11 +827,16 @@ pub(crate) struct Jobs {
     completed: VecDeque<Completed>,
     page_operation: Option<String>,
     page_batch: [Option<Completed>; MAXIMUM_LOCAL_FILES],
+    journal: Option<operations::Journal>,
     #[cfg(any(test, debug_assertions))]
     transcriber: Option<Transcriber>,
 }
 
 impl Jobs {
+    pub(crate) fn bind_operations(&mut self, journal: operations::Journal) {
+        self.journal = Some(journal);
+    }
+
     pub(crate) fn busy(&self) -> bool {
         self.has_active() || self.batch_pending
     }
@@ -872,8 +907,17 @@ impl Jobs {
             });
         }
         let generation = self.generation.checked_add(1).ok_or(TRANSCRIPTION)?;
+        let route = destination_route(&plan.target.destination);
+        let trace = operations::Trace::start(
+            self.journal.clone(),
+            Operation::FileTranscription,
+            Some(route),
+            Some(1),
+        );
+        trace.stage(Stage::Preparing, None, None);
         let status = Status {
             operation: uuid::Uuid::new_v4().to_string(),
+            trace_id: trace.id(),
             generation,
             state: State::Working,
             target: plan.target.clone(),
@@ -895,10 +939,12 @@ impl Jobs {
         };
         #[cfg(any(test, debug_assertions))]
         let transcriber = self.transcriber.unwrap_or(transcriber);
-        std::thread::Builder::new()
+        let worker_trace = trace.clone();
+        let spawned = std::thread::Builder::new()
             .name("voiceport-file-transcription".into())
             .spawn(move || {
-                let result = std::panic::catch_unwind(|| {
+                worker_trace.stage(Stage::Working, None, None);
+                let (result, panicked) = match std::panic::catch_unwind(|| {
                     let mut opened = None;
                     let result = work.execute(
                         || {
@@ -921,11 +967,16 @@ impl Jobs {
                         None
                     };
                     (result, retry_input)
-                })
-                .unwrap_or((Err(TRANSCRIPTION), None));
-                let _ = sender.send((generation, result));
-            })
-            .map_err(|_| TRANSCRIPTION)?;
+                }) {
+                    Ok(result) => (result, false),
+                    Err(_) => ((Err(TRANSCRIPTION), None), true),
+                };
+                let _ = sender.send((generation, (result, panicked)));
+            });
+        if spawned.is_err() {
+            trace.finished(Outcome::Failed, None, Some(Reason::ThreadStartFailed), None);
+            return Err(TRANSCRIPTION);
+        }
         self.generation = generation;
         self.active = Some(Active {
             status: status.clone(),
@@ -934,6 +985,10 @@ impl Jobs {
             completion: None,
             cancel,
             custody,
+            trace,
+            cancel_traced: false,
+            cleanup_traced: false,
+            finished_traced: false,
         });
         Ok(status)
     }
@@ -944,23 +999,34 @@ impl Jobs {
         };
         if active.completion.is_none() {
             active.completion = match active.receiver.try_recv() {
-                Ok((generation, result)) if generation == active.status.generation => Some(result),
+                Ok((generation, completion)) if generation == active.status.generation => {
+                    Some(completion)
+                }
                 Ok(_) | Err(TryRecvError::Empty) => None,
-                Err(TryRecvError::Disconnected) => Some((Err(TRANSCRIPTION), None)),
+                Err(TryRecvError::Disconnected) => Some(((Err(TRANSCRIPTION), None), false)),
             };
         }
         if active.completion.is_none() {
             return;
         }
         if active.custody.unresolved() {
+            if !active.cleanup_traced && !active.finished_traced {
+                active.trace.stage_reason(
+                    Stage::CleanupPending,
+                    None,
+                    None,
+                    Some(Reason::CleanupPending),
+                );
+                active.cleanup_traced = true;
+            }
             active.status.error = Some(CLEANUP);
             return;
         }
         let Some(mut active) = self.active.take() else {
             return;
         };
-        let (result, retry_input) = if active.cancel.is_cancelled() {
-            (Err(CANCELLED), None)
+        let ((result, retry_input), panicked) = if active.cancel.is_cancelled() {
+            ((Err(CANCELLED), None), false)
         } else {
             active.completion.take().expect("settled job")
         };
@@ -968,15 +1034,33 @@ impl Jobs {
             Ok(transcript) => {
                 active.status.state = State::Ready;
                 active.status.error = None;
+                active.finish(Outcome::Completed, Some(Stage::Ready), None);
                 Some(transcript)
             }
             Err(error) => {
-                active.status.state = if error == CANCELLED {
+                let cancelled = error == CANCELLED;
+                let reason = if cancelled {
+                    Reason::Cancelled
+                } else if panicked {
+                    Reason::ThreadPanicked
+                } else {
+                    operations::file_error_reason(error.code)
+                };
+                active.status.state = if cancelled {
                     State::Cancelled
                 } else {
                     State::Failed
                 };
                 active.status.error = Some(error);
+                active.finish(
+                    if cancelled {
+                        Outcome::Cancelled
+                    } else {
+                        Outcome::Failed
+                    },
+                    None,
+                    Some(reason),
+                );
                 None
             }
         };
@@ -985,6 +1069,7 @@ impl Jobs {
             transcript,
             exported: false,
             retry_input,
+            trace: active.trace,
         };
         if let Some(row) = active.batch_row {
             self.page_batch[row] = Some(completed);
@@ -1053,6 +1138,10 @@ impl Jobs {
             } else {
                 active.status.state = State::Cancelling;
                 active.cancel.cancel();
+                if !active.cancel_traced {
+                    active.trace.stage(Stage::Cancelling, None, None);
+                    active.cancel_traced = true;
+                }
             }
             self.poll();
         }
@@ -1061,10 +1150,27 @@ impl Jobs {
 
     pub(crate) fn cancel_for_shutdown(&mut self) {
         self.batch_pending = false;
-        if let Some(active) = &self.active {
+        if let Some(active) = &mut self.active {
+            active.status.state = State::Cancelling;
             active.cancel.cancel();
+            if !active.cancel_traced {
+                active.trace.stage(Stage::Cancelling, None, None);
+                active.cancel_traced = true;
+            }
             if active.completion.is_some() && active.custody.unresolved() {
+                if !active.cleanup_traced && !active.finished_traced {
+                    active.trace.stage_reason(
+                        Stage::CleanupPending,
+                        None,
+                        None,
+                        Some(Reason::CleanupPending),
+                    );
+                    active.cleanup_traced = true;
+                }
                 active.custody.observe_once();
+                active.finish(Outcome::CleanupPending, None, Some(Reason::CleanupPending));
+            } else {
+                active.finish(Outcome::Cancelled, None, Some(Reason::Shutdown));
             }
         }
     }
@@ -1096,18 +1202,29 @@ impl Jobs {
         format: ExportFormat,
     ) -> Result<(), Error> {
         self.status(operation)?;
-        let Some(Completed {
-            transcript: Some(result),
-            exported,
-            ..
-        }) = self.completed_mut(operation)
-        else {
+        let Some(job) = self.completed_mut(operation) else {
+            return Err(MISSING);
+        };
+        let Some(result) = job.transcript.as_ref() else {
+            job.trace
+                .exported(false, Outcome::Failed, Some(Reason::InvalidState));
             return Err(Error::new("invalid_state", "转写结果尚不可导出。"));
         };
-        export::save(path, format, result)
-            .map_err(|error| Error::new(error.code(), error.message()))?;
-        *exported = true;
-        Ok(())
+        match export::save(path, format, result) {
+            Ok(()) => {
+                job.exported = true;
+                job.trace.exported(false, Outcome::Completed, None);
+                Ok(())
+            }
+            Err(error) => {
+                job.trace.exported(
+                    false,
+                    Outcome::Failed,
+                    Some(operations::file_error_reason(error.code())),
+                );
+                Err(Error::new(error.code(), error.message()))
+            }
+        }
     }
 
     pub(crate) fn export_batch<'a>(
@@ -1122,6 +1239,14 @@ impl Jobs {
                 let result = job.transcript.as_ref()?;
                 let outcome = export::save_in_directory(directory, format, source, result);
                 job.exported |= outcome.is_ok();
+                let (trace_outcome, reason) = match &outcome {
+                    Ok(_) => (Outcome::Completed, None),
+                    Err(error) => (
+                        Outcome::Failed,
+                        Some(operations::file_error_reason(error.code())),
+                    ),
+                };
+                job.trace.exported(true, trace_outcome, reason);
                 Some(outcome)
             })
             .collect()

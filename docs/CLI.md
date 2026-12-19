@@ -90,6 +90,8 @@ voiceport --json sources probe-cancel OPERATION
 
 在工作台展开「投递详情」，或从 `status.data.input.trace.trace_id` 取得最近一次 GUI Trace ID。执行 `voiceport --json --socket ABSOLUTE_SOCKET dictation trace TRACE_ID` 导出本机保留的结构化事件，App 可以处于退出状态。`not_found` 表示这个实例的留存范围内无匹配记录。`dictation result` 仍用于显式取回 CLI 听写正文。按同一 `generation` 找最后一条已结算的 `delivery`，从 `route` 看选路依据，从 `progress` 看分段投递的 UTF-16 单元数。缺项保留未知，终端提交后仍须核对接收效果。[留存、阶段解释和复现流程](OPERATION_TRACE.md)
 
+文件转写、来源测试、麦克风电平测试、手工选择复制和 Windows 听写/托盘写入同一诊断目录的 `operations.jsonl`；`file status` 的 `data.trace_id`、`sources probe-result` 的 `data.trace_id`、`microphone status` 的 `data.test.trace_id` / `observed_trace_id` 给出对应 ID。不区分类型时执行 `voiceport --json trace TRACE_ID`：macOS 依次查找操作、听写和更新日记，返回 `data.kind`、`data.start_retained`（听写保留 `trigger_retained`）与 `data.events`；Windows 桌面读取默认实例操作日记。只保留固定枚举、计数和关联 ID，不记录正文、剪贴板、文件名或设备信息。
+
 ## 已识别但未输入
 
 先用同一 `--socket` 读取 `status`，核对 `bundle_path`、PID 和 `permissions`，然后查看 `input.gui_receipt` 的 `session`、`generation`、转写和投递状态。`input.automatic` 与 `input.start` 仍用于检查设置和启动路径。旧版 App 可能缺少 `gui_receipt`，旧 `input.method` 和 `input.failure_stage` 可能沿用此前一轮的值。需要展示设置时用 `app show --settings`。CLI 听写始终为 `delivery:"none"`。

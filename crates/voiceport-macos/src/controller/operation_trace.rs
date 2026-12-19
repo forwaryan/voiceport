@@ -214,3 +214,42 @@ mod tests {
         assert_eq!(journal.query(adjacent).unwrap().events.len(), 1);
     }
 }
+
+#[cfg(test)]
+mod operations_tests {
+    #[test]
+    fn manual_copy_records_its_fixed_route_without_text_or_clipboard() {
+        use std::os::unix::fs::PermissionsExt;
+        use voiceport_control::trace::operations::{
+            CopyRoute, Event, Journal, Operation, Outcome as OperationOutcome,
+        };
+        let scope = tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir_in("/private/tmp")
+            .unwrap();
+        let socket = scope.path().join("control.sock");
+        let journal = Journal::for_socket_in(&socket, &scope.path().join("diagnostics"));
+        let mut controller = crate::controller::Controller::new();
+        controller.bind_operation_journal(journal.clone());
+        controller.record_manual_copy(CopyRoute::DictationPage);
+        let records = journal.records().unwrap();
+        assert_eq!(records.len(), 2);
+        assert!(
+            records
+                .iter()
+                .all(|row| row.operation == Operation::ManualCopy)
+        );
+        assert!(matches!(records[0].event, Event::Started { .. }));
+        assert!(matches!(
+            records[1].event,
+            Event::Copy {
+                route: CopyRoute::DictationPage,
+                outcome: OperationOutcome::Completed,
+                reason: None,
+                source: None,
+            }
+        ));
+        let saved = std::fs::read_to_string(journal.current_path()).unwrap();
+        assert!(!saved.contains("PRIVATE"));
+    }
+}

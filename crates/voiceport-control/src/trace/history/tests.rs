@@ -229,3 +229,84 @@ fn update_history_exposes_lookup_reason_and_route() {
     assert_eq!(download_entry.target, Some("release"));
     assert!(download_entry.failed);
 }
+
+#[test]
+fn operations_history_aggregates_fixed_stage_reason_and_route() {
+    let (dir, socket) = scope();
+    let journal =
+        crate::trace::operations::Journal::for_socket_in(&socket, &dir.path().join("diagnostics"));
+    use crate::trace::operations::{
+        CopyRoute, Counts, Event as OperationEvent, Operation, Outcome as OperationOutcome,
+        Reason as OperationReason, Route, Stage,
+    };
+    let file = crate::trace::operations::Trace::start(
+        Some(journal.clone()),
+        Operation::FileTranscription,
+        Some(Route::OnDevice),
+        Some(2),
+    );
+    file.stage(Stage::Working, None, None);
+    file.exported(
+        true,
+        OperationOutcome::Failed,
+        Some(OperationReason::ExportError),
+    );
+    file.finished(
+        OperationOutcome::Completed,
+        None,
+        None,
+        Some(Counts {
+            total: 2,
+            passed: 1,
+            failed: 1,
+            ..Counts::default()
+        }),
+    );
+    let copy = crate::trace::operations::Trace::copy(
+        Some(journal.clone()),
+        CopyRoute::DictationPage,
+        Some(file.id()),
+    );
+    let probe = crate::trace::operations::Trace::start(
+        Some(journal.clone()),
+        Operation::SourceTest,
+        Some(Route::HttpLoopback),
+        Some(3),
+    );
+    probe.record(OperationEvent::Probe {
+        route: Route::PluginHttp,
+        outcome: OperationOutcome::TimedOut,
+        reason: Some(OperationReason::ProbeFailed),
+    });
+    probe.finished(
+        OperationOutcome::TimedOut,
+        Some(Stage::Probing),
+        Some(OperationReason::Timeout),
+        None,
+    );
+    let entries = operations(&journal.records().unwrap());
+    assert_eq!(entries.len(), 3);
+    assert_eq!(entries[0].trace_id, probe.id());
+    let file_entry = entries.iter().find(|e| e.trace_id == file.id()).unwrap();
+    assert_eq!(file_entry.kind, "operations");
+    assert_eq!(file_entry.operation, "file_transcription");
+    assert!(file_entry.started_unix_ms.is_some());
+    assert_eq!(file_entry.stage, "finished");
+    assert_eq!(file_entry.outcome, "completed");
+    assert!(!file_entry.failed);
+    assert_eq!(file_entry.reason, None);
+    assert_eq!(file_entry.target, Some("on_device"));
+    let copy_entry = entries.iter().find(|e| e.trace_id == copy.id()).unwrap();
+    assert_eq!(copy_entry.operation, "manual_copy");
+    assert_eq!(copy_entry.stage, "copied");
+    assert_eq!(copy_entry.outcome, "completed");
+    assert_eq!(copy_entry.target, Some("dictation_page"));
+    assert!(!copy_entry.failed);
+    let probe_entry = entries.iter().find(|e| e.trace_id == probe.id()).unwrap();
+    assert_eq!(probe_entry.operation, "source_test");
+    assert_eq!(probe_entry.stage, "probing");
+    assert_eq!(probe_entry.outcome, "timed_out");
+    assert_eq!(probe_entry.reason, Some("timeout"));
+    assert_eq!(probe_entry.target, Some("plugin_http"));
+    assert!(probe_entry.failed);
+}

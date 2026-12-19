@@ -1674,6 +1674,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tokio-util",
+ "voiceport-control",
  "voiceport-core",
  "windows-sys 0.61.2",
 ]
