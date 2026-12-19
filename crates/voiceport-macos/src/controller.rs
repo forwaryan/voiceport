@@ -1039,6 +1039,15 @@ impl Controller {
     }
 
     fn cancel_capture(&mut self, outcome: TraceOutcome) {
+        // An opening capture may still be blocked in the native input-node call.
+        // Cancel its activity and abandon the shared audio slot on drop so an
+        // early shortcut release, toggle stop or explicit cancel cannot pin the
+        // slot until the late worker returns; the late return is ignored.
+        if let Some(capture) = self.capture.as_mut()
+            && capture.opening()
+        {
+            capture.abandon();
+        }
         if self.capture.take().is_some() {
             self.seal_gui_capture(Some(CaptureDiagnostics::default()), outcome);
         }
@@ -2865,6 +2874,7 @@ impl Controller {
                 initial_frames,
                 meter,
             } if opening => {
+                capture.mark_started();
                 capture.initial_frames = initial_frames;
                 capture.meter = meter;
                 self.capture_route = Some(route);

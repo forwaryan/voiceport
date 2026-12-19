@@ -257,6 +257,7 @@ pub(crate) struct Capture {
     input_lost: Arc<AtomicBool>,
     reservation: Reservation,
     abandon: bool,
+    opening: bool,
 }
 
 impl Capture {
@@ -299,6 +300,7 @@ impl Capture {
             input_lost,
             reservation,
             abandon: false,
+            opening: true,
         })
     }
 
@@ -310,6 +312,14 @@ impl Capture {
         self.activity
             .0
             .store(Activity::CANCELLED, Ordering::Release);
+    }
+
+    pub fn opening(&self) -> bool {
+        self.opening
+    }
+
+    pub fn mark_started(&mut self) {
+        self.opening = false;
     }
 
     pub fn commit(&self) -> Result<(), String> {
