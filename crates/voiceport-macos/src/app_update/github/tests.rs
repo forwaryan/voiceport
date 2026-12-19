@@ -325,7 +325,7 @@ async fn recovery_resolver_only_falls_back_for_connection_failures() {
             fixture_with_resolver(Some(VALID), VALID, TOTAL, Some(ResolverFailure(code))).await;
         eprintln!("resolver code={code}, API requests={}", paths.len());
         if matches!(code, libc::EACCES | libc::EINVAL) {
-            assert_eq!(result, Err(PublicError::Response));
+            assert_eq!(result, Err(PublicError::Transport));
             assert!(paths.is_empty());
             assert_eq!(progress.attempt, 1);
         } else if result.as_deref() != Ok(b"12345678".as_slice())
@@ -359,7 +359,7 @@ async fn recovery_does_not_retry_a_rejected_tls_handshake() {
         .unwrap();
     let result = download_public(&client, &url, &url, 8, &progress, TOTAL).await;
     server.await.unwrap();
-    assert_eq!(result, Err(PublicError::Response));
+    assert_eq!(result, Err(PublicError::Transport));
     assert_eq!(progress.snapshot().attempt, 1);
 }
 
@@ -982,6 +982,11 @@ fn distinct_public_and_missing_cli_failures_do_not_report_a_version() {
             LookupFailure::HttpStatus,
         ),
         (
+            PublicError::Transport,
+            "无法连接 GitHub 或代理",
+            LookupFailure::Network,
+        ),
+        (
             PublicError::Response,
             "异常的发布响应",
             LookupFailure::Parse,
@@ -991,4 +996,29 @@ fn distinct_public_and_missing_cli_failures_do_not_report_a_version() {
         assert!(error.message.contains(message), "{}", error.message);
         assert_eq!(error.code, code, "{failure:?}");
     }
+}
+
+#[tokio::test]
+async fn transport_failures_are_network_failures_not_parse_errors() {
+    use voiceport_control::trace::update::LookupFailure;
+    let error = latest_with(
+        Path::new("/nonexistent"),
+        Err(PublicError::Transport),
+        |_| None,
+    )
+    .unwrap_err();
+    assert_eq!(error.code, LookupFailure::Network);
+    assert!(error.message.contains("代理"));
+    let error = latest_with(
+        Path::new("/nonexistent"),
+        Err(PublicError::Response),
+        |_| None,
+    )
+    .unwrap_err();
+    assert_eq!(error.code, LookupFailure::Parse);
+    assert!(error.message.contains("发布响应"));
+    assert_eq!(
+        public_download_message(PublicError::Transport, &DownloadProgress::default()),
+        "无法连接 GitHub 或代理拒绝连接，请检查网络或代理设置后重试。"
+    );
 }

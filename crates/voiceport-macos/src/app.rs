@@ -60,6 +60,7 @@ pub fn isolated_shortcut_regression(mtm: MainThreadMarker) {
     #[cfg(debug_assertions)]
     {
         workbench::isolated_regression(mtm);
+        diagnostics::isolated_regression(mtm);
         source_page::fixture::native(mtm);
         microphone::fixture::native(mtm);
         dictation_workflows::isolated_dictionary_preview(mtm);

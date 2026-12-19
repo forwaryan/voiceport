@@ -60,7 +60,7 @@ App 退出后可以继续查询。`not_found`（退出 6）表示这个实例的
 
 可持久化字段限定为随机 ID、代次、时间、固定阶段/枚举、状态和计数，另保留录音系统实际返回的固定错误域及数字状态。没有录音、转写或输入框正文、设备或应用标识、按键、凭据、剪贴板内容或自由文本错误。查询对日记按类型解析后重编码，未知字段不会随导出返回。
 
-更新检查 `checked` 事件在 `outcome=lookup_failed` 时附带固定 `reason` 码：`network`（连接/网络失败）、`timeout`（请求或 CLI 超时）、`http_status`（非成功 HTTP 状态或受限/限流响应）、`parse`（响应、版本或资源解析/校验失败）、`cli`（GitHub CLI 不可用、鉴权或退出失败）、`unknown`（本地条件或无法细分的失败）。旧日志没有 `reason` 字段仍可读取，此时按未知处理；成功结果不写 `reason`。
+更新检查 `checked` 事件在 `outcome=lookup_failed` 时附带固定 `reason` 码：`network`（连接/网络失败，含 TLS 或代理拒绝连接）、`timeout`（请求或 CLI 超时）、`http_status`（非成功 HTTP 状态或受限/限流响应）、`parse`（响应、版本或资源解析/校验失败，不含传输层连接失败）、`cli`（GitHub CLI 不可用、鉴权或退出失败）、`unknown`（本地条件或无法细分的失败）。旧日志没有 `reason` 字段仍可读取，此时按未知处理；成功结果不写 `reason`。
 
 分段诊断借鉴 OpenTelemetry 的[事件属性](https://github.com/open-telemetry/opentelemetry-specification/blob/f4e8561cda3d325bf588c9fc19ea13ed3e113a2b/specification/trace/api.md#add-events)、[低基数错误分类](https://github.com/open-telemetry/semantic-conventions/blob/2a74abc0e06bf342acd10730469043daaabc368f/docs/registry/attributes/error.md#error-type)和[已恢复状态及隐私处理](https://github.com/open-telemetry/semantic-conventions/blob/2a74abc0e06bf342acd10730469043daaabc368f/docs/general/recording-errors.md)。在原有里程碑附固定枚举与累计量，只在实际停写时报告守卫。无需引入 SDK、外部上报、自由文本错误或逐段日志。比较复用原有快照，不为诊断增加目标读取、写入、等待或重试。
 

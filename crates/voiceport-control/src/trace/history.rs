@@ -68,10 +68,14 @@ pub fn dictation(records: &[Record]) -> Vec<Entry> {
                         entry.reason = Some(stage);
                     }
                     CaptureEvent::Released => {
-                        entry.stage = "capture_released";
-                        entry.outcome = "released";
-                        entry.failed = false;
-                        entry.reason = Some(stage);
+                        // A capture fault is recorded before the lane release.
+                        // Release only proves cleanup; it must not hide the fault.
+                        if !(entry.failed && entry.stage == "capture_failure") {
+                            entry.stage = "capture_released";
+                            entry.outcome = "released";
+                            entry.failed = false;
+                            entry.reason = None;
+                        }
                     }
                 }
             }
@@ -87,6 +91,7 @@ fn apply_dictation_event(entry: &mut Entry, event: Event) {
             entry.stage = "triggered";
             entry.outcome = "started";
             entry.failed = false;
+            entry.reason = None;
             if unix_ms.is_some() {
                 entry.started_unix_ms = unix_ms;
             }
@@ -95,26 +100,31 @@ fn apply_dictation_event(entry: &mut Entry, event: Event) {
             entry.stage = "stop_requested";
             entry.outcome = "stopping";
             entry.failed = false;
+            entry.reason = None;
         }
         Event::CancelRequested => {
             entry.stage = "cancel_requested";
             entry.outcome = "cancelled";
             entry.failed = false;
+            entry.reason = None;
         }
         Event::CaptureStarted => {
             entry.stage = "capture_started";
             entry.outcome = "recording";
             entry.failed = false;
+            entry.reason = None;
         }
         Event::CaptureSealed { outcome, .. } => {
             entry.stage = "capture_sealed";
             entry.outcome = outcome_name(outcome);
             entry.failed = outcome == Outcome::Failed;
+            entry.reason = None;
         }
         Event::TranscriptionStarted => {
             entry.stage = "transcription_started";
             entry.outcome = "transcribing";
             entry.failed = false;
+            entry.reason = None;
         }
         Event::RetryRequested { incomplete } => {
             entry.stage = "retry_requested";
@@ -138,11 +148,13 @@ fn apply_dictation_event(entry: &mut Entry, event: Event) {
             entry.stage = "result_ready";
             entry.outcome = result_kind(kind);
             entry.failed = false;
+            entry.reason = None;
         }
         Event::DeliveryStarted => {
             entry.stage = "delivery_started";
             entry.outcome = "delivering";
             entry.failed = false;
+            entry.reason = None;
         }
         Event::Delivery { observation, .. } => {
             entry.stage = "delivery";
@@ -193,6 +205,7 @@ fn apply_update_event(entry: &mut Entry, event: &UpdateEvent) {
             entry.stage = "started";
             entry.outcome = "started";
             entry.failed = false;
+            entry.reason = None;
             entry.started_unix_ms = *unix_ms;
         }
         UpdateEvent::Checked {
@@ -207,13 +220,18 @@ fn apply_update_event(entry: &mut Entry, event: &UpdateEvent) {
                     | CheckResult::WorkerUnavailable
                     | CheckResult::Interrupted
             );
-            entry.reason = reason.map(lookup_failure);
+            entry.reason = if matches!(outcome, CheckResult::LookupFailed) {
+                Some(reason.map(lookup_failure).unwrap_or("unknown"))
+            } else {
+                None
+            };
         }
         UpdateEvent::DownloadStarted { unix_ms, .. } => {
             entry.operation = "download";
             entry.stage = "download_started";
             entry.outcome = "started";
             entry.failed = false;
+            entry.reason = None;
             entry.started_unix_ms = *unix_ms;
         }
         UpdateEvent::InstallStarted { unix_ms, .. } => {
@@ -221,6 +239,7 @@ fn apply_update_event(entry: &mut Entry, event: &UpdateEvent) {
             entry.stage = "install_started";
             entry.outcome = "started";
             entry.failed = false;
+            entry.reason = None;
             entry.started_unix_ms = *unix_ms;
         }
         UpdateEvent::Transfer {
@@ -235,53 +254,64 @@ fn apply_update_event(entry: &mut Entry, event: &UpdateEvent) {
                 .unwrap_or_else(|| transfer_stage(*stage));
             entry.failed =
                 outcome.is_some_and(|outcome| !matches!(outcome, TransferOutcome::Received));
-            entry.reason = Some(transfer_stage(*stage));
+            // The attempt outcome already names the failure; a completed transfer
+            // or later phase must not keep a stale stage in the reason column.
+            entry.reason = None;
             entry.target = Some(download_route(*route));
         }
         UpdateEvent::VerificationStarted => {
             entry.stage = "verification_started";
             entry.outcome = "verifying";
             entry.failed = false;
+            entry.reason = None;
         }
         UpdateEvent::DigestVerified => {
             entry.stage = "digest_verified";
             entry.outcome = "verified";
             entry.failed = false;
+            entry.reason = None;
         }
         UpdateEvent::Ready => {
             entry.stage = "ready";
             entry.outcome = "ready";
             entry.failed = false;
+            entry.reason = None;
         }
         UpdateEvent::WaitingForInstall => {
             entry.stage = "waiting_for_install";
             entry.outcome = "waiting";
             entry.failed = false;
+            entry.reason = None;
         }
         UpdateEvent::AutoInstallCancelled { .. } => {
             entry.stage = "auto_install_cancelled";
             entry.outcome = "cancelled";
             entry.failed = false;
+            entry.reason = None;
         }
         UpdateEvent::InstallDeferred => {
             entry.stage = "install_deferred";
             entry.outcome = "deferred";
             entry.failed = false;
+            entry.reason = None;
         }
         UpdateEvent::InstallBlocked => {
             entry.stage = "install_blocked";
             entry.outcome = "blocked";
             entry.failed = true;
+            entry.reason = None;
         }
         UpdateEvent::Handoff => {
             entry.stage = "handoff";
             entry.outcome = "handoff";
             entry.failed = false;
+            entry.reason = None;
         }
         UpdateEvent::HelperStarted => {
             entry.stage = "helper_started";
             entry.outcome = "helper_started";
             entry.failed = false;
+            entry.reason = None;
         }
         UpdateEvent::Shutdown { acknowledged } => {
             entry.stage = "shutdown";
@@ -291,41 +321,49 @@ fn apply_update_event(entry: &mut Entry, event: &UpdateEvent) {
                 "unacknowledged"
             };
             entry.failed = !*acknowledged;
+            entry.reason = None;
         }
         UpdateEvent::OldProcessExited => {
             entry.stage = "old_process_exited";
             entry.outcome = "exited";
             entry.failed = false;
+            entry.reason = None;
         }
         UpdateEvent::Replaced => {
             entry.stage = "replaced";
             entry.outcome = "replaced";
             entry.failed = false;
+            entry.reason = None;
         }
         UpdateEvent::LaunchRequested => {
             entry.stage = "launch_requested";
             entry.outcome = "requested";
             entry.failed = false;
+            entry.reason = None;
         }
         UpdateEvent::LaunchUncertain => {
             entry.stage = "launch_uncertain";
             entry.outcome = "uncertain";
             entry.failed = true;
+            entry.reason = None;
         }
         UpdateEvent::RestartConfirmed => {
             entry.stage = "restart_confirmed";
             entry.outcome = "confirmed";
             entry.failed = false;
+            entry.reason = None;
         }
         UpdateEvent::RestartUnconfirmed => {
             entry.stage = "restart_unconfirmed";
             entry.outcome = "unconfirmed";
             entry.failed = true;
+            entry.reason = None;
         }
         UpdateEvent::RollbackRestored => {
             entry.stage = "rollback_restored";
             entry.outcome = "rolled_back";
             entry.failed = true;
+            entry.reason = None;
         }
         UpdateEvent::Failed { reason } => {
             entry.stage = "failed";

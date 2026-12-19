@@ -66,6 +66,66 @@ fn checked_reason_codes_are_fixed_and_optional_for_old_rows() {
 }
 
 #[test]
+fn helper_events_written_in_persistent_journal_keep_legacy_upgrade_history() {
+    let (dir, journal) = instance();
+    let socket = dir.path().canonicalize().unwrap().join("control.sock");
+    let id = TraceId::new_v4();
+    let legacy = socket.with_file_name("control.sock.update.jsonl");
+    let rows = [
+        serde_json::json!({
+            "schema": 1, "trace_id": id, "elapsed_ms": 0,
+            "event": "download_started", "current_version": "1.0.0",
+            "target_version": "1.0.1", "check_id": null, "retry_of": null,
+            "unix_ms": 1_700_000_000_000u64
+        }),
+        serde_json::json!({
+            "schema": 1, "trace_id": id, "elapsed_ms": 10,
+            "event": "handoff"
+        }),
+        serde_json::json!({
+            "schema": 1, "trace_id": id, "elapsed_ms": 10,
+            "event": "helper_started"
+        }),
+    ];
+    let contents = rows
+        .iter()
+        .map(|row| row.to_string())
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    fs::write(&legacy, contents).unwrap();
+    fs::set_permissions(&legacy, fs::Permissions::from_mode(0o600)).unwrap();
+    let helper = journal.resume_install(id, "1.0.1").unwrap();
+    helper.record(Event::Shutdown { acknowledged: true });
+    helper.record(Event::Replaced);
+    helper.record(Event::LaunchRequested);
+    let raw = fs::read_to_string(journal.current_path()).unwrap();
+    assert_eq!(raw.lines().count(), 3);
+    assert_eq!(fs::read_to_string(&legacy).unwrap().lines().count(), 3);
+    let report = journal.query(id).unwrap();
+    assert!(report.start_retained);
+    let elapsed: Vec<_> = report.events.iter().map(|row| row.elapsed_ms).collect();
+    assert_eq!(&elapsed[..3], &[0, 10, 10]);
+    assert!(elapsed[3..].iter().all(|&value| value >= 10));
+    assert!(elapsed.windows(2).skip(2).all(|pair| pair[0] <= pair[1]));
+    assert!(matches!(
+        report.events[0].event,
+        Event::DownloadStarted { .. }
+    ));
+    assert!(matches!(
+        report.events.last().unwrap().event,
+        Event::LaunchRequested
+    ));
+    let records = journal.records().unwrap();
+    assert_eq!(records.len(), 6);
+    assert!(matches!(records[0].event, Event::DownloadStarted { .. }));
+    assert!(matches!(
+        records[3].event,
+        Event::Shutdown { acknowledged: true }
+    ));
+}
+
+#[test]
 fn only_a_matching_retained_handoff_can_continue() {
     let (_dir, journal) = instance();
     let (_other_dir, other) = instance();

@@ -172,30 +172,37 @@ impl Journal {
         &self,
         matches: impl Fn(&T) -> bool,
     ) -> Result<Vec<T>, Response> {
-        let primary = self.rows_at(
+        let mut events = match self.rows_at(
             &self.current,
             &self.previous,
             &self.lock,
             self.persistent,
             &matches,
-        );
-        match primary {
-            Ok(events) => Ok(events),
-            Err(error) if is_not_found(&error) => {
-                if let Some(legacy) = &self.legacy {
-                    self.rows_at(
-                        &legacy.current,
-                        &legacy.previous,
-                        &legacy.lock,
-                        false,
-                        &matches,
-                    )
-                } else {
-                    Err(error)
+        ) {
+            Ok(events) => events,
+            Err(error) if is_not_found(&error) => Vec::new(),
+            Err(error) => return Err(error),
+        };
+        if let Some(legacy) = &self.legacy {
+            match self.rows_at(
+                &legacy.current,
+                &legacy.previous,
+                &legacy.lock,
+                false,
+                &matches,
+            ) {
+                Ok(mut older) => {
+                    older.append(&mut events);
+                    events = older;
                 }
+                Err(error) if is_not_found(&error) => {}
+                Err(error) => return Err(error),
             }
-            Err(error) => Err(error),
         }
+        if events.is_empty() {
+            return Err(missing());
+        }
+        Ok(events)
     }
 
     fn rows_at<T: serde::de::DeserializeOwned>(

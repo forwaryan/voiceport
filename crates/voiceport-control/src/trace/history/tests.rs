@@ -97,6 +97,92 @@ fn dictation_history_marks_capture_failure_and_delivery_guard() {
 }
 
 #[test]
+fn capture_release_preserves_the_preceding_failure() {
+    let (dir, socket) = scope();
+    let journal = crate::trace::Journal::for_socket_in(&socket, &dir.path().join("diagnostics"));
+    let trace = Trace::new(1, Some(journal.clone()));
+    trace.trigger(Origin::Shortcut, true);
+    trace.capture(
+        5,
+        crate::trace::CaptureRecord {
+            event: CaptureEvent::Failure,
+            origin: Origin::Shortcut,
+            stage: CaptureStage::FirstFrame,
+            lane_held: true,
+            outcome: CaptureFailure::Timeout,
+            system_error: None,
+        },
+    );
+    trace.capture(
+        25,
+        crate::trace::CaptureRecord {
+            event: CaptureEvent::Released,
+            origin: Origin::Shortcut,
+            stage: CaptureStage::Released,
+            lane_held: false,
+            outcome: CaptureFailure::Timeout,
+            system_error: None,
+        },
+    );
+    let entries = dictation(&journal.records().unwrap());
+    assert_eq!(entries.len(), 1);
+    assert!(entries[0].failed);
+    assert_eq!(entries[0].stage, "capture_failure");
+    assert_eq!(entries[0].outcome, "timeout");
+    assert_eq!(entries[0].reason, Some("first_frame"));
+    assert_eq!(entries[0].elapsed_ms, 25);
+}
+
+#[test]
+fn successful_release_or_transfer_keeps_no_stale_failure_reason() {
+    let (dir, socket) = scope();
+    let root = dir.path().join("diagnostics");
+    let journal = crate::trace::Journal::for_socket_in(&socket, &root);
+    let trace = Trace::new(1, Some(journal.clone()));
+    trace.trigger(Origin::Shortcut, true);
+    trace.capture(
+        5,
+        crate::trace::CaptureRecord {
+            event: CaptureEvent::Released,
+            origin: Origin::Shortcut,
+            stage: CaptureStage::Released,
+            lane_held: false,
+            outcome: CaptureFailure::Timeout,
+            system_error: None,
+        },
+    );
+    let entries = dictation(&journal.records().unwrap());
+    assert_eq!(entries[0].stage, "capture_released");
+    assert_eq!(entries[0].outcome, "released");
+    assert!(!entries[0].failed);
+    assert_eq!(entries[0].reason, None);
+
+    let update_journal = update::Journal::for_socket_in(&socket, &root);
+    let download =
+        update::Trace::download(Some(update_journal.clone()), "1.0.0", "1.1.0", None, None);
+    download.record(update::Event::Transfer {
+        attempt: 1,
+        route: DownloadRoute::Release,
+        stage: TransferStage::AttemptFinished,
+        outcome: Some(TransferOutcome::Received),
+        received: 100,
+        total: Some(100),
+        last_progress_ms: Some(0),
+        idle_ms: None,
+    });
+    download.record(update::Event::Ready);
+    let entries = update(&update_journal.records().unwrap());
+    let entry = entries
+        .iter()
+        .find(|entry| entry.trace_id == download.id())
+        .unwrap();
+    assert_eq!(entry.stage, "ready");
+    assert_eq!(entry.outcome, "ready");
+    assert!(!entry.failed);
+    assert_eq!(entry.reason, None);
+}
+
+#[test]
 fn update_history_exposes_lookup_reason_and_route() {
     let (dir, socket) = scope();
     let journal = update::Journal::for_socket_in(&socket, &dir.path().join("diagnostics"));
@@ -139,7 +225,7 @@ fn update_history_exposes_lookup_reason_and_route() {
     assert_eq!(download_entry.operation, "download");
     assert_eq!(download_entry.stage, "transfer");
     assert_eq!(download_entry.outcome, "timed_out");
-    assert_eq!(download_entry.reason, Some("attempt_finished"));
+    assert_eq!(download_entry.reason, None);
     assert_eq!(download_entry.target, Some("release"));
     assert!(download_entry.failed);
 }

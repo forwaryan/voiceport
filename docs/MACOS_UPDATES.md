@@ -231,7 +231,7 @@ python3 -I scripts/macos_artifacts.py verify /absolute/attachments \
 
 每个实例在应用数据目录 `~/Library/Application Support/VoicePort/diagnostics/<实例>/` 单独保留 `update.jsonl` 和上一批，各最多 64 KiB；普通实例为 `default/`，测试/验收实例分别为 `test/`、`acceptance/`，自定义 `--socket` 按规范化路径生成独立目录，互不覆盖。旧版本留在 `<socket>.update.jsonl` 的记录仍可离线读取，新事件只写入应用数据目录。每次下载的常规 `progress` 每六秒至多一次，最多 100 条。停滞、恢复和后续等待合计最多 16 条，首次等待安装和尝试终态单独保留。记录只含随机编号、规范版本、时间、计数和固定分类。写入失败时更新继续，`data.trace.write_failed` 提示可能缺项。轮转、中断或清理会丢失记录。若只剩手动安装的反向关联，`start_retained` 为 `false`，`events` 可为空。缺少关联时不能据此排除安装尝试。工作台「系统 → 诊断记录」可查看最近更新 Trace 与错误，或打开日志位置。[离线排查指南](../skills/voiceport/references/operation-trace.md)
 
-检查失败时 `checked.reason` 给出固定原因码：`network` 表示连接或网络失败，`timeout` 表示请求或 GitHub CLI 超时，`http_status` 表示非成功 HTTP 状态或受限/限流响应，`parse` 表示响应、版本或资源解析/校验失败，`cli` 表示 GitHub CLI 不可用、鉴权或退出失败，`unknown` 表示本地条件或无法细分的失败。成功结果不写 `reason`；旧日志缺少该字段时仍可读取并按未知处理。
+检查失败时 `checked.reason` 给出固定原因码：`network` 表示连接或网络失败（含 TLS/代理拒绝连接），`timeout` 表示请求或 GitHub CLI 超时，`http_status` 表示非成功 HTTP 状态或受限/限流响应，`parse` 表示响应、版本或资源解析/校验失败（不含传输层连接失败），`cli` 表示 GitHub CLI 不可用、鉴权或退出失败，`unknown` 表示本地条件或无法细分的失败。成功结果不写 `reason`；旧日志缺少该字段时仍可读取并按未知处理。
 
 ## 安装到同一个位置
 

@@ -8,6 +8,7 @@ pub use uuid::Uuid as TraceId;
 mod journal;
 #[cfg(unix)]
 pub use journal::{Journal, Trace};
+#[cfg(unix)]
 pub mod history;
 #[cfg(unix)]
 pub mod update;

@@ -32,6 +32,11 @@ enum PublicError {
     TimedOut,
     Deadline,
     HttpStatus,
+    /// Transport-level failure while connecting (TLS, proxy or an
+    /// unclassified connect error). It is never retried and is reported as a
+    /// network failure rather than a response parse failure.
+    Transport,
+    /// Unexpected or malformed response framing/body after a connection.
     Response,
     InvalidAsset,
 }
@@ -104,6 +109,8 @@ async fn get(
         .map_err(|error| {
             if error.is_redirect() {
                 PublicError::HttpStatus
+            } else if error.is_connect() {
+                network_error(&error, PublicError::Transport)
             } else {
                 network_error(&error, PublicError::Response)
             }
@@ -221,7 +228,9 @@ async fn download_public(
             Err(PublicError::InvalidAsset) => TransferOutcome::InvalidAsset,
             Err(PublicError::Restricted) => TransferOutcome::Restricted,
             Err(PublicError::RateLimited) => TransferOutcome::RateLimited,
-            Err(PublicError::HttpStatus | PublicError::Response) => TransferOutcome::Response,
+            Err(PublicError::HttpStatus | PublicError::Transport | PublicError::Response) => {
+                TransferOutcome::Response
+            }
         };
         if !progress.finish_attempt(outcome) || tokio::time::Instant::now() >= until {
             return result;
@@ -310,6 +319,12 @@ fn latest_with(
             return Err(CheckError::lookup(
                 "GitHub 返回了异常的发布响应，请稍后重试。",
                 LookupFailure::HttpStatus,
+            ));
+        }
+        Err(PublicError::Transport) => {
+            return Err(CheckError::lookup(
+                "无法连接 GitHub 或代理拒绝连接，请检查网络或代理设置后重试。",
+                LookupFailure::Network,
             ));
         }
         Err(PublicError::Response | PublicError::InvalidAsset) => {
@@ -434,6 +449,7 @@ fn public_download_message(error: PublicError, progress: &DownloadProgress) -> &
         PublicError::Deadline => "更新包下载已达总时限，请检查网络后重试。",
         PublicError::InvalidAsset => INVALID_DOWNLOAD,
         PublicError::RateLimited => "GitHub 限制了更新包下载，请稍后重试。",
+        PublicError::Transport => "无法连接 GitHub 或代理拒绝连接，请检查网络或代理设置后重试。",
         PublicError::HttpStatus | PublicError::Response => {
             "GitHub 返回了异常的下载响应，请重新检查更新。"
         }

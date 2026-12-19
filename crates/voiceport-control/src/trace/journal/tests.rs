@@ -306,6 +306,64 @@ fn persistent_journal_reads_legacy_sidecar_rows_but_writes_only_to_app_data() {
     assert!(journal.current_path().starts_with(&root));
     assert_eq!(fs::read_to_string(&legacy).unwrap().lines().count(), 1);
     assert_eq!(journal.query(current.id()).unwrap().events.len(), 1);
-    // A persistent journal with other rows still falls back for an old trace ID.
+    // A persistent journal with other rows still merges the legacy history.
     assert_eq!(journal.query(legacy_trace.id()).unwrap().events.len(), 1);
+    let records = journal.records().unwrap();
+    assert_eq!(
+        records
+            .iter()
+            .map(|record| record.attempt)
+            .collect::<Vec<_>>(),
+        [legacy_trace.id(), current.id()]
+    );
+}
+
+#[test]
+fn dictation_query_and_records_merge_legacy_and_persistent_events_in_order() {
+    let (dir, socket) = scope();
+    let root = diagnostics(&dir);
+    let journal = Journal::for_socket_in(&socket, &root);
+    let trace = Trace::new(1, Some(journal.clone()));
+    let id = trace.id();
+    let legacy = socket.with_file_name("control.sock.audio-capture.jsonl");
+    let rows = [
+        serde_json::json!({
+            "schema": 1, "event": "failure", "attempt": id, "generation": 1,
+            "origin": "shortcut", "stage": "first_frame", "elapsed_ms": 100,
+            "lane_held": true, "outcome": "timeout"
+        }),
+        serde_json::json!({
+            "schema": 1, "attempt": id, "generation": 1, "elapsed_ms": 101,
+            "event": "triggered", "origin": "shortcut", "automatic": true,
+            "unix_ms": 1_700_000_000_000u64
+        }),
+    ];
+    let contents = rows
+        .iter()
+        .map(|row| row.to_string())
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    fs::write(&legacy, contents).unwrap();
+    fs::set_permissions(&legacy, fs::Permissions::from_mode(0o600)).unwrap();
+    trace.record(Event::CancelRequested);
+    let report = journal.query(id).unwrap();
+    assert!(report.trigger_retained);
+    assert_eq!(report.events.len(), 3);
+    assert!(matches!(
+        report.events[0].evidence,
+        Evidence::Capture(CaptureRecord {
+            event: CaptureEvent::Failure,
+            ..
+        })
+    ));
+    assert!(matches!(
+        report.events[1].evidence,
+        Evidence::Operation(Event::Triggered { .. })
+    ));
+    assert!(matches!(
+        report.events[2].evidence,
+        Evidence::Operation(Event::CancelRequested)
+    ));
+    assert_eq!(journal.records().unwrap().len(), 3);
 }

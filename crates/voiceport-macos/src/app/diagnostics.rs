@@ -2,7 +2,7 @@
 //! journals as the offline CLI and never stores transcript or target content.
 use super::*;
 use objc2::{Message, rc::Weak};
-use objc2_foundation::{NSDate, NSDateFormatter, NSDateFormatterStyle};
+use objc2_foundation::{NSDate, NSDateFormatter, NSDateFormatterStyle, NSIndexSet, NSNotification};
 use std::time::{Duration, Instant};
 use voiceport_control::trace::{
     self, TraceId,
@@ -14,6 +14,9 @@ const REFRESH_INTERVAL: Duration = Duration::from_secs(1);
 
 struct TableIvars {
     rows: RefCell<Vec<Entry>>,
+    owner: Weak<Page>,
+    replacing: Cell<bool>,
+    reloads: Cell<usize>,
 }
 
 define_class!(
@@ -77,13 +80,25 @@ define_class!(
                 cell.into_super()
             })
         }
+
+        #[unsafe(method(tableViewSelectionDidChange:))]
+        fn selection_changed(&self, _notification: &NSNotification) {
+            if !self.ivars().replacing.get()
+                && let Some(owner) = self.ivars().owner.load()
+            {
+                owner.update_selection();
+            }
+        }
     }
 );
 
 impl TraceTable {
-    fn new(mtm: MainThreadMarker, width: f64) -> Retained<Self> {
+    fn new(mtm: MainThreadMarker, width: f64, owner: &Page) -> Retained<Self> {
         let table = Self::alloc(mtm).set_ivars(TableIvars {
             rows: RefCell::new(Vec::new()),
+            owner: Weak::from_retained(&owner.retain()),
+            replacing: Cell::new(false),
+            reloads: Cell::new(0),
         });
         let table: Retained<Self> =
             unsafe { msg_send![super(table), initWithFrame: rect(0., 0., width, 0.)] };
@@ -124,8 +139,35 @@ impl TraceTable {
     }
 
     fn set_rows(&self, rows: Vec<Entry>) {
+        if self.ivars().rows.borrow().as_slice() == rows.as_slice() {
+            return;
+        }
+        let selected = self.selected_trace();
+        self.ivars().replacing.set(true);
         self.ivars().rows.replace(rows);
         self.reloadData();
+        self.ivars().reloads.set(self.ivars().reloads.get() + 1);
+        let restored = selected.and_then(|trace_id| {
+            self.ivars()
+                .rows
+                .borrow()
+                .iter()
+                .position(|entry| entry.trace_id == trace_id)
+        });
+        match restored {
+            Some(index) => {
+                self.selectRowIndexes_byExtendingSelection(
+                    &NSIndexSet::indexSetWithIndex(index),
+                    false,
+                );
+                self.scrollRowToVisible(index as isize);
+            }
+            None => unsafe { self.deselectAll(None) },
+        }
+        self.ivars().replacing.set(false);
+        if let Some(owner) = self.ivars().owner.load() {
+            owner.update_selection();
+        }
     }
 
     fn selected_trace(&self) -> Option<TraceId> {
@@ -181,10 +223,7 @@ define_class!(
 
         #[unsafe(method(filterDiagnostics:))]
         fn filter_action(&self, sender: &NSPopUpButton) {
-            let errors_only = sender.indexOfSelectedItem() == 1;
-            if self.ivars().errors_only.replace(errors_only) != errors_only {
-                self.render();
-            }
+            self.apply_filter(sender.indexOfSelectedItem() == 1);
         }
 
         #[unsafe(method(copyDiagnosticTrace:))]
@@ -310,7 +349,7 @@ impl Page {
         feedback.setAutoresizingMask(top | wide);
         feedback.setAccessibilityIdentifier(Some(ns_string!("voiceport.diagnostics.feedback")));
 
-        let table = TraceTable::new(mtm, width - 32.);
+        let table = TraceTable::new(mtm, width - 32., &page);
         let scroll = NSScrollView::initWithFrame(
             NSScrollView::alloc(mtm),
             rect(16., 28., width - 32., (height - 124.).max(1.)),
@@ -445,12 +484,25 @@ impl Page {
             notice.push_str(&format!("仅显示最近 {MAX_ROWS} 条，完整记录在日志目录"));
         }
         controls.notice.setStringValue(&NSString::from_str(&notice));
-        let has_selection = controls.table.selected_trace().is_some();
-        controls.copy.setEnabled(has_selection);
         controls.open.setEnabled(diagnostics_directory().is_some());
         controls
             .filter
             .selectItemAtIndex(if errors_only { 1 } else { 0 });
+        self.update_selection();
+    }
+
+    fn update_selection(&self) {
+        if let Some(controls) = self.ivars().controls.get() {
+            controls
+                .copy
+                .setEnabled(controls.table.selected_trace().is_some());
+        }
+    }
+
+    fn apply_filter(&self, errors_only: bool) {
+        if self.ivars().errors_only.replace(errors_only) != errors_only {
+            self.render();
+        }
     }
 
     fn set_feedback(&self, text: &str) {
@@ -590,6 +642,17 @@ fn result_label(entry: &Entry) -> String {
         "response" => "响应异常",
         "invalid_asset" => "资源无效",
         "cli_failure" => "CLI 失败",
+        "attempt_started" => "开始尝试",
+        "response_received" => "收到响应",
+        "cli_started" => "CLI 启动",
+        "first_body" => "开始接收",
+        "progress" => "传输中",
+        "stalled" => "停滞",
+        "resumed" => "恢复",
+        "body_complete" => "接收完成",
+        "cli_exited" => "CLI 退出",
+        "cli_exit_failed" => "CLI 退出失败",
+        "attempt_finished" => "尝试结束",
         "ready" => "已就绪",
         "verified" => "已校验",
         "verifying" => "校验中",
@@ -620,8 +683,8 @@ fn result_label(entry: &Entry) -> String {
         other => other,
     };
     match entry.reason {
-        Some(reason) => format!("{outcome} · {}", reason_label(reason)),
-        None => outcome.to_owned(),
+        Some(reason) if entry.failed => format!("{outcome} · {}", reason_label(reason)),
+        _ => outcome.to_owned(),
     }
 }
 
@@ -633,6 +696,91 @@ fn reason_label(reason: &str) -> &str {
         "parse" => "解析失败",
         "cli" => "CLI 失败",
         "unknown" => "未知原因",
+        "worker_unavailable" => "后台不可用",
+        "interrupted" => "已中断",
+        "preparation" => "准备失败",
+        "transfer" => "传输失败",
+        "length" => "长度不符",
+        "verification" => "摘要校验失败",
+        "staging" => "暂存失败",
+        "extraction" => "解包失败",
+        "package_preflight" => "包预检失败",
+        "installation_identity" => "安装身份复核失败",
+        "handoff" => "交接失败",
+        "installation" => "安装失败",
+        "manual_recovery" => "需手动恢复",
+        "permission" => "权限",
+        "opening" => "打开",
+        "input_node" => "输入节点",
+        "starting" => "启动",
+        "first_frame" => "首帧",
+        "recording" => "录音阶段",
+        "checking_input" => "接入检查",
+        "recovering" => "恢复",
+        "stopping" => "停止",
+        "releasing" => "释放中",
+        "released" => "已释放",
+        "panel_only" => "仅面板",
+        "retry_panel_only" => "仅重试面板",
+        "interrupted_panel_only" => "仅中断面板",
+        "start_rejected" => "启动被拒",
+        "source_unavailable" => "来源不可用",
+        "unsupported_language" => "语言不支持",
+        "microphone_denied" => "麦克风未授权",
+        "capture_failed" => "采集失败",
+        "transcription_failed" => "转写失败",
+        "empty_transcript" => "空结果",
+        "cancelled" => "已取消",
+        "main_thread" => "主线程",
+        "accessibility" => "辅助功能",
+        "secure_input" => "安全输入",
+        "application" => "应用不可用",
+        "focus_unknown" => "焦点未知",
+        "focus_read" => "读取焦点",
+        "focus_read_cannot_complete" => "焦点读取未完成",
+        "focus_application_changed" => "焦点应用改变",
+        "menu_restore_expired" => "菜单恢复超时",
+        "focus_element_changed" => "原控件改变",
+        "acceptance_target" => "验收目标",
+        "acceptance_empty" => "验收空框",
+        "role" => "控件角色",
+        "sensitive" => "敏感输入",
+        "disabled" => "不可用",
+        "writable" => "不可写",
+        "content" => "内容不匹配",
+        "selection" => "选区不匹配",
+        "ownership" => "输入框所有权",
+        "readback" => "读回未确认",
+        "write" => "写入失败",
+        "monitor" => "监听失败",
+        "user_input" => "用户输入",
+        "revision" => "版本变化",
+        "event" => "事件失败",
+        "menu" => "菜单",
+        "clipboard" => "剪贴板",
+        "clipboard_changed" => "剪贴板已变",
+        "modifiers" => "修饰键",
+        "paste_request" => "粘贴请求",
+        "ended" => "已结束",
+        "target_capture" => "目标捕获",
+        "menu_focus_restore" => "菜单焦点恢复",
+        "pre_write" => "写前检查",
+        "readiness" => "就绪检查",
+        "submission" => "提交检查",
+        "final" => "最终",
+        "incomplete" => "不完整",
+        "raw" => "原文",
+        "attempt_started" => "开始尝试",
+        "response_received" => "收到响应",
+        "cli_started" => "CLI 启动",
+        "first_body" => "开始接收",
+        "progress" => "传输中",
+        "stalled" => "停滞",
+        "resumed" => "恢复",
+        "body_complete" => "接收完成",
+        "cli_exited" => "CLI 退出",
+        "cli_exit_failed" => "CLI 退出失败",
+        "attempt_finished" => "尝试结束",
         other => other,
     }
 }
@@ -649,6 +797,88 @@ fn target_label(target: Option<&str>) -> String {
         Some(other) => other.into(),
         None => "—".into(),
     }
+}
+
+#[cfg(debug_assertions)]
+pub(in crate::app) fn isolated_regression(mtm: MainThreadMarker) {
+    let _application = NSApplication::sharedApplication(mtm);
+    let owner = crate::app::Delegate::new(mtm);
+    let bounds = rect(0., 0., 540., 392.);
+    let page = Page::build(&owner, bounds);
+    let entry = |index: u128, started: u64, failed: bool| Entry {
+        trace_id: TraceId::from_u128(index),
+        kind: "dictation",
+        operation: "dictation",
+        started_unix_ms: Some(started),
+        elapsed_ms: started,
+        stage: "capture_failure",
+        outcome: if failed { "timeout" } else { "completed" },
+        failed,
+        reason: failed.then_some("first_frame"),
+        target: None,
+    };
+    let (a, b, c, d) = (
+        entry(1, 300, false),
+        entry(2, 200, true),
+        entry(3, 100, false),
+        entry(4, 400, false),
+    );
+    let set_entries = |entries: Vec<Entry>| {
+        page.ivars().entries.replace(entries);
+        page.ivars().last_error.replace(None);
+        page.render();
+    };
+    let table = &page.controls().table;
+    let reloads = || table.ivars().reloads.get();
+
+    set_entries(vec![a.clone(), b.clone(), c.clone()]);
+    assert_eq!(table.numberOfRows(), 3);
+    assert_eq!(reloads(), 1);
+    assert!(!page.controls().copy.isEnabled());
+    assert_eq!(table.selected_trace(), None);
+
+    table.selectRowIndexes_byExtendingSelection(&NSIndexSet::indexSetWithIndex(1), false);
+    assert_eq!(table.selectedRow(), 1);
+    assert_eq!(table.selected_trace(), Some(b.trace_id));
+    assert!(page.controls().copy.isEnabled());
+
+    // A periodic refresh with identical rows must not reload or clear selection.
+    page.render();
+    assert_eq!(reloads(), 1);
+    assert_eq!(table.selectedRow(), 1);
+    assert_eq!(table.selected_trace(), Some(b.trace_id));
+    assert!(page.controls().copy.isEnabled());
+
+    // A new record inserted above keeps selection on the same Trace ID.
+    set_entries(vec![d.clone(), a.clone(), b.clone(), c.clone()]);
+    assert_eq!(reloads(), 2);
+    assert_eq!(table.selectedRow(), 2);
+    assert_eq!(table.selected_trace(), Some(b.trace_id));
+    assert!(page.controls().copy.isEnabled());
+
+    // Switching to errors only keeps a surviving selection and drops removed ones.
+    page.controls().filter.selectItemAtIndex(1);
+    page.apply_filter(true);
+    assert_eq!(table.numberOfRows(), 1);
+    assert_eq!(table.selectedRow(), 0);
+    assert_eq!(table.selected_trace(), Some(b.trace_id));
+    assert!(page.controls().copy.isEnabled());
+    page.controls().filter.selectItemAtIndex(0);
+    page.apply_filter(false);
+    assert_eq!(table.selectedRow(), 2);
+    assert_eq!(table.selected_trace(), Some(b.trace_id));
+
+    table.selectRowIndexes_byExtendingSelection(&NSIndexSet::indexSetWithIndex(0), false);
+    assert_eq!(table.selected_trace(), Some(d.trace_id));
+    assert!(page.controls().copy.isEnabled());
+    page.controls().filter.selectItemAtIndex(1);
+    page.apply_filter(true);
+    assert_eq!(table.numberOfRows(), 1);
+    assert_eq!(table.selectedRow(), -1);
+    assert!(!page.controls().copy.isEnabled());
+    println!(
+        "diagnostics_native: same-Trace-ID selection, selection delegate, filter and change-only reload passed offscreen"
+    );
 }
 
 #[cfg(test)]
@@ -680,6 +910,25 @@ mod tests {
             reason: failed.then_some("network"),
             target: None,
         }
+    }
+
+    #[test]
+    fn result_labels_hide_success_reasons_and_localize_failure_reasons() {
+        let mut success = entry(0, false);
+        success.outcome = "ready";
+        success.reason = Some("attempt_finished");
+        assert_eq!(result_label(&success), "已就绪");
+        let mut failure = entry(0, true);
+        failure.outcome = "failed";
+        failure.stage = "failed";
+        failure.reason = Some("verification");
+        assert_eq!(result_label(&failure), "失败 · 摘要校验失败");
+        let mut progress = entry(0, false);
+        progress.stage = "transfer";
+        progress.outcome = "attempt_finished";
+        assert_eq!(result_label(&progress), "尝试结束");
+        assert_eq!(reason_label("first_frame"), "首帧");
+        assert_eq!(reason_label("readback"), "读回未确认");
     }
 
     #[test]
