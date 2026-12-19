@@ -1,7 +1,7 @@
 //! One native audio operation at a time. AppKit owns only commands and plain
 //! replies. A blocked framework call normally keeps the slot until native
-//! teardown ends; an opening timeout abandons the slot so the next operation can
-//! start while the orphaned worker's late return is ignored.
+//! teardown ends; an opening timeout, cancel or stop abandons the slot so the
+//! next operation can start while the orphaned worker's late return is ignored.
 use super::{
     CaptureMeter, EventSender, Recorder, Recovery,
     capture_trace::{self, Outcome, Stage, Trace},
@@ -257,6 +257,7 @@ pub(crate) struct Capture {
     input_lost: Arc<AtomicBool>,
     reservation: Reservation,
     abandon: bool,
+    opening: bool,
 }
 
 impl Capture {
@@ -299,6 +300,7 @@ impl Capture {
             input_lost,
             reservation,
             abandon: false,
+            opening: true,
         })
     }
 
@@ -310,6 +312,14 @@ impl Capture {
         self.activity
             .0
             .store(Activity::CANCELLED, Ordering::Release);
+    }
+
+    pub fn opening(&self) -> bool {
+        self.opening
+    }
+
+    pub fn mark_started(&mut self) {
+        self.opening = false;
     }
 
     pub fn commit(&self) -> Result<(), String> {
