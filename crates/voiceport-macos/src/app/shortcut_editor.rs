@@ -40,6 +40,7 @@ impl Delegate {
         if self.ivars().shortcut_mode.replace(mode) == mode {
             return;
         }
+        self.suspend_space_stop();
         // An edge queued under the previous mode does not start a new mode.
         if let Some(rx) = self.ivars().hotkey_rx.borrow().as_ref() {
             while rx.try_recv().is_ok() {}

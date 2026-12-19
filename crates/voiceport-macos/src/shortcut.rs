@@ -6,6 +6,7 @@ pub(crate) const SHIFT: u32 = 1 << 9;
 pub(crate) const OPTION: u32 = 1 << 11;
 pub(crate) const CONTROL: u32 = 1 << 12;
 const MODIFIERS: u32 = COMMAND | SHIFT | OPTION | CONTROL;
+pub(crate) const SPACE_KEY: u16 = 49;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum ShortcutMode {
@@ -34,7 +35,7 @@ impl ShortcutMode {
 
     pub(crate) fn instruction(self) -> &'static str {
         match self {
-            Self::Toggle => "开始 / 停止听写",
+            Self::Toggle => "开始听写 · 录音中按空格结束",
             Self::Hold => "按住说话，松开结束",
         }
     }
@@ -71,7 +72,7 @@ impl Default for Shortcut {
 
 impl Shortcut {
     pub(crate) const DEFAULT: Self = Self {
-        key_code: 49,
+        key_code: SPACE_KEY,
         modifiers: CONTROL | OPTION,
     };
     pub(crate) const REPASTE: Self = Self {
@@ -79,7 +80,7 @@ impl Shortcut {
         modifiers: CONTROL | OPTION | SHIFT,
     };
     pub(crate) const ALTERNATIVE: Self = Self {
-        key_code: 49,
+        key_code: SPACE_KEY,
         modifiers: CONTROL | SHIFT,
     };
 

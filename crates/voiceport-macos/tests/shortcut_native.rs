@@ -23,6 +23,12 @@ fn main() {
     let mtm = objc2::MainThreadMarker::new().expect("requires the OS main thread");
     objc2::rc::autoreleasepool(|_| {
         shortcut_recorder::regression(mtm);
+        let args: Vec<_> = std::env::args().skip(1).collect();
+        if args == ["--space-stop"] {
+            #[cfg(debug_assertions)]
+            voiceport_macos::isolated_space_stop_regression(mtm);
+            return;
+        }
         voiceport_macos::isolated_shortcut_regression(mtm);
         if std::env::var_os("VOICEPORT_TEST_ISOLATED_UI").is_some() {
             println!("shortcut_native: skipped global registration in isolated UI mode");

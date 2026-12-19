@@ -51,15 +51,23 @@ mod shortcut_editor;
 mod source_manager;
 mod source_page;
 mod source_probes;
+mod space_stop;
 mod status_overlay;
 mod update_ui;
 mod workbench;
+
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn isolated_space_stop_regression(mtm: MainThreadMarker) {
+    space_stop::isolated_regression(mtm);
+}
 
 #[doc(hidden)]
 pub fn isolated_shortcut_regression(mtm: MainThreadMarker) {
     hotkey_start::isolated_event_regression(mtm);
     #[cfg(debug_assertions)]
     {
+        space_stop::isolated_regression(mtm);
         workbench::isolated_regression(mtm);
         diagnostics::isolated_regression(mtm);
         source_page::fixture::native(mtm);
@@ -255,6 +263,7 @@ struct Ivars {
     shortcut_binding: Cell<crate::shortcut::Shortcut>,
     editing_shortcut: Cell<bool>,
     hotkey: RefCell<Option<crate::hotkey::GlobalHotKey>>,
+    space_stop: RefCell<Option<space_stop::Registration>>,
     repaste_hotkey: RefCell<Option<crate::hotkey::GlobalHotKey>>,
     #[cfg(debug_assertions)]
     latest_output_fixture: OnceCell<latest_output::Fixture>,
@@ -344,6 +353,7 @@ define_class!(
         #[unsafe(method(applicationShouldTerminate:))]
         fn should_terminate(&self, _app: &NSApplication) -> NSApplicationTerminateReply {
             self.ivars().quitting.set(true);
+            self.ivars().space_stop.borrow_mut().take();
             self.cancel_first_run_practice("");
             self.close_quick_panel();
             self.close_file_sheet();
@@ -434,6 +444,7 @@ define_class!(
                         self.start_with_trace(c, Controller::toggle);
                     } else {
                         c.toggle();
+                        self.sync_space_stop(c);
                     }
                 });
             }
@@ -442,7 +453,10 @@ define_class!(
         #[unsafe(method(cancel:))]
         fn cancel_action(&self, _sender: Option<&AnyObject>) {
             if !self.cancel_quick_handoff() && !self.cancel_shortcut_session() {
-                self.with_controller(|c| c.cancel());
+                self.with_controller(|c| {
+                    c.cancel();
+                    self.sync_space_stop(c);
+                });
             }
             self.refresh();
         }
@@ -623,6 +637,7 @@ define_class!(
             if self.ivars().controller.try_borrow().is_err() {
                 return;
             }
+            self.poll_space_stop();
             let toggle_handled = self.poll_shortcut();
             self.poll_quick_dictation();
             let permission_reply = self.ivars().permission_rx.borrow().as_ref().and_then(|rx| rx.try_recv().ok());
@@ -639,6 +654,7 @@ define_class!(
                 }
                 c.use_keyboard_delivery_timer();
                 self.poll_dictation(c);
+                self.sync_space_stop(c);
                 if c.keyboard_delivery_pending() {
                     self.ensure_keyboard_delivery_timer(c.state.generation(), false);
                 }
@@ -797,7 +813,11 @@ impl Delegate {
         heading.setEnabled(false);
         menu.addItem(&heading);
         let _ = self.ivars().menu_state.set(heading);
-        let shortcut = self.menu_item("⌃⌥空格 · 开始 / 停止听写", sel!(showWindow:), "");
+        let shortcut = self.menu_item(
+            "⌃⌥空格 · 开始听写 · 录音中按空格结束",
+            sel!(showWindow:),
+            "",
+        );
         shortcut.setEnabled(false);
         menu.addItem(&shortcut);
         let _ = self.ivars().menu_shortcut.set(shortcut);

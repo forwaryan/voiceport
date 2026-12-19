@@ -1,5 +1,8 @@
 //! Carbon global shortcut registration. Construction never installs a handler.
-use crate::{delivery::model::ApplicationTarget, shortcut::Shortcut};
+use crate::{
+    delivery::model::ApplicationTarget,
+    shortcut::{SPACE_KEY, Shortcut},
+};
 use objc2::rc::Retained;
 use objc2_app_kit::{NSRunningApplication, NSWorkspace};
 use std::{
@@ -79,6 +82,11 @@ unsafe extern "C" {
 #[link(name = "CoreGraphics", kind = "framework")]
 unsafe extern "C" {
     fn CGEventSourceKeyState(state: i32, key: u16) -> bool;
+}
+
+pub(crate) fn key_is_down(key: u16) -> bool {
+    // Combined session state includes the key state seen by the session.
+    unsafe { CGEventSourceKeyState(0, key) }
 }
 
 enum Listener {
@@ -309,6 +317,15 @@ impl GlobalHotKey {
     /// Only validated bindings can reach Carbon. Use a separate owner when
     /// replacing a live binding so failure leaves the previous one installed.
     pub(crate) fn register(&mut self, shortcut: Shortcut) -> Result<(), RegistrationError> {
+        self.register_key(shortcut.key_code(), shortcut.modifiers())
+    }
+
+    /// Only the recording-scoped stop action may register a bare key.
+    pub(crate) fn register_stop_space(&mut self) -> Result<(), RegistrationError> {
+        self.register_key(u32::from(SPACE_KEY), 0)
+    }
+
+    fn register_key(&mut self, key_code: u32, modifiers: u32) -> Result<(), RegistrationError> {
         if unsafe { libc::pthread_main_np() } != 1 {
             return Err(RegistrationError::MainThread);
         }
@@ -335,8 +352,8 @@ impl GlobalHotKey {
         }
         let status = unsafe {
             RegisterEventHotKey(
-                shortcut.key_code(),
-                shortcut.modifiers(),
+                key_code,
+                modifiers,
                 HotKeyId {
                     signature: SIGNATURE,
                     id: self.context.id,
@@ -352,7 +369,8 @@ impl GlobalHotKey {
         }
         self.context.edges.set(Edges {
             watermark: Some(unsafe { GetCurrentEventTime() }),
-            wait_for_up: unsafe { CGEventSourceKeyState(1, shortcut.key_code() as u16) },
+            wait_for_up: unsafe { CGEventSourceKeyState(1, key_code as u16) }
+                || (modifiers == 0 && key_is_down(key_code as u16)),
             ..Edges::default()
         });
         Ok(())
@@ -371,11 +389,21 @@ impl GlobalHotKey {
     }
 
     pub(crate) fn active_stroke(&self, shortcut: Shortcut) -> Option<Stroke> {
+        self.active_key_stroke(shortcut.key_code() as u16, |key| unsafe {
+            CGEventSourceKeyState(1, key)
+        })
+    }
+
+    pub(crate) fn reconcile_stop_space(&self, down: bool) {
+        self.active_key_stroke(SPACE_KEY, |_| down);
+    }
+
+    fn active_key_stroke(&self, key: u16, key_down: impl FnOnce(u16) -> bool) -> Option<Stroke> {
         let mut edges = self.context.edges.get();
         if edges.active.is_some() || edges.wait_for_up {
             // Sample only the registered non-modifier key while a stroke is
             // open; no monitor, event tap or user keystroke contents are read.
-            let down = unsafe { CGEventSourceKeyState(1, shortcut.key_code() as u16) };
+            let down = key_down(key);
             let at = unsafe { GetCurrentEventTime() };
             if let Some(Edge::Release(stroke)) = edges.reconcile(self.context.id, down, at)
                 && let Listener::Events(dispatch) = &self.context.listener

@@ -271,6 +271,7 @@ impl Delegate {
                     } else {
                         c.stop();
                     }
+                    self.sync_space_stop(c);
                 }
             } else {
                 start = !c.busy();
