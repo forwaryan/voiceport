@@ -28,14 +28,20 @@ fn long_dictation() {
     };
     let chunk_count = |text: &str| unicode_chunks(text).len();
     let run = |case: &str, text: &str, at: usize| {
-        let terminal = case == "terminal";
-        let receiver = AcceptanceFixture::orca_receiver(terminal);
+        let terminal_case = case.strip_prefix("shortcut-terminal-");
+        let terminal = case == "terminal" || terminal_case.is_some();
+        let no_echo = terminal_case == Some("no-echo");
+        let receiver = if no_echo {
+            AcceptanceFixture::orca_terminal_without_echo()
+        } else {
+            AcceptanceFixture::orca_receiver(terminal)
+        };
         let draft = "左🙂草稿右";
         let selected = TextRange {
             location: 3,
             length: 2,
         };
-        if !terminal {
+        if case != "terminal" && !no_echo {
             receiver.edit(draft, selected);
         }
         let clipboard = receiver.readback().2;
@@ -103,8 +109,83 @@ fn long_dictation() {
                 })
                 .unwrap();
         };
+        if terminal_case == Some("dropped") {
+            receiver.drop_post(1);
+        }
         complete();
         c.poll();
+        if no_echo {
+            let first = crate::delivery::model::unicode_chunks(text)[0];
+            assert_eq!(receiver.readback().0, first);
+            assert_eq!(receiver.readback().1, 1);
+            assert_eq!(c.delivery.receipt().submitted_operations, 1);
+            assert_eq!(
+                receiver.selection(),
+                TextRange {
+                    location: first.encode_utf16().count(),
+                    length: 0,
+                }
+            );
+            let waiting = c.delivery.receipt();
+            let before_wait = (receiver.readback(), receiver.selection());
+            c.poll();
+            assert_eq!(c.delivery.receipt(), waiting);
+            assert_eq!((receiver.readback(), receiver.selection()), before_wait);
+            std::thread::sleep(Duration::from_millis(810));
+        } else if let Some(scenario) = terminal_case {
+            let first = crate::delivery::model::unicode_chunks(text)[0];
+            let received = format!("左🙂{first}右");
+            let caret = TextRange {
+                location: selected.location + first.encode_utf16().count(),
+                length: 0,
+            };
+            assert_eq!(receiver.readback().1, 1);
+            assert_eq!(c.delivery.receipt().submitted_operations, 1);
+            if scenario == "dropped" {
+                assert_eq!(receiver.readback().0, draft);
+                assert_eq!(receiver.selection(), selected);
+            } else {
+                assert_eq!(receiver.readback().0, received);
+                assert_eq!(receiver.selection(), caret);
+            }
+            match scenario {
+                "moved" | "invalid" => receiver.edit(
+                    &received,
+                    TextRange {
+                        location: if scenario == "moved" { 1 } else { 2 },
+                        length: 0,
+                    },
+                ),
+                "selected" => AcceptanceFixture::select_first_character(),
+                "lagging" | "caret-lagging" | "late" | "hidden" => {
+                    receiver.delay_echo(Some(crate::delivery::model::Snapshot {
+                        text: if scenario == "caret-lagging" {
+                            received
+                        } else {
+                            draft.into()
+                        },
+                        selection: selected,
+                    }));
+                }
+                _ => {}
+            }
+            if matches!(
+                scenario,
+                "lagging" | "caret-lagging" | "late" | "hidden" | "dropped"
+            ) {
+                let waiting = c.delivery.receipt();
+                let before_wait = (receiver.readback(), receiver.selection());
+                c.poll();
+                assert_eq!(c.delivery.receipt(), waiting);
+                assert_eq!((receiver.readback(), receiver.selection()), before_wait);
+                if matches!(scenario, "late" | "hidden" | "dropped") {
+                    std::thread::sleep(Duration::from_millis(810));
+                }
+                if matches!(scenario, "lagging" | "caret-lagging" | "late") {
+                    receiver.delay_echo(None);
+                }
+            }
+        }
         if case == "dropped" {
             receiver.drop_post(at);
         }
@@ -302,14 +383,15 @@ fn long_dictation() {
         c.poll_keyboard_delivery();
         assert_eq!(c.delivery.trace_observation(), observation);
         assert!(receiver.readback() == after);
-        let inserted = if terminal {
-            Some(after.0.as_str())
-        } else {
-            after
+        let inserted = match case {
+            "terminal" => Some(after.0.as_str()),
+            "shortcut-terminal-no-echo" if after.0 == unicode_chunks(text)[0] => Some(after.0.as_str()),
+            "shortcut-terminal-dropped" if after.0 == draft => Some(""),
+            _ => after
                 .0
                 .strip_prefix("左🙂")
                 .and_then(|s| s.strip_suffix('右'))
-                .filter(|s| text.starts_with(s))
+                .filter(|s| text.starts_with(s)),
         };
         println!(
             "{case} at={at} submitted={} confirmed={} received_utf16={:?} check={:?} guard={:?}",
@@ -322,9 +404,51 @@ fn long_dictation() {
         if terminal {
             assert_eq!(observation.method, Some(DeliveryMethod::Terminal));
             assert_eq!(observation.route.unwrap().target, DeliveryTarget::Terminal);
-            assert_eq!(receipt.state, DeliveryState::Submitted);
-            assert_eq!((after.1, receipt.confirmed_operations), (9, 0));
-            assert!(after.0 == text);
+            assert_eq!(receipt.confirmed_operations, 0);
+            assert_eq!(observation.progress.unwrap().confirmed_utf16, None);
+            if let Some(scenario) = terminal_case {
+                println!(
+                    "{case} receiver={:?} selection={:?} final_preserved=true",
+                    after.0,
+                    receiver.selection()
+                );
+                if matches!(scenario, "advance" | "lagging" | "caret-lagging") {
+                    assert_eq!(after.0, format!("左🙂{text}右"));
+                    assert_eq!(after.1, crate::delivery::model::unicode_chunks(text).len());
+                    assert_eq!(
+                        receiver.selection(),
+                        TextRange {
+                            location: 3 + text.encode_utf16().count(),
+                            length: 0,
+                        }
+                    );
+                    assert_eq!(receipt.state, DeliveryState::Submitted);
+                } else {
+                    assert!(receipt.stopped);
+                    assert_eq!((after, receiver.selection()), before);
+                    assert_eq!(receipt.state, DeliveryState::PartiallySent);
+                    assert_eq!(receipt.submitted_operations, 1);
+                    assert_eq!(observation.check, Some(DeliveryCheck::PreWrite));
+                    let progress = observation.progress.unwrap();
+                    assert_eq!(progress.submitted_utf16, 20);
+                    assert_eq!(
+                        progress.comparison,
+                        match scenario {
+                            "moved" | "selected" =>
+                                Some(SnapshotComparison::TextMatchedSelectionDiffers),
+                            "late" => Some(SnapshotComparison::Matched),
+                            "hidden" | "dropped" | "no-echo" => {
+                                Some(SnapshotComparison::Unchanged)
+                            }
+                            _ => None,
+                        }
+                    );
+                }
+            } else {
+                assert_eq!(receipt.state, DeliveryState::Submitted);
+                assert_eq!(after.1, 9);
+                assert!(after.0 == text);
+            }
         } else {
             assert_eq!(observation.method, Some(DeliveryMethod::KeyboardFinal));
             assert_eq!(observation.route.unwrap().target, DeliveryTarget::AppEditor);
@@ -371,6 +495,21 @@ fn long_dictation() {
 
     let long: String = ('一'..).take(168).collect();
     run("terminal", &long, 0);
+    let terminal_text = format!("🙂{}", long.chars().take(40).collect::<String>());
+    let cases = [
+        ("shortcut-terminal-advance", None),
+        ("shortcut-terminal-lagging", None),
+        ("shortcut-terminal-caret-lagging", None),
+        ("shortcut-terminal-moved", Some(DeliveryGuard::Ownership)),
+        ("shortcut-terminal-selected", Some(DeliveryGuard::Ownership)),
+        ("shortcut-terminal-invalid", Some(DeliveryGuard::Selection)),
+        ("shortcut-terminal-late", Some(DeliveryGuard::Readback)),
+        ("shortcut-terminal-hidden", Some(DeliveryGuard::Readback)),
+        ("shortcut-terminal-no-echo", Some(DeliveryGuard::Readback)),
+        ("shortcut-terminal-dropped", Some(DeliveryGuard::Readback)),
+    ];
+    let actual = cases.map(|(scenario, _)| (scenario, run(scenario, &terminal_text, 0).guard));
+    assert_eq!(actual, cases);
     run("bot", &long, 0);
     for (case, comparison) in [
         ("draft", SnapshotComparison::TextChanged),

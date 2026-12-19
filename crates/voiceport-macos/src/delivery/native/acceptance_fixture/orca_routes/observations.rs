@@ -101,18 +101,151 @@ pub(super) fn check_stop(delivery: &Delivery, marked: bool, stop: &str) {
     println!("{stop} {observation:?}");
 }
 
+pub(super) fn verify_terminal_ax_transitions() {
+    let cases = [
+        ("text-first-surrogate", None),
+        ("caret-first-in-bounds", None),
+        ("caret-first-out-of-bounds", None),
+        ("expired-mix", Some(DeliveryGuard::Readback)),
+        ("external-text", Some(DeliveryGuard::Ownership)),
+        ("external-selection", Some(DeliveryGuard::Ownership)),
+        ("invalid-selection", Some(DeliveryGuard::Selection)),
+        ("focus", Some(DeliveryGuard::FocusElementChanged)),
+        ("activity", Some(DeliveryGuard::UserInput)),
+    ];
+    let results = cases.map(|(case, _)| {
+        let (draft, first, emitted) = match case {
+            "text-first-surrogate" | "invalid-selection" | "expired-mix" => {
+                ("左a右", "🙂", "左🙂右")
+            }
+            "caret-first-out-of-bounds" => ("L|", "abcd", "Labcd"),
+            _ => ("L|RIGHT", "ab", "LabRIGHT"),
+        };
+        let final_text = format!("{first}尾段");
+        let expected = emitted.replacen(first, &final_text, 1);
+        let before = Snapshot {
+            text: draft.into(),
+            selection: TextRange { location: 1, length: 1 },
+        };
+        let after = Snapshot {
+            text: emitted.into(),
+            selection: TextRange {
+                location: 1 + first.encode_utf16().count(),
+                length: 0,
+            },
+        };
+        let fixture = Fixture::field("Terminal input", "AXTextField", true, true);
+        fixture.edit(draft, before.selection);
+        let mut delivery = Delivery::new();
+        fixture
+            .begin_shortcut(&mut delivery, &mut Default::default(), Default::default())
+            .unwrap();
+        delivery.preview(first);
+        delivery.preview(first);
+        delivery.poll();
+        assert_eq!(fixture.readback().0, emitted);
+        assert_eq!(fixture.readback().1, 1);
+        assert_eq!(fixture.selection(), after.selection);
+        fixture.delay_echo(Some(before.clone()));
+        delivery.deliver(&final_text, true);
+        assert!(delivery.has_pending());
+
+        let mut intermediate = after.clone();
+        match case {
+            "text-first-surrogate" | "expired-mix" => intermediate.selection = before.selection,
+            "caret-first-in-bounds" | "caret-first-out-of-bounds" => {
+                intermediate.text = before.text;
+            }
+            "external-text" => intermediate.text.replace_range(..1, "X"),
+            "external-selection" => intermediate.selection.location = 0,
+            "invalid-selection" => intermediate.selection.location = 2,
+            "focus" => fixture.change_focus(),
+            "activity" => fixture.observe_local_click(),
+            _ => unreachable!(),
+        }
+        if matches!(case, "external-text" | "external-selection") {
+            fixture.delay_echo(None);
+            fixture.edit(&intermediate.text, intermediate.selection);
+        } else {
+            fixture.delay_echo(Some(intermediate));
+        }
+        let receiver_before_poll = (fixture.readback(), fixture.selection());
+        delivery.poll();
+        let waiting = delivery.has_pending();
+        assert_eq!((fixture.readback(), fixture.selection()), receiver_before_poll);
+        if case == "expired-mix" {
+            assert!(waiting);
+            std::thread::sleep(READBACK_TIMEOUT);
+            delivery.poll();
+            assert_eq!((fixture.readback(), fixture.selection()), receiver_before_poll);
+        }
+        let seen = delivery.trace_observation();
+        if case == "expired-mix" {
+            assert_eq!(seen.guard, Some(DeliveryGuard::Readback));
+            assert_eq!(seen.check, Some(DeliveryCheck::PreWrite));
+            assert_eq!(
+                seen.progress.unwrap().comparison,
+                Some(SnapshotComparison::TextMatchedSelectionDiffers)
+            );
+        }
+
+        fixture.delay_echo(None);
+        fixture.show_field(true);
+        delivery.poll();
+        delivery.deliver(&final_text, true);
+        delivery.poll();
+        let (received, posts, _) = fixture.readback();
+        let receipt = delivery.receipt();
+        assert!(!delivery.has_pending());
+        assert_eq!(receipt.confirmed_operations, 0);
+        assert_eq!(receipt.submitted_operations, posts);
+        if waiting && seen.guard.is_none() {
+            assert_eq!(received, expected);
+            assert_eq!(posts, 2);
+            assert_eq!(fixture.selection().location, after.selection.location + 2);
+        } else {
+            assert_eq!((fixture.readback(), fixture.selection()), receiver_before_poll);
+            assert_eq!(posts, 1);
+        }
+        println!(
+            "terminal-ax-{case}: waiting={waiting} guard={:?} submitted={posts} confirmed=0 receiver={received:?}",
+            seen.guard
+        );
+        (case, seen.guard)
+    });
+    assert_eq!(results, cases);
+}
+
 pub(super) fn verify_localized_terminal(label: &str, long: &str) {
-    {
-        let fixture = Fixture::field(label, "AXTextField", true, false);
+    for moved in [false, true] {
+        let fixture = Fixture::field(label, "AXTextField", true, true);
         STATE.with_borrow_mut(|s| s.as_mut().unwrap().dom_class = Some("xterm-helper-textarea"));
         let mut delivery = fixture.begin();
+        let first = model::unicode_chunks(long)[0];
+        delivery.preview(first);
+        delivery.preview(first);
+        delivery.poll();
+        assert_eq!(fixture.readback().0, first);
+        assert_eq!(fixture.readback().1, 1);
+        if moved {
+            Fixture::select_first_character();
+        }
         delivery.deliver(long, true);
         for _ in 0..5 {
             delivery.poll();
         }
-        check_final(&delivery, MARKED, long, false);
-        assert_eq!(fixture.readback().0, long);
-        assert_eq!(fixture.readback().1, 5);
+        if moved {
+            let observation = delivery.trace_observation();
+            assert_eq!(observation.route, Some(MARKED));
+            assert_eq!(observation.guard, Some(DeliveryGuard::Ownership));
+            assert!(observation.receipt.stopped && !delivery.has_pending());
+            assert_eq!(fixture.readback().0, first);
+            assert_eq!(fixture.readback().1, 1);
+        } else {
+            check_final(&delivery, MARKED, long, false);
+            assert_eq!(fixture.readback().0, long);
+            assert_eq!(fixture.readback().1, 5);
+        }
         assert_eq!(delivery.receipt().confirmed_operations, 0);
     }
     // Freeze only the AX view at the first chunk. The synthetic receiver
