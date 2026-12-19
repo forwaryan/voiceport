@@ -607,14 +607,16 @@ fn wechat_window_fallback(bundle: &str, failure: Failure) -> bool {
         )
 }
 
+fn placeholder_visible(text: &str, placeholder: &str) -> bool {
+    !placeholder.is_empty() && text.strip_suffix('\n').unwrap_or(text) == placeholder
+}
+
 fn normalize_composer_placeholder(mut snapshot: Snapshot, placeholder: &str) -> Snapshot {
     // Orca's ProseMirror placeholder is CSS generated content: Chromium exposes
     // it as AXValue while the actual editable document and caret are empty.
     // Never select/delete that apparent text. Only normalize the empty caret;
     // subsequent writes are ordinary key events and must still be acknowledged.
-    let visible = snapshot.text.strip_suffix('\n').unwrap_or(&snapshot.text);
-    if !placeholder.is_empty()
-        && visible == placeholder
+    if placeholder_visible(&snapshot.text, placeholder)
         && snapshot.selection
             == (TextRange {
                 location: 0,
@@ -1016,11 +1018,48 @@ impl KeyboardTarget {
     }
 
     fn snapshot(&self) -> Result<Snapshot, Failure> {
-        let snapshot = self.inner.snapshot()?;
+        let snapshot = self.inner.raw_snapshot()?;
+        model::byte_range(&snapshot.text, snapshot.selection).ok_or(Failure::Selection)?;
         Ok(match self.placeholder.as_deref() {
             Some(placeholder) => normalize_composer_placeholder(snapshot, placeholder),
             None => snapshot,
         })
+    }
+
+    fn read_for_confirm(&self, pending: &PendingWrite) -> Result<Snapshot, Failure> {
+        let snapshot = self.inner.raw_snapshot()?;
+        if model::byte_range(&snapshot.text, snapshot.selection).is_none()
+            && !self.torn_readback(pending, &snapshot)
+        {
+            return Err(Failure::Selection);
+        }
+        Ok(match self.placeholder.as_deref() {
+            Some(placeholder) => normalize_composer_placeholder(snapshot, placeholder),
+            None => snapshot,
+        })
+    }
+
+    fn torn_readback(&self, pending: &PendingWrite, current: &Snapshot) -> bool {
+        let WriteStep::Text { before } = &pending.step else {
+            return false;
+        };
+        // AXValue and AXSelectedTextRange are separate reads. A key event
+        // processed between them leaves the pre-write text (or an empty
+        // composer's generated placeholder) beside the post-write caret.
+        if current.selection != pending.next.selection {
+            return false;
+        }
+        current.text == before.text
+            || (before.text.is_empty()
+                && before.selection
+                    == (TextRange {
+                        location: 0,
+                        length: 0,
+                    })
+                && self
+                    .placeholder
+                    .as_deref()
+                    .is_some_and(|placeholder| placeholder_visible(&current.text, placeholder)))
     }
 }
 
@@ -1095,7 +1134,7 @@ impl Target for KeyboardTarget {
             return Err(reason);
         }
         self.comparison = None;
-        let current = match self.read() {
+        let current = match self.read_for_confirm(&pending) {
             Err(error @ Failure::FocusedElementUnresponsive)
                 if self.inner.bundle == ORCA
                     && (self.inner.acceptance.is_some()
@@ -1117,17 +1156,34 @@ impl Target for KeyboardTarget {
         if self.focus_retry_expiry.is_some() && now >= pending.deadline {
             return Err(Failure::ReadbackTimeout);
         }
-        let action = pending.observe(&current, now).inspect_err(|_| {
-            if let WriteStep::Text { before } = &pending.step {
-                self.comparison = Some(if current == *before {
-                    SnapshotComparison::Unchanged
-                } else if current.text == expected.text {
-                    SnapshotComparison::TextMatchedSelectionDiffers
-                } else {
-                    current.compared_with(before)
-                });
+        let action = match pending.observe(&current, now) {
+            Ok(action) => action,
+            Err(Failure::Ownership) if self.torn_readback(&pending, &current) => {
+                if let WriteStep::Text { before } = &pending.step {
+                    self.comparison = Some(current.compared_with(before));
+                }
+                if now >= pending.deadline {
+                    return Err(Failure::ReadbackTimeout);
+                }
+                if self.focus_retry_expiry.is_some() {
+                    self.focus_retry_expiry = Some(Failure::ReadbackTimeout);
+                }
+                self.pending = Some(pending);
+                return Ok(false);
             }
-        })?;
+            Err(error) => {
+                if let WriteStep::Text { before } = &pending.step {
+                    self.comparison = Some(if current == *before {
+                        SnapshotComparison::Unchanged
+                    } else if current.text == expected.text {
+                        SnapshotComparison::TextMatchedSelectionDiffers
+                    } else {
+                        current.compared_with(before)
+                    });
+                }
+                return Err(error);
+            }
+        };
         match action {
             ConfirmationAction::Done => {
                 if let Some(pin) = self.inner.shortcut() {
@@ -1330,7 +1386,7 @@ fn selection_range(value: &OwnedCf) -> Result<TextRange, Failure> {
 }
 
 impl NativeTarget {
-    fn snapshot(&self) -> Result<Snapshot, Failure> {
+    fn raw_snapshot(&self) -> Result<Snapshot, Failure> {
         self.validate()?;
         let require_empty = self
             .acceptance
@@ -1352,8 +1408,13 @@ impl NativeTarget {
         if require_empty && (!text.is_empty() || selection.location != 0 || selection.length != 0) {
             return Err(Failure::AcceptanceEmpty);
         }
-        model::byte_range(&text, selection).ok_or(Failure::Selection)?;
         Ok(Snapshot { text, selection })
+    }
+
+    fn snapshot(&self) -> Result<Snapshot, Failure> {
+        let snapshot = self.raw_snapshot()?;
+        model::byte_range(&snapshot.text, snapshot.selection).ok_or(Failure::Selection)?;
+        Ok(snapshot)
     }
 }
 

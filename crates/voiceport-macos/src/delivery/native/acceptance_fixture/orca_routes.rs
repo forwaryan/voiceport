@@ -2,7 +2,9 @@
 //! receiver records each event independently of what its AX transport echoes.
 use super::*;
 use crate::delivery::{Delivery, model::DeliveryState};
-use voiceport_control::trace::{DeliveryCheck, DeliveryGuard, DeliveryProgress};
+use voiceport_control::trace::{
+    DeliveryCheck, DeliveryGuard, DeliveryProgress, SnapshotComparison,
+};
 
 mod observations;
 
@@ -941,6 +943,175 @@ impl Fixture {
             delivery.poll();
             assert_eq!(fixture.readback(), before_stop);
         }
+        Self::verify_keyboard_torn_readback();
+    }
+
+    fn verify_keyboard_torn_readback() {
+        let placeholder = "随心输入，@ 引用文件，/ 使用命令";
+        let route = DeliveryRoute {
+            target: DeliveryTarget::AppEditor,
+            basis: RouteBasis::AppRule,
+        };
+        // AXValue and AXSelectedTextRange are separate reads. A key event
+        // processed between them can leave an empty composer's generated
+        // placeholder beside the post-write caret; wait for the next readback
+        // instead of stopping ownership.
+        {
+            let fixture = Self::field(placeholder, "AXTextArea", true, true);
+            let mut delivery = fixture.begin();
+            delivery.deliver("甲乙", true);
+            assert_eq!(fixture.readback().1, 1);
+            fixture.stale_text_once(&format!("{placeholder}\n"));
+            delivery.poll();
+            let waiting = delivery.trace_observation();
+            assert!(!waiting.receipt.stopped && delivery.has_pending());
+            assert_eq!(waiting.receipt.state, DeliveryState::AwaitingConfirmation);
+            assert_eq!(
+                (
+                    waiting.receipt.submitted_operations,
+                    waiting.receipt.confirmed_operations
+                ),
+                (1, 0)
+            );
+            assert_eq!(
+                waiting.progress.unwrap().comparison,
+                Some(SnapshotComparison::TextAndSelectionChanged)
+            );
+            assert_eq!(fixture.readback().1, 1);
+            delivery.poll();
+            assert_eq!(
+                (
+                    delivery.receipt().submitted_operations,
+                    delivery.receipt().confirmed_operations
+                ),
+                (2, 1)
+            );
+            delivery.poll();
+            let receipt = delivery.receipt();
+            assert_eq!(receipt.state, DeliveryState::Confirmed);
+            assert_eq!(
+                (receipt.submitted_operations, receipt.confirmed_operations),
+                (2, 2)
+            );
+            assert!(!receipt.stopped && !delivery.has_pending());
+            assert_eq!(fixture.readback().0, "甲乙");
+            observations::check_final(&delivery, route, "甲乙", true);
+        }
+        // The same split read on a non-empty composer leaves the pre-write
+        // text beside the post-write caret.
+        {
+            let fixture = Self::field("编辑框", "AXTextArea", true, true);
+            STATE.with_borrow_mut(|s| {
+                let state = s.as_mut().unwrap();
+                state.text = "草稿".into();
+                state.character_count = Some(2);
+                state.selection = TextRange {
+                    location: 2,
+                    length: 0,
+                };
+            });
+            let mut delivery = fixture.begin();
+            delivery.deliver("甲乙", true);
+            assert_eq!(fixture.readback().1, 1);
+            fixture.stale_text_once("草稿");
+            delivery.poll();
+            assert!(!delivery.receipt().stopped && delivery.has_pending());
+            assert_eq!(
+                delivery.trace_observation().progress.unwrap().comparison,
+                Some(SnapshotComparison::SelectionChanged)
+            );
+            delivery.poll();
+            delivery.poll();
+            let receipt = delivery.receipt();
+            assert_eq!(receipt.state, DeliveryState::Confirmed);
+            assert_eq!(
+                (receipt.submitted_operations, receipt.confirmed_operations),
+                (2, 2)
+            );
+            assert_eq!(fixture.readback().0, "草稿甲乙");
+            observations::check_final(&delivery, route, "甲乙", true);
+        }
+        // A real foreign text and selection change still stops ownership.
+        {
+            let fixture = Self::field(placeholder, "AXTextArea", true, true);
+            let mut delivery = fixture.begin();
+            delivery.deliver("甲乙", true);
+            fixture.edit(
+                "改",
+                TextRange {
+                    location: 1,
+                    length: 0,
+                },
+            );
+            delivery.poll();
+            assert_eq!(delivery.failure_stage(), Some("ownership"));
+            let stopped = delivery.trace_observation();
+            assert_eq!(stopped.guard, Some(DeliveryGuard::Ownership));
+            assert_eq!(stopped.check, Some(DeliveryCheck::Readback));
+            assert_eq!(stopped.receipt.state, DeliveryState::Uncertain);
+            assert!(stopped.receipt.stopped && !delivery.has_pending());
+            assert_eq!(
+                (
+                    stopped.receipt.submitted_operations,
+                    stopped.receipt.confirmed_operations
+                ),
+                (1, 0)
+            );
+            assert_eq!(fixture.readback().0, "改");
+            delivery.deliver("甲乙", true);
+            delivery.poll();
+            assert_eq!(fixture.readback().1, 1);
+            assert_eq!(fixture.readback().0, "改");
+        }
+        // A stale placeholder with an unexpected caret is not a split read.
+        {
+            let fixture = Self::field(placeholder, "AXTextArea", true, true);
+            let mut delivery = fixture.begin();
+            delivery.deliver("甲乙", true);
+            fixture.stale_text_once(placeholder);
+            STATE.with_borrow_mut(|s| {
+                s.as_mut().unwrap().selection = TextRange {
+                    location: 2,
+                    length: 0,
+                };
+            });
+            delivery.poll();
+            assert_eq!(delivery.failure_stage(), Some("ownership"));
+            assert_eq!(
+                delivery.trace_observation().guard,
+                Some(DeliveryGuard::Ownership)
+            );
+            assert_eq!(fixture.readback().1, 1);
+        }
+        // A split read that never resolves times out as readback without
+        // resending the first scalar.
+        {
+            let fixture = Self::field(placeholder, "AXTextArea", true, true);
+            let mut delivery = fixture.begin();
+            delivery.deliver("甲乙", true);
+            fixture.stale_text_once(placeholder);
+            delivery.poll();
+            assert!(!delivery.receipt().stopped && delivery.has_pending());
+            std::thread::sleep(READBACK_TIMEOUT + std::time::Duration::from_millis(20));
+            fixture.stale_text_once(placeholder);
+            delivery.poll();
+            assert_eq!(delivery.failure_stage(), Some("readback"));
+            let stopped = delivery.trace_observation();
+            assert_eq!(stopped.guard, Some(DeliveryGuard::Readback));
+            assert_eq!(stopped.check, Some(DeliveryCheck::Readback));
+            assert_eq!(stopped.receipt.state, DeliveryState::Uncertain);
+            assert!(stopped.receipt.stopped && !delivery.has_pending());
+            assert_eq!(
+                (
+                    stopped.receipt.submitted_operations,
+                    stopped.receipt.confirmed_operations
+                ),
+                (1, 0)
+            );
+            assert_eq!(fixture.readback().0, "甲");
+            assert_eq!(fixture.readback().1, 1);
+        }
+        println!("keyboard torn readback: placeholder and draft recover; foreign changes stop");
     }
 
     pub(crate) fn orca_receiver(terminal: bool) -> Self {
