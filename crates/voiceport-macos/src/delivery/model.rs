@@ -621,6 +621,8 @@ impl<T: Target> OwnedSpan<T> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum KeyboardPacing {
     Chunked,
+    /// Retained for scalar-state regression tests and compatibility
+    /// comparisons; production keyboard routes now select `Chunked`.
     Scalar,
 }
 

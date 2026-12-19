@@ -928,6 +928,14 @@ impl Delivery {
         native::diagnose_input()
     }
 
+    /// Opt-in, content-free emptiness guard for controlled Orca write probes.
+    /// Reports metadata plus whether the focused value is empty (or only the
+    /// supplied composer placeholder at caret 0/0) and character count is
+    /// zero. Never returns field text or writes.
+    pub fn diagnose_input_empty(placeholder: &str) -> serde_json::Value {
+        native::diagnose_input_empty(placeholder)
+    }
+
     /// Metadata-only diagnosis for an explicitly selected running application.
     /// Does not activate it, read field text, or create a delivery session.
     pub fn diagnose_application(pid: i32) -> serde_json::Value {

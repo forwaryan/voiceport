@@ -5,6 +5,7 @@ fn long_dictation() {
         delivery::{AcceptanceFixture, model::TextRange},
         status_overlay::{CaptureStage, Stage, Visibility},
     };
+    use crate::delivery::model::unicode_chunks;
     use std::os::unix::fs::PermissionsExt;
     use voiceport_control::{
         DeliveryState,
@@ -19,6 +20,10 @@ fn long_dictation() {
         .tempdir_in("/private/tmp")
         .unwrap();
     let journal = Journal::for_socket(&scope.path().join("control.sock"));
+    let chunk_prefix = |text: &str, chunks: usize| -> String {
+        unicode_chunks(text).into_iter().take(chunks).collect()
+    };
+    let chunk_count = |text: &str| unicode_chunks(text).len();
     let run = |case: &str, text: &str, at: usize| {
         let terminal = case == "terminal";
         let receiver = AcceptanceFixture::orca_receiver(terminal);
@@ -114,7 +119,7 @@ fn long_dictation() {
                 (at, at - 1)
             );
             let received = at - usize::from(case == "dropped");
-            let prefix: String = text.chars().take(received).collect();
+            let prefix = chunk_prefix(text, received);
             assert!(receiver.readback().0 == format!("左🙂{prefix}右"));
             assert_eq!(
                 receiver.selection(),
@@ -201,10 +206,12 @@ fn long_dictation() {
                 }
                 "expired" | "delayed" => {
                     // The receiver got the event. AX still reports the prior snapshot.
+                    let before = chunk_prefix(text, at - 1);
+                    let before_units = before.encode_utf16().count();
                     receiver.delay_echo(Some(crate::delivery::model::Snapshot {
-                        text: format!("左🙂{}右", text.chars().take(at - 1).collect::<String>()),
+                        text: format!("左🙂{before}右"),
                         selection: TextRange {
-                            location: 3 + at - 1,
+                            location: 3 + before_units,
                             length: 0,
                         },
                     }));
@@ -351,7 +358,7 @@ fn long_dictation() {
                     }
                 );
                 assert_eq!(receipt.state, DeliveryState::Confirmed);
-                assert_eq!(after.1, text.chars().count());
+                assert_eq!(after.1, chunk_count(text));
                 assert_eq!(receipt.confirmed_operations, after.1);
                 assert_eq!(observation.progress.unwrap().confirmed_utf16, Some(units));
             }
@@ -370,10 +377,11 @@ fn long_dictation() {
         assert_eq!(stopped.guard, Some(DeliveryGuard::Ownership));
         assert_eq!(stopped.progress.unwrap().comparison, Some(comparison));
     }
-    let missing = run("dropped", &long, 122);
+    let at = 5;
+    let missing = run("dropped", &long, at);
     for case in ["resume", "shortcut-resume", "shortcut-hud-first"] {
         assert_eq!(
-            run(case, &long, 122).receipt.state,
+            run(case, &long, at).receipt.state,
             DeliveryState::Confirmed
         );
     }
@@ -383,7 +391,7 @@ fn long_dictation() {
         Some(SnapshotComparison::Unchanged)
     );
     assert_eq!(
-        run("delayed", &long, 122).receipt.state,
+        run("delayed", &long, at).receipt.state,
         DeliveryState::Confirmed
     );
     for (case, guard) in [
@@ -399,10 +407,11 @@ fn long_dictation() {
         ("denied", DeliveryGuard::FocusRead),
         ("invalid", DeliveryGuard::FocusRead),
     ] {
-        assert_eq!(run(case, &long, 122).guard, Some(guard), "{case}");
+        assert_eq!(run(case, &long, at).guard, Some(guard), "{case}");
     }
     let mixed = format!("🧭{long}e\u{301}𠀀");
-    for at in [1, mixed.chars().count() - 1, mixed.chars().count()] {
+    let mixed_chunks = chunk_count(&mixed);
+    for at in [1, mixed_chunks - 1, mixed_chunks] {
         assert_eq!(
             run("resume", &mixed, at).receipt.state,
             DeliveryState::Confirmed
