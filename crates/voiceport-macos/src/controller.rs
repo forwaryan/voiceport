@@ -6046,6 +6046,141 @@ pub(crate) mod tests {
             }
         }
     }
+    #[cfg(debug_assertions)]
+    #[test]
+    fn opening_cancel_stop_and_shortcut_release_slot_before_late_worker_returns() {
+        use crate::audio::capture_trace::Stage as AudioStage;
+        use crate::audio::devices::fixture::Backend;
+        use crate::storage::Storage;
+        use std::time::Duration;
+
+        fn wait(mut ready: impl FnMut() -> bool, case: &str) {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while !ready() {
+                assert!(Instant::now() < deadline, "{case}: synthetic deadline");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+
+        for case in ["cancel", "stop", "shortcut-release"] {
+            let root = tempfile::tempdir().unwrap();
+            let storage = Storage::at(root.path().canonicalize().unwrap().join("voiceport"));
+            let backend = Backend::new(storage);
+            let mut c = Controller::new();
+            c.automatic = false;
+            let _asr = c.install_audio_fixture(backend.clone());
+            let baseline = backend.references();
+
+            let old_open = backend.block_next_open();
+            assert!(
+                c.start_pinned(SessionSource::ChatGpt, "en".into(), false)
+                    .is_some()
+            );
+            wait(
+                || {
+                    c.poll_with_start_gate(|_| true);
+                    backend.counts().0 == 1
+                },
+                case,
+            );
+            assert_eq!(c.state.phase, Phase::Permissions, "{case}");
+            assert!(c.audio_input_busy() && c.opening_microphone(), "{case}");
+            let old_trace = c.current_capture_trace().unwrap().clone();
+            let old_generation = old_trace.generation();
+            match case {
+                "cancel" => c.cancel(),
+                "stop" => c.stop(),
+                "shortcut-release" => c.cancel_released_shortcut(),
+                _ => unreachable!(),
+            }
+            assert_eq!(c.state.phase, Phase::Idle, "{case}");
+            assert!(!c.audio_input_busy(), "{case}");
+            assert!(!c.opening_microphone(), "{case}");
+            assert!(c.audio_release_notice().is_none(), "{case}");
+            let snapshot = old_trace.snapshot();
+            assert!(!snapshot.lane_held, "{case}");
+            assert_eq!(snapshot.stage, AudioStage::Released, "{case}");
+            assert!(snapshot.fault.is_none(), "{case}");
+
+            // A microphone inventory operation can start before the old open returns.
+            let inventory = c.read_microphones().unwrap();
+            let inventory_deadline = Instant::now() + Duration::from_secs(3);
+            let devices = loop {
+                if let Some(result) = inventory.poll() {
+                    break result;
+                }
+                assert!(Instant::now() < inventory_deadline, "{case}");
+                std::thread::sleep(Duration::from_millis(2));
+            };
+            assert_eq!(devices.unwrap().len(), 2, "{case}");
+            wait(|| !c.audio_input_busy(), case);
+
+            // The next capture starts while the cancelled worker remains blocked.
+            let next_open = backend.block_next_open();
+            assert!(
+                c.start_pinned(SessionSource::ChatGpt, "en".into(), false)
+                    .is_some()
+            );
+            wait(
+                || {
+                    c.poll_with_start_gate(|_| true);
+                    backend.counts().0 == 2
+                },
+                case,
+            );
+            assert!(c.audio_input_busy(), "{case}");
+            let next_trace = c.current_capture_trace().unwrap().clone();
+            assert_ne!(next_trace.generation(), old_generation, "{case}");
+            wait(
+                || {
+                    c.poll_with_start_gate(|_| true);
+                    next_trace.snapshot().stage == AudioStage::InputNode
+                },
+                case,
+            );
+            let both_blocked = backend.references();
+            old_open.send(true).unwrap();
+            wait(|| backend.references() < both_blocked, case);
+            assert!(c.audio_input_busy(), "{case}");
+            assert!(c.opening_microphone(), "{case}");
+            assert_eq!(
+                c.current_capture_trace().unwrap().generation(),
+                next_trace.generation(),
+                "{case}"
+            );
+            assert_eq!(
+                c.current_capture_trace().unwrap().snapshot().stage,
+                AudioStage::InputNode,
+                "{case}"
+            );
+            let old_snapshot = old_trace.snapshot();
+            assert!(!old_snapshot.lane_held, "{case}");
+            assert_eq!(old_snapshot.stage, AudioStage::Released, "{case}");
+            assert!(old_snapshot.fault.is_none(), "{case}");
+
+            // Finish the next capture so no worker or shared slot remains.
+            next_open.send(true).unwrap();
+            wait(
+                || {
+                    c.poll_with_start_gate(|_| true);
+                    c.state.phase == Phase::Recording
+                },
+                case,
+            );
+            c.cancel();
+            wait(
+                || {
+                    c.poll_with_start_gate(|_| true);
+                    !c.audio_input_busy()
+                },
+                case,
+            );
+            wait(|| backend.references() <= baseline, case);
+            assert_eq!(backend.counts(), (2, 1, 1, 1), "{case}");
+            assert_eq!(c.state.phase, Phase::Idle, "{case}");
+        }
+    }
+
     fn disconnected_worker() -> Worker {
         let (jobs, incoming) = mpsc::sync_channel(1);
         let (outgoing, results) = mpsc::channel();
