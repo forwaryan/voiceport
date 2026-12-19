@@ -540,6 +540,7 @@ impl Delegate {
             && event.r#type() == NSEventType::RightMouseUp
             && let Some(menu) = self.ivars().context_menu.get()
         {
+            self.suspend_space_stop();
             self.close_quick_panel();
             self.ivars().context_menu_visible.set(true);
             self.prepare_context_menu();
@@ -576,6 +577,7 @@ impl Delegate {
         let Some(button) = self.ivars().status.get().and_then(|s| s.button(self.mtm())) else {
             return;
         };
+        self.suspend_space_stop();
         let panel = self
             .ivars()
             .quick_panel

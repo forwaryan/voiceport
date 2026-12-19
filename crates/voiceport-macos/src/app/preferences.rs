@@ -177,7 +177,7 @@ impl Delegate {
         self.label(section, "快捷键模式", rect(16., 126., 275., 20.), 13.);
         self.caption(
             section,
-            "按住说话仅影响全局快捷键，菜单按钮仍可开始或停止。",
+            "切换模式：录音中按空格结束。按住说话：松开结束。",
             rect(16., 109., caption_width, 17.),
         )
         .setAutoresizingMask(Resize::ViewWidthSizable);
@@ -555,6 +555,7 @@ impl Delegate {
         };
         alert.setInformativeText(detail);
         alert.addButtonWithTitle(ns_string!("好"));
+        self.suspend_space_stop();
         alert.beginSheetModalForWindow_completionHandler(window, None);
     }
 }

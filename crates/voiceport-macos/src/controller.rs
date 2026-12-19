@@ -1117,6 +1117,17 @@ impl Controller {
                     .is_some_and(|receipt| self.state.accepts(receipt.generation)))
     }
 
+    /// Only an active ordinary GUI attempt may temporarily own bare Space.
+    pub(crate) fn space_stop_generation(&self) -> Option<u64> {
+        let generation = self.state.generation();
+        (self.state.phase == Phase::Recording
+            && self.acceptance.is_none()
+            && self.gui_receipt.as_ref().is_some_and(|receipt| {
+                receipt.session == generation && receipt.generation == generation
+            }))
+        .then_some(generation)
+    }
+
     pub(crate) fn opening_microphone(&self) -> bool {
         self.state.phase == Phase::Permissions && self.capture.is_some()
     }

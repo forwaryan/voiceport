@@ -1022,6 +1022,7 @@ impl Delegate {
         self.refresh_file_page();
         let owner = self.retain();
         let selected_panel = panel.clone();
+        self.suspend_space_stop();
         panel.beginSheetModalForWindow_completionHandler(
             &window,
             &RcBlock::new(move |response| {
