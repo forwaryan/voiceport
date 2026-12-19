@@ -966,12 +966,14 @@ impl Fixture {
             ("com.example.Editor", "", 0, "unmatched"),
         ] {
             let fixture = Self::field("编辑框", "AXTextArea", true, true);
+            let probes_structure = draft == "\n" && location == 0;
             STATE.with_borrow_mut(|s| {
                 let state = s.as_mut().unwrap();
                 state.bundle = bundle;
                 state.text = draft.into();
                 state.selection.location = location;
                 state.empty_paragraph_echo = true;
+                state.focus_reads = probes_structure.then(Vec::new);
             });
             let text = "甲乙丙丁戊己庚辛壬癸".repeat(4) + "🙂";
             let mut delivery = fixture.begin();
@@ -984,6 +986,13 @@ impl Fixture {
                 });
             }
             delivery.deliver(&text, true);
+            if probes_structure {
+                let reads = fixture.take_focus_reads();
+                assert!(
+                    reads.iter().any(|name| name == "AXDOMClassList"),
+                    "real newline draft must reach the paragraph structure check: {reads:?}"
+                );
+            }
             assert_eq!(
                 fixture.readback().1,
                 usize::from(outcome != "preflight_focus")

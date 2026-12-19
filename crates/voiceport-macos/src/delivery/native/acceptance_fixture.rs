@@ -13,6 +13,7 @@ const OTHER_WINDOW: i64 = 11;
 const COMPOSER: i64 = 100;
 const OTHER_COMPOSER: i64 = 101;
 const PARAGRAPH: i64 = 102;
+const INLINE: i64 = 103;
 
 struct State {
     prefs: &'static Preferences,
@@ -431,13 +432,9 @@ pub(super) fn attribute(element: CFTypeRef, name: &str) -> Option<Result<OwnedCf
             (OTHER_COMPOSER, "AXIdentifier") => string("other-composer"),
             (COMPOSER | OTHER_COMPOSER, "AXRole") => string(state.role),
             (COMPOSER, "AXChildren") if state.empty_paragraph_echo => {
-                if state.text.is_empty() {
-                    owned(core_foundation::array::CFArray::from_CFTypes(&[
-                        CFNumber::from(PARAGRAPH),
-                    ]))
-                } else {
-                    return Some(Err(AX_NO_VALUE));
-                }
+                owned(core_foundation::array::CFArray::from_CFTypes(&[
+                    CFNumber::from(PARAGRAPH),
+                ]))
             }
             (PARAGRAPH, "AXChildren") => {
                 if let Some(remaining) = &mut state.move_focus_on_paragraph_read {
@@ -447,9 +444,17 @@ pub(super) fn attribute(element: CFTypeRef, name: &str) -> Option<Result<OwnedCf
                         state.focus = OTHER_COMPOSER;
                     }
                 }
-                owned(core_foundation::array::CFArray::<CFNumber>::from_CFTypes(
-                    &[],
-                ))
+                if state.text.is_empty() {
+                    owned(core_foundation::array::CFArray::<CFNumber>::from_CFTypes(
+                        &[],
+                    ))
+                } else {
+                    // A draft with real text or a newline exposes inline
+                    // content, unlike the empty Lexical paragraph.
+                    owned(core_foundation::array::CFArray::from_CFTypes(&[
+                        CFNumber::from(INLINE),
+                    ]))
+                }
             }
             (PARAGRAPH, "AXDOMClassList") => {
                 owned(core_foundation::array::CFArray::from_CFTypes(&[
