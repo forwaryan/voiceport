@@ -140,7 +140,7 @@ impl ProbeOperation {
         }).collect();
         let all_passed = !busy && rows.iter().all(|row| row["status"] == "success");
         Response::ok(
-            json!({"operation":self.id,"state":if pending {"stopping"} else if busy {"running"} else {"completed"},"busy":busy,"pending":pending,"warning":if cleanup_pending {Some("cleanup_pending")}else{None},"language":if self.language.is_empty(){"auto"}else{&self.language},"all_passed":all_passed,"results":rows,"microphone":false,"delivery":"none"}),
+            json!({"operation":self.id,"trace_id":c.source_tests.trace_id().map(|id| id.to_string()),"state":if pending {"stopping"} else if busy {"running"} else {"completed"},"busy":busy,"pending":pending,"warning":if cleanup_pending {Some("cleanup_pending")}else{None},"language":if self.language.is_empty(){"auto"}else{&self.language},"all_passed":all_passed,"results":rows,"microphone":false,"delivery":"none"}),
         )
     }
 }

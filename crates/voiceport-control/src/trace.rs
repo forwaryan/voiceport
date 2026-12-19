@@ -4,13 +4,10 @@ use serde::{Deserialize, Serialize};
 
 pub use uuid::Uuid as TraceId;
 
-#[cfg(unix)]
 mod journal;
-#[cfg(unix)]
 pub use journal::{Journal, Trace};
-#[cfg(unix)]
 pub mod history;
-#[cfg(unix)]
+pub mod operations;
 pub mod update;
 
 pub const SCHEMA: u8 = 1;

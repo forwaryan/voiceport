@@ -743,3 +743,75 @@ fn display_is_compact_and_never_includes_detail_or_snapshots() {
     result.completed_at = Some(SystemTime::now() - Duration::from_secs(120));
     assert!(result.display().contains("2 分钟前"));
 }
+
+#[test]
+fn operations_trace_records_batch_counts_without_source_text() {
+    use std::os::unix::fs::PermissionsExt;
+    let scope = tempfile::Builder::new()
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir_in("/private/tmp")
+        .unwrap();
+    let socket = scope.path().join("control.sock");
+    let journal = operations::Journal::for_socket_in(&socket, &scope.path().join("diagnostics"));
+    let mut tests = SourceTests::with_executor(BUDGET, |source, _, _, _| {
+        if source_id(source) == "fails" {
+            Err("PRIVATE source detail".into())
+        } else {
+            Ok(())
+        }
+    });
+    tests.bind_operations(journal.clone());
+    let mut unavailable = entry("unavailable");
+    unavailable.source = Err("PRIVATE configuration detail".into());
+    let entries = vec![entry("works"), unavailable, entry("fails")];
+    tests.start(entries, "zh".into()).unwrap();
+    let id = tests.trace_id().unwrap();
+    finish(&mut tests);
+    let report = journal.query(id).unwrap();
+    assert!(report.start_retained);
+    assert!(matches!(
+        report.events[0].event,
+        operations::Event::Started { count: Some(3), .. }
+    ));
+    assert!(report.events.iter().any(|row| matches!(
+        row.event,
+        operations::Event::Probe {
+            route: operations::Route::MissingSource,
+            outcome: Outcome::Failed,
+            reason: Some(Reason::SourceMissing),
+        }
+    )));
+    assert!(report.events.iter().any(|row| matches!(
+        row.event,
+        operations::Event::Probe {
+            route: operations::Route::LocalSource,
+            outcome: Outcome::Completed,
+            reason: None,
+        }
+    )));
+    let finished = report.events.last().unwrap();
+    assert!(matches!(
+        &finished.event,
+        operations::Event::Finished {
+            outcome: Outcome::Failed,
+            reason: Some(Reason::ProbeFailed),
+            counts: Some(counts),
+            ..
+        } if counts.total == 3
+            && counts.passed == 1
+            && counts.failed == 2
+            && counts.timed_out == 0
+            && counts.cancelled == 0
+            && counts.cleanup_pending == 0
+    ));
+    let saved = std::fs::read_to_string(journal.current_path()).unwrap();
+    for private in [
+        "PRIVATE",
+        "synthetic source",
+        "works",
+        "fails",
+        "unavailable",
+    ] {
+        assert!(!saved.contains(private), "leaked {private}");
+    }
+}

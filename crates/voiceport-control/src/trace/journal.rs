@@ -1,12 +1,17 @@
 use super::{CaptureRecord, Event, Evidence, Origin, Record, Report, SCHEMA, TraceId};
-use crate::{Response, transport::private_parent};
+use crate::Response;
+#[cfg(unix)]
+use crate::transport::private_parent;
+#[cfg(unix)]
+use std::os::unix::{
+    ffi::OsStrExt,
+    fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
+};
+#[cfg(windows)]
+use std::os::windows::fs::MetadataExt;
 use std::{
     fs::{self, File, OpenOptions, TryLockError},
     io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write},
-    os::unix::{
-        ffi::OsStrExt,
-        fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
-    },
     path::{Component, Path, PathBuf},
     sync::{
         Arc, Mutex,
@@ -87,20 +92,43 @@ impl Journal {
         Self::persistent(socket, kind, root)
     }
 
+    #[cfg(windows)]
+    pub(super) fn for_default_kind(kind: &str) -> Self {
+        let socket = Path::new("default");
+        match desktop_diagnostics_root() {
+            Some(root) => Self::persistent_named(socket, kind, &root, "default"),
+            None => Self::sidecar(socket, kind),
+        }
+    }
+
     fn persistent(socket: &Path, kind: &str, root: &Path) -> Self {
+        let instance = instance_key(socket);
+        Self::persistent_named(socket, kind, root, &instance)
+    }
+
+    fn persistent_named(socket: &Path, kind: &str, root: &Path, instance: &str) -> Self {
         let label = kind.trim_start_matches('.');
-        let directory = root.join(instance_key(socket));
-        let (legacy_current, legacy_previous, legacy_lock) = sidecar_paths(socket, kind);
+        let directory = root.join(instance);
         Self {
             socket: socket.to_owned(),
             current: directory.join(format!("{label}.jsonl")),
             previous: directory.join(format!("{label}.jsonl.previous")),
             lock: directory.join(format!("{label}.lock")),
-            legacy: Some(Legacy {
-                current: legacy_current,
-                previous: legacy_previous,
-                lock: legacy_lock,
-            }),
+            legacy: {
+                #[cfg(unix)]
+                {
+                    let (current, previous, lock) = sidecar_paths(socket, kind);
+                    Some(Legacy {
+                        current,
+                        previous,
+                        lock,
+                    })
+                }
+                #[cfg(not(unix))]
+                {
+                    None
+                }
+            },
             persistent: true,
             write_order: Arc::new(Mutex::new(())),
         }
@@ -281,23 +309,28 @@ fn sidecar_paths(socket: &Path, kind: &str) -> (PathBuf, PathBuf, PathBuf) {
     )
 }
 
-fn diagnostics_root(socket: &Path) -> Option<PathBuf> {
-    if let Some(value) = std::env::var_os("VOICEPORT_DIAGNOSTICS_PATH") {
-        let path = PathBuf::from(value);
-        if path.is_absolute()
-            && path.file_name().is_some()
-            && path
-                .components()
-                .all(|c| matches!(c, Component::RootDir | Component::Normal(_)))
-        {
-            return Some(path);
-        }
-        return None;
+fn safe_diagnostics_path(path: &Path) -> bool {
+    path.is_absolute()
+        && path.file_name().is_some()
+        && path.components().all(|component| {
+            matches!(component, Component::RootDir | Component::Normal(_))
+                || (cfg!(windows) && matches!(component, Component::Prefix(_)))
+        })
+}
+
+fn diagnostics_override() -> Option<PathBuf> {
+    let value = std::env::var_os("VOICEPORT_DIAGNOSTICS_PATH")?;
+    let path = PathBuf::from(value);
+    if safe_diagnostics_path(&path) {
+        Some(path)
+    } else {
+        None
     }
-    let home = std::env::var_os("HOME").filter(|home| !home.is_empty())?;
-    let home = PathBuf::from(home);
-    if !home.is_absolute() {
-        return None;
+}
+
+fn diagnostics_root(socket: &Path) -> Option<PathBuf> {
+    if std::env::var_os("VOICEPORT_DIAGNOSTICS_PATH").is_some() {
+        return diagnostics_override();
     }
     let app = if socket_namespace(socket, "voiceport-test-control-") || test_executable() {
         "VoicePort Test"
@@ -306,12 +339,56 @@ fn diagnostics_root(socket: &Path) -> Option<PathBuf> {
     } else {
         "VoicePort"
     };
-    let base = if cfg!(target_os = "macos") {
-        home.join("Library/Application Support").join(app)
-    } else {
-        home.join(".local/share").join(app)
-    };
-    Some(base.join("diagnostics"))
+    #[cfg(windows)]
+    {
+        let local = std::env::var_os("LOCALAPPDATA")
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("USERPROFILE")
+                    .filter(|value| !value.is_empty())
+                    .map(PathBuf::from)
+                    .map(|home| home.join("AppData").join("Local"))
+            })?;
+        if !local.is_absolute() {
+            return None;
+        }
+        Some(local.join(app).join("diagnostics"))
+    }
+    #[cfg(not(windows))]
+    {
+        let home = std::env::var_os("HOME").filter(|home| !home.is_empty())?;
+        let home = PathBuf::from(home);
+        if !home.is_absolute() {
+            return None;
+        }
+        let base = if cfg!(target_os = "macos") {
+            home.join("Library/Application Support").join(app)
+        } else {
+            home.join(".local/share").join(app)
+        };
+        Some(base.join("diagnostics"))
+    }
+}
+
+#[cfg(windows)]
+fn desktop_diagnostics_root() -> Option<PathBuf> {
+    if std::env::var_os("VOICEPORT_DIAGNOSTICS_PATH").is_some() {
+        return diagnostics_override();
+    }
+    let local = std::env::var_os("LOCALAPPDATA")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("USERPROFILE")
+                .filter(|value| !value.is_empty())
+                .map(PathBuf::from)
+                .map(|home| home.join("AppData").join("Local"))
+        })?;
+    if !local.is_absolute() {
+        return None;
+    }
+    Some(local.join("VoicePort").join("diagnostics"))
 }
 
 fn socket_namespace(socket: &Path, prefix: &str) -> bool {
@@ -325,42 +402,61 @@ fn socket_namespace(socket: &Path, prefix: &str) -> bool {
 fn test_executable() -> bool {
     std::env::current_exe().is_ok_and(|path| {
         let path = path.canonicalize().unwrap_or(path);
-        path.file_name()
-            .is_some_and(|name| name == "voiceport-test-app" || name == "voiceport-test")
+        path.file_name().is_some_and(|name| {
+            name == "voiceport-test-app"
+                || name == "voiceport-test"
+                || name == "voiceport-test-app.exe"
+                || name == "voiceport-test.exe"
+        })
     })
 }
 
 fn instance_key(socket: &Path) -> String {
     let normalized = normalize_socket(socket);
-    let root = if cfg!(target_os = "macos") {
-        "/private/tmp"
-    } else {
-        "/tmp"
-    };
-    let uid = unsafe { libc::geteuid() };
-    let known = |namespace: &str| {
-        Path::new(root)
-            .join(format!("{namespace}-{uid}"))
-            .join("control.sock")
-    };
-    if normalized == known("voiceport-control") {
-        return "default".into();
+    #[cfg(unix)]
+    {
+        let root = if cfg!(target_os = "macos") {
+            "/private/tmp"
+        } else {
+            "/tmp"
+        };
+        let uid = unsafe { libc::geteuid() };
+        let known = |namespace: &str| {
+            Path::new(root)
+                .join(format!("{namespace}-{uid}"))
+                .join("control.sock")
+        };
+        if normalized == known("voiceport-control") {
+            return "default".into();
+        }
+        if normalized == known("voiceport-test-control") {
+            return "test".into();
+        }
+        if normalized == known("voiceport-accept-control") {
+            return "acceptance".into();
+        }
+        let label = normalized
+            .parent()
+            .and_then(Path::file_name)
+            .and_then(|name| name.to_str())
+            .map(sanitize_label)
+            .filter(|label| !label.is_empty())
+            .unwrap_or_else(|| "instance".into());
+        let hash = fnv1a(normalized.as_os_str().as_bytes());
+        format!("{label}-{hash:016x}")
     }
-    if normalized == known("voiceport-test-control") {
-        return "test".into();
+    #[cfg(not(unix))]
+    {
+        let label = normalized
+            .parent()
+            .and_then(Path::file_name)
+            .and_then(|name| name.to_str())
+            .map(sanitize_label)
+            .filter(|label| !label.is_empty())
+            .unwrap_or_else(|| "instance".into());
+        let hash = fnv1a(normalized.as_os_str().as_encoded_bytes());
+        format!("{label}-{hash:016x}")
     }
-    if normalized == known("voiceport-accept-control") {
-        return "acceptance".into();
-    }
-    let label = normalized
-        .parent()
-        .and_then(Path::file_name)
-        .and_then(|name| name.to_str())
-        .map(sanitize_label)
-        .filter(|label| !label.is_empty())
-        .unwrap_or_else(|| "instance".into());
-    let hash = fnv1a(normalized.as_os_str().as_bytes());
-    format!("{label}-{hash:016x}")
 }
 
 fn normalize_socket(socket: &Path) -> PathBuf {
@@ -401,12 +497,7 @@ fn fnv1a(bytes: &[u8]) -> u64 {
 }
 
 fn validate_diagnostics_parent(path: &Path, create: bool) -> Result<(), Response> {
-    if !path.is_absolute()
-        || path.file_name().is_none()
-        || path
-            .components()
-            .any(|c| !matches!(c, Component::RootDir | Component::Normal(_)))
-    {
+    if !safe_diagnostics_path(path) {
         return Err(diagnostics_error("unsafe_socket"));
     }
     let parent = path
@@ -418,7 +509,7 @@ fn validate_diagnostics_parent(path: &Path, create: bool) -> Result<(), Response
         while let Some(directory) = cursor {
             match fs::symlink_metadata(directory) {
                 Ok(metadata) => {
-                    if !metadata.is_dir() || metadata.file_type().is_symlink() {
+                    if !metadata.is_dir() || is_link_like(&metadata) {
                         return Err(diagnostics_error("unsafe_socket"));
                     }
                     break;
@@ -431,7 +522,7 @@ fn validate_diagnostics_parent(path: &Path, create: bool) -> Result<(), Response
             }
         }
         for directory in missing.into_iter().rev() {
-            match fs::DirBuilder::new().mode(0o700).create(&directory) {
+            match create_private_dir(&directory) {
                 Ok(()) => (),
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => (),
                 Err(_) => return Err(diagnostics_error("unsafe_socket")),
@@ -446,7 +537,7 @@ fn validate_diagnostics_parent(path: &Path, create: bool) -> Result<(), Response
                 "unsafe_socket"
             })
         })?;
-        if !metadata.is_dir() || metadata.file_type().is_symlink() {
+        if !metadata.is_dir() || is_link_like(&metadata) {
             return Err(diagnostics_error("unsafe_socket"));
         }
     }
@@ -457,13 +548,50 @@ fn validate_diagnostics_parent(path: &Path, create: bool) -> Result<(), Response
             "unsafe_socket"
         })
     })?;
-    if !metadata.is_dir()
-        || metadata.uid() != unsafe { libc::geteuid() }
-        || metadata.mode() & 0o777 != 0o700
-    {
+    if !private_directory(&metadata) {
         return Err(diagnostics_error("unsafe_socket"));
     }
     Ok(())
+}
+
+fn is_link_like(metadata: &fs::Metadata) -> bool {
+    if metadata.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+fn create_private_dir(directory: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        fs::DirBuilder::new().mode(0o700).create(directory)
+    }
+    #[cfg(not(unix))]
+    {
+        fs::DirBuilder::new().create(directory)
+    }
+}
+
+fn private_directory(metadata: &fs::Metadata) -> bool {
+    if !metadata.is_dir() || is_link_like(metadata) {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        metadata.uid() == unsafe { libc::geteuid() } && metadata.mode() & 0o777 == 0o700
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
 }
 
 fn diagnostics_error(code: &str) -> Response {
@@ -488,6 +616,7 @@ fn open_existing(path: &Path) -> io::Result<Option<File>> {
     }
 }
 
+#[cfg(unix)]
 fn open_private(path: &Path, append: bool) -> io::Result<File> {
     let file = OpenOptions::new()
         .read(true)
@@ -505,6 +634,33 @@ fn open_private(path: &Path, append: bool) -> io::Result<File> {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
     Ok(file)
+}
+
+#[cfg(not(unix))]
+fn open_private(path: &Path, append: bool) -> io::Result<File> {
+    if let Ok(metadata) = fs::symlink_metadata(path)
+        && is_link_like(&metadata)
+    {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    let file = OpenOptions::new()
+        .read(true)
+        .append(append)
+        .create(append)
+        .open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || is_link_like(&metadata) {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    Ok(file)
+}
+
+#[cfg(not(unix))]
+fn private_parent(socket: &Path, create: bool) -> Result<(), Response> {
+    if !safe_diagnostics_path(socket) {
+        return Err(diagnostics_error("unsafe_socket"));
+    }
+    validate_diagnostics_parent(socket, create)
 }
 
 fn missing() -> Response {

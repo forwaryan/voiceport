@@ -472,6 +472,10 @@ impl Page {
                     Ok(rows) => entries.extend(history::update(&rows)),
                     Err(_) => error = Some("更新日志暂不可读"),
                 }
+                match trace::operations::Journal::for_socket(&control_socket()).records() {
+                    Ok(rows) => entries.extend(history::operations(&rows)),
+                    Err(_) => error = Some("操作日志暂不可读"),
+                }
             }
         } else {
             error = Some("无法确定本地日志目录");
@@ -587,6 +591,14 @@ fn stage_label(entry: &Entry) -> String {
             "install" => "更新安装",
             _ => "更新",
         },
+        "operations" => match entry.operation {
+            "file_transcription" => "文件转写",
+            "source_test" => "来源测试",
+            "microphone_test" => "电平测试",
+            "manual_copy" => "手工复制",
+            "windows_dictation" => "Windows 听写",
+            _ => "操作",
+        },
         _ => "听写",
     };
     let stage = match entry.stage {
@@ -628,6 +640,26 @@ fn stage_label(entry: &Entry) -> String {
         "restart_unconfirmed" => "重启未确认",
         "rollback_restored" => "已回滚",
         "failed" => "失败",
+        "preparing" => "准备",
+        "working" => "处理中",
+        "exporting" => "导出中",
+        "exported" => "已导出",
+        "recording" => "录音中",
+        "transcribing" => "转写中",
+        "opening" => "打开麦克风",
+        "admitting" => "接入麦克风",
+        "checking_input" => "检查输入",
+        "revalidated" => "输入已复核",
+        "queued" => "等待测试",
+        "probing" => "测试中",
+        "probed" => "测试结果",
+        "cleanup_pending" => "等待清理确认",
+        "cancelling" => "取消中",
+        "recovering" => "恢复中",
+        "recovered" => "已恢复",
+        "retrying" => "重试中",
+        "closed" => "已关闭",
+        "finished" => "结束",
         _ => entry.stage,
     };
     format!("{kind} · {stage}")
@@ -706,6 +738,20 @@ fn result_label(entry: &Entry) -> String {
         "timeout" => "超时",
         "denied" => "未授权",
         "unknown" => "未知",
+        "preparing" => "准备中",
+        "working" => "处理中",
+        "exporting" => "导出中",
+        "opening" => "打开麦克风",
+        "admitting" => "接入麦克风",
+        "checking_input" => "检查输入",
+        "revalidated" => "输入已复核",
+        "queued" => "队列中",
+        "probing" => "测试中",
+        "cleanup_pending" => "等待清理",
+        "cancelling" => "取消中",
+        "recovering" => "恢复中",
+        "recovered" => "已恢复",
+        "closed" => "已关闭",
         other => other,
     };
     match entry.reason {
@@ -807,6 +853,69 @@ fn reason_label(reason: &str) -> &str {
         "cli_exited" => "CLI 退出",
         "cli_exit_failed" => "CLI 退出失败",
         "attempt_finished" => "尝试结束",
+        "busy" => "忙碌",
+        "not_found" => "未找到",
+        "invalid_audio" => "音频无效",
+        "invalid_file" => "文件无效",
+        "audio_too_large" => "音频过大",
+        "file_changed" => "文件已变化",
+        "file_read_error" => "读取失败",
+        "transcription_error" => "转写失败",
+        "cleanup_pending" => "清理未确认",
+        "confirmation_required" => "需确认",
+        "source_changed" => "来源已变化",
+        "unsupported_source" => "来源不支持",
+        "transcript_too_large" => "结果过大",
+        "invalid_state" => "状态无效",
+        "no_speech" => "未检测到语音",
+        "invalid_config" => "配置无效",
+        "unsupported_format" => "格式不支持",
+        "export_error" => "导出失败",
+        "missing_timestamps" => "缺少时间戳",
+        "probe_failed" => "测试失败",
+        "source_missing" => "来源缺失",
+        "source_pin_failed" => "来源固定失败",
+        "thread_start_failed" => "线程启动失败",
+        "thread_panicked" => "线程异常",
+        "permission_denied" => "麦克风未授权",
+        "disconnected" => "设备断开",
+        "reconfigured" => "输入已重配置",
+        "engine_stopped" => "引擎已停止",
+        "format_changed" => "格式已变化",
+        "input_unverified" => "输入未确认",
+        "input_unavailable" => "输入不可用",
+        "worker_ended" => "工作线程结束",
+        "start_failed" => "启动失败",
+        "clipboard_unavailable" => "剪贴板不可用",
+        "capture_busy" => "采集忙",
+        "capture_start" => "采集启动失败",
+        "capture_unavailable" => "采集不可用",
+        "capture_exhausted" => "采集耗尽",
+        "capture_closed" => "采集已关闭",
+        "capture_open" => "采集打开失败",
+        "capture_format" => "采集格式错误",
+        "capture_prepare" => "采集准备失败",
+        "capture_read" => "采集读取失败",
+        "capture_invalid_event" => "采集事件无效",
+        "capture_overflow" => "采集溢出",
+        "capture_write" => "采集写入失败",
+        "capture_empty" => "采集为空",
+        "capture_stop" => "采集停止失败",
+        "capture_reset" => "采集重置失败",
+        "capture_unprepare" => "采集释放失败",
+        "capture_close" => "采集关闭失败",
+        "capture_finalize" => "采集收尾失败",
+        "capture_cleanup" => "采集清理失败",
+        "capture_recovery_required" => "需恢复采集",
+        "capture_interrupted" => "采集被中断",
+        "refused_busy" => "听写忙",
+        "refused_closed" => "听写已关闭",
+        "refused_exhausted" => "听写额度耗尽",
+        "refused_not_retryable" => "不可重试",
+        "result_too_large" => "结果过大",
+        "user_cancelled" => "用户取消",
+        "shutdown" => "退出",
+        "ignored" => "已忽略",
         other => other,
     }
 }
@@ -820,6 +929,24 @@ fn target_label(target: Option<&str>) -> String {
         Some("release") => "发布页".into(),
         Some("asset_api") => "资源 API".into(),
         Some("github_cli") => "GitHub CLI".into(),
+        Some("on_device") => "本机模型".into(),
+        Some("chatgpt") => "ChatGPT".into(),
+        Some("http_loopback") => "本机 HTTP".into(),
+        Some("http_remote") => "远程 HTTP".into(),
+        Some("external_program") => "外部程序".into(),
+        Some("local_source") => "本地来源".into(),
+        Some("plugin_http") => "插件 HTTP".into(),
+        Some("plugin_jsonl") => "插件 JSONL".into(),
+        Some("missing_source") => "缺失来源".into(),
+        Some("windows_desktop") => "Windows 桌面".into(),
+        Some("dictation_page") => "听写页".into(),
+        Some("recent_dictation") => "最近听写".into(),
+        Some("file_transcription") => "文件转写".into(),
+        Some("quick_panel") => "快捷面板".into(),
+        Some("quick_history") => "快捷历史".into(),
+        Some("quick_recovery") => "快捷恢复".into(),
+        Some("diagnostics") => "诊断记录".into(),
+        Some("windows_tray") => "Windows 托盘".into(),
         Some(other) => other.into(),
         None => "—".into(),
     }
@@ -916,6 +1043,25 @@ pub(in crate::app) fn fixture_verify(owner: &Delegate, socket: &std::path::Path)
         "fixture update journal is writable"
     );
     let u = update_trace.id();
+    let operation_journal = trace::operations::Journal::for_socket(socket);
+    let operation_trace = trace::operations::Trace::start(
+        Some(operation_journal),
+        trace::operations::Operation::FileTranscription,
+        Some(trace::operations::Route::OnDevice),
+        Some(1),
+    );
+    operation_trace.stage(trace::operations::Stage::Working, None, None);
+    operation_trace.finished(
+        trace::operations::Outcome::Completed,
+        Some(trace::operations::Stage::Ready),
+        None,
+        None,
+    );
+    assert!(
+        !operation_trace.write_failed(),
+        "fixture operations journal is writable"
+    );
+    let op = operation_trace.id();
 
     page.refresh(true);
     let rows = || controls.table.ivars().rows.borrow().clone();
@@ -948,6 +1094,13 @@ pub(in crate::app) fn fixture_verify(owner: &Delegate, socket: &std::path::Path)
     assert_eq!(u_entry.reason, Some("network"));
     assert_eq!(result_label(u_entry), "查询失败 · 网络");
     assert_eq!(stage_label(u_entry), "更新检查 · 检查完成");
+    let op_entry = initial.iter().find(|entry| entry.trace_id == op).unwrap();
+    assert_eq!(op_entry.kind, "operations");
+    assert_eq!(op_entry.operation, "file_transcription");
+    assert!(!op_entry.failed);
+    assert_eq!(stage_label(op_entry), "文件转写 · 已就绪");
+    assert_eq!(result_label(op_entry), "完成");
+    assert_eq!(target_label(op_entry.target), "本机模型");
 
     assert_eq!(selected(), None);
     assert!(!copy_enabled());
@@ -1154,6 +1307,21 @@ mod tests {
         assert_eq!(target_label(Some("web_editor")), "网页输入框");
         assert_eq!(target_label(None), "—");
         assert_eq!(reason_label("network"), "网络");
+        assert_eq!(reason_label("permission_denied"), "麦克风未授权");
+        assert_eq!(reason_label("file_changed"), "文件已变化");
+        assert_eq!(target_label(Some("on_device")), "本机模型");
+        assert_eq!(target_label(Some("dictation_page")), "听写页");
+        let mut operation = entry(9, false);
+        operation.kind = "operations";
+        operation.operation = "source_test";
+        operation.stage = "probed";
+        operation.outcome = "failed";
+        operation.failed = true;
+        operation.reason = Some("probe_failed");
+        operation.target = Some("chatgpt");
+        assert_eq!(stage_label(&operation), "来源测试 · 测试结果");
+        assert_eq!(result_label(&operation), "失败 · 测试失败");
+        assert_eq!(target_label(operation.target), "ChatGPT");
     }
 
     fn entry(index: usize, failed: bool) -> Entry {

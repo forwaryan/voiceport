@@ -691,3 +691,84 @@ fn local_language_capability_matches_the_real_model_and_has_no_upload_gate() {
             .requires_confirmation()
     );
 }
+
+#[test]
+fn operations_trace_records_file_failure_ready_export_without_text() {
+    use std::os::unix::fs::PermissionsExt;
+    let scope = tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir_in("/private/tmp")
+        .unwrap();
+    let socket = scope.path().join("control.sock");
+    let journal = operations::Journal::for_socket_in(&socket, &scope.path().join("diagnostics"));
+    let folder = tempfile::tempdir().unwrap();
+    let path = wav(folder.path());
+    let mut jobs = Jobs::default();
+    jobs.bind_operations(journal.clone());
+    let start = |jobs: &mut Jobs| {
+        let plan = Plan::resolve(&Catalog::pending(CHATGPT), CHATGPT, "").unwrap();
+        jobs.start(Input::open(&path).unwrap(), plan, true).unwrap()
+    };
+    jobs.use_test_transcriber(|_, _, _, _| Ok(FileTranscript::plain("PRIVATE transcript")));
+    let first = start(&mut jobs);
+    wait(&mut jobs);
+    let status = jobs.status(&first.operation).unwrap();
+    assert_eq!(status.state, State::Ready);
+    assert_eq!(status.trace_id, first.trace_id);
+    jobs.export(
+        &first.operation,
+        &folder.path().join("private-name.txt"),
+        ExportFormat::Text,
+    )
+    .unwrap();
+    let report = journal.query(first.trace_id).unwrap();
+    assert!(matches!(
+        report.events[0].event,
+        operations::Event::Started {
+            route: Some(operations::Route::ChatGpt),
+            count: Some(1),
+            ..
+        }
+    ));
+    for stage in [operations::Stage::Preparing, operations::Stage::Working] {
+        assert!(report.events.iter().any(
+            |row| matches!(row.event, operations::Event::Stage { stage: found, .. } if found == stage)
+        ));
+    }
+    assert!(report.events.iter().any(|row| matches!(
+        row.event,
+        operations::Event::Finished {
+            outcome: operations::Outcome::Completed,
+            stage: Some(operations::Stage::Ready),
+            reason: None,
+            ..
+        }
+    )));
+    assert!(report.events.iter().any(|row| matches!(
+        row.event,
+        operations::Event::Export {
+            batch: false,
+            outcome: operations::Outcome::Completed,
+            reason: None,
+        }
+    )));
+
+    jobs.use_test_transcriber(|_, _, _, _| Err(Error::new("invalid_audio", "PRIVATE detail")));
+    let second = start(&mut jobs);
+    wait(&mut jobs);
+    assert_eq!(jobs.status(&second.operation).unwrap().state, State::Failed);
+    let report = journal.query(second.trace_id).unwrap();
+    assert!(matches!(
+        report.events.last().unwrap().event,
+        operations::Event::Finished {
+            outcome: operations::Outcome::Failed,
+            reason: Some(operations::Reason::InvalidAudio),
+            ..
+        }
+    ));
+
+    let saved = fs::read_to_string(journal.current_path()).unwrap();
+    for private in ["PRIVATE", "selected.wav", "private-name.txt", "chatgpt"] {
+        assert!(!saved.contains(private), "leaked {private}");
+    }
+}

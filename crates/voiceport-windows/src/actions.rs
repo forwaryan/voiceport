@@ -7,6 +7,10 @@ use crate::{
     },
     executor::Executor,
 };
+use voiceport_control::trace::operations::{
+    self, CopyRoute, Operation as OperationKind, Outcome as OperationOutcome,
+    Reason as OperationReason, Route as OperationRoute, Stage as OperationStage,
+};
 #[derive(Clone, Copy)]
 #[repr(u32)]
 pub enum Action {
@@ -45,6 +49,12 @@ pub struct Actions {
     closing: bool,
     executor: Option<Executor>,
     capture: Option<Capture>,
+    trace_journal: Option<operations::Journal>,
+    trace: Option<operations::Trace>,
+    trace_finished: bool,
+    last_trace_id: Option<operations::TraceId>,
+    last_capture_status: Option<Status>,
+    recovering: bool,
 }
 impl Default for Actions {
     fn default() -> Self {
@@ -55,10 +65,88 @@ impl Default for Actions {
             closing: false,
             executor: None,
             capture: None,
+            trace_journal: None,
+            trace: None,
+            trace_finished: false,
+            last_trace_id: None,
+            last_capture_status: None,
+            recovering: false,
         }
     }
 }
+fn capture_reason(error: capture::Error) -> OperationReason {
+    use capture::Error::*;
+    match error {
+        Unsupported => OperationReason::UnsupportedFormat,
+        Busy => OperationReason::CaptureBusy,
+        Exhausted => OperationReason::CaptureExhausted,
+        Closed => OperationReason::CaptureClosed,
+        Open => OperationReason::CaptureOpen,
+        Format => OperationReason::CaptureFormat,
+        Prepare => OperationReason::CapturePrepare,
+        Start => OperationReason::CaptureStart,
+        Read => OperationReason::CaptureRead,
+        InvalidEvent => OperationReason::CaptureInvalidEvent,
+        Overflow => OperationReason::CaptureOverflow,
+        Write => OperationReason::CaptureWrite,
+        Empty => OperationReason::CaptureEmpty,
+        Stop => OperationReason::CaptureStop,
+        Reset => OperationReason::CaptureReset,
+        Unprepare => OperationReason::CaptureUnprepare,
+        Close => OperationReason::CaptureClose,
+        Finalize => OperationReason::CaptureFinalize,
+        Cleanup => OperationReason::CaptureCleanup,
+    }
+}
+fn refused_reason(error: Refused) -> OperationReason {
+    match error {
+        Refused::Busy => OperationReason::RefusedBusy,
+        Refused::Closed => OperationReason::RefusedClosed,
+        Refused::Exhausted => OperationReason::RefusedExhausted,
+        Refused::NotRetryable => OperationReason::RefusedNotRetryable,
+    }
+}
 impl Actions {
+    pub fn bind_operations(&mut self, journal: operations::Journal) {
+        self.trace_journal = Some(journal);
+    }
+    pub fn trace_id(&self) -> Option<operations::TraceId> {
+        self.last_trace_id
+    }
+    fn start_operation_trace(&mut self) {
+        let trace = operations::Trace::start(
+            self.trace_journal.clone(),
+            OperationKind::WindowsDictation,
+            Some(OperationRoute::WindowsDesktop),
+            None,
+        );
+        self.last_trace_id = Some(trace.id());
+        self.trace = Some(trace);
+        self.trace_finished = false;
+    }
+    fn ensure_trace(&mut self) {
+        if self.trace.is_none() || self.trace_finished {
+            self.start_operation_trace();
+        }
+    }
+    fn trace_stage(&self, stage: OperationStage) {
+        if let Some(trace) = &self.trace {
+            trace.stage(stage, None, None);
+        }
+    }
+    fn trace_stage_reason(&self, stage: OperationStage, reason: OperationReason) {
+        if let Some(trace) = &self.trace {
+            trace.stage_reason(stage, None, None, Some(reason));
+        }
+    }
+    fn finish_trace(&mut self, outcome: OperationOutcome, reason: Option<OperationReason>) {
+        if !self.trace_finished {
+            if let Some(trace) = &self.trace {
+                trace.finished(outcome, None, reason, None);
+            }
+            self.trace_finished = true;
+        }
+    }
     pub fn with_executor(executor: Executor) -> Self {
         Self {
             executor: Some(executor),
@@ -117,16 +205,28 @@ impl Actions {
         if !self.can_start() {
             return;
         }
-        let capture = self.capture.as_mut().unwrap();
-        match (capture.start)(&mut capture.owner) {
+        self.start_operation_trace();
+        self.trace_stage(OperationStage::Opening);
+        self.recovering = false;
+        self.last_capture_status = None;
+        let started = {
+            let capture = self.capture.as_mut().unwrap();
+            (capture.start)(&mut capture.owner)
+        };
+        match started {
             Ok(generation) => {
+                let capture = self.capture.as_mut().unwrap();
                 capture.generation = Some(generation);
                 capture.stop_requested = false;
                 self.result = None;
                 self.status = "Starting microphone".into();
             }
             Err(error) => {
-                capture.start_error = (error != capture::Error::Busy).then_some(error);
+                {
+                    let capture = self.capture.as_mut().unwrap();
+                    capture.start_error = (error != capture::Error::Busy).then_some(error);
+                }
+                self.finish_trace(OperationOutcome::Failed, Some(capture_reason(error)));
                 self.status = if error == capture::Error::Start {
                     "Capture could not start; recover capture to try again".into()
                 } else {
@@ -148,20 +248,32 @@ impl Actions {
         if !self.can_recover_capture() {
             return;
         }
-        let capture = self.capture.as_mut().unwrap();
-        if capture.start_error == Some(capture::Error::Start) {
+        let infrastructure = self
+            .capture
+            .as_ref()
+            .is_some_and(|capture| capture.start_error == Some(capture::Error::Start));
+        if infrastructure {
             if CaptureOwner::recover_infrastructure().is_ok() {
-                capture.start_error = None;
+                if let Some(capture) = &mut self.capture {
+                    capture.start_error = None;
+                }
                 self.status = "Ready to try recording again".into();
+                self.trace_stage(OperationStage::Recovering);
             }
-        } else if capture.owner.recover().is_ok() {
+        } else if self
+            .capture
+            .as_mut()
+            .is_some_and(|capture| capture.owner.recover().is_ok())
+        {
             self.status = "Recovering microphone release".into();
+            self.recovering = true;
+            self.trace_stage(OperationStage::Recovering);
         }
     }
     fn drain_capture(&mut self, snapshot: Status) {
-        let Some(capture) = &mut self.capture else {
+        if self.capture.is_none() {
             return;
-        };
+        }
         match snapshot {
             Status::RecoveryRequired => {
                 self.status = "Microphone release failed; select Recover capture".into()
@@ -171,25 +283,84 @@ impl Actions {
             }
             _ => {}
         }
-        let Some(generation) = capture.generation else {
+        if self.last_capture_status != Some(snapshot) {
+            self.last_capture_status = Some(snapshot);
+            match snapshot {
+                Status::Running
+                    if !self
+                        .capture
+                        .as_ref()
+                        .is_some_and(|capture| capture.stop_requested) =>
+                {
+                    self.trace_stage(OperationStage::Recording);
+                }
+                Status::Stopping | Status::Joining => {
+                    self.trace_stage(OperationStage::Stopping);
+                }
+                Status::RecoveryRequired => {
+                    self.trace_stage_reason(
+                        OperationStage::CleanupPending,
+                        OperationReason::CaptureRecoveryRequired,
+                    );
+                }
+                Status::Interrupted => {
+                    self.trace_stage_reason(
+                        OperationStage::CleanupPending,
+                        OperationReason::CaptureInterrupted,
+                    );
+                }
+                Status::Unavailable => {
+                    self.trace_stage_reason(
+                        OperationStage::CleanupPending,
+                        OperationReason::CaptureUnavailable,
+                    );
+                }
+                _ => {}
+            }
+        }
+        if self.recovering && matches!(snapshot, Status::Idle | Status::Stopped | Status::Ready) {
+            self.recovering = false;
+            self.trace_stage(OperationStage::Recovered);
+        }
+        let Some(generation) = self.capture.as_ref().and_then(|capture| capture.generation) else {
             return;
         };
         match snapshot {
-            Status::Running if !capture.stop_requested => self.status = "Recording".into(),
+            Status::Running
+                if !self
+                    .capture
+                    .as_ref()
+                    .is_some_and(|capture| capture.stop_requested) =>
+            {
+                self.status = "Recording".into();
+            }
             Status::Stopping | Status::Joining => self.status = "Finishing recording".into(),
             Status::Ready => {
-                let Some(answer) = capture.owner.take_result(generation) else {
+                let answer = self
+                    .capture
+                    .as_mut()
+                    .and_then(|capture| capture.owner.take_result(generation));
+                let Some(answer) = answer else {
                     return;
                 };
-                capture.generation = None;
+                if let Some(capture) = &mut self.capture {
+                    capture.generation = None;
+                }
                 match answer {
                     Ok(recording) => match self.admit(recording) {
                         Ok(job) => self.enqueue(job),
                         Err(error) => {
-                            self.status = format!("Recording could not be submitted ({error:?})")
+                            self.status = format!("Recording could not be submitted ({error:?})");
+                            self.finish_trace(
+                                OperationOutcome::Failed,
+                                Some(refused_reason(error)),
+                            );
                         }
                     },
-                    Err(error) => self.status = error.to_string(),
+                    Err(error) => {
+                        self.status = error.to_string();
+                        self.finish_trace(OperationOutcome::Failed, Some(capture_reason(error)));
+                    }
                 }
             }
             _ => {}
@@ -204,6 +375,7 @@ impl Actions {
         Ok(())
     }
     fn enqueue(&mut self, job: Job) {
+        self.trace_stage(OperationStage::Queued);
         if let Some(executor) = &mut self.executor {
             if let Err(job) = executor.submit(job) {
                 self.complete(job, Err(()));
@@ -231,7 +403,15 @@ impl Actions {
         self.admit(r)
     }
     fn admit(&mut self, r: Recording) -> Result<Job, Refused> {
-        let job = self.controller.start(r)?;
+        self.ensure_trace();
+        let job = match self.controller.start(r) {
+            Ok(job) => job,
+            Err(error) => {
+                self.finish_trace(OperationOutcome::Failed, Some(refused_reason(error)));
+                return Err(error);
+            }
+        };
+        self.trace_stage(OperationStage::Transcribing);
         self.result = None;
         self.status = "Transcribing".into();
         Ok(job)
@@ -240,14 +420,24 @@ impl Actions {
         match self.controller.complete(job, result) {
             Outcome::Result { text, .. } => {
                 if text.len() <= 1_000_000 {
+                    self.trace_stage(OperationStage::Ready);
+                    self.finish_trace(OperationOutcome::Completed, None);
                     self.result = Some(text);
                     self.status = "Result available for manual copy".into();
                 } else {
+                    self.finish_trace(
+                        OperationOutcome::Failed,
+                        Some(OperationReason::ResultTooLarge),
+                    );
                     self.result = None;
                     self.status = "Result too large".into();
                 }
             }
             Outcome::Failed => {
+                self.finish_trace(
+                    OperationOutcome::Failed,
+                    Some(OperationReason::TranscriptionFailed),
+                );
                 self.result = None;
                 self.status = "Transcription failed; recording retained".into();
             }
@@ -308,6 +498,14 @@ impl Actions {
                     "Cancelled; service stopped"
                 }
                 .into();
+                self.finish_trace(
+                    OperationOutcome::Cancelled,
+                    Some(if self.closing {
+                        OperationReason::Shutdown
+                    } else {
+                        OperationReason::UserCancelled
+                    }),
+                );
             } else if !matches!(
                 capture_status,
                 Status::RecoveryRequired | Status::Interrupted | Status::Unavailable
@@ -339,6 +537,8 @@ impl Actions {
                 if self.can_retry()
                     && let Ok(job) = self.controller.retry()
                 {
+                    self.trace_stage(OperationStage::Retrying);
+                    self.trace_finished = false;
                     self.result = None;
                     self.status = "Retrying".into();
                     self.enqueue(job);
@@ -346,14 +546,34 @@ impl Actions {
             }
             Action::Copy => {
                 if self.can_copy() {
-                    self.status = match sink.copy(self.result.as_deref().unwrap()) {
-                        Ok(()) => "Copied manually".into(),
-                        Err(_) => "Clipboard unavailable; result retained".into(),
+                    let copied = sink.copy(self.result.as_deref().unwrap());
+                    let (outcome, reason) = match copied {
+                        Ok(()) => {
+                            self.status = "Copied manually".into();
+                            (OperationOutcome::Completed, None)
+                        }
+                        Err(_) => {
+                            self.status = "Clipboard unavailable; result retained".into();
+                            (
+                                OperationOutcome::Failed,
+                                Some(OperationReason::ClipboardUnavailable),
+                            )
+                        }
                     };
+                    let trace = operations::Trace::start(
+                        self.trace_journal.clone(),
+                        OperationKind::ManualCopy,
+                        None,
+                        None,
+                    );
+                    trace.copied(CopyRoute::WindowsTray, outcome, reason, self.last_trace_id);
                 }
             }
             Action::Cancel | Action::Exit => {
                 self.closing |= matches!(a, Action::Exit);
+                if !self.trace_finished {
+                    self.trace_stage(OperationStage::Cancelling);
+                }
                 self.result = None;
                 self.invalidate_capture();
                 if self.closing {

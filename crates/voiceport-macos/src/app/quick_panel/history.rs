@@ -378,8 +378,10 @@ impl Detail {
         scroll.setDrawsBackground(false);
         scroll.setHasVerticalScroller(true);
         scroll.setAutohidesScrollers(true);
-        let body = NSTextView::initWithFrame(
-            NSTextView::alloc(mtm),
+        let body = crate::app::manual_copy::ManualCopyText::view(
+            mtm,
+            d,
+            voiceport_control::trace::operations::CopyRoute::QuickHistory,
             rect(0., 0., scroll.contentSize().width, DETAIL - 37.),
         );
         body.setEditable(false);
