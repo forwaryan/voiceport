@@ -47,11 +47,15 @@ fn main() {
     let text = text.expect("--text");
     let mtm = MainThreadMarker::new().expect("main thread");
     let _app = NSApplication::sharedApplication(mtm);
-    let diagnosis = Delivery::diagnose_input();
-    let guessed = diagnosis["pid"].as_i64() == Some(pid as i64)
+    let diagnosis = Delivery::diagnose_input_empty(&description);
+    let guessed = diagnosis["mainThread"].as_bool() == Some(true)
+        && diagnosis["accessibilityTrusted"].as_bool() == Some(true)
+        && diagnosis["secureInput"].as_bool() == Some(false)
+        && diagnosis["pid"].as_i64() == Some(pid as i64)
         && diagnosis["bundle"] == "com.stablyai.orca"
         && diagnosis["AXRole"].as_str() == Some(role.as_str())
-        && diagnosis["AXDescription"].as_str() == Some(description.as_str());
+        && diagnosis["AXDescription"].as_str() == Some(description.as_str())
+        && diagnosis["empty"].as_bool() == Some(true);
     if !guessed {
         println!(
             "{}",

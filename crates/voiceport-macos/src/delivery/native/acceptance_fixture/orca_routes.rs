@@ -939,7 +939,43 @@ impl Fixture {
             delivery.poll();
             assert_eq!(fixture.readback(), before_stop);
         }
+        Self::verify_web_editor_label_not_placeholder();
         Self::verify_keyboard_torn_readback();
+    }
+
+    fn verify_web_editor_label_not_placeholder() {
+        let label = "普通标签";
+        let route = DeliveryRoute {
+            target: DeliveryTarget::WebEditor,
+            basis: RouteBasis::WebAncestor,
+        };
+        for role in ["AXTextField", "AXComboBox"] {
+            let fixture = Self::field(label, role, true, true);
+            STATE.with_borrow_mut(|s| {
+                let state = s.as_mut().unwrap();
+                state.text = label.into();
+                state.character_count = Some(label.encode_utf16().count() as i64);
+                state.selection = TextRange {
+                    location: 0,
+                    length: 0,
+                };
+            });
+            let mut delivery = fixture.begin();
+            delivery.deliver("新", true);
+            assert_eq!(fixture.readback().1, 1);
+            delivery.poll();
+            let receipt = delivery.receipt();
+            assert_eq!(receipt.state, DeliveryState::Confirmed);
+            assert_eq!(
+                (receipt.submitted_operations, receipt.confirmed_operations),
+                (1, 1)
+            );
+            assert!(!receipt.stopped && !delivery.has_pending());
+            let (text, posts, _) = fixture.readback();
+            assert_eq!((text.as_str(), posts), ("新普通标签", 1));
+            observations::check_final(&delivery, route, "新", true);
+        }
+        println!("orca web editor description equal to draft preserved");
     }
 
     fn verify_keyboard_torn_readback() {
@@ -1098,7 +1134,159 @@ impl Fixture {
             assert_eq!(fixture.readback().0, "甲乙");
             assert_eq!(fixture.readback().1, 1);
         }
-        println!("keyboard torn readback: placeholder and draft recover; foreign changes stop");
+        let first = "甲".repeat(20);
+        let second = "乙".repeat(10);
+        let text = format!("{first}{second}");
+        // A multi-chunk result whose first chunk sees the placeholder split
+        // snapshot recovers and continues with the remaining chunk.
+        {
+            let fixture = Self::field(placeholder, "AXTextArea", true, true);
+            let mut delivery = fixture.begin();
+            delivery.deliver(&text, true);
+            assert_eq!(fixture.readback().1, 1);
+            fixture.stale_text_once(&format!("{placeholder}\n"));
+            delivery.poll();
+            let waiting = delivery.trace_observation();
+            assert!(!waiting.receipt.stopped && delivery.has_pending());
+            assert_eq!(waiting.receipt.state, DeliveryState::AwaitingConfirmation);
+            assert_eq!(
+                (
+                    waiting.receipt.submitted_operations,
+                    waiting.receipt.confirmed_operations
+                ),
+                (1, 0)
+            );
+            assert_eq!(
+                waiting.progress.unwrap().comparison,
+                Some(SnapshotComparison::TextAndSelectionChanged)
+            );
+            assert_eq!(fixture.readback().1, 1);
+            delivery.poll();
+            let midway = delivery.trace_observation();
+            assert!(!midway.receipt.stopped && delivery.has_pending());
+            assert_eq!(midway.receipt.state, DeliveryState::AwaitingConfirmation);
+            assert_eq!(
+                (
+                    midway.receipt.submitted_operations,
+                    midway.receipt.confirmed_operations
+                ),
+                (2, 1)
+            );
+            assert_eq!(fixture.readback().1, 2);
+            delivery.poll();
+            let receipt = delivery.receipt();
+            assert_eq!(receipt.state, DeliveryState::Confirmed);
+            assert_eq!(
+                (receipt.submitted_operations, receipt.confirmed_operations),
+                (2, 2)
+            );
+            assert!(!receipt.stopped && !delivery.has_pending());
+            assert_eq!(fixture.readback().0, text);
+            observations::check_final(&delivery, route, &text, true);
+        }
+        // A split read on a later chunk of an empty-composer result leaves the
+        // confirmed prior text beside the post-write caret; wait without
+        // resending and finish on the next readback.
+        {
+            let fixture = Self::field(placeholder, "AXTextArea", true, true);
+            let mut delivery = fixture.begin();
+            delivery.deliver(&text, true);
+            delivery.poll();
+            let midway = delivery.trace_observation();
+            assert_eq!(midway.receipt.state, DeliveryState::AwaitingConfirmation);
+            assert_eq!(
+                (
+                    midway.receipt.submitted_operations,
+                    midway.receipt.confirmed_operations
+                ),
+                (2, 1)
+            );
+            assert_eq!(fixture.readback().1, 2);
+            fixture.stale_text_once(&first);
+            delivery.poll();
+            let waiting = delivery.trace_observation();
+            assert!(!waiting.receipt.stopped && delivery.has_pending());
+            assert_eq!(waiting.receipt.state, DeliveryState::AwaitingConfirmation);
+            assert_eq!(
+                (
+                    waiting.receipt.submitted_operations,
+                    waiting.receipt.confirmed_operations
+                ),
+                (2, 1)
+            );
+            assert_eq!(
+                waiting.progress.unwrap().comparison,
+                Some(SnapshotComparison::SelectionChanged)
+            );
+            assert_eq!(fixture.readback().1, 2);
+            delivery.poll();
+            let receipt = delivery.receipt();
+            assert_eq!(receipt.state, DeliveryState::Confirmed);
+            assert_eq!(
+                (receipt.submitted_operations, receipt.confirmed_operations),
+                (2, 2)
+            );
+            assert!(!receipt.stopped && !delivery.has_pending());
+            assert_eq!(fixture.readback().0, text);
+            observations::check_final(&delivery, route, &text, true);
+        }
+        // A later chunk in a non-empty draft keeps the prior draft and chunk
+        // beside the post-write caret on a split read, then recovers.
+        {
+            let fixture = Self::field("编辑框", "AXTextArea", true, true);
+            STATE.with_borrow_mut(|s| {
+                let state = s.as_mut().unwrap();
+                state.text = "草稿".into();
+                state.character_count = Some(2);
+                state.selection = TextRange {
+                    location: 2,
+                    length: 0,
+                };
+            });
+            let mut delivery = fixture.begin();
+            delivery.deliver(&text, true);
+            delivery.poll();
+            let midway = delivery.trace_observation();
+            assert_eq!(midway.receipt.state, DeliveryState::AwaitingConfirmation);
+            assert_eq!(
+                (
+                    midway.receipt.submitted_operations,
+                    midway.receipt.confirmed_operations
+                ),
+                (2, 1)
+            );
+            assert_eq!(fixture.readback().1, 2);
+            fixture.stale_text_once(&format!("草稿{first}"));
+            delivery.poll();
+            let waiting = delivery.trace_observation();
+            assert!(!waiting.receipt.stopped && delivery.has_pending());
+            assert_eq!(waiting.receipt.state, DeliveryState::AwaitingConfirmation);
+            assert_eq!(
+                (
+                    waiting.receipt.submitted_operations,
+                    waiting.receipt.confirmed_operations
+                ),
+                (2, 1)
+            );
+            assert_eq!(
+                waiting.progress.unwrap().comparison,
+                Some(SnapshotComparison::SelectionChanged)
+            );
+            assert_eq!(fixture.readback().1, 2);
+            delivery.poll();
+            let receipt = delivery.receipt();
+            assert_eq!(receipt.state, DeliveryState::Confirmed);
+            assert_eq!(
+                (receipt.submitted_operations, receipt.confirmed_operations),
+                (2, 2)
+            );
+            assert!(!receipt.stopped && !delivery.has_pending());
+            assert_eq!(fixture.readback().0, format!("草稿{text}"));
+            observations::check_final(&delivery, route, &text, true);
+        }
+        println!(
+            "keyboard torn readback: placeholder and draft recover on first and later chunks; foreign changes stop"
+        );
     }
 
     pub(crate) fn orca_receiver(terminal: bool) -> Self {
