@@ -50,7 +50,13 @@ type PartialSlot = Arc<Mutex<Option<(u64, String)>>>;
 use voiceport_control::{
     CaptureSignal, CaptureSummary, DictationBlockReason as BlockReason, DictationTimings,
     GuiDictationDiagnostics, GuiDictationReceipt, TranscriptionState,
-    trace::{Event as TraceEvent, Outcome as TraceOutcome, ResultKind, Trace, TraceId},
+    trace::{
+        Event as TraceEvent, Outcome as TraceOutcome, ResultKind, Trace, TraceId,
+        operations::{
+            self, CopyRoute, Operation as OperationKind, Outcome as OperationOutcome,
+            Reason as OperationReason, Stage as OperationStage,
+        },
+    },
 };
 use voiceport_core::{CancellationToken, TranscriptionClient};
 
@@ -402,6 +408,8 @@ pub struct Controller {
     capture: Option<Capture>,
     capture_trace: Option<AudioTrace>,
     audio_capture_log: Option<Arc<capture_trace::Journal>>,
+    operation_journal: Option<operations::Journal>,
+    last_microphone_test_trace_id: Option<operations::TraceId>,
     gui_traces: GuiTraces,
     capture_failure_until: Option<Instant>,
     capture_incoming: Option<Incoming>,
@@ -609,6 +617,8 @@ impl Controller {
             capture: None,
             capture_trace: None,
             audio_capture_log: None,
+            operation_journal: None,
+            last_microphone_test_trace_id: None,
             gui_traces: GuiTraces::default(),
             capture_failure_until: None,
             capture_incoming: None,
@@ -1121,6 +1131,19 @@ impl Controller {
         let journal = capture_trace::Journal::for_socket(path);
         self.gui_traces.bind(journal.file());
         self.audio_capture_log = Some(journal);
+        let operations = operations::Journal::for_socket(path);
+        self.file_jobs.bind_operations(operations.clone());
+        self.source_tests.bind_operations(operations.clone());
+        self.operation_journal = Some(operations);
+    }
+
+    pub(crate) fn record_manual_copy(&mut self, route: CopyRoute) {
+        let _ = operations::Trace::copy(self.operation_journal.clone(), route, None);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn bind_operation_journal(&mut self, journal: operations::Journal) {
+        self.operation_journal = Some(journal);
     }
 
     pub(crate) fn audio_capture_log(&self) -> Option<&Path> {
@@ -2125,17 +2148,37 @@ impl Controller {
         if self.busy() {
             return;
         }
-        match crate::audio::level::Job::start(&self.audio_lane, self.microphone_uid.clone()) {
+        let trace = operations::Trace::start(
+            self.operation_journal.clone(),
+            OperationKind::MicrophoneTest,
+            None,
+            None,
+        );
+        trace.stage(OperationStage::Opening, None, None);
+        match crate::audio::level::Job::start_with_trace(
+            &self.audio_lane,
+            self.microphone_uid.clone(),
+            Some(trace.clone()),
+        ) {
             Ok(test) => {
                 self.microphone_test_status = "正在打开麦克风…".into();
                 self.microphone_test_fault = None;
                 self.microphone_test_reading = None;
                 self.microphone_test_revalidated = false;
                 self.last_microphone_test = Some(test.id.clone());
+                self.last_microphone_test_trace_id = Some(trace.id());
                 self.microphone_test = Some(test);
                 self.poll_microphone_test();
             }
-            Err(error) => self.microphone_test_status = error,
+            Err(error) => {
+                trace.finished(
+                    OperationOutcome::Failed,
+                    None,
+                    Some(OperationReason::StartFailed),
+                    None,
+                );
+                self.microphone_test_status = error;
+            }
         }
     }
     pub(crate) fn microphone_test_running(&self) -> bool {
@@ -2192,6 +2235,14 @@ impl Controller {
                 self.microphone_test_revalidated,
                 crate::audio::level::Job::startup_revalidated,
             )
+    }
+    pub(crate) fn microphone_test_trace_id(
+        &self,
+        operation: Option<&str>,
+    ) -> Option<operations::TraceId> {
+        self.is_last_microphone_test(operation)
+            .then_some(self.last_microphone_test_trace_id)
+            .flatten()
     }
     pub(crate) fn stop_microphone_test(&mut self) {
         if let Some(test) = self.microphone_test.take() {

@@ -691,3 +691,326 @@ fn local_language_capability_matches_the_real_model_and_has_no_upload_gate() {
             .requires_confirmation()
     );
 }
+
+#[test]
+fn operations_trace_records_file_failure_ready_export_without_text() {
+    use std::os::unix::fs::PermissionsExt;
+    let scope = tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir_in("/private/tmp")
+        .unwrap();
+    let socket = scope.path().join("control.sock");
+    let journal = operations::Journal::for_socket_in(&socket, &scope.path().join("diagnostics"));
+    let folder = tempfile::tempdir().unwrap();
+    let path = wav(folder.path());
+    let mut jobs = Jobs::default();
+    jobs.bind_operations(journal.clone());
+    let start = |jobs: &mut Jobs| {
+        let plan = Plan::resolve(&Catalog::pending(CHATGPT), CHATGPT, "").unwrap();
+        jobs.start(Input::open(&path).unwrap(), plan, true).unwrap()
+    };
+    jobs.use_test_transcriber(|_, _, _, _| Ok(FileTranscript::plain("PRIVATE transcript")));
+    let first = start(&mut jobs);
+    wait(&mut jobs);
+    let status = jobs.status(&first.operation).unwrap();
+    assert_eq!(status.state, State::Ready);
+    assert_eq!(status.trace_id, first.trace_id);
+    jobs.export(
+        &first.operation,
+        &folder.path().join("private-name.txt"),
+        ExportFormat::Text,
+    )
+    .unwrap();
+    let report = journal.query(first.trace_id).unwrap();
+    assert!(matches!(
+        report.events[0].event,
+        operations::Event::Started {
+            route: Some(operations::Route::ChatGpt),
+            count: Some(1),
+            ..
+        }
+    ));
+    for stage in [operations::Stage::Preparing, operations::Stage::Working] {
+        assert!(report.events.iter().any(
+            |row| matches!(row.event, operations::Event::Stage { stage: found, .. } if found == stage)
+        ));
+    }
+    assert!(report.events.iter().any(|row| matches!(
+        row.event,
+        operations::Event::Finished {
+            outcome: operations::Outcome::Completed,
+            stage: Some(operations::Stage::Ready),
+            reason: None,
+            ..
+        }
+    )));
+    assert!(report.events.iter().any(|row| matches!(
+        row.event,
+        operations::Event::Export {
+            batch: false,
+            outcome: operations::Outcome::Completed,
+            reason: None,
+        }
+    )));
+
+    jobs.use_test_transcriber(|_, _, _, _| Err(Error::new("invalid_audio", "PRIVATE detail")));
+    let second = start(&mut jobs);
+    wait(&mut jobs);
+    assert_eq!(jobs.status(&second.operation).unwrap().state, State::Failed);
+    let report = journal.query(second.trace_id).unwrap();
+    assert!(matches!(
+        report.events.last().unwrap().event,
+        operations::Event::Finished {
+            outcome: operations::Outcome::Failed,
+            reason: Some(operations::Reason::InvalidAudio),
+            ..
+        }
+    ));
+
+    let saved = fs::read_to_string(journal.current_path()).unwrap();
+    for private in ["PRIVATE", "selected.wav", "private-name.txt"] {
+        assert!(!saved.contains(private), "leaked {private}");
+    }
+    assert!(saved.contains("\"route\":\"chatgpt\""));
+}
+
+fn panicking_transcriber(
+    _: &Plan,
+    _: &Path,
+    _: &CancellationToken,
+    _: &Custody,
+) -> Result<FileTranscript, Error> {
+    panic!("PRIVATE panic detail")
+}
+
+#[test]
+fn operations_trace_marks_file_worker_panic_with_fixed_reason() {
+    use std::os::unix::fs::PermissionsExt;
+    let scope = tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir_in("/private/tmp")
+        .unwrap();
+    let socket = scope.path().join("control.sock");
+    let journal = operations::Journal::for_socket_in(&socket, &scope.path().join("diagnostics"));
+    let folder = tempfile::tempdir().unwrap();
+    let path = wav(folder.path());
+    let mut jobs = Jobs::default();
+    jobs.bind_operations(journal.clone());
+    jobs.use_test_transcriber(panicking_transcriber);
+    let plan = Plan::resolve(&Catalog::pending(CHATGPT), CHATGPT, "").unwrap();
+    let status = jobs.start(Input::open(&path).unwrap(), plan, true).unwrap();
+    wait(&mut jobs);
+    assert_eq!(jobs.status(&status.operation).unwrap().state, State::Failed);
+    let report = journal.query(status.trace_id).unwrap();
+    assert!(matches!(
+        report.events.last().unwrap().event,
+        operations::Event::Finished {
+            outcome: Outcome::Failed,
+            reason: Some(Reason::ThreadPanicked),
+            ..
+        }
+    ));
+    let saved = fs::read_to_string(journal.current_path()).unwrap();
+    for private in ["PRIVATE", "selected.wav"] {
+        assert!(!saved.contains(private), "leaked {private}");
+    }
+}
+
+#[test]
+fn operations_trace_shutdown_writes_one_cancelling_and_finished() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::{Mutex, OnceLock};
+    type Channels = (mpsc::Sender<()>, mpsc::Receiver<()>);
+    static SHUTDOWN_GATE: OnceLock<Mutex<Option<Channels>>> = OnceLock::new();
+    fn blocked_for_shutdown(
+        _: &Plan,
+        _: &Path,
+        cancel: &CancellationToken,
+        _: &Custody,
+    ) -> Result<FileTranscript, Error> {
+        let (entered, released) = SHUTDOWN_GATE.get().unwrap().lock().unwrap().take().unwrap();
+        entered.send(()).unwrap();
+        released.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(cancel.is_cancelled());
+        Ok(FileTranscript::plain("PRIVATE late transcript"))
+    }
+    let (entered, wait_for_entry) = mpsc::channel();
+    let (release_worker, released) = mpsc::channel();
+    SHUTDOWN_GATE
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .unwrap()
+        .replace((entered, released));
+    let scope = tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir_in("/private/tmp")
+        .unwrap();
+    let socket = scope.path().join("control.sock");
+    let journal = operations::Journal::for_socket_in(&socket, &scope.path().join("diagnostics"));
+    let folder = tempfile::tempdir().unwrap();
+    let path = wav(folder.path());
+    let mut jobs = Jobs::default();
+    jobs.bind_operations(journal.clone());
+    jobs.use_test_transcriber(blocked_for_shutdown);
+    let plan = Plan::resolve(&Catalog::pending(CHATGPT), CHATGPT, "").unwrap();
+    let status = jobs.start(Input::open(&path).unwrap(), plan, true).unwrap();
+    wait_for_entry.recv_timeout(Duration::from_secs(5)).unwrap();
+    jobs.cancel_for_shutdown();
+    jobs.cancel_for_shutdown();
+    assert_eq!(
+        jobs.status(&status.operation).unwrap().state,
+        State::Cancelling
+    );
+    let report = journal.query(status.trace_id).unwrap();
+    assert_eq!(
+        report
+            .events
+            .iter()
+            .filter(|row| matches!(
+                row.event,
+                operations::Event::Stage {
+                    stage: operations::Stage::Cancelling,
+                    ..
+                }
+            ))
+            .count(),
+        1
+    );
+    assert!(matches!(
+        report.events.last().unwrap().event,
+        operations::Event::Finished {
+            outcome: Outcome::Cancelled,
+            reason: Some(Reason::Shutdown),
+            ..
+        }
+    ));
+    release_worker.send(()).unwrap();
+    wait(&mut jobs);
+    assert_eq!(
+        jobs.status(&status.operation).unwrap().state,
+        State::Cancelled
+    );
+    let report = journal.query(status.trace_id).unwrap();
+    assert_eq!(
+        report
+            .events
+            .iter()
+            .filter(|row| matches!(row.event, operations::Event::Finished { .. }))
+            .count(),
+        1
+    );
+    assert!(matches!(
+        report.events.last().unwrap().event,
+        operations::Event::Finished {
+            outcome: Outcome::Cancelled,
+            reason: Some(Reason::Shutdown),
+            ..
+        }
+    ));
+    let saved = fs::read_to_string(journal.current_path()).unwrap();
+    assert!(!saved.contains("PRIVATE"));
+}
+
+#[test]
+fn operations_trace_repeat_shutdown_does_not_append_cleanup_after_finished() {
+    use crate::plugin_process::cleanup_fixture::PendingChild;
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::{Mutex, OnceLock};
+    type Channels = (
+        mpsc::Sender<()>,
+        mpsc::Receiver<()>,
+        mpsc::Sender<PendingChild>,
+    );
+    static SHUTDOWN_CLEANUP_GATE: OnceLock<Mutex<Option<Channels>>> = OnceLock::new();
+    fn blocked_with_unresolved(
+        _: &Plan,
+        _: &Path,
+        cancel: &CancellationToken,
+        custody: &Custody,
+    ) -> Result<FileTranscript, Error> {
+        let (entered, released, children) = SHUTDOWN_CLEANUP_GATE
+            .get()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .take()
+            .unwrap();
+        entered.send(()).unwrap();
+        released.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(cancel.is_cancelled());
+        children
+            .send(PendingChild::in_custody(custody.clone()))
+            .unwrap();
+        Ok(FileTranscript::plain("PRIVATE late transcript"))
+    }
+    let (entered, wait_for_entry) = mpsc::channel();
+    let (release_worker, released) = mpsc::channel();
+    let (children, unresolved_children) = mpsc::channel();
+    SHUTDOWN_CLEANUP_GATE
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .unwrap()
+        .replace((entered, released, children));
+    let scope = tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir_in("/private/tmp")
+        .unwrap();
+    let socket = scope.path().join("control.sock");
+    let journal = operations::Journal::for_socket_in(&socket, &scope.path().join("diagnostics"));
+    let folder = tempfile::tempdir().unwrap();
+    let path = wav(folder.path());
+    let mut jobs = Jobs::default();
+    jobs.bind_operations(journal.clone());
+    jobs.use_test_transcriber(blocked_with_unresolved);
+    let plan = Plan::resolve(&Catalog::pending(CHATGPT), CHATGPT, "").unwrap();
+    let status = jobs.start(Input::open(&path).unwrap(), plan, true).unwrap();
+    wait_for_entry.recv_timeout(Duration::from_secs(5)).unwrap();
+    jobs.cancel_for_shutdown();
+    release_worker.send(()).unwrap();
+    let pending = unresolved_children
+        .recv_timeout(Duration::from_secs(5))
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        jobs.poll();
+        if jobs.status(&status.operation).unwrap().error.as_ref() == Some(&CLEANUP) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "unresolved cleanup was not observed"
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    jobs.cancel_for_shutdown();
+    let report = journal.query(status.trace_id).unwrap();
+    assert!(
+        report.events.iter().all(|row| !matches!(
+            row.event,
+            operations::Event::Stage {
+                stage: operations::Stage::CleanupPending,
+                ..
+            }
+        )),
+        "finished trace must not gain a later cleanup stage"
+    );
+    assert!(matches!(
+        report.events.last().unwrap().event,
+        operations::Event::Finished {
+            outcome: Outcome::Cancelled,
+            reason: Some(Reason::Shutdown),
+            ..
+        }
+    ));
+    assert_eq!(
+        report
+            .events
+            .iter()
+            .filter(|row| matches!(row.event, operations::Event::Finished { .. }))
+            .count(),
+        1
+    );
+    let saved = fs::read_to_string(journal.current_path()).unwrap();
+    assert!(!saved.contains("PRIVATE"));
+    drop(pending);
+}

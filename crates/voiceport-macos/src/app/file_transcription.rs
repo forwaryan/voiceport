@@ -304,7 +304,12 @@ impl Page {
             NSScrollView::initWithFrame(NSScrollView::alloc(mtm), rect(24., 52., 524., 162.));
         scroll.setHasVerticalScroller(true);
         scroll.setBorderType(NSBorderType::BezelBorder);
-        let result = NSTextView::initWithFrame(NSTextView::alloc(mtm), rect(0., 0., 524., 162.));
+        let result = crate::app::manual_copy::ManualCopyText::view(
+            mtm,
+            owner,
+            voiceport_control::trace::operations::CopyRoute::FileTranscription,
+            rect(0., 0., 524., 162.),
+        );
         result.setEditable(false);
         result.setSelectable(true);
         result.setRichText(false);

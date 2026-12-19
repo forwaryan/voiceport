@@ -635,3 +635,70 @@ fn structured_parts_join_to_the_same_status_text() {
         }
     }
 }
+
+#[test]
+fn level_test_records_trace_id_and_fixed_stages_without_device_text() {
+    use voiceport_control::trace::operations::{Event, Journal, Operation, Outcome, Reason, Stage};
+    let (_root, mut c, backend, asr) = rig();
+    let scope = tempfile::Builder::new()
+        .permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700))
+        .tempdir_in("/private/tmp")
+        .unwrap();
+    let socket = scope.path().join("control.sock");
+    let journal = Journal::for_socket_in(&socket, &scope.path().join("diagnostics"));
+    c.bind_operation_journal(journal.clone());
+    c.microphone_uid = Some("fixture-1".into());
+    c.start_microphone_test();
+    let operation = c.last_microphone_test_id().unwrap().to_owned();
+    let id = c.microphone_test_trace_id(Some(&operation)).unwrap();
+    assert_eq!(c.microphone_test_trace_id(Some("other")), None);
+    until(|| {
+        c.poll();
+        c.microphone_test_measuring()
+    });
+    c.stop_microphone_test();
+    until(|| !c.audio_input_busy());
+    let report = journal.query(id).unwrap();
+    assert!(report.start_retained);
+    assert_eq!(report.events[0].operation, Operation::MicrophoneTest);
+    assert!(matches!(report.events[0].event, Event::Started { .. }));
+    for stage in [Stage::Opening, Stage::Admitting, Stage::CheckingInput] {
+        assert!(
+            report.events.iter().any(
+                |row| matches!(row.event, Event::Stage { stage: found, .. } if found == stage)
+            ),
+            "missing {stage:?}"
+        );
+    }
+    assert!(matches!(
+        report.events.last().unwrap().event,
+        Event::Finished {
+            outcome: Outcome::Cancelled,
+            reason: Some(Reason::Cancelled),
+            ..
+        }
+    ));
+
+    backend.set_authorized(false);
+    c.start_microphone_test();
+    let operation = c.last_microphone_test_id().unwrap().to_owned();
+    let failed = c.microphone_test_trace_id(Some(&operation)).unwrap();
+    assert_ne!(failed, id);
+    until(|| {
+        c.poll();
+        !c.microphone_test_running() && !c.audio_input_busy()
+    });
+    let report = journal.query(failed).unwrap();
+    assert!(matches!(
+        report.events.last().unwrap().event,
+        Event::Finished {
+            outcome: Outcome::Failed,
+            stage: Some(Stage::Opening),
+            reason: Some(Reason::PermissionDenied),
+            ..
+        }
+    ));
+    let saved = std::fs::read_to_string(journal.current_path()).unwrap();
+    assert!(!saved.contains("fixture-1") && !saved.contains("Synthetic"));
+    asr.assert_no_job();
+}

@@ -12,6 +12,9 @@ use std::{
     thread::JoinHandle,
     time::{Duration, Instant, SystemTime},
 };
+use voiceport_control::trace::operations::{
+    self, Counts, Event as TraceEvent, Operation, Outcome, Reason, Route, Stage, TraceId,
+};
 use voiceport_core::CancellationToken;
 
 // Configured sources, every local format, ChatGPT, and a missing saved ID.
@@ -99,6 +102,21 @@ struct Row {
 struct Queued {
     id: String,
     source: SessionSource,
+    route: Route,
+}
+
+fn source_route(source: &SessionSource) -> Route {
+    match source {
+        SessionSource::ChatGpt => Route::ChatGpt,
+        SessionSource::Local(_) => Route::LocalSource,
+        #[cfg(target_os = "macos")]
+        SessionSource::Plugin(plugin) => match plugin.manifest.adapter {
+            crate::plugins::Adapter::Chatgpt => Route::ChatGpt,
+            crate::plugins::Adapter::Http => Route::PluginHttp,
+            crate::plugins::Adapter::Jsonl => Route::PluginJsonl,
+            _ => Route::LocalSource,
+        },
+    }
 }
 
 /// Abandoning the model must not drop the last owner of an unknown child. There
@@ -116,6 +134,7 @@ struct Completion {
     finished: Instant,
     completed_at: SystemTime,
     result: Result<(), String>,
+    panicked: bool,
     cleanup: Option<HeldCustody>,
     _custody: HeldCustody,
 }
@@ -143,6 +162,7 @@ struct Cleanup {
 }
 struct Active {
     id: String,
+    route: Route,
     cancel: CancellationToken,
     custody: HeldCustody,
     receiver: Receiver<Event>,
@@ -154,6 +174,7 @@ struct Active {
     completion: Option<Completion>,
     stop: Option<Stop>,
     cleanup: Option<Cleanup>,
+    cleanup_traced: bool,
 }
 
 pub struct SourceTests {
@@ -164,6 +185,10 @@ pub struct SourceTests {
     generation: u64,
     budget: Duration,
     executor: Arc<Executor>,
+    journal: Option<operations::Journal>,
+    trace: Option<operations::Trace>,
+    batch_ids: BTreeSet<String>,
+    batch_finished: bool,
 }
 impl Default for SourceTests {
     fn default() -> Self {
@@ -180,7 +205,17 @@ impl SourceTests {
             generation: 0,
             budget: BUDGET,
             executor: Arc::new(crate::source_probe::execute),
+            journal: None,
+            trace: None,
+            batch_ids: BTreeSet::new(),
+            batch_finished: false,
         }
+    }
+    pub fn bind_operations(&mut self, journal: operations::Journal) {
+        self.journal = Some(journal);
+    }
+    pub fn trace_id(&self) -> Option<TraceId> {
+        self.trace.as_ref().map(operations::Trace::id)
     }
     #[cfg(test)]
     pub(crate) fn with_executor(
@@ -234,17 +269,35 @@ impl SourceTests {
             .checked_add(1)
             .ok_or("Source test generation exhausted.")?;
         self.language = language;
+        let trace = operations::Trace::start(
+            self.journal.clone(),
+            Operation::SourceTest,
+            None,
+            u32::try_from(entries.len()).ok(),
+        );
+        self.trace = Some(trace.clone());
+        self.batch_ids = entries.iter().map(|entry| entry.id.clone()).collect();
+        self.batch_finished = false;
         for entry in entries {
             let mut result = ProbeResult::pending();
             match entry.current() {
-                Ok(source) => self.queue.push_back(Queued {
-                    id: entry.id.clone(),
-                    source: source.clone(),
-                }),
+                Ok(source) => {
+                    let route = source_route(source);
+                    self.queue.push_back(Queued {
+                        id: entry.id.clone(),
+                        source: source.clone(),
+                        route,
+                    });
+                }
                 Err(error) => {
                     result.status = Status::Failed;
                     result.detail = error.into();
                     result.completed_at = Some(SystemTime::now());
+                    trace.record(TraceEvent::Probe {
+                        route: Route::MissingSource,
+                        outcome: Outcome::Failed,
+                        reason: Some(Reason::SourceMissing),
+                    });
                 }
             }
             self.rows.insert(entry.id.clone(), Row { entry, result });
@@ -262,6 +315,7 @@ impl SourceTests {
         self.update_active();
         self.cancel_queue();
         let Some(active) = &mut self.active else {
+            self.finish_batch();
             return;
         };
         if active.cleanup.is_some() {
@@ -270,6 +324,9 @@ impl SourceTests {
         }
         if active.stop.is_none() {
             active.stop = Some(Stop::Cancelled(Instant::now()));
+            if let Some(trace) = &self.trace {
+                trace.stage(Stage::Cancelling, Some(active.route), None);
+            }
         }
         active.cancel.cancel();
         if let Some(row) = self.rows.get_mut(&active.id) {
@@ -308,11 +365,19 @@ impl SourceTests {
                 row.result.detail = "已取消，未启动此来源测试。".into();
                 row.result.completed_at = Some(SystemTime::now());
             }
+            if let Some(trace) = &self.trace {
+                trace.record(TraceEvent::Probe {
+                    route: queued.route,
+                    outcome: Outcome::Cancelled,
+                    reason: Some(Reason::Cancelled),
+                });
+            }
         }
     }
     fn dispatch_next(&mut self) {
         while self.active.is_none() {
             let Some(queued) = self.queue.pop_front() else {
+                self.finish_batch();
                 return;
             };
             let custody = Custody::default();
@@ -337,12 +402,20 @@ impl SourceTests {
                     row.status = Status::Failed;
                     row.detail = "无法启动来源测试资源回收线程。".into();
                     row.completed_at = Some(SystemTime::now());
+                    if let Some(trace) = &self.trace {
+                        trace.record(TraceEvent::Probe {
+                            route: queued.route,
+                            outcome: Outcome::Failed,
+                            reason: Some(Reason::ThreadStartFailed),
+                        });
+                    }
                     continue;
                 }
             };
             // Parent ownership is established before the worker can pin or run.
             self.active = Some(Active {
                 id: queued.id.clone(),
+                route: queued.route,
                 cancel: cancel.clone(),
                 custody: HeldCustody(custody.clone()),
                 receiver,
@@ -354,10 +427,14 @@ impl SourceTests {
                 completion: None,
                 stop: None,
                 cleanup: None,
+                cleanup_traced: false,
             });
             let row = &mut self.rows.get_mut(&queued.id).expect("queued row").result;
             row.status = Status::Running;
             row.detail = "正在测试此来源。".into();
+            if let Some(trace) = &self.trace {
+                trace.stage(Stage::Probing, Some(queued.route), None);
+            }
             let language = self.language.clone();
             let executor = self.executor.clone();
             let worker_custody = HeldCustody(custody);
@@ -366,17 +443,20 @@ impl SourceTests {
                 .spawn(move || {
                     let started = Instant::now();
                     let _ = sender.send(Event::Started(started));
-                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        if cancel.is_cancelled() {
-                            return Err(Failure::from("来源测试已取消。"));
-                        }
-                        let source = queued.source.pin().map_err(Failure::from)?;
-                        if cancel.is_cancelled() {
-                            return Err(Failure::from("来源测试已取消。"));
-                        }
-                        executor(source, &language, &cancel, &worker_custody.0)
-                    }))
-                    .unwrap_or_else(|_| Err("来源测试线程异常结束。".into()));
+                    let (result, panicked) =
+                        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            if cancel.is_cancelled() {
+                                return Err(Failure::from("来源测试已取消。"));
+                            }
+                            let source = queued.source.pin().map_err(Failure::from)?;
+                            if cancel.is_cancelled() {
+                                return Err(Failure::from("来源测试已取消。"));
+                            }
+                            executor(source, &language, &cancel, &worker_custody.0)
+                        })) {
+                            Ok(result) => (result, false),
+                            Err(_) => (Err("来源测试线程异常结束。".into()), true),
+                        };
                     // Source/native resources have left the unwind scope. No
                     // snapshot, transcript or panic payload enters the result.
                     drop(executor);
@@ -392,6 +472,7 @@ impl SourceTests {
                         finished,
                         completed_at: SystemTime::now(),
                         result,
+                        panicked,
                         cleanup,
                         _custody: worker_custody,
                     };
@@ -409,6 +490,13 @@ impl SourceTests {
                     row.status = Status::Failed;
                     row.detail = "无法启动来源测试线程。".into();
                     row.completed_at = Some(SystemTime::now());
+                    if let Some(trace) = &self.trace {
+                        trace.record(TraceEvent::Probe {
+                            route: queued.route,
+                            outcome: Outcome::Failed,
+                            reason: Some(Reason::ThreadStartFailed),
+                        });
+                    }
                 }
             }
         }
@@ -453,6 +541,17 @@ impl SourceTests {
                     owners,
                     observation: None,
                 });
+            }
+        }
+        if active.cleanup.is_some() && !active.cleanup_traced {
+            active.cleanup_traced = true;
+            if let Some(trace) = &self.trace {
+                trace.stage_reason(
+                    Stage::CleanupPending,
+                    Some(active.route),
+                    None,
+                    Some(Reason::CleanupPending),
+                );
             }
         }
         if active.cleanup.is_some() {
@@ -560,6 +659,76 @@ impl SourceTests {
         } else {
             detail
         };
+        if let Some(trace) = &self.trace {
+            let (outcome, reason) = match status {
+                Status::Success => (Outcome::Completed, None),
+                Status::Cancelled => (Outcome::Cancelled, Some(Reason::Cancelled)),
+                Status::TimedOut => (Outcome::TimedOut, Some(Reason::Timeout)),
+                Status::CleanupPending => (Outcome::CleanupPending, Some(Reason::CleanupPending)),
+                Status::Failed => {
+                    let reason = match active.completion.as_ref() {
+                        None => Reason::WorkerEnded,
+                        Some(completion) if completion.panicked => Reason::ThreadPanicked,
+                        Some(_) => Reason::ProbeFailed,
+                    };
+                    (Outcome::Failed, Some(reason))
+                }
+                Status::Pending | Status::Running => (Outcome::Failed, Some(Reason::Unknown)),
+            };
+            trace.record(TraceEvent::Probe {
+                route: active.route,
+                outcome,
+                reason,
+            });
+        }
+    }
+    fn finish_batch(&mut self) {
+        if self.busy() || self.batch_finished {
+            return;
+        }
+        let Some(trace) = &self.trace else {
+            return;
+        };
+        let rows: Vec<&Row> = self
+            .batch_ids
+            .iter()
+            .filter_map(|id| self.rows.get(id))
+            .collect();
+        if rows.is_empty() {
+            return;
+        }
+        let count = |status| {
+            rows.iter()
+                .filter(|row| row.result.status == status)
+                .count() as u32
+        };
+        let counts = Counts {
+            total: rows.len() as u32,
+            passed: count(Status::Success),
+            failed: count(Status::Failed),
+            timed_out: count(Status::TimedOut),
+            cancelled: count(Status::Cancelled),
+            cleanup_pending: count(Status::CleanupPending),
+        };
+        let outcome = if counts.failed + counts.timed_out + counts.cleanup_pending > 0 {
+            Outcome::Failed
+        } else if counts.cancelled > 0 {
+            Outcome::Cancelled
+        } else {
+            Outcome::Completed
+        };
+        let reason = match outcome {
+            Outcome::Completed => None,
+            Outcome::Cancelled => Some(Reason::Cancelled),
+            Outcome::TimedOut => Some(Reason::Timeout),
+            Outcome::CleanupPending => Some(Reason::CleanupPending),
+            _ if counts.cleanup_pending > 0 => Some(Reason::CleanupPending),
+            _ if counts.timed_out > 0 => Some(Reason::Timeout),
+            _ if counts.failed > 0 => Some(Reason::ProbeFailed),
+            _ => Some(Reason::Unknown),
+        };
+        trace.finished(outcome, None, reason, Some(counts));
+        self.batch_finished = true;
     }
     fn request_observation(active: &mut Active) {
         let Some(cleanup) = &mut active.cleanup else {
