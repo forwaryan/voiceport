@@ -699,6 +699,7 @@ impl Fixture {
         // Distinct characters catch dropped, duplicated and reordered chunks.
         let long: String = ('一'..).take(100).collect();
         Self::verify_orca_previews(&long);
+        observations::verify_terminal_ax_transitions();
         observations::verify_keyboard_trace(&long);
         let mixed = format!(
             "{}🙂e\u{301}中文\r\n后段\t\u{1b}\u{2028}结尾",
@@ -722,7 +723,8 @@ impl Fixture {
                 DeliveryState::Confirmed
             };
             for (raw, expected, chunks) in [(&long, &long, 5), (&mixed, &sanitized, 2)] {
-                let fixture = Self::field(label, role, true, !terminal);
+                let fixture =
+                    Self::field(label, role, true, !terminal || label == "Terminal input");
                 let (_, _, initial_clipboard) = fixture.readback();
                 let mut delivery = fixture.begin();
                 use crate::status_overlay::TargetHint;
@@ -945,7 +947,7 @@ impl Fixture {
 
     pub(crate) fn orca_receiver(terminal: bool) -> Self {
         if terminal {
-            Self::field("Terminal input", "AXTextField", true, false)
+            Self::field("Terminal input", "AXTextField", true, true)
         } else {
             Self::field("PRIVATE_BOT", "AXTextArea", true, true)
         }
