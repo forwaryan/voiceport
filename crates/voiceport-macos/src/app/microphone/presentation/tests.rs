@@ -368,6 +368,7 @@ fn watchdog_reports_the_blocked_stage_before_the_worker_releases_input() {
         ),
     ] {
         let (_root, mut c, backend, asr) = rig();
+        let baseline = backend.references();
         c.microphone_uid = (stage != "opening").then(|| "fixture-1".into());
         let (resume, entered) = match stage {
             "opening" => backend.block_next_default_query(),
@@ -386,8 +387,15 @@ fn watchdog_reports_the_blocked_stage_before_the_worker_releases_input() {
             std::thread::sleep(Duration::from_millis(10));
         }
         assert!(!c.microphone_test_running());
-        assert!(c.audio_input_busy());
-        assert_eq!(activity(&c), Activity::Releasing);
+        if stage == "opening" {
+            // Opening timeout yields the slot at once so a new operation can
+            // start while the old native call is still blocked.
+            assert!(!c.audio_input_busy());
+            assert_eq!(activity(&c), Activity::Idle);
+        } else {
+            assert!(c.audio_input_busy());
+            assert_eq!(activity(&c), Activity::Releasing);
+        }
         assert_eq!(
             c.microphone_test_detail(Some(&operation)),
             Some("等待麦克风测试超时。")
@@ -396,7 +404,7 @@ fn watchdog_reports_the_blocked_stage_before_the_worker_releases_input() {
         let report = test_result(&c, Some(&operation), None, Instant::now());
 
         resume.send(()).unwrap();
-        until(|| !c.audio_input_busy());
+        until(|| !c.audio_input_busy() && backend.references() <= baseline);
         c.poll();
         assert_eq!(backend.counts(), (counts.0, counts.1, counts.2, released));
         assert_eq!(activity(&c), Activity::Idle);
