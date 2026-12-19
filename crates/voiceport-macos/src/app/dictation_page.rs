@@ -1,7 +1,8 @@
 //! Full dictation page. The editable AppKit buffer is a view-local copy, never a delivery input.
+use super::Delegate;
 use objc2::{
-    MainThreadOnly, Message, define_class, msg_send,
-    rc::Retained,
+    DefinedClass, MainThreadOnly, Message, define_class, msg_send,
+    rc::{Retained, Weak},
     runtime::{AnyObject, Sel},
     sel,
 };
@@ -10,7 +11,8 @@ use objc2_foundation::{MainThreadMarker, NSObjectProtocol, NSPoint, NSRect, NSSi
 use std::cell::{Cell, RefCell};
 use voiceport_control::{
     CaptureSignal, DeliveryState, DictationBlockReason as Reason, GuiDictationDiagnostics,
-    GuiDictationReceipt, TranscriptionState, trace::TraceId,
+    GuiDictationReceipt, TranscriptionState,
+    trace::{TraceId, operations::CopyRoute},
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -344,12 +346,18 @@ fn rect(x: f64, y: f64, w: f64, h: f64) -> NSRect {
     NSRect::new(NSPoint::new(x, y), NSSize::new(w, h))
 }
 
+pub(super) struct ResultTextIvars {
+    owner: Weak<Delegate>,
+    route: Option<CopyRoute>,
+}
+
 // NSTextView otherwise uses Tab to insert a literal tab while editing. Only this
 // local text control changes its Tab behavior; no global event monitor is used.
 define_class!(
     #[unsafe(super = NSTextView)]
     #[thread_kind = MainThreadOnly]
-    struct ResultText;
+    #[ivars = ResultTextIvars]
+    pub(super) struct ResultText;
     unsafe impl NSObjectProtocol for ResultText {}
     impl ResultText {
         #[unsafe(method(insertTab:))]
@@ -360,8 +368,26 @@ define_class!(
         fn backtab(&self, _sender: Option<&AnyObject>) {
             if let Some(w) = self.window() { w.selectKeyViewPrecedingView(self); }
         }
+        #[unsafe(method(copy:))]
+        fn copy(&self, sender: Option<&AnyObject>) {
+            self.record_copy_if_selected();
+            unsafe {
+                let _: () = msg_send![super(self), copy: sender];
+            }
+        }
     }
 );
+
+impl ResultText {
+    pub(super) fn record_copy_if_selected(&self) {
+        if NSText::selectedRange(self).length > 0
+            && let Some(route) = self.ivars().route
+            && let Some(owner) = self.ivars().owner.load()
+        {
+            owner.record_manual_copy(route);
+        }
+    }
+}
 
 pub(super) struct Page {
     area: Retained<NSView>,
@@ -434,6 +460,8 @@ fn button(
 
 fn text_area(
     mtm: MainThreadMarker,
+    owner: &Delegate,
+    route: Option<CopyRoute>,
     area: &NSView,
     frame: NSRect,
     id: &str,
@@ -444,8 +472,12 @@ fn text_area(
     scroller.setAutohidesScrollers(true);
     scroller.setBorderType(NSBorderType::BezelBorder);
     // initWithFrame: is inherited by this AppKit subclass.
+    let text = ResultText::alloc(mtm).set_ivars(ResultTextIvars {
+        owner: Weak::new(owner),
+        route,
+    });
     let text: Retained<ResultText> = unsafe {
-        msg_send![ResultText::alloc(mtm), initWithFrame: rect(0., 0., frame.size.width, frame.size.height)]
+        msg_send![super(text), initWithFrame: rect(0., 0., frame.size.width, frame.size.height)]
     };
     let text: Retained<NSTextView> = text.into_super();
     text.setEditable(false);
@@ -514,7 +546,8 @@ fn show_action(button: &NSButton, visible: bool, fallback: &NSButton) -> bool {
 }
 
 impl Page {
-    pub(super) fn build(mtm: MainThreadMarker, target: &AnyObject, area: &NSView) -> Self {
+    pub(super) fn build(mtm: MainThreadMarker, owner: &Delegate, area: &NSView) -> Self {
+        let target: &AnyObject = unsafe { &*(owner as *const Delegate as *const AnyObject) };
         let NSSize { width, height } = area.bounds().size;
         let top = |y| height - 408. + y;
         let trailing = |x| width - 572. + x;
@@ -611,6 +644,8 @@ impl Page {
         );
         let (result_scroll, result) = text_area(
             mtm,
+            owner,
+            Some(CopyRoute::DictationPage),
             area,
             rect(0., 66., width, top(138.)),
             "voiceport.transcript",
@@ -618,6 +653,8 @@ impl Page {
         );
         let (diagnostic_scroll, diagnostic) = text_area(
             mtm,
+            owner,
+            None,
             area,
             rect(width / 2. + 7., 66., width / 2. - 7., top(138.)),
             "voiceport.dictation.diagnostics",

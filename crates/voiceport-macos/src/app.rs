@@ -35,6 +35,7 @@ pub use file_transcription::isolated_file_transcription_regression;
 mod first_run;
 mod hotkey_start;
 mod latest_output;
+mod manual_copy;
 mod material;
 mod menu_surface;
 #[doc(hidden)]
@@ -758,6 +759,12 @@ impl Delegate {
         {
             action(controller);
         }
+    }
+    pub(super) fn record_manual_copy(
+        &self,
+        route: voiceport_control::trace::operations::CopyRoute,
+    ) {
+        self.with_controller(|controller| controller.record_manual_copy(route));
     }
     fn menu_item(
         &self,

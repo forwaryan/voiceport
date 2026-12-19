@@ -104,6 +104,7 @@ fn dictation_trace_exports_typed_records_without_a_running_app() {
     // launch can leave the nonblocking journal lock briefly busy on macOS.
     check_legacy_and_unverified_rows(&scope.path().join("legacy.sock"));
     check_update_trace(&socket);
+    check_operations_trace(&socket);
 }
 
 fn check_update_trace(socket: &Path) {
@@ -315,4 +316,96 @@ fn check_legacy_and_unverified_rows(socket: &Path) {
     let reply = query(&legacy_socket, legacy_id, 0);
     assert_eq!(reply["data"]["events"][0]["event"], "triggered");
     assert_eq!(reply["data"]["trigger_retained"], true);
+}
+
+fn check_operations_trace(socket: &Path) {
+    use voiceport_control::trace::operations::{
+        Journal, Operation, Outcome, Reason, Route, Stage, Trace,
+    };
+    let journal = Journal::for_socket(socket);
+    let file = journal.current_path().to_path_buf();
+    let trace = Trace::start(
+        Some(journal.clone()),
+        Operation::FileTranscription,
+        Some(Route::OnDevice),
+        Some(1),
+    );
+    trace.stage(Stage::Working, None, None);
+    trace.exported(false, Outcome::Failed, Some(Reason::ExportError));
+    trace.finished(Outcome::Failed, None, Some(Reason::FileChanged), None);
+    assert!(!trace.write_failed());
+    let id = trace.id().to_string();
+    drop(trace);
+    let read = |socket: &Path, id: &str, code| {
+        let output = Command::new(env!("CARGO_BIN_EXE_voiceport"))
+            .args(["--json", "--socket"])
+            .arg(socket)
+            .args(["trace", id])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(code), "{output:?}");
+        assert!(output.stderr.is_empty());
+        serde_json::from_slice::<Value>(&output.stdout).unwrap()
+    };
+    let reply = read(socket, &id, 0);
+    let data = &reply["data"];
+    assert_eq!(data["kind"], "operations");
+    assert_eq!(data["trace_id"], id);
+    assert_eq!(data["start_retained"], true);
+    let events = data["events"].as_array().unwrap();
+    assert_eq!(events.len(), 4);
+    assert_eq!(events[0]["event"], "started");
+    assert_eq!(events[0]["operation"], "file_transcription");
+    assert_eq!(events[0]["route"], "on_device");
+    assert_eq!(events[0]["count"], 1);
+    assert_eq!(events[1]["stage"], "working");
+    assert_eq!(events[2]["event"], "export");
+    assert_eq!(events[2]["batch"], false);
+    assert_eq!(events[2]["reason"], "export_error");
+    assert_eq!(events[3]["outcome"], "failed");
+    assert_eq!(events[3]["reason"], "file_changed");
+    assert_eq!(query(socket, &id, 6)["error"]["code"], "not_found");
+    assert_eq!(
+        read(socket, "../invalid", 2)["error"]["code"],
+        "invalid_arguments"
+    );
+    assert_eq!(
+        read(&socket.with_file_name("other.sock"), &id, 6)["error"]["code"],
+        "not_found"
+    );
+
+    // Unknown fields in damaged or foreign rows never re-enter CLI output.
+    let saved = fs::read_to_string(&file).unwrap();
+    let mut row: Value = serde_json::from_str(saved.lines().last().unwrap()).unwrap();
+    row["transcript"] = "PRIVATE transcript".into();
+    row["clipboard"] = "PRIVATE clipboard".into();
+    let mut bad = row.clone();
+    bad["event"] = "stage".into();
+    bad["stage"] = "PRIVATE stage".into();
+    fs::write(&file, format!("{saved}{row}\n{bad}\n{{")).unwrap();
+    let after = read(socket, &id, 0);
+    assert!(!after.to_string().contains("PRIVATE"));
+    assert_eq!(after["data"]["events"].as_array().unwrap().len(), 5);
+    assert_eq!(after["data"]["kind"], "operations");
+
+    // Old sidecar operation logs beside the socket remain readable.
+    let legacy_socket = socket.with_file_name("legacy-operations.sock");
+    let legacy_id = "22222222-2222-4222-8222-222222222222";
+    let legacy_file = legacy_socket.with_file_name("legacy-operations.sock.operations.jsonl");
+    let legacy_row = serde_json::json!({
+        "schema": 1,
+        "trace_id": legacy_id,
+        "operation": "manual_copy",
+        "elapsed_ms": 3,
+        "event": "copy",
+        "route": "dictation_page",
+        "outcome": "completed"
+    });
+    fs::write(&legacy_file, format!("{legacy_row}\n")).unwrap();
+    fs::set_permissions(&legacy_file, fs::Permissions::from_mode(0o600)).unwrap();
+    let legacy = read(&legacy_socket, legacy_id, 0);
+    assert_eq!(legacy["data"]["kind"], "operations");
+    assert_eq!(legacy["data"]["start_retained"], false);
+    assert_eq!(legacy["data"]["events"][0]["route"], "dictation_page");
+    assert!(!legacy_socket.exists());
 }

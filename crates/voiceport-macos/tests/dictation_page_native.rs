@@ -5,17 +5,45 @@
 mod dictation_page;
 
 #[cfg(target_os = "macos")]
+use objc2::{DefinedClass, MainThreadOnly};
+#[cfg(target_os = "macos")]
+use objc2_foundation::{NSObject, NSObjectProtocol};
+
+#[cfg(target_os = "macos")]
+#[derive(Default)]
+struct TestIvars {
+    copies: std::rc::Rc<std::cell::RefCell<Vec<voiceport_control::trace::operations::CopyRoute>>>,
+}
+
+#[cfg(target_os = "macos")]
+objc2::define_class!(
+    #[unsafe(super = NSObject)]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = TestIvars]
+    struct Delegate;
+    unsafe impl NSObjectProtocol for Delegate {}
+);
+
+#[cfg(target_os = "macos")]
+impl Delegate {
+    fn record_manual_copy(&self, route: voiceport_control::trace::operations::CopyRoute) {
+        self.ivars().copies.borrow_mut().push(route);
+    }
+}
+
+#[cfg(target_os = "macos")]
 fn main() {
     use block2::RcBlock;
     use dictation_page::{Activity, Page, ResultDetails, Snapshot, TranscriptOrigin};
-    use objc2::{MainThreadMarker, MainThreadOnly, msg_send, sel};
+    use objc2::{MainThreadMarker, MainThreadOnly, msg_send, rc::Retained, sel};
     use objc2_app_kit::*;
-    use objc2_foundation::{NSObject, NSPoint, NSRange, NSRect, NSSize, NSString};
-    use std::cell::Cell;
+    use objc2_foundation::{NSPoint, NSRange, NSRect, NSSize, NSString};
+    use std::cell::{Cell, RefCell};
+    use std::rc::Rc;
     use voiceport_control::{
         CaptureSignal, CaptureSummary, DeliveryReceipt, DeliveryState, DictationBlockReason,
         DictationTimings, GuiDictationDiagnostics, GuiDictationReceipt, TranscriptionState,
-        trace::TraceId,
+        trace::{TraceId, operations::CopyRoute},
     };
 
     let mtm = MainThreadMarker::new().expect("fixture must run on the OS main thread");
@@ -35,7 +63,15 @@ fn main() {
         }
         window.setAutorecalculatesKeyViewLoop(false);
         let view = window.contentView().unwrap();
-        let target = NSObject::new();
+        let copies = Rc::new(RefCell::new(Vec::<CopyRoute>::new()));
+        let target: Retained<Delegate> = unsafe {
+            msg_send![
+                super(Delegate::alloc(mtm).set_ivars(TestIvars {
+                    copies: copies.clone()
+                })),
+                init
+            ]
+        };
         let page = Page::build(mtm, &target, &view);
         assert!(std::ptr::eq(page.view(), &*view));
         let start = NSButton::initWithFrame(NSButton::alloc(mtm), NSRect::ZERO);
@@ -174,7 +210,17 @@ fn main() {
             "不完整 · 片段正文（只读）"
         );
         refresh(18, true);
+        let result_text =
+            unsafe { &*(&*page.result as *const NSTextView as *const dictation_page::ResultText) };
+        page.result.setSelectedRange(NSRange::new(0, 0));
+        result_text.record_copy_if_selected();
+        assert!(
+            copies.borrow().is_empty(),
+            "empty selection must not record"
+        );
         page.result.setSelectedRange(NSRange::new(0, 3));
+        result_text.record_copy_if_selected();
+        assert_eq!(*copies.borrow(), [CopyRoute::DictationPage]);
         refresh(18, true);
         assert_eq!(
             NSTextInputClient::selectedRange(&*page.result),
@@ -199,6 +245,15 @@ fn main() {
         assert!(page.diagnostic.isSelectable());
         let id_range = NSRange::new(detail[..offset].encode_utf16().count(), id.len());
         page.diagnostic.setSelectedRange(id_range);
+        let diagnostic_text = unsafe {
+            &*(&*page.diagnostic as *const NSTextView as *const dictation_page::ResultText)
+        };
+        diagnostic_text.record_copy_if_selected();
+        assert_eq!(
+            *copies.borrow(),
+            [CopyRoute::DictationPage],
+            "diagnostics has no copy route"
+        );
         refresh(18, true);
         assert_eq!(
             NSTextInputClient::selectedRange(&*page.diagnostic),

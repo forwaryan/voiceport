@@ -54,6 +54,7 @@ app open history | app open updates | app open diagnostics
 app update check/status/plan/auto-check/download/install/cancel-auto-install
 app update auto-check [on|off|interval HOURS] (hours: 1, 6, 12, 24)
 app update trace TRACE_ID (offline macOS diagnostics)
+trace TRACE_ID (offline diagnostics across operations, dictation and update)
 sources list/show/destination/add/update/remove/select/secret/test
 sources probe ID|--all [--language CODE|auto] [--accept-upload]
 sources probe-result/probe-cancel OPERATION
@@ -84,6 +85,62 @@ Use voiceport skills get cli for complete arguments.
 App control requires the running macOS App at the chosen socket.
 Use COMMAND --help or help COMMAND for offline group help.
 Legacy help/host/demo/doctor/transcribe are also available.";
+#[derive(Clone, Copy)]
+enum TraceQuery {
+    Dictation,
+    Update,
+    Any,
+}
+
+#[cfg(target_os = "macos")]
+fn query_any_trace(
+    path: &std::path::Path,
+    id: voiceport_control::trace::TraceId,
+) -> Result<serde_json::Value, Response> {
+    use voiceport_control::trace;
+    let not_found = |error: &Response| {
+        error
+            .error
+            .as_ref()
+            .is_some_and(|failure| failure.code == "not_found")
+    };
+    match trace::operations::Journal::for_socket(path).query(id) {
+        Ok(report) => {
+            return Ok(json!({
+                "trace_id": id,
+                "kind": "operations",
+                "start_retained": report.start_retained,
+                "events": report.events,
+            }));
+        }
+        Err(error) if not_found(&error) => {}
+        Err(error) => return Err(error),
+    }
+    match trace::Journal::for_socket(path).query(id) {
+        Ok(report) => {
+            return Ok(json!({
+                "trace_id": id,
+                "kind": "dictation",
+                "start_retained": report.trigger_retained,
+                "trigger_retained": report.trigger_retained,
+                "events": report.events,
+            }));
+        }
+        Err(error) if not_found(&error) => {}
+        Err(error) => return Err(error),
+    }
+    match trace::update::Journal::for_socket(path).query(id) {
+        Ok(report) => Ok(json!({
+            "trace_id": id,
+            "kind": "update",
+            "start_retained": report.start_retained,
+            "install_ids": report.install_ids,
+            "events": report.events,
+        })),
+        Err(error) => Err(error),
+    }
+}
+
 fn invalid() -> Response {
     Response::error(
         "invalid_arguments",
@@ -225,13 +282,16 @@ async fn execute(mut args: Vec<String>) -> Result<Response, Response> {
         };
     }
     let trace = match args.as_slice() {
-        [group, verb, rest @ ..] if group == "dictation" && verb == "trace" => Some((false, rest)),
-        [app, group, verb, rest @ ..] if app == "app" && group == "update" && verb == "trace" => {
-            Some((true, rest))
+        [group, verb, rest @ ..] if group == "dictation" && verb == "trace" => {
+            Some((TraceQuery::Dictation, rest))
         }
+        [app, group, verb, rest @ ..] if app == "app" && group == "update" && verb == "trace" => {
+            Some((TraceQuery::Update, rest))
+        }
+        [verb, rest @ ..] if verb == "trace" => Some((TraceQuery::Any, rest)),
         _ => None,
     };
-    if let Some((update, rest)) = trace {
+    if let Some((kind, rest)) = trace {
         let [id] = rest else {
             return Err(invalid());
         };
@@ -242,22 +302,33 @@ async fn execute(mut args: Vec<String>) -> Result<Response, Response> {
         {
             let path = control_path(socket)?;
             use voiceport_control::trace;
-            let report = if update {
-                json!(trace::update::Journal::for_socket(&path).query(id)?)
-            } else {
-                json!(trace::Journal::for_socket(&path).query(id)?)
+            let report = match kind {
+                TraceQuery::Dictation => json!(trace::Journal::for_socket(&path).query(id)?),
+                TraceQuery::Update => json!(trace::update::Journal::for_socket(&path).query(id)?),
+                TraceQuery::Any => query_any_trace(&path, id)?,
             };
             return Ok(Response::ok(report));
         }
         #[cfg(not(target_os = "macos"))]
         {
-            let _ = id;
+            let _ = kind;
+            #[cfg(windows)]
+            if matches!(kind, TraceQuery::Any) {
+                use voiceport_control::trace::operations;
+                let report = operations::Journal::for_default().query(id)?;
+                return Ok(Response::ok(json!({
+                    "trace_id": id,
+                    "kind": "operations",
+                    "start_retained": report.start_retained,
+                    "events": report.events,
+                })));
+            }
             return Err(Response::error(
                 "unsupported",
-                if update {
-                    "Update traces are available on macOS."
-                } else {
-                    "Dictation traces are available on macOS."
+                match kind {
+                    TraceQuery::Update => "Update traces are available on macOS.",
+                    TraceQuery::Dictation => "Dictation traces are available on macOS.",
+                    TraceQuery::Any => "This trace is available on macOS or the Windows desktop.",
                 },
             ));
         }

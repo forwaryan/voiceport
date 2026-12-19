@@ -1038,7 +1038,9 @@ fn microphone_status(c: &Controller, operation: Option<&str>) -> Response {
         "test":{
             "operation":operation, "running":owned && running, "pending":owned && !running, "device_in_test":running,
             "detail":c.microphone_test_detail(operation),
+            "trace_id":c.microphone_test_trace_id(operation).map(|id| id.to_string()),
             "observed_operation":observed,
+            "observed_trace_id":c.microphone_test_trace_id(observed).map(|id| id.to_string()),
             "observed_detail":c.microphone_test_detail(observed),
             "fault":c.microphone_test_fault(observed),
             "startup_revalidated":c.microphone_test_revalidated(observed),
