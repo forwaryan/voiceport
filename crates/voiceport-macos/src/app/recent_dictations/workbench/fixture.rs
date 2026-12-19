@@ -212,6 +212,40 @@ fn assert_chip_label_fits(control: &NSTextField, name: &str) {
     );
 }
 
+fn render_control(control: &NSView) -> Vec<u8> {
+    control.display();
+    let bounds = control.bounds();
+    let bitmap = control
+        .bitmapImageRepForCachingDisplayInRect(bounds)
+        .expect("control bitmap");
+    control.cacheDisplayInRect_toBitmapImageRep(bounds, &bitmap);
+    unsafe {
+        bitmap.representationUsingType_properties(NSBitmapImageFileType::PNG, &NSDictionary::new())
+    }
+    .expect("control png")
+    .to_vec()
+}
+
+fn assert_option_row_selected(
+    button: &NSButton,
+    check: &PassThroughImageView,
+    selected: bool,
+    name: &str,
+) {
+    let expected = if selected {
+        NSControlStateValueOn
+    } else {
+        NSControlStateValueOff
+    };
+    assert_eq!(button.state(), expected, "{name} button state");
+    assert_eq!(!check.isHidden(), selected, "{name} checkmark visibility");
+    assert_eq!(
+        button.isAccessibilitySelected(),
+        selected,
+        "{name} accessibilitySelected"
+    );
+}
+
 fn contains_control(view: &NSView, id: &NSString) -> bool {
     NSAccessibility::accessibilityIdentifier(view).as_deref() == Some(id)
         || view
@@ -865,6 +899,40 @@ pub(in crate::app) fn capture_pages(mtm: MainThreadMarker, output: &Path) {
     );
     assert!(!controls_ref.panel.isHidden());
     assert!(page.ivars().panel_monitor.borrow().is_some());
+    {
+        let (selected_pixels, button, check) = {
+            let rows = page.ivars().application_rows.borrow();
+            assert_option_row_selected(&rows[0].button, &rows[0].check, true, "all apps");
+            let selected_pixels = render_control(&rows[0].button);
+            assert_ne!(selected_pixels, render_control(&rows[1].button));
+            (
+                selected_pixels,
+                rows[0].button.clone(),
+                rows[0].check.clone(),
+            )
+        };
+        click(&button);
+        assert!(controls_ref.panel.isHidden());
+        assert_eq!(page.ivars().open_panel.get(), None);
+        assert_eq!(
+            *page.ivars().application_choice.borrow(),
+            ApplicationChoice::Any,
+            "clicking the selected row must keep its filter choice"
+        );
+        assert_option_row_selected(&button, &check, true, "reclicked all apps");
+        click(&controls_ref.application_filter);
+        assert_eq!(
+            page.ivars().open_panel.get(),
+            Some(FilterPanelKind::Application)
+        );
+        let rows = page.ivars().application_rows.borrow();
+        assert_option_row_selected(&rows[0].button, &rows[0].check, true, "reopened all apps");
+        assert_eq!(
+            render_control(&rows[0].button),
+            selected_pixels,
+            "re-clicking the selected row must keep its selected background"
+        );
+    }
     controls.panel_search.setStringValue(ns_string!("EDITOR"));
     apply_filter(&controls.panel_search);
     {
@@ -954,18 +1022,47 @@ pub(in crate::app) fn capture_pages(mtm: MainThreadMarker, output: &Path) {
         page.ivars().open_panel.get(),
         Some(FilterPanelKind::Application)
     );
+    let selected_pixels;
     {
         let rows = page.ivars().application_rows.borrow();
-        assert_eq!(rows[0].button.state(), NSControlStateValueOff);
-        assert!(rows[0].check.isHidden());
-        assert_eq!(rows[2].button.state(), NSControlStateValueOn);
-        assert!(!rows[2].check.isHidden());
+        assert_option_row_selected(&rows[0].button, &rows[0].check, false, "all apps");
+        assert_option_row_selected(&rows[2].button, &rows[2].check, true, "restored Notes");
+        selected_pixels = render_control(&rows[2].button);
+        assert_ne!(selected_pixels, render_control(&rows[0].button));
+        let button = rows[2].button.clone();
+        let check = rows[2].check.clone();
+        drop(rows);
+        click(&button);
+        assert!(controls.panel.isHidden());
+        assert_eq!(page.ivars().open_panel.get(), None);
+        assert_eq!(
+            *page.ivars().application_choice.borrow(),
+            ApplicationChoice::Bundle("com.example.Notes".to_owned()),
+            "clicking the restored selected row must keep its filter"
+        );
+        assert_eq!(page.ivars().entries.borrow().len(), 7);
+        assert_option_row_selected(&button, &check, true, "reclicked Notes");
+    }
+    click(&controls.application_filter);
+    assert_eq!(
+        page.ivars().open_panel.get(),
+        Some(FilterPanelKind::Application)
+    );
+    {
+        let rows = page.ivars().application_rows.borrow();
+        assert_option_row_selected(&rows[2].button, &rows[2].check, true, "reopened Notes");
+        assert_eq!(
+            render_control(&rows[2].button),
+            selected_pixels,
+            "re-clicking the restored selected row must keep its selected background"
+        );
     }
     click(&controls.application_filter);
     assert!(controls.panel.isHidden());
     assert_eq!(page.ivars().open_panel.get(), None);
     assert!(!controls.application_filter.isAccessibilityExpanded());
 
+    // Re-clicking the selected delivery option must restore its row state too.
     click(&controls.delivery_filter);
     assert_eq!(
         page.ivars().open_panel.get(),
@@ -995,6 +1092,32 @@ pub(in crate::app) fn capture_pages(mtm: MainThreadMarker, output: &Path) {
         "opening the delivery panel must focus its selected option"
     );
     assert!(page.ivars().panel_monitor.borrow().is_some());
+    {
+        let row = &controls.delivery_rows[0];
+        assert_option_row_selected(&row.button, &row.check, true, "all deliveries");
+        let selected_pixels = render_control(&row.button);
+        let button = row.button.clone();
+        let check = row.check.clone();
+        click(&button);
+        assert!(controls.panel.isHidden());
+        assert_eq!(page.ivars().open_panel.get(), None);
+        assert_eq!(page.ivars().delivery_choice.get(), None);
+        assert_option_row_selected(&button, &check, true, "reclicked all deliveries");
+        click(&controls.delivery_filter);
+        assert_eq!(
+            page.ivars().open_panel.get(),
+            Some(FilterPanelKind::Delivery)
+        );
+        let row = &controls.delivery_rows[0];
+        assert_option_row_selected(&row.button, &row.check, true, "reopened all deliveries");
+        assert_eq!(
+            render_control(&row.button),
+            selected_pixels,
+            "re-clicking the selected delivery row must keep its selected background"
+        );
+        assert!(page.has_focus(&controls.delivery_rows[0].button));
+        assert!(page.ivars().panel_monitor.borrow().is_some());
+    }
     send_key(window, KEY_CODE_ESCAPE, "\u{1b}");
     assert!(controls.panel.isHidden());
     assert_eq!(page.ivars().open_panel.get(), None);
@@ -1083,6 +1206,46 @@ pub(in crate::app) fn capture_pages(mtm: MainThreadMarker, output: &Path) {
         controls.list.frame().size.height,
         page.bounds().size.height - FILTERED_LIST_TOP_INSET - LIST_BOTTOM_INSET
     );
+    click(&controls.delivery_filter);
+    assert_eq!(
+        page.ivars().open_panel.get(),
+        Some(FilterPanelKind::Delivery)
+    );
+    {
+        let rows = &controls.delivery_rows;
+        assert_option_row_selected(&rows[1].button, &rows[1].check, true, "confirmed delivery");
+        let selected_pixels = render_control(&rows[1].button);
+        let button = rows[1].button.clone();
+        let check = rows[1].check.clone();
+        click(&button);
+        assert!(controls.panel.isHidden());
+        assert_eq!(page.ivars().open_panel.get(), None);
+        assert_eq!(
+            page.ivars().delivery_choice.get(),
+            DELIVERY_FILTERS[1].0,
+            "clicking the selected delivery row must keep its filter"
+        );
+        assert_eq!(page.ivars().entries.borrow().len(), 8);
+        assert_option_row_selected(&button, &check, true, "reclicked confirmed delivery");
+        click(&controls.delivery_filter);
+        assert_eq!(
+            page.ivars().open_panel.get(),
+            Some(FilterPanelKind::Delivery)
+        );
+        assert_option_row_selected(
+            &rows[1].button,
+            &rows[1].check,
+            true,
+            "reopened confirmed delivery",
+        );
+        assert_eq!(
+            render_control(&rows[1].button),
+            selected_pixels,
+            "re-clicking the selected delivery row must keep its selected background"
+        );
+        click(&controls.delivery_filter);
+        assert!(controls.panel.isHidden());
+    }
     click(&controls.delivery_chip);
     assert_eq!(page.ivars().delivery_choice.get(), None);
     assert!(controls.delivery_chip.isHidden());
@@ -1092,6 +1255,45 @@ pub(in crate::app) fn capture_pages(mtm: MainThreadMarker, output: &Path) {
         "第 1 / 1 页  ·  共 14 条"
     );
     assert_eq!(controls.list.frame().size.height, 290.);
+
+    {
+        // Simulate a stale resolved entry (for example an app installed or
+        // renamed after it was first cached); opening the panel must refresh.
+        let stale_bundle = "com.example.Notes";
+        {
+            let mut cache = page.ivars().application_cache.borrow_mut();
+            let stale = cache
+                .get_mut(stale_bundle)
+                .expect("cached Notes application");
+            stale.title = "STALE Notes".to_owned();
+            stale.subtitle = Some("stale.bundle".to_owned());
+            stale.icon = None;
+        }
+        click(&controls.application_filter);
+        assert_eq!(
+            page.ivars().open_panel.get(),
+            Some(FilterPanelKind::Application)
+        );
+        let notes_index = {
+            let options = page.ivars().application_options.borrow();
+            let index = options
+                .iter()
+                .position(|option| option.subtitle.as_deref() == Some(stale_bundle))
+                .expect("refreshed Notes option");
+            assert_eq!(
+                options[index].title, "Notes",
+                "opening the application panel must refresh stale cached metadata"
+            );
+            let rows = page.ivars().application_rows.borrow();
+            assert_eq!(rows[index].title.stringValue().to_string(), "Notes");
+            index
+        };
+        assert!(notes_index > 0);
+        let cache = page.ivars().application_cache.borrow();
+        let refreshed = cache.get(stale_bundle).expect("refreshed Notes cache");
+        assert_eq!(refreshed.title, "Notes");
+        assert_eq!(refreshed.subtitle.as_deref(), Some(stale_bundle));
+    }
 
     choose_application_title(page, "Notes");
     assert_eq!(
@@ -1803,6 +2005,63 @@ pub(in crate::app) fn run(mtm: MainThreadMarker, output: &Path) {
                 2
             );
         }
+        // Rebuild application rows while a row has keyboard focus; the rebuilt
+        // row with the same choice must regain focus and keep handling keys.
+        send_key(&window, KEY_CODE_DOWN, "\u{f701}");
+        send_key(&window, KEY_CODE_DOWN, "\u{f701}");
+        let (focused_choice, old_focused) = {
+            let rows = page.ivars().application_rows.borrow();
+            let options = page.ivars().application_options.borrow();
+            assert!(
+                page.has_focus(&rows[1].button),
+                "two Down presses must focus the second application row"
+            );
+            (options[1].choice.clone(), rows[1].button.clone())
+        };
+        let (focus_generation, _) = source.begin_in_application("com.example.FilterApp8", false);
+        source.finish(focus_generation, "聚焦重建追加");
+        page.refresh(&source.controller);
+        assert_eq!(
+            page.ivars().open_panel.get(),
+            Some(FilterPanelKind::Application)
+        );
+        assert!(!controls.panel.isHidden());
+        assert!(
+            window
+                .firstResponder()
+                .is_some_and(|responder| responder.downcast::<NSWindow>().is_err()),
+            "row rebuild must not leave NSWindow as first responder"
+        );
+        {
+            let rows = page.ivars().application_rows.borrow();
+            let options = page.ivars().application_options.borrow();
+            let index = options
+                .iter()
+                .position(|option| option.choice == focused_choice)
+                .expect("focused application choice after rebuild");
+            assert_eq!(options[index].count, 3);
+            assert!(
+                !std::ptr::eq(&*rows[index].button, &*old_focused),
+                "count refresh must rebuild application rows"
+            );
+            assert!(
+                page.has_focus(&rows[index].button),
+                "row rebuild must restore focus to the matching application row"
+            );
+        }
+        send_key(&window, KEY_CODE_DOWN, "\u{f701}");
+        assert!(
+            page.has_focus(&page.ivars().application_rows.borrow()[2].button),
+            "Down must move focus after a row rebuild"
+        );
+        send_key(&window, KEY_CODE_UP, "\u{f700}");
+        assert!(page.has_focus(&page.ivars().application_rows.borrow()[1].button));
+        send_key(&window, KEY_CODE_UP, "\u{f700}");
+        send_key(&window, KEY_CODE_UP, "\u{f700}");
+        assert!(
+            controls.panel_search.currentEditor().is_some(),
+            "Up must return focus to the panel search editor"
+        );
     }
     with_controller(&owner, &mut source, || {
         let clip = controls.application_scroll.contentView();
@@ -1852,10 +2111,10 @@ pub(in crate::app) fn run(mtm: MainThreadMarker, output: &Path) {
             "第 1 / 1 页  ·  共 1 条"
         );
         click(&controls.application_chip);
-        assert_eq!(page.ivars().entries.borrow().len(), 10);
+        assert_eq!(page.ivars().entries.borrow().len(), 11);
         assert_eq!(
             controls.position.stringValue().to_string(),
-            "第 1 / 1 页  ·  共 10 条"
+            "第 1 / 1 页  ·  共 11 条"
         );
 
         // Real key events and first-responder paths operate the panel without a mouse.
@@ -1892,7 +2151,7 @@ pub(in crate::app) fn run(mtm: MainThreadMarker, output: &Path) {
         );
         assert!(page.has_focus(&controls.application_filter));
         click(&controls.application_chip);
-        assert_eq!(page.ivars().entries.borrow().len(), 10);
+        assert_eq!(page.ivars().entries.borrow().len(), 11);
 
         // Real Up/Down navigation between search and rows, and Escape back to the trigger.
         window.makeFirstResponder(None);

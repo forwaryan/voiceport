@@ -2119,6 +2119,7 @@ impl HistoryPage {
             }
             if application_open {
                 controls.panel_search.setStringValue(ns_string!(""));
+                self.refresh_application_metadata();
             }
             controls.panel_search.setHidden(!application_open);
             controls.application_scroll.setHidden(!application_open);
@@ -2977,6 +2978,10 @@ impl HistoryPage {
         if self.ivars().open_panel.get().is_some() {
             self.show_filter_panel(None);
         }
+        // Clicking an already-selected push-on/push-off option row flips
+        // AppKit's state before the action runs, so refresh row selection even
+        // when the filter choice itself did not change.
+        *self.ivars().filter_chrome_state.borrow_mut() = None;
         self.sync_filter_chrome();
         if !changed {
             return;
@@ -3312,7 +3317,68 @@ impl HistoryPage {
         controls.copy.setEnabled(can_copy);
     }
 
+    fn focus_application_choice(&self, choice: &ApplicationChoice) -> bool {
+        let index = self
+            .ivars()
+            .application_options
+            .borrow()
+            .iter()
+            .position(|option| &option.choice == choice);
+        let button = index.and_then(|index| {
+            let rows = self.ivars().application_rows.borrow();
+            rows.get(index)
+                .filter(|row| !row.button.isHidden())
+                .map(|row| row.button.clone())
+        });
+        if let Some(button) = button {
+            let view: &NSView = &button;
+            self.focus(view);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn refresh_application_metadata(&self) {
+        let Some(owner) = self.ivars().owner.load() else {
+            return;
+        };
+        let snapshot = owner.ivars().controller.try_borrow().ok().and_then(|slot| {
+            slot.as_ref().map(|controller| {
+                let (total, applications) = controller.history_applications();
+                let applications: Vec<(Option<String>, usize)> = applications
+                    .into_iter()
+                    .map(|(bundle, count)| (bundle.map(str::to_owned), count))
+                    .collect();
+                (total, applications)
+            })
+        });
+        let Some((total, applications)) = snapshot else {
+            return;
+        };
+        let applications: Vec<(Option<&str>, usize)> = applications
+            .iter()
+            .map(|(bundle, count)| (bundle.as_deref(), *count))
+            .collect();
+        self.ivars().application_cache.borrow_mut().clear();
+        self.refresh_applications(total, &applications);
+        self.sync_filter_chrome();
+    }
+
     fn refresh_applications(&self, total: usize, applications: &[(Option<&str>, usize)]) {
+        let panel_open = self.ivars().open_panel.get() == Some(FilterPanelKind::Application);
+        let focused_search = panel_open && self.panel_search_has_focus();
+        let focused_choice = if panel_open {
+            self.focused_application_index().and_then(|index| {
+                self.ivars()
+                    .application_options
+                    .borrow()
+                    .get(index)
+                    .map(|option| option.choice.clone())
+            })
+        } else {
+            None
+        };
         let mut options = Vec::with_capacity(applications.len() + 1);
         options.push(ApplicationOption {
             choice: ApplicationChoice::Any,
@@ -3382,6 +3448,13 @@ impl HistoryPage {
         self.rebuild_application_rows();
         if self.ivars().open_panel.get() == Some(FilterPanelKind::Application) {
             self.layout_panel_rows(false);
+            if focused_search {
+                self.focus_panel_search();
+            } else if let Some(choice) = focused_choice
+                && !self.focus_application_choice(&choice)
+            {
+                self.focus_panel_search();
+            }
         }
     }
 
