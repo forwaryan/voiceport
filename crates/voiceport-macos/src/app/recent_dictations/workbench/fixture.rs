@@ -141,8 +141,75 @@ fn choose_delivery(page: &HistoryPage, index: usize) {
     );
 }
 
-fn cancel_filter_panel(page: &HistoryPage) {
-    let _: () = unsafe { msg_send![&**page, cancelOperation: std::ptr::null_mut::<AnyObject>()] };
+fn key_event(window: &NSWindow, key_code: u16, characters: &str) -> Retained<NSEvent> {
+    let chars = NSString::from_str(characters);
+    NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
+        NSEventType::KeyDown,
+        NSPoint::ZERO,
+        NSEventModifierFlags::empty(),
+        0.,
+        window.windowNumber(),
+        None,
+        &chars,
+        &chars,
+        false,
+        key_code,
+    )
+    .expect("key event")
+}
+
+fn send_key(window: &NSWindow, key_code: u16, characters: &str) {
+    let event = key_event(window, key_code, characters);
+    window.sendEvent(&event);
+}
+
+fn mouse_down_event(window: &NSWindow, point: NSPoint) -> Retained<NSEvent> {
+    NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
+        NSEventType::LeftMouseDown,
+        point,
+        NSEventModifierFlags::empty(),
+        0.,
+        window.windowNumber(),
+        None,
+        0,
+        1,
+        1.,
+    )
+    .expect("mouse event")
+}
+
+fn assert_chip_label_fits(control: &NSTextField, name: &str) {
+    let text = control.stringValue().to_string();
+    assert!(text.ends_with('×'), "{name} chip must end with ×: {text:?}");
+    let font = control.font().expect("chip label font");
+    let measured = text_width(&text, &font);
+    let bounds = control.bounds();
+    assert!(
+        bounds.size.width >= measured + CHIP_TEXT_SLACK - 0.5,
+        "{name} chip {text:?} label width {} must leave slack for measured text {measured}",
+        bounds.size.width
+    );
+    let cell = control.cell().expect("chip label cell");
+    let cell_size = cell.cellSize();
+    assert!(
+        cell_size.width <= bounds.size.width + 0.5,
+        "{name} chip {text:?} cell width {} exceeds label width {}",
+        cell_size.width,
+        bounds.size.width
+    );
+    assert!(
+        cell_size.height <= bounds.size.height + 0.5,
+        "{name} chip {text:?} cell height {} exceeds label height {}",
+        cell_size.height,
+        bounds.size.height
+    );
+    let parent = unsafe { control.superview() }.expect("chip superview");
+    let frame = control.frame();
+    assert!(
+        frame.min().x >= 0. && frame.max().x <= parent.bounds().size.width + 0.01,
+        "{name} chip label frame {frame:?} escapes chip bounds {:?}",
+        parent.bounds()
+    );
 }
 
 fn contains_control(view: &NSView, id: &NSString) -> bool {
@@ -750,6 +817,54 @@ pub(in crate::app) fn capture_pages(mtm: MainThreadMarker, output: &Path) {
         &content,
         &output.join("history-filter-application.png"),
     );
+    assert!(
+        page.ivars().panel_monitor.borrow().is_some(),
+        "opening a filter panel must install its outside-click monitor"
+    );
+    let controls_ref = page.controls();
+    let panel_frame = controls_ref.panel.frame();
+    let panel_point = NSPoint::new(
+        panel_frame.origin.x + panel_frame.size.width / 2.,
+        panel_frame.origin.y + panel_frame.size.height / 2.,
+    );
+    let event = mouse_down_event(window, page.convertPoint_toView(panel_point, None));
+    page.handle_panel_mouse_down(&event);
+    assert_eq!(
+        page.ivars().open_panel.get(),
+        Some(FilterPanelKind::Application),
+        "clicking inside the panel must keep it open"
+    );
+    assert!(page.ivars().panel_monitor.borrow().is_some());
+    let filter_frame = controls_ref.application_filter.frame();
+    let filter_point = NSPoint::new(filter_frame.origin.x + 4., filter_frame.origin.y + 4.);
+    let event = mouse_down_event(window, page.convertPoint_toView(filter_point, None));
+    page.handle_panel_mouse_down(&event);
+    assert_eq!(
+        page.ivars().open_panel.get(),
+        Some(FilterPanelKind::Application),
+        "clicking the filter trigger must leave its toggle action to close the panel"
+    );
+    let outside_point = NSPoint::new(8., 8.);
+    assert!(
+        !point_in_rect(outside_point, controls_ref.panel.frame())
+            && !point_in_rect(outside_point, controls_ref.application_filter.frame())
+            && !point_in_rect(outside_point, controls_ref.delivery_filter.frame())
+    );
+    let event = mouse_down_event(window, page.convertPoint_toView(outside_point, None));
+    NSApplication::sharedApplication(mtm).sendEvent(&event);
+    assert!(controls_ref.panel.isHidden());
+    assert_eq!(page.ivars().open_panel.get(), None);
+    assert!(
+        page.ivars().panel_monitor.borrow().is_none(),
+        "closing the panel must remove its outside-click monitor"
+    );
+    click(&controls_ref.application_filter);
+    assert_eq!(
+        page.ivars().open_panel.get(),
+        Some(FilterPanelKind::Application)
+    );
+    assert!(!controls_ref.panel.isHidden());
+    assert!(page.ivars().panel_monitor.borrow().is_some());
     controls.panel_search.setStringValue(ns_string!("EDITOR"));
     apply_filter(&controls.panel_search);
     {
@@ -800,6 +915,11 @@ pub(in crate::app) fn capture_pages(mtm: MainThreadMarker, output: &Path) {
         "{application_chip_text:?}"
     );
     assert!(!application_chip_text.contains("com.example.Notes"));
+    assert!(
+        !application_chip_text.contains('…'),
+        "short application chip must not be truncated: {application_chip_text:?}"
+    );
+    assert_chip_label_fits(&controls.application_chip_label, "application");
     assert!(controls.application_chip.frame().size.width <= CHIP_MAX_APPLICATION_WIDTH);
     let application_chip: &NSButton = &controls.application_chip;
     assert_eq!(
@@ -870,10 +990,32 @@ pub(in crate::app) fn capture_pages(mtm: MainThreadMarker, output: &Path) {
         &content,
         &output.join("history-filter-delivery.png"),
     );
-    cancel_filter_panel(page);
+    assert!(
+        page.has_focus(&controls.delivery_rows[0].button),
+        "opening the delivery panel must focus its selected option"
+    );
+    assert!(page.ivars().panel_monitor.borrow().is_some());
+    send_key(window, KEY_CODE_ESCAPE, "\u{1b}");
     assert!(controls.panel.isHidden());
     assert_eq!(page.ivars().open_panel.get(), None);
     assert!(!controls.delivery_filter.isAccessibilityExpanded());
+    assert!(
+        page.ivars().panel_monitor.borrow().is_none(),
+        "Esc closing the panel must remove its outside-click monitor"
+    );
+    assert!(
+        page.has_focus(&controls.search)
+            || controls.search.currentEditor().is_some()
+            || page.has_focus(&controls.application_filter)
+            || page.has_focus(&controls.delivery_filter),
+        "Esc must restore a reachable focus target"
+    );
+    assert!(
+        window
+            .firstResponder()
+            .is_none_or(|responder| responder.downcast::<NSWindow>().is_err()),
+        "Esc must not leave NSWindow as first responder"
+    );
 
     choose_delivery(page, 1);
     assert!(!controls.application_chip.isHidden() && !controls.delivery_chip.isHidden());
@@ -888,6 +1030,12 @@ pub(in crate::app) fn capture_pages(mtm: MainThreadMarker, output: &Path) {
     assert_eq!(
         controls.delivery_chip_label.stringValue().to_string(),
         "投递：已确认  ×"
+    );
+    assert_chip_label_fits(&controls.delivery_chip_label, "delivery");
+    assert!(
+        controls.delivery_chip_label.frame().max().x <= controls.delivery_chip.bounds().size.width
+            && controls.delivery_chip_label.frame().min().x >= 0.,
+        "delivery chip label must stay inside its pill"
     );
     let delivery_chip: &NSButton = &controls.delivery_chip;
     assert_eq!(
@@ -1499,14 +1647,67 @@ pub(in crate::app) fn run(mtm: MainThreadMarker, output: &Path) {
     );
 
     page.refresh(&source.controller);
+    let mut pending_receipt = None;
     for index in 0..9 {
         let bundle = format!("com.example.FilterApp{index}");
-        let (generation, _) = source.begin_in_application(&bundle, false);
-        source.finish(generation, &format!("长列表第 {index} 条"));
+        if index == 8 {
+            let (generation, target) = source.begin_in_application(&bundle, true);
+            target.borrow_mut().confirm = false;
+            source.finish(generation, &format!("长列表第 {index} 条"));
+            pending_receipt = Some(target);
+        } else {
+            let (generation, _) = source.begin_in_application(&bundle, false);
+            source.finish(generation, &format!("长列表第 {index} 条"));
+        }
     }
     page.refresh(&source.controller);
     assert_eq!(page.ivars().application_options.borrow().len(), 10);
     with_controller(&owner, &mut source, || {
+        assert!(window.makeFirstResponder(Some(&controls.search)));
+        assert!(controls.search.currentEditor().is_some());
+        click(&controls.application_filter);
+        assert_eq!(
+            page.ivars().open_panel.get(),
+            Some(FilterPanelKind::Application)
+        );
+        assert!(
+            controls.panel_search.currentEditor().is_some(),
+            "opening the application panel must focus its search field editor"
+        );
+        assert!(page.panel_search_has_focus());
+        assert!(page.ivars().panel_monitor.borrow().is_some());
+        assert!(
+            window
+                .firstResponder()
+                .is_none_or(|responder| responder.downcast::<NSWindow>().is_err()),
+            "opening the panel must not leave NSWindow as first responder"
+        );
+        send_key(&window, KEY_CODE_ESCAPE, "\u{1b}");
+        assert!(controls.panel.isHidden());
+        assert_eq!(page.ivars().open_panel.get(), None);
+        assert!(
+            controls.search.currentEditor().is_some(),
+            "Esc from the panel search editor must restore the previous search editor"
+        );
+        assert!(page.ivars().panel_monitor.borrow().is_none());
+        window.makeFirstResponder(None);
+        assert!(
+            window
+                .firstResponder()
+                .is_some_and(|r| r.downcast::<NSWindow>().is_ok())
+        );
+        click(&controls.application_filter);
+        assert_eq!(
+            page.ivars().open_panel.get(),
+            Some(FilterPanelKind::Application)
+        );
+        assert!(controls.panel_search.currentEditor().is_some());
+        send_key(&window, KEY_CODE_ESCAPE, "\u{1b}");
+        assert!(controls.panel.isHidden());
+        assert!(
+            page.has_focus(&controls.application_filter),
+            "Esc with no prior view must focus the filter trigger"
+        );
         click(&controls.application_filter);
         assert_eq!(
             page.ivars().open_panel.get(),
@@ -1529,6 +1730,82 @@ pub(in crate::app) fn run(mtm: MainThreadMarker, output: &Path) {
         clip.scrollToPoint(NSPoint::new(0., 5. * APPLICATION_OPTION_PITCH));
         controls.application_scroll.reflectScrolledClipView(&clip);
         assert_eq!(clip.bounds().origin.y, 5. * APPLICATION_OPTION_PITCH);
+    });
+    {
+        let clip = controls.application_scroll.contentView();
+        let row_pointers: Vec<*const OptionRowButton> = page
+            .ivars()
+            .application_rows
+            .borrow()
+            .iter()
+            .map(|row| &*row.button as *const OptionRowButton)
+            .collect();
+        let cache_len = page.ivars().application_cache.borrow().len();
+        for index in 0..9 {
+            assert!(
+                page.ivars()
+                    .application_cache
+                    .borrow()
+                    .contains_key(&format!("com.example.FilterApp{index}")),
+                "resolved application FilterApp{index} must be cached"
+            );
+        }
+        let revision_before = source.controller.history_revision();
+        pending_receipt
+            .take()
+            .expect("pending receipt target")
+            .borrow_mut()
+            .confirm = true;
+        source.poll();
+        assert_ne!(source.controller.history_revision(), revision_before);
+        page.refresh(&source.controller);
+        assert_eq!(
+            clip.bounds().origin.y,
+            5. * APPLICATION_OPTION_PITCH,
+            "receipt-only revision refresh must preserve panel scroll"
+        );
+        {
+            let rows = page.ivars().application_rows.borrow();
+            assert_eq!(rows.len(), 10);
+            for (index, row) in rows.iter().enumerate() {
+                assert!(
+                    std::ptr::eq(&*row.button, row_pointers[index]),
+                    "receipt-only refresh must reuse application row {index}"
+                );
+            }
+        }
+        assert_eq!(
+            page.ivars().application_cache.borrow().len(),
+            cache_len,
+            "receipt-only refresh must not resolve applications again"
+        );
+        clip.scrollToPoint(NSPoint::new(0., 20.));
+        controls.application_scroll.reflectScrolledClipView(&clip);
+        assert_eq!(clip.bounds().origin.y, 20.);
+        let (extra_generation, _) = source.begin_in_application("com.example.FilterApp8", false);
+        source.finish(extra_generation, "长列表追加");
+        page.refresh(&source.controller);
+        assert_eq!(
+            clip.bounds().origin.y,
+            0.,
+            "count refresh must keep a partially visible selected option fully visible"
+        );
+        assert_eq!(page.ivars().application_cache.borrow().len(), cache_len);
+        {
+            let options = page.ivars().application_options.borrow();
+            assert_eq!(options.len(), 10);
+            assert_eq!(
+                options
+                    .iter()
+                    .find(|option| option.subtitle.as_deref() == Some("com.example.FilterApp8"))
+                    .unwrap()
+                    .count,
+                2
+            );
+        }
+    }
+    with_controller(&owner, &mut source, || {
+        let clip = controls.application_scroll.contentView();
         controls
             .panel_search
             .setStringValue(ns_string!("FilterApp7"));
@@ -1569,16 +1846,133 @@ pub(in crate::app) fn run(mtm: MainThreadMarker, output: &Path) {
             controls.application_chip_label.stringValue().to_string(),
             "应用：FilterApp7  ×"
         );
+        assert_chip_label_fits(&controls.application_chip_label, "FilterApp7 application");
         assert_eq!(
             controls.position.stringValue().to_string(),
             "第 1 / 1 页  ·  共 1 条"
         );
         click(&controls.application_chip);
-        assert_eq!(page.ivars().entries.borrow().len(), 9);
+        assert_eq!(page.ivars().entries.borrow().len(), 10);
         assert_eq!(
             controls.position.stringValue().to_string(),
-            "第 1 / 1 页  ·  共 9 条"
+            "第 1 / 1 页  ·  共 10 条"
         );
+
+        // Real key events and first-responder paths operate the panel without a mouse.
+        window.makeFirstResponder(None);
+        click(&controls.application_filter);
+        assert_eq!(
+            page.ivars().open_panel.get(),
+            Some(FilterPanelKind::Application)
+        );
+        assert!(controls.panel_search.currentEditor().is_some());
+        for ch in ["F", "i", "l", "t", "e", "r", "A", "p", "p", "7"] {
+            send_key(&window, 0, ch);
+        }
+        assert_eq!(
+            controls.panel_search.stringValue().to_string(),
+            "FilterApp7",
+            "character key events must reach the focused panel search editor"
+        );
+        {
+            let rows = page.ivars().application_rows.borrow();
+            assert_eq!(rows.iter().filter(|row| !row.button.isHidden()).count(), 1);
+            assert!(!rows[2].button.isHidden());
+        }
+        send_key(&window, KEY_CODE_DOWN, "\u{f701}");
+        assert!(
+            page.has_focus(&page.ivars().application_rows.borrow()[2].button),
+            "Down must move focus from search into the visible option"
+        );
+        send_key(&window, KEY_CODE_RETURN, "\r");
+        assert!(controls.panel.isHidden());
+        assert_eq!(
+            *page.ivars().application_choice.borrow(),
+            ApplicationChoice::Bundle("com.example.FilterApp7".to_owned())
+        );
+        assert!(page.has_focus(&controls.application_filter));
+        click(&controls.application_chip);
+        assert_eq!(page.ivars().entries.borrow().len(), 10);
+
+        // Real Up/Down navigation between search and rows, and Escape back to the trigger.
+        window.makeFirstResponder(None);
+        click(&controls.application_filter);
+        assert!(page.panel_search_has_focus());
+        {
+            let rows = page.ivars().application_rows.borrow();
+            let first: &NSView = &rows[0].button;
+            let second: &NSView = &rows[1].button;
+            let last: &NSView = &rows[rows.len() - 1].button;
+            let delivery_first: &NSView = &controls.delivery_rows[0].button;
+            assert_eq!(
+                unsafe { controls.panel_search.nextKeyView() }.as_deref(),
+                Some(first),
+                "panel search must tab into the first application option"
+            );
+            assert_eq!(
+                unsafe { first.previousKeyView() }.as_deref(),
+                Some(&*controls.panel_search as &NSView)
+            );
+            assert_eq!(unsafe { first.nextKeyView() }.as_deref(), Some(second));
+            assert_eq!(
+                unsafe { last.nextKeyView() }.as_deref(),
+                Some(delivery_first)
+            );
+        }
+        send_key(&window, KEY_CODE_DOWN, "\u{f701}");
+        assert!(page.has_focus(&page.ivars().application_rows.borrow()[0].button));
+        send_key(&window, KEY_CODE_DOWN, "\u{f701}");
+        assert!(page.has_focus(&page.ivars().application_rows.borrow()[1].button));
+        send_key(&window, KEY_CODE_UP, "\u{f700}");
+        assert!(page.has_focus(&page.ivars().application_rows.borrow()[0].button));
+        send_key(&window, KEY_CODE_UP, "\u{f700}");
+        assert!(controls.panel_search.currentEditor().is_some());
+        send_key(&window, KEY_CODE_ESCAPE, "\u{1b}");
+        assert!(controls.panel.isHidden());
+        assert!(page.has_focus(&controls.application_filter));
+        let delivery_first: &NSView = &controls.delivery_rows[0].button;
+        assert_eq!(
+            unsafe { controls.panel_search.nextKeyView() }.as_deref(),
+            Some(delivery_first),
+            "closing the application panel must restore the original key loop"
+        );
+
+        // Switching from editing the app search to delivery must move focus into the delivery list.
+        click(&controls.application_filter);
+        assert!(controls.panel_search.currentEditor().is_some());
+        click(&controls.delivery_filter);
+        assert_eq!(
+            page.ivars().open_panel.get(),
+            Some(FilterPanelKind::Delivery)
+        );
+        assert!(
+            page.has_focus(&controls.delivery_rows[0].button),
+            "switching panels must focus the selected delivery option"
+        );
+        assert!(
+            window
+                .firstResponder()
+                .is_none_or(|responder| responder.downcast::<NSWindow>().is_err()),
+            "switching panels must not leave NSWindow as first responder"
+        );
+        for _ in 0..4 {
+            send_key(&window, KEY_CODE_DOWN, "\u{f701}");
+        }
+        assert!(page.has_focus(&controls.delivery_rows[4].button));
+        send_key(&window, KEY_CODE_RETURN, "\r");
+        assert!(controls.panel.isHidden());
+        assert_eq!(page.ivars().delivery_choice.get(), DELIVERY_FILTERS[4].0);
+        assert!(!controls.delivery_chip.isHidden());
+        assert_chip_label_fits(&controls.delivery_chip_label, "NotSent delivery");
+        assert!(page.has_focus(&controls.application_filter));
+        click(&controls.delivery_chip);
+        assert_eq!(page.ivars().delivery_choice.get(), None);
+
+        click(&controls.delivery_filter);
+        assert!(page.has_focus(&controls.delivery_rows[0].button));
+        send_key(&window, KEY_CODE_ESCAPE, "\u{1b}");
+        assert!(controls.panel.isHidden());
+        assert!(page.has_focus(&controls.application_filter));
         page.clear_with(&controls.clear, |_| NSAlertSecondButtonReturn);
     });
     assert!(page.ivars().entries.borrow().is_empty());

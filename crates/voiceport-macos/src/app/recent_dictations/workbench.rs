@@ -1,8 +1,14 @@
 //! Native workbench page for recent dictations.
 use super::*;
 use crate::controller::recent_dictations::{ApplicationFilter, search::HistorySearch};
-use objc2::{AnyThread, Message, rc::Weak, runtime::AnyObject};
+use block2::RcBlock;
+use objc2::{
+    AnyThread, Message,
+    rc::Weak,
+    runtime::{AnyObject, ProtocolObject},
+};
 use objc2_foundation::{NSDictionary, NSNotification, NSNotificationCenter};
+use std::ptr::NonNull;
 use unicode_segmentation::UnicodeSegmentation;
 use voiceport_control::HistoryDelivery;
 
@@ -32,6 +38,7 @@ const CHIP_TOP_INSET: f64 = 97.;
 const CHIP_HEIGHT: f64 = 22.;
 const CHIP_GAP: f64 = 8.;
 const CHIP_HORIZONTAL_PADDING: f64 = 20.;
+const CHIP_TEXT_SLACK: f64 = 6.;
 const CHIP_MAX_APPLICATION_WIDTH: f64 = 190.;
 const CHIP_MAX_DELIVERY_WIDTH: f64 = 214.;
 const FILTERED_LIST_TOP_INSET: f64 = 128.;
@@ -52,6 +59,11 @@ const DELIVERY_OPTION_HEIGHT: f64 = 34.;
 const DELIVERY_OPTION_PITCH: f64 = 36.;
 const PANEL_EMPTY_HEIGHT: f64 = 56.;
 const OPTION_RADIUS: f64 = 7.;
+const KEY_CODE_RETURN: u16 = 36;
+const KEY_CODE_KEYPAD_ENTER: u16 = 76;
+const KEY_CODE_ESCAPE: u16 = 53;
+const KEY_CODE_UP: u16 = 126;
+const KEY_CODE_DOWN: u16 = 125;
 const APPLICATION_SYMBOLS: &[&str] = &["app", "app.fill", "square.grid.2x2"];
 const ALL_APPLICATIONS_SYMBOLS: &[&str] =
     &["square.grid.2x2", "rectangle.grid.2x2", "square.grid.3x3"];
@@ -119,6 +131,23 @@ fn text_width(text: &str, font: &NSFont) -> f64 {
         NSDictionary::<NSString, AnyObject>::from_slices(&[NSFontAttributeName], &[font])
     };
     attributed_width(text, &attrs)
+}
+
+fn chip_layout(full: &str, max_width: f64, font: &NSFont) -> (String, f64) {
+    let suffix_width = text_width("  ×", font);
+    let available = (max_width - CHIP_HORIZONTAL_PADDING - CHIP_TEXT_SLACK).max(20.);
+    let fitted = fit_preview(full, font, (available - suffix_width).max(8.));
+    let text = format!("{fitted}  ×");
+    let width =
+        (text_width(&text, font) + CHIP_HORIZONTAL_PADDING + CHIP_TEXT_SLACK).clamp(60., max_width);
+    (text, width)
+}
+
+fn point_in_rect(point: NSPoint, frame: NSRect) -> bool {
+    point.x >= frame.origin.x
+        && point.x <= frame.origin.x + frame.size.width
+        && point.y >= frame.origin.y
+        && point.y <= frame.origin.y + frame.size.height
 }
 
 fn fallback_application_title(bundle_id: Option<&str>) -> String {
@@ -553,6 +582,22 @@ define_class!(
             NSColor::blackColor().setFill();
             path.fill();
         }
+
+        #[unsafe(method(keyDown:))]
+        fn key_down(&self, event: &NSEvent) {
+            let owner = self
+                .ivars()
+                .key_owner
+                .borrow()
+                .as_ref()
+                .and_then(|owner| owner.load());
+            if let Some(owner) = owner
+                && owner.handle_panel_key_event(event)
+            {
+                return;
+            }
+            let _: () = unsafe { msg_send![super(self), keyDown: event] };
+        }
     }
 );
 
@@ -561,12 +606,17 @@ impl OptionRowButton {
         let row = Self::alloc(mtm).set_ivars(RowHover {
             hovered: Cell::new(false),
             tracking: RefCell::new(None),
+            key_owner: RefCell::new(None),
         });
         let row: Retained<Self> = unsafe { msg_send![super(row), initWithFrame: frame] };
         row.setTitle(ns_string!(""));
         row.setBordered(false);
         row.setButtonType(NSButtonType::PushOnPushOff);
         row
+    }
+
+    fn set_key_owner(&self, owner: &HistoryPage) {
+        *self.ivars().key_owner.borrow_mut() = Some(Weak::from_retained(&owner.retain()));
     }
 
     fn set_hovered(&self, hovered: bool) {
@@ -613,6 +663,7 @@ const ROW_RADIUS: f64 = 10.;
 struct RowHover {
     hovered: Cell<bool>,
     tracking: RefCell<Option<Retained<NSTrackingArea>>>,
+    key_owner: RefCell<Option<Weak<HistoryPage>>>,
 }
 
 // Draws the full-height row background that the stock push-button bezel
@@ -728,6 +779,7 @@ impl RowButton {
         let row = Self::alloc(mtm).set_ivars(RowHover {
             hovered: Cell::new(false),
             tracking: RefCell::new(None),
+            key_owner: RefCell::new(None),
         });
         unsafe { msg_send![super(row), initWithFrame: frame] }
     }
@@ -886,6 +938,49 @@ struct ApplicationOption {
     symbols: &'static [&'static str],
 }
 
+#[derive(Clone)]
+struct ResolvedApplication {
+    title: String,
+    subtitle: Option<String>,
+    icon: Option<Retained<NSImage>>,
+}
+
+struct ApplicationsSignature {
+    total: usize,
+    applications: Vec<(Option<String>, usize)>,
+}
+
+impl ApplicationsSignature {
+    fn new(total: usize, applications: &[(Option<&str>, usize)]) -> Self {
+        Self {
+            total,
+            applications: applications
+                .iter()
+                .map(|(bundle, count)| (bundle.map(str::to_owned), *count))
+                .collect(),
+        }
+    }
+
+    fn matches(&self, total: usize, applications: &[(Option<&str>, usize)]) -> bool {
+        self.total == total
+            && self.applications.len() == applications.len()
+            && self.applications.iter().zip(applications).all(
+                |((saved_bundle, saved_count), (bundle, count))| {
+                    saved_bundle.as_deref() == *bundle && saved_count == count
+                },
+            )
+    }
+}
+
+#[derive(PartialEq)]
+struct FilterChromeState {
+    choice: ApplicationChoice,
+    delivery: Option<HistoryDelivery>,
+    options_generation: u64,
+    width: f64,
+    height: f64,
+}
+
 struct ApplicationRow {
     button: Retained<OptionRowButton>,
     icon: Retained<PassThroughImageView>,
@@ -960,11 +1055,19 @@ pub(in crate::app) struct Ivars {
     page: Cell<usize>,
     rendered: RefCell<Option<PageRequest>>,
     applications_revision: Cell<Option<u64>>,
+    applications_signature: RefCell<Option<ApplicationsSignature>>,
+    application_cache: RefCell<std::collections::HashMap<String, ResolvedApplication>>,
+    options_generation: Cell<u64>,
+    filter_chrome_state: RefCell<Option<FilterChromeState>>,
     application_options: RefCell<Vec<ApplicationOption>>,
     application_rows: RefCell<Vec<ApplicationRow>>,
     application_choice: RefCell<ApplicationChoice>,
     delivery_choice: Cell<Option<HistoryDelivery>>,
     open_panel: Cell<Option<FilterPanelKind>>,
+    panel_return_focus: RefCell<Option<Weak<NSView>>>,
+    panel_key_next: RefCell<Option<Retained<NSView>>>,
+    application_key_loop_wired: Cell<bool>,
+    panel_monitor: RefCell<Option<Retained<AnyObject>>>,
     search: RefCell<Option<HistorySearch>>,
     clear_feedback: RefCell<Option<(u64, String)>>,
     scroll_y: Cell<f64>,
@@ -1173,6 +1276,39 @@ define_class!(
             self.sync_scroll_hover();
         }
     }
+
+    unsafe impl NSObjectProtocol for HistoryPage {}
+
+    unsafe impl NSControlTextEditingDelegate for HistoryPage {
+        #[unsafe(method(control:textView:doCommandBySelector:))]
+        unsafe fn control_text_view_do_command_by_selector(
+            &self,
+            control: &NSControl,
+            _text_view: &NSTextView,
+            command_selector: objc2::runtime::Sel,
+        ) -> bool {
+            self.handle_panel_command(control, command_selector)
+        }
+
+        #[unsafe(method(controlTextDidChange:))]
+        fn control_text_did_change(&self, notification: &NSNotification) {
+            let Some(control) = notification
+                .object()
+                .and_then(|object| object.downcast::<NSControl>().ok())
+            else {
+                return;
+            };
+            let search: &NSControl = &self.controls().panel_search;
+            if std::ptr::eq(search, &*control)
+                && self.ivars().open_panel.get() == Some(FilterPanelKind::Application)
+            {
+                self.refresh_panel_rows();
+            }
+        }
+    }
+
+    unsafe impl NSTextFieldDelegate for HistoryPage {}
+    unsafe impl NSSearchFieldDelegate for HistoryPage {}
 );
 
 impl HistoryPage {
@@ -1187,11 +1323,19 @@ impl HistoryPage {
             page: Cell::new(0),
             rendered: RefCell::new(None),
             applications_revision: Cell::new(None),
+            applications_signature: RefCell::new(None),
+            application_cache: RefCell::new(std::collections::HashMap::new()),
+            options_generation: Cell::new(0),
+            filter_chrome_state: RefCell::new(None),
             application_options: RefCell::new(Vec::new()),
             application_rows: RefCell::new(Vec::new()),
             application_choice: RefCell::new(ApplicationChoice::Any),
             delivery_choice: Cell::new(None),
             open_panel: Cell::new(None),
+            panel_return_focus: RefCell::new(None),
+            panel_key_next: RefCell::new(None),
+            application_key_loop_wired: Cell::new(false),
+            panel_monitor: RefCell::new(None),
             search: RefCell::new(None),
             clear_feedback: RefCell::new(None),
             scroll_y: Cell::new(0.),
@@ -1550,6 +1694,9 @@ impl HistoryPage {
         unsafe {
             panel_search.setTarget(Some(&*page));
             panel_search.setAction(Some(sel!(filterWorkbenchApplications:)));
+            let delegate: &ProtocolObject<dyn NSSearchFieldDelegate> =
+                ProtocolObject::from_ref(&*page);
+            panel_search.setDelegate(Some(delegate));
         }
         panel.addSubview(&panel_search);
         let application_scroll = NSScrollView::initWithFrame(
@@ -1641,6 +1788,7 @@ impl HistoryPage {
                 "voiceport.workbench.history.delivery-option-{index}"
             ))));
             button.setAccessibilityLabel(Some(&NSString::from_str(title_text)));
+            button.set_key_owner(&page);
             delivery_document.addSubview(&button);
             let title = compact_label(
                 &button,
@@ -1731,6 +1879,13 @@ impl HistoryPage {
         ];
         views.extend(controls.rows.iter().map(|row| &****row));
         views.extend([&*controls.text as &NSView, &controls.copy]);
+        views.push(&controls.panel_search);
+        views.extend(
+            controls
+                .delivery_rows
+                .iter()
+                .map(|row| &*row.button as &NSView),
+        );
         views
     }
 
@@ -1913,13 +2068,33 @@ impl HistoryPage {
     }
 
     fn show_filter_panel(&self, kind: Option<FilterPanelKind>) {
-        let previous = self.ivars().open_panel.replace(kind);
+        self.set_filter_panel(kind, true);
+    }
+
+    fn set_filter_panel(&self, kind: Option<FilterPanelKind>, restore_focus: bool) {
+        let previous = self.ivars().open_panel.get();
         if previous == kind {
             return;
         }
         let controls = self.controls();
+        let had_panel_focus = previous.is_some() && self.panel_has_focus();
+        let restore_target: Option<&NSView> = match previous {
+            Some(FilterPanelKind::Application) => Some(&controls.application_filter),
+            Some(FilterPanelKind::Delivery) => Some(&controls.delivery_filter),
+            None => None,
+        };
+        if previous.is_none() && kind.is_some() {
+            let return_focus = self
+                .focused_page_view()
+                .map(|view| Weak::from_retained(&view));
+            *self.ivars().panel_return_focus.borrow_mut() = return_focus;
+        }
+        self.ivars().open_panel.set(kind);
         let application_open = kind == Some(FilterPanelKind::Application);
         let delivery_open = kind == Some(FilterPanelKind::Delivery);
+        if !application_open {
+            self.restore_application_key_loop();
+        }
         controls.application_filter.set_open(application_open);
         controls.delivery_filter.set_open(delivery_open);
         controls
@@ -1939,6 +2114,9 @@ impl HistoryPage {
                 } else {
                     ns_string!("筛选投递状态")
                 }));
+            if !application_open && controls.panel_search.currentEditor().is_some() {
+                controls.panel_search.abortEditing();
+            }
             if application_open {
                 controls.panel_search.setStringValue(ns_string!(""));
             }
@@ -1947,24 +2125,484 @@ impl HistoryPage {
             controls.delivery_scroll.setHidden(!delivery_open);
             controls.panel_empty.setHidden(true);
             self.refresh_panel_rows();
-        } else if controls.panel_search.currentEditor().is_some() {
-            controls.panel_search.abortEditing();
+            self.install_panel_monitor();
+            if application_open {
+                self.wire_application_key_loop();
+            }
+            match kind {
+                Some(FilterPanelKind::Application) => self.focus_panel_search(),
+                Some(FilterPanelKind::Delivery) => {
+                    let index = self.selected_delivery_index();
+                    self.focus_delivery_row(index);
+                }
+                None => {}
+            }
+        } else {
+            self.remove_panel_monitor();
+            if controls.panel_search.currentEditor().is_some() {
+                controls.panel_search.abortEditing();
+            }
+            let return_focus = self
+                .ivars()
+                .panel_return_focus
+                .borrow_mut()
+                .take()
+                .and_then(|view| view.load());
+            let restored = restore_focus
+                && had_panel_focus
+                && return_focus.is_some_and(|view| {
+                    !view.isHiddenOrHasHiddenAncestor()
+                        && self
+                            .window()
+                            .is_some_and(|window| window.makeFirstResponder(Some(&*view)))
+                });
+            if !restored
+                && restore_focus
+                && had_panel_focus
+                && let Some(target) = restore_target
+            {
+                self.focus(target);
+            }
         }
     }
 
+    fn focused_page_view(&self) -> Option<Retained<NSView>> {
+        let controls = self.controls();
+        if controls.search.currentEditor().is_some() {
+            let view: &NSView = &controls.search;
+            return Some(view.retain());
+        }
+        if controls.panel_search.currentEditor().is_some() {
+            let view: &NSView = &controls.panel_search;
+            return Some(view.retain());
+        }
+        let window = self.window()?;
+        let responder = window.firstResponder()?;
+        responder.downcast::<NSView>().ok()
+    }
+
+    fn wire_application_key_loop(&self) {
+        let controls = self.controls();
+        let original_next = if self.ivars().application_key_loop_wired.get() {
+            self.ivars().panel_key_next.borrow().clone()
+        } else {
+            let next = unsafe { controls.panel_search.nextKeyView() };
+            *self.ivars().panel_key_next.borrow_mut() = next.clone();
+            self.ivars().application_key_loop_wired.set(true);
+            next
+        };
+        let rows = self.ivars().application_rows.borrow();
+        let Some(first) = rows.first() else {
+            return;
+        };
+        unsafe {
+            controls.panel_search.setNextKeyView(Some(&*first.button));
+        }
+        for pair in rows.windows(2) {
+            let from: &NSView = &pair[0].button;
+            let to: &NSView = &pair[1].button;
+            unsafe { from.setNextKeyView(Some(to)) };
+        }
+        if let Some(last) = rows.last() {
+            let from: &NSView = &last.button;
+            unsafe { from.setNextKeyView(original_next.as_deref()) };
+        }
+    }
+
+    fn restore_application_key_loop(&self) {
+        if !self.ivars().application_key_loop_wired.replace(false) {
+            return;
+        }
+        let controls = self.controls();
+        let next = self.ivars().panel_key_next.borrow_mut().take();
+        unsafe {
+            controls.panel_search.setNextKeyView(next.as_deref());
+        }
+    }
+
+    fn panel_has_focus(&self) -> bool {
+        let controls = self.controls();
+        let search: &NSView = &controls.panel_search;
+        if controls.panel_search.currentEditor().is_some() || self.has_focus(search) {
+            return true;
+        }
+        if self.ivars().application_rows.borrow().iter().any(|row| {
+            let view: &NSView = &row.button;
+            self.has_focus(view)
+        }) {
+            return true;
+        }
+        controls.delivery_rows.iter().any(|row| {
+            let view: &NSView = &row.button;
+            self.has_focus(view)
+        })
+    }
+
+    fn panel_search_has_focus(&self) -> bool {
+        let search = &self.controls().panel_search;
+        let view: &NSView = search;
+        search.currentEditor().is_some() || self.has_focus(view)
+    }
+
+    fn focus_panel_search(&self) {
+        let controls = self.controls();
+        if let Some(window) = self.window() {
+            window.makeFirstResponder(Some(&*controls.panel_search));
+        }
+    }
+
+    fn selected_delivery_index(&self) -> usize {
+        let current = self.ivars().delivery_choice.get();
+        DELIVERY_FILTERS
+            .iter()
+            .position(|(filter, _)| *filter == current)
+            .unwrap_or(0)
+    }
+
+    fn focus_delivery_row(&self, index: usize) {
+        let controls = self.controls();
+        if let Some(row) = controls.delivery_rows.get(index) {
+            let view: &NSView = &row.button;
+            self.focus(view);
+        }
+    }
+
+    fn focused_application_index(&self) -> Option<usize> {
+        self.ivars()
+            .application_rows
+            .borrow()
+            .iter()
+            .position(|row| {
+                let view: &NSView = &row.button;
+                self.has_focus(view)
+            })
+    }
+
+    fn focused_delivery_index(&self) -> Option<usize> {
+        self.controls().delivery_rows.iter().position(|row| {
+            let view: &NSView = &row.button;
+            self.has_focus(view)
+        })
+    }
+
+    fn visible_application_indices(&self) -> Vec<usize> {
+        self.ivars()
+            .application_rows
+            .borrow()
+            .iter()
+            .enumerate()
+            .filter_map(|(index, row)| (!row.button.isHidden()).then_some(index))
+            .collect()
+    }
+
+    fn focus_application_row(&self, index: usize) {
+        let button = self
+            .ivars()
+            .application_rows
+            .borrow()
+            .get(index)
+            .map(|row| row.button.clone());
+        if let Some(button) = button {
+            let view: &NSView = &button;
+            self.focus(view);
+        }
+    }
+
+    fn move_panel_focus(&self, direction: i32) -> bool {
+        let Some(kind) = self.ivars().open_panel.get() else {
+            return false;
+        };
+        match kind {
+            FilterPanelKind::Application => {
+                let visible = self.visible_application_indices();
+                if visible.is_empty() {
+                    return true;
+                }
+                if let Some(current) = self.focused_application_index() {
+                    let position = visible
+                        .iter()
+                        .position(|index| *index == current)
+                        .unwrap_or(0);
+                    if direction < 0 {
+                        if position == 0 {
+                            self.focus_panel_search();
+                        } else {
+                            self.focus_application_row(visible[position - 1]);
+                        }
+                    } else if position + 1 < visible.len() {
+                        self.focus_application_row(visible[position + 1]);
+                    }
+                } else if self.panel_search_has_focus() {
+                    let selected = self.ivars().application_choice.borrow().clone();
+                    let target = if direction > 0 {
+                        visible
+                            .iter()
+                            .copied()
+                            .find(|index| {
+                                self.ivars()
+                                    .application_options
+                                    .borrow()
+                                    .get(*index)
+                                    .is_some_and(|option| option.choice == selected)
+                            })
+                            .unwrap_or(visible[0])
+                    } else {
+                        *visible.last().unwrap_or(&visible[0])
+                    };
+                    self.focus_application_row(target);
+                } else {
+                    self.focus_panel_search();
+                }
+                true
+            }
+            FilterPanelKind::Delivery => {
+                let current = self
+                    .focused_delivery_index()
+                    .unwrap_or_else(|| self.selected_delivery_index());
+                let next = if direction < 0 {
+                    current.saturating_sub(1)
+                } else {
+                    (current + 1).min(DELIVERY_FILTERS.len() - 1)
+                };
+                self.focus_delivery_row(next);
+                true
+            }
+        }
+    }
+
+    fn activate_focused_panel_row(&self) -> bool {
+        let Some(kind) = self.ivars().open_panel.get() else {
+            return false;
+        };
+        match kind {
+            FilterPanelKind::Application => {
+                if let Some(index) = self.focused_application_index() {
+                    let choice = self
+                        .ivars()
+                        .application_options
+                        .borrow()
+                        .get(index)
+                        .map(|option| option.choice.clone());
+                    if let Some(choice) = choice {
+                        self.select_application(choice);
+                    }
+                    return true;
+                }
+                if self.panel_search_has_focus() {
+                    let visible = self.visible_application_indices();
+                    let selected = self.ivars().application_choice.borrow().clone();
+                    let choice = {
+                        let options = self.ivars().application_options.borrow();
+                        visible
+                            .iter()
+                            .find(|index| {
+                                options
+                                    .get(**index)
+                                    .is_some_and(|option| option.choice == selected)
+                            })
+                            .or_else(|| visible.first())
+                            .and_then(|index| {
+                                options.get(*index).map(|option| option.choice.clone())
+                            })
+                    };
+                    if let Some(choice) = choice {
+                        self.select_application(choice);
+                    }
+                }
+                true
+            }
+            FilterPanelKind::Delivery => {
+                if let Some(index) = self.focused_delivery_index() {
+                    let filter = DELIVERY_FILTERS.get(index).map(|(filter, _)| *filter);
+                    if let Some(filter) = filter {
+                        self.select_delivery(filter);
+                    }
+                }
+                true
+            }
+        }
+    }
+
+    fn handle_panel_key_event(&self, event: &NSEvent) -> bool {
+        if self.ivars().open_panel.get().is_none() {
+            return false;
+        }
+        let modifiers = event.modifierFlags();
+        if modifiers.intersects(
+            NSEventModifierFlags::Command
+                | NSEventModifierFlags::Control
+                | NSEventModifierFlags::Option,
+        ) {
+            return false;
+        }
+        match event.keyCode() {
+            KEY_CODE_ESCAPE => {
+                self.show_filter_panel(None);
+                true
+            }
+            KEY_CODE_UP => self.move_panel_focus(-1),
+            KEY_CODE_DOWN => self.move_panel_focus(1),
+            KEY_CODE_RETURN | KEY_CODE_KEYPAD_ENTER => self.activate_focused_panel_row(),
+            _ => false,
+        }
+    }
+
+    fn handle_panel_command(
+        &self,
+        control: &NSControl,
+        command_selector: objc2::runtime::Sel,
+    ) -> bool {
+        let controls = self.controls();
+        let search: &NSControl = &controls.panel_search;
+        if !std::ptr::eq(search, control)
+            || self.ivars().open_panel.get() != Some(FilterPanelKind::Application)
+        {
+            return false;
+        }
+        if command_selector == sel!(moveDown:) {
+            return self.move_panel_focus(1);
+        }
+        if command_selector == sel!(moveUp:) {
+            return self.move_panel_focus(-1);
+        }
+        if command_selector == sel!(insertNewline:)
+            || command_selector == sel!(insertNewlineIgnoringFieldEditor:)
+        {
+            return self.activate_focused_panel_row();
+        }
+        if command_selector == sel!(cancelOperation:) {
+            self.show_filter_panel(None);
+            return true;
+        }
+        false
+    }
+
+    fn install_panel_monitor(&self) {
+        if self.ivars().panel_monitor.borrow().is_some() {
+            return;
+        }
+        let weak = Weak::from_retained(&self.retain());
+        let handler = RcBlock::new(move |event: NonNull<NSEvent>| -> *mut NSEvent {
+            if let Some(page) = weak.load() {
+                page.handle_panel_mouse_down(unsafe { event.as_ref() });
+            }
+            event.as_ptr()
+        });
+        let mask =
+            NSEventMask::LeftMouseDown | NSEventMask::RightMouseDown | NSEventMask::OtherMouseDown;
+        if let Some(monitor) =
+            unsafe { NSEvent::addLocalMonitorForEventsMatchingMask_handler(mask, &handler) }
+        {
+            *self.ivars().panel_monitor.borrow_mut() = Some(monitor);
+        }
+    }
+
+    fn remove_panel_monitor(&self) {
+        if let Some(monitor) = self.ivars().panel_monitor.borrow_mut().take() {
+            unsafe { NSEvent::removeMonitor(&monitor) };
+        }
+    }
+
+    fn handle_panel_mouse_down(&self, event: &NSEvent) {
+        if self.ivars().open_panel.get().is_none() {
+            return;
+        }
+        let Some(window) = self.window() else {
+            return;
+        };
+        if event.windowNumber() != window.windowNumber() {
+            return;
+        }
+        let point = self.convertPoint_fromView(event.locationInWindow(), None);
+        let controls = self.controls();
+        if point_in_rect(point, controls.panel.frame())
+            || point_in_rect(point, controls.application_filter.frame())
+            || point_in_rect(point, controls.delivery_filter.frame())
+        {
+            return;
+        }
+        self.set_filter_panel(None, false);
+    }
+
     fn refresh_panel_rows(&self) {
+        self.layout_panel_rows(true);
+    }
+
+    fn layout_panel_rows(&self, reset_scroll: bool) {
         let Some(kind) = self.ivars().open_panel.get() else {
             return;
         };
         self.layout_filter_panel();
         let controls = self.controls();
-        let scroll = match kind {
-            FilterPanelKind::Application => &controls.application_scroll,
-            FilterPanelKind::Delivery => &controls.delivery_scroll,
+        let (scroll, document_height) = match kind {
+            FilterPanelKind::Application => (
+                &controls.application_scroll,
+                controls.application_document.frame().size.height,
+            ),
+            FilterPanelKind::Delivery => (
+                &controls.delivery_scroll,
+                DELIVERY_FILTERS.len() as f64 * DELIVERY_OPTION_PITCH,
+            ),
         };
         let clip = scroll.contentView();
-        clip.scrollToPoint(NSPoint::ZERO);
+        let origin = clip.bounds().origin;
+        let max_y = (document_height - clip.bounds().size.height).max(0.);
+        let target_y = if reset_scroll {
+            0.
+        } else {
+            origin.y.clamp(0., max_y)
+        };
+        if reset_scroll || (target_y - origin.y).abs() > 0.01 {
+            clip.scrollToPoint(NSPoint::new(origin.x, target_y));
+        }
         scroll.reflectScrolledClipView(&clip);
+        if !reset_scroll {
+            self.keep_selected_panel_row_visible(kind);
+        }
+    }
+
+    fn keep_selected_panel_row_visible(&self, kind: FilterPanelKind) {
+        let controls = self.controls();
+        let (scroll, button) = match kind {
+            FilterPanelKind::Application => {
+                let choice = self.ivars().application_choice.borrow().clone();
+                let index = self
+                    .ivars()
+                    .application_options
+                    .borrow()
+                    .iter()
+                    .position(|option| option.choice == choice);
+                let button = index.and_then(|index| {
+                    self.ivars()
+                        .application_rows
+                        .borrow()
+                        .get(index)
+                        .map(|row| row.button.clone())
+                });
+                (&controls.application_scroll, button)
+            }
+            FilterPanelKind::Delivery => (
+                &controls.delivery_scroll,
+                Some(
+                    controls.delivery_rows[self.selected_delivery_index()]
+                        .button
+                        .clone(),
+                ),
+            ),
+        };
+        let Some(button) = button.filter(|button| !button.isHidden()) else {
+            return;
+        };
+        let clip = scroll.contentView();
+        let visible = clip.bounds();
+        let frame = button.frame();
+        let intersects = frame.max().y > visible.min().y && frame.min().y < visible.max().y;
+        let contained = frame.min().y >= visible.min().y && frame.max().y <= visible.max().y;
+        if intersects && !contained {
+            let button: &NSView = &button;
+            button.scrollRectToVisible(frame);
+            scroll.reflectScrolledClipView(&clip);
+        }
     }
 
     fn layout_filter_panel(&self) {
@@ -2118,6 +2756,7 @@ impl HistoryPage {
             button.setAccessibilityIdentifier(Some(&NSString::from_str(&format!(
                 "voiceport.workbench.history.application-option-{index}"
             ))));
+            button.set_key_owner(self);
             let icon_tint = option.icon.is_none().then(NSColor::labelColor);
             let icon = pass_icon(
                 &button,
@@ -2184,12 +2823,26 @@ impl HistoryPage {
         }
         *self.ivars().application_rows.borrow_mut() = rows;
         let _ = self.layout_application_rows(row_width);
+        if self.ivars().open_panel.get() == Some(FilterPanelKind::Application) {
+            self.wire_application_key_loop();
+        }
     }
 
     fn sync_filter_chrome(&self) {
-        let controls = self.controls();
         let choice = self.ivars().application_choice.borrow().clone();
         let delivery = self.ivars().delivery_choice.get();
+        let page = self.bounds().size;
+        let state = FilterChromeState {
+            choice: choice.clone(),
+            delivery,
+            options_generation: self.ivars().options_generation.get(),
+            width: page.width,
+            height: page.height,
+        };
+        if self.ivars().filter_chrome_state.borrow().as_ref() == Some(&state) {
+            return;
+        }
+        let controls = self.controls();
         let application_active = choice != ApplicationChoice::Any;
         let delivery_active = delivery.is_some();
         controls.application_filter.set_active(application_active);
@@ -2213,26 +2866,25 @@ impl HistoryPage {
                 "当前：{delivery_label}"
             ))));
         let old_inset = self.list_top_inset();
-        let page = self.bounds().size;
         let chip_font = NSFont::systemFontOfSize(12.);
-        let suffix_width = text_width("  ×", &chip_font);
         let mut x = PAGE_MARGIN;
         let chip_y = page.height - CHIP_TOP_INSET - CHIP_HEIGHT;
         if application_active {
-            let full = format!("应用：{application_title}");
-            let fitted = fit_preview(
-                &full,
+            let (text, width) = chip_layout(
+                &format!("应用：{application_title}"),
+                CHIP_MAX_APPLICATION_WIDTH,
                 &chip_font,
-                (CHIP_MAX_APPLICATION_WIDTH - CHIP_HORIZONTAL_PADDING - suffix_width).max(20.),
             );
-            let text = format!("{fitted}  ×");
-            let width = (text_width(&text, &chip_font) + CHIP_HORIZONTAL_PADDING)
-                .clamp(60., CHIP_MAX_APPLICATION_WIDTH);
             let frame = rect(x, chip_y, width, CHIP_HEIGHT);
             if controls.application_chip.frame() != frame {
                 controls.application_chip.setFrame(frame);
             }
-            let label_frame = rect(10., 3., (width - CHIP_HORIZONTAL_PADDING).max(1.), 16.);
+            let label_frame = rect(
+                10.,
+                2.,
+                (width - CHIP_HORIZONTAL_PADDING).max(1.),
+                CHIP_HEIGHT - 4.,
+            );
             if controls.application_chip_label.frame() != label_frame {
                 controls.application_chip_label.setFrame(label_frame);
             }
@@ -2248,20 +2900,21 @@ impl HistoryPage {
             controls.application_chip.setHidden(true);
         }
         if delivery_active {
-            let full = format!("投递：{delivery_label}");
-            let fitted = fit_preview(
-                &full,
+            let (text, width) = chip_layout(
+                &format!("投递：{delivery_label}"),
+                CHIP_MAX_DELIVERY_WIDTH,
                 &chip_font,
-                (CHIP_MAX_DELIVERY_WIDTH - CHIP_HORIZONTAL_PADDING - suffix_width).max(20.),
             );
-            let text = format!("{fitted}  ×");
-            let width = (text_width(&text, &chip_font) + CHIP_HORIZONTAL_PADDING)
-                .clamp(60., CHIP_MAX_DELIVERY_WIDTH);
             let frame = rect(x, chip_y, width, CHIP_HEIGHT);
             if controls.delivery_chip.frame() != frame {
                 controls.delivery_chip.setFrame(frame);
             }
-            let label_frame = rect(10., 3., (width - CHIP_HORIZONTAL_PADDING).max(1.), 16.);
+            let label_frame = rect(
+                10.,
+                2.,
+                (width - CHIP_HORIZONTAL_PADDING).max(1.),
+                CHIP_HEIGHT - 4.,
+            );
             if controls.delivery_chip_label.frame() != label_frame {
                 controls.delivery_chip_label.setFrame(label_frame);
             }
@@ -2291,6 +2944,7 @@ impl HistoryPage {
         if old_inset != self.list_top_inset() {
             self.layout_rows();
         }
+        *self.ivars().filter_chrome_state.borrow_mut() = Some(state);
     }
 
     fn select_application(&self, choice: ApplicationChoice) {
@@ -2358,7 +3012,9 @@ impl HistoryPage {
             &controls.delivery_chip,
             &controls.panel_search,
         ];
-        if fixed.into_iter().any(|view| self.has_focus(view)) {
+        if controls.panel_search.currentEditor().is_some()
+            || fixed.into_iter().any(|view| self.has_focus(view))
+        {
             return true;
         }
         if self.ivars().application_rows.borrow().iter().any(|row| {
@@ -2418,7 +3074,14 @@ impl HistoryPage {
         let iv = self.ivars();
         if iv.applications_revision.get() != Some(c.history_revision()) {
             let (total, applications) = c.history_applications();
-            self.refresh_applications(total, &applications);
+            let unchanged = iv
+                .applications_signature
+                .borrow()
+                .as_ref()
+                .is_some_and(|signature| signature.matches(total, &applications));
+            if !unchanged {
+                self.refresh_applications(total, &applications);
+            }
             iv.applications_revision.set(Some(c.history_revision()));
         }
         self.sync_filter_chrome();
@@ -2668,8 +3331,26 @@ impl HistoryPage {
                     UNKNOWN_APPLICATION_SYMBOLS,
                 ),
                 Some(id) => {
-                    let (title, subtitle, icon) = resolve_application(id);
-                    (title, subtitle, icon, APPLICATION_SYMBOLS)
+                    let cached = self.ivars().application_cache.borrow().get(*id).cloned();
+                    let resolved = cached.unwrap_or_else(|| {
+                        let (title, subtitle, icon) = resolve_application(id);
+                        let resolved = ResolvedApplication {
+                            title,
+                            subtitle,
+                            icon,
+                        };
+                        self.ivars()
+                            .application_cache
+                            .borrow_mut()
+                            .insert((*id).to_owned(), resolved.clone());
+                        resolved
+                    });
+                    (
+                        resolved.title,
+                        resolved.subtitle,
+                        resolved.icon,
+                        APPLICATION_SYMBOLS,
+                    )
                 }
             };
             options.push(ApplicationOption {
@@ -2693,9 +3374,14 @@ impl HistoryPage {
         };
         *self.ivars().application_choice.borrow_mut() = keep;
         *self.ivars().application_options.borrow_mut() = options;
+        *self.ivars().applications_signature.borrow_mut() =
+            Some(ApplicationsSignature::new(total, applications));
+        self.ivars()
+            .options_generation
+            .set(self.ivars().options_generation.get().wrapping_add(1));
         self.rebuild_application_rows();
         if self.ivars().open_panel.get() == Some(FilterPanelKind::Application) {
-            self.refresh_panel_rows();
+            self.layout_panel_rows(false);
         }
     }
 
@@ -2707,6 +3393,7 @@ impl HistoryPage {
         *self.ivars().application_choice.borrow_mut() = ApplicationChoice::Any;
         self.ivars().delivery_choice.set(None);
         self.show_filter_panel(None);
+        self.remove_panel_monitor();
         let controls = self.controls();
         if controls.search.currentEditor().is_some() {
             controls.search.abortEditing();
@@ -2853,6 +3540,7 @@ impl HistoryPage {
 
 impl Drop for HistoryPage {
     fn drop(&mut self) {
+        self.remove_panel_monitor();
         let Some(controls) = self.ivars().controls.get() else {
             return;
         };
