@@ -153,8 +153,10 @@ impl Card {
         scroll.setAutohidesScrollers(true);
         scroll.setBorderType(NSBorderType::NoBorder);
         scroll.setHidden(true);
-        let text = NSTextView::initWithFrame(
-            NSTextView::alloc(mtm),
+        let text = crate::app::manual_copy::ManualCopyText::view(
+            mtm,
+            d,
+            voiceport_control::trace::operations::CopyRoute::QuickRecovery,
             rect(0., 0., scroll.contentSize().width, BODY_HEIGHT),
         );
         text.setEditable(false);

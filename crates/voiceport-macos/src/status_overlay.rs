@@ -91,6 +91,13 @@ impl TargetHint {
             Self::NoTarget => "目标未确认，请重新定位",
         }
     }
+
+    /// Input-location hints stay at the top center of the selected screen.
+    /// The focused element's AX frame can extend above its window (for example
+    /// a terminal's scrollback), so field avoidance must not move them to a corner.
+    pub(crate) fn pins_top_center(self) -> bool {
+        matches!(self, Self::Located | Self::Unconfirmed)
+    }
 }
 
 #[derive(Clone, Copy)]

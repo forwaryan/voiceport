@@ -111,14 +111,19 @@ impl Controller {
             .any(|e| e.metadata.text_available)
     }
 
-    pub(crate) fn history_applications(&self) -> Vec<Option<&str>> {
-        let mut seen = HashSet::new();
-        self.recent_dictations
-            .entries
-            .iter()
-            .map(|e| e.metadata.application_bundle_id.as_deref())
-            .filter(|id| seen.insert(*id))
-            .collect()
+    pub(crate) fn history_applications(&self) -> (usize, Vec<(Option<&str>, usize)>) {
+        let mut counts = std::collections::HashMap::new();
+        let mut order = Vec::new();
+        for entry in &self.recent_dictations.entries {
+            let id = entry.metadata.application_bundle_id.as_deref();
+            let count = counts.entry(id).or_insert_with(|| {
+                order.push(id);
+                0usize
+            });
+            *count += 1;
+        }
+        let applications = order.into_iter().map(|id| (id, counts[&id])).collect();
+        (self.recent_dictations.entries.len(), applications)
     }
 
     pub(crate) fn history_page(
