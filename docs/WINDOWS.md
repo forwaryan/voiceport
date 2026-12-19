@@ -448,8 +448,9 @@ on-disk retention policy in place.
 
 The Windows actions adapter binds the shared content-free operations journal in
 `--run` to `%LOCALAPPDATA%\VoicePort\diagnostics\default\operations.jsonl`
-(current and previous batches, 64 KiB each, private directory checks, no legacy
-sidecar reads). A Start action creates a `windows_dictation` trace; capture
+(current and previous batches, 64 KiB each, regular-file and reparse-point
+checks; Windows relies on the default ACL of `%LOCALAPPDATA%` rather than Unix
+0700/0600 modes, and reads no legacy sidecar). A Start action creates a `windows_dictation` trace; capture
 stages, start/stop/recover/retry outcomes, fixed capture reasons, transcription
 success/failure, cancellation/shutdown and manual copy outcomes are written
 with fixed enums and counts only. Manual Copy records a separate `manual_copy`

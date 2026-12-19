@@ -788,17 +788,27 @@ fn check_cancel(cancel: &CancellationToken) -> Result<(), Error> {
 }
 
 type WorkResult = (Result<FileTranscript, Error>, Option<Input>);
+type WorkCompletion = (WorkResult, bool);
 
 struct Active {
     status: Status,
     batch_row: Option<usize>,
-    receiver: Receiver<(u64, WorkResult)>,
-    completion: Option<WorkResult>,
+    receiver: Receiver<(u64, WorkCompletion)>,
+    completion: Option<WorkCompletion>,
     cancel: CancellationToken,
     custody: Custody,
     trace: operations::Trace,
     cancel_traced: bool,
     cleanup_traced: bool,
+    finished_traced: bool,
+}
+impl Active {
+    fn finish(&mut self, outcome: Outcome, stage: Option<Stage>, reason: Option<Reason>) {
+        if !self.finished_traced {
+            self.trace.finished(outcome, stage, reason, None);
+            self.finished_traced = true;
+        }
+    }
 }
 
 struct Completed {
@@ -934,7 +944,7 @@ impl Jobs {
             .name("voiceport-file-transcription".into())
             .spawn(move || {
                 worker_trace.stage(Stage::Working, None, None);
-                let result = std::panic::catch_unwind(|| {
+                let (result, panicked) = match std::panic::catch_unwind(|| {
                     let mut opened = None;
                     let result = work.execute(
                         || {
@@ -957,9 +967,11 @@ impl Jobs {
                         None
                     };
                     (result, retry_input)
-                })
-                .unwrap_or((Err(TRANSCRIPTION), None));
-                let _ = sender.send((generation, result));
+                }) {
+                    Ok(result) => (result, false),
+                    Err(_) => ((Err(TRANSCRIPTION), None), true),
+                };
+                let _ = sender.send((generation, (result, panicked)));
             });
         if spawned.is_err() {
             trace.finished(Outcome::Failed, None, Some(Reason::ThreadStartFailed), None);
@@ -976,6 +988,7 @@ impl Jobs {
             trace,
             cancel_traced: false,
             cleanup_traced: false,
+            finished_traced: false,
         });
         Ok(status)
     }
@@ -986,16 +999,18 @@ impl Jobs {
         };
         if active.completion.is_none() {
             active.completion = match active.receiver.try_recv() {
-                Ok((generation, result)) if generation == active.status.generation => Some(result),
+                Ok((generation, completion)) if generation == active.status.generation => {
+                    Some(completion)
+                }
                 Ok(_) | Err(TryRecvError::Empty) => None,
-                Err(TryRecvError::Disconnected) => Some((Err(TRANSCRIPTION), None)),
+                Err(TryRecvError::Disconnected) => Some(((Err(TRANSCRIPTION), None), false)),
             };
         }
         if active.completion.is_none() {
             return;
         }
         if active.custody.unresolved() {
-            if !active.cleanup_traced {
+            if !active.cleanup_traced && !active.finished_traced {
                 active.trace.stage_reason(
                     Stage::CleanupPending,
                     None,
@@ -1010,8 +1025,8 @@ impl Jobs {
         let Some(mut active) = self.active.take() else {
             return;
         };
-        let (result, retry_input) = if active.cancel.is_cancelled() {
-            (Err(CANCELLED), None)
+        let ((result, retry_input), panicked) = if active.cancel.is_cancelled() {
+            ((Err(CANCELLED), None), false)
         } else {
             active.completion.take().expect("settled job")
         };
@@ -1019,15 +1034,15 @@ impl Jobs {
             Ok(transcript) => {
                 active.status.state = State::Ready;
                 active.status.error = None;
-                active
-                    .trace
-                    .finished(Outcome::Completed, Some(Stage::Ready), None, None);
+                active.finish(Outcome::Completed, Some(Stage::Ready), None);
                 Some(transcript)
             }
             Err(error) => {
                 let cancelled = error == CANCELLED;
                 let reason = if cancelled {
                     Reason::Cancelled
+                } else if panicked {
+                    Reason::ThreadPanicked
                 } else {
                     operations::file_error_reason(error.code)
                 };
@@ -1037,7 +1052,7 @@ impl Jobs {
                     State::Failed
                 };
                 active.status.error = Some(error);
-                active.trace.finished(
+                active.finish(
                     if cancelled {
                         Outcome::Cancelled
                     } else {
@@ -1045,7 +1060,6 @@ impl Jobs {
                     },
                     None,
                     Some(reason),
-                    None,
                 );
                 None
             }
@@ -1136,13 +1150,27 @@ impl Jobs {
 
     pub(crate) fn cancel_for_shutdown(&mut self) {
         self.batch_pending = false;
-        if let Some(active) = &self.active {
+        if let Some(active) = &mut self.active {
+            active.status.state = State::Cancelling;
+            active.cancel.cancel();
             if !active.cancel_traced {
                 active.trace.stage(Stage::Cancelling, None, None);
+                active.cancel_traced = true;
             }
-            active.cancel.cancel();
             if active.completion.is_some() && active.custody.unresolved() {
+                if !active.cleanup_traced {
+                    active.trace.stage_reason(
+                        Stage::CleanupPending,
+                        None,
+                        None,
+                        Some(Reason::CleanupPending),
+                    );
+                    active.cleanup_traced = true;
+                }
                 active.custody.observe_once();
+                active.finish(Outcome::CleanupPending, None, Some(Reason::CleanupPending));
+            } else {
+                active.finish(Outcome::Cancelled, None, Some(Reason::Shutdown));
             }
         }
     }

@@ -1,6 +1,14 @@
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::{Duration, Instant},
+};
 use voiceport_windows::{
-    Recording,
+    Job, Recording,
     actions::{Action, Actions, ManualClipboard},
+    executor::{Executor, Service, ServiceFailure},
 };
 struct Sink {
     copies: Vec<String>,
@@ -216,7 +224,7 @@ fn operations_trace_records_fixed_events_without_text_or_clipboard() {
     assert!(matches!(
         &report.events[1].event,
         Event::Stage {
-            stage: Stage::Transcribing,
+            stage: Stage::Queued,
             ..
         }
     ));
@@ -316,4 +324,113 @@ fn operations_trace_records_fixed_events_without_text_or_clipboard() {
             .code,
         "not_found"
     );
+}
+
+struct SequenceService {
+    calls: AtomicUsize,
+}
+impl Service for SequenceService {
+    fn run(&self, _: &Job) -> Result<String, ServiceFailure> {
+        if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+            Err(ServiceFailure)
+        } else {
+            Ok("retry text".into())
+        }
+    }
+}
+fn wait_for(ui: &mut Actions, sink: &mut Sink, ready: impl Fn(&Actions) -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !ready(ui) {
+        ui.act(Action::Poll, sink);
+        assert!(Instant::now() < deadline, "actions did not settle");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+#[test]
+fn operations_trace_orders_queued_transcribing_and_retry() {
+    use voiceport_control::trace::operations::{
+        Event, Journal, Outcome as TraceOutcome, Reason, Stage,
+    };
+    let d = tempfile::tempdir().unwrap();
+    let root = d.path().canonicalize().unwrap();
+    let journal = Journal::for_socket_in(&root.join("ipc/control.sock"), &root.join("diagnostics"));
+    let service = Arc::new(SequenceService {
+        calls: AtomicUsize::new(0),
+    });
+    let mut ui = Actions::with_executor(Executor::new(service.clone()));
+    ui.bind_operations(journal.clone());
+    let mut sink = Sink {
+        copies: vec![],
+        fail: false,
+    };
+    let path = root.join("order.wav");
+    ui.submit_finalized(Recording::caller_owned(
+        std::fs::File::create_new(&path).unwrap(),
+        path,
+        Some("zh".into()),
+    ))
+    .unwrap();
+    wait_for(&mut ui, &mut sink, Actions::can_retry);
+    let id = ui.trace_id().unwrap();
+    let report = journal.query(id).unwrap();
+    let stages: Vec<_> = report
+        .events
+        .iter()
+        .filter_map(|row| match row.event {
+            Event::Stage { stage, .. } => Some(stage),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(stages, [Stage::Queued, Stage::Transcribing]);
+    assert!(matches!(
+        report.events.last().unwrap().event,
+        Event::Finished {
+            outcome: TraceOutcome::Failed,
+            reason: Some(Reason::TranscriptionFailed),
+            ..
+        }
+    ));
+
+    ui.act(Action::Retry, &mut sink);
+    wait_for(&mut ui, &mut sink, Actions::can_copy);
+    assert_eq!(ui.trace_id().unwrap(), id);
+    let report = journal.query(id).unwrap();
+    assert!(matches!(
+        report.events[4].event,
+        Event::Stage {
+            stage: Stage::Retrying,
+            ..
+        }
+    ));
+    assert!(matches!(
+        report.events[5].event,
+        Event::Stage {
+            stage: Stage::Queued,
+            ..
+        }
+    ));
+    assert!(matches!(
+        report.events[6].event,
+        Event::Stage {
+            stage: Stage::Transcribing,
+            ..
+        }
+    ));
+    assert!(matches!(
+        report.events[7].event,
+        Event::Stage {
+            stage: Stage::Ready,
+            ..
+        }
+    ));
+    assert!(matches!(
+        report.events[8].event,
+        Event::Finished {
+            outcome: TraceOutcome::Completed,
+            ..
+        }
+    ));
+    let saved = std::fs::read_to_string(journal.current_path()).unwrap();
+    assert!(!saved.contains("retry text"));
 }

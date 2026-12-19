@@ -134,6 +134,7 @@ struct Completion {
     finished: Instant,
     completed_at: SystemTime,
     result: Result<(), String>,
+    panicked: bool,
     cleanup: Option<HeldCustody>,
     _custody: HeldCustody,
 }
@@ -186,6 +187,7 @@ pub struct SourceTests {
     executor: Arc<Executor>,
     journal: Option<operations::Journal>,
     trace: Option<operations::Trace>,
+    batch_ids: BTreeSet<String>,
     batch_finished: bool,
 }
 impl Default for SourceTests {
@@ -205,6 +207,7 @@ impl SourceTests {
             executor: Arc::new(crate::source_probe::execute),
             journal: None,
             trace: None,
+            batch_ids: BTreeSet::new(),
             batch_finished: false,
         }
     }
@@ -273,6 +276,7 @@ impl SourceTests {
             u32::try_from(entries.len()).ok(),
         );
         self.trace = Some(trace.clone());
+        self.batch_ids = entries.iter().map(|entry| entry.id.clone()).collect();
         self.batch_finished = false;
         for entry in entries {
             let mut result = ProbeResult::pending();
@@ -439,17 +443,20 @@ impl SourceTests {
                 .spawn(move || {
                     let started = Instant::now();
                     let _ = sender.send(Event::Started(started));
-                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        if cancel.is_cancelled() {
-                            return Err(Failure::from("来源测试已取消。"));
-                        }
-                        let source = queued.source.pin().map_err(Failure::from)?;
-                        if cancel.is_cancelled() {
-                            return Err(Failure::from("来源测试已取消。"));
-                        }
-                        executor(source, &language, &cancel, &worker_custody.0)
-                    }))
-                    .unwrap_or_else(|_| Err("来源测试线程异常结束。".into()));
+                    let (result, panicked) =
+                        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            if cancel.is_cancelled() {
+                                return Err(Failure::from("来源测试已取消。"));
+                            }
+                            let source = queued.source.pin().map_err(Failure::from)?;
+                            if cancel.is_cancelled() {
+                                return Err(Failure::from("来源测试已取消。"));
+                            }
+                            executor(source, &language, &cancel, &worker_custody.0)
+                        })) {
+                            Ok(result) => (result, false),
+                            Err(_) => (Err("来源测试线程异常结束。".into()), true),
+                        };
                     // Source/native resources have left the unwind scope. No
                     // snapshot, transcript or panic payload enters the result.
                     drop(executor);
@@ -465,6 +472,7 @@ impl SourceTests {
                         finished,
                         completed_at: SystemTime::now(),
                         result,
+                        panicked,
                         cleanup,
                         _custody: worker_custody,
                     };
@@ -658,10 +666,10 @@ impl SourceTests {
                 Status::TimedOut => (Outcome::TimedOut, Some(Reason::Timeout)),
                 Status::CleanupPending => (Outcome::CleanupPending, Some(Reason::CleanupPending)),
                 Status::Failed => {
-                    let reason = if active.completion.as_ref().is_none() {
-                        Reason::ThreadPanicked
-                    } else {
-                        Reason::ProbeFailed
+                    let reason = match active.completion.as_ref() {
+                        None => Reason::WorkerEnded,
+                        Some(completion) if completion.panicked => Reason::ThreadPanicked,
+                        Some(_) => Reason::ProbeFailed,
                     };
                     (Outcome::Failed, Some(reason))
                 }
@@ -681,17 +689,21 @@ impl SourceTests {
         let Some(trace) = &self.trace else {
             return;
         };
-        if self.rows.is_empty() {
+        let rows: Vec<&Row> = self
+            .batch_ids
+            .iter()
+            .filter_map(|id| self.rows.get(id))
+            .collect();
+        if rows.is_empty() {
             return;
         }
         let count = |status| {
-            self.rows
-                .values()
+            rows.iter()
                 .filter(|row| row.result.status == status)
                 .count() as u32
         };
         let counts = Counts {
-            total: self.rows.len() as u32,
+            total: rows.len() as u32,
             passed: count(Status::Success),
             failed: count(Status::Failed),
             timed_out: count(Status::TimedOut),

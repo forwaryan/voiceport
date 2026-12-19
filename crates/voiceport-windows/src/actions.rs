@@ -245,6 +245,12 @@ impl Actions {
         self.status = "Finishing recording".into();
     }
     fn recover_capture(&mut self) {
+        self.recover_capture_with(CaptureOwner::recover_infrastructure);
+    }
+    fn recover_capture_with(
+        &mut self,
+        recover_infrastructure: impl FnOnce() -> capture::Result<()>,
+    ) {
         if !self.can_recover_capture() {
             return;
         }
@@ -253,12 +259,14 @@ impl Actions {
             .as_ref()
             .is_some_and(|capture| capture.start_error == Some(capture::Error::Start));
         if infrastructure {
-            if CaptureOwner::recover_infrastructure().is_ok() {
+            if recover_infrastructure().is_ok() {
                 if let Some(capture) = &mut self.capture {
                     capture.start_error = None;
                 }
                 self.status = "Ready to try recording again".into();
+                self.start_operation_trace();
                 self.trace_stage(OperationStage::Recovering);
+                self.finish_trace(OperationOutcome::Completed, None);
             }
         } else if self
             .capture
@@ -267,6 +275,9 @@ impl Actions {
         {
             self.status = "Recovering microphone release".into();
             self.recovering = true;
+            if self.trace_finished {
+                self.start_operation_trace();
+            }
             self.trace_stage(OperationStage::Recovering);
         }
     }
@@ -375,13 +386,16 @@ impl Actions {
         Ok(())
     }
     fn enqueue(&mut self, job: Job) {
-        self.trace_stage(OperationStage::Queued);
-        if let Some(executor) = &mut self.executor {
-            if let Err(job) = executor.submit(job) {
-                self.complete(job, Err(()));
+        let submitted = match &mut self.executor {
+            Some(executor) => executor.submit(job),
+            None => Err(job),
+        };
+        match submitted {
+            Ok(()) => {
+                self.trace_stage(OperationStage::Transcribing);
+                self.status = "Transcribing".into();
             }
-        } else {
-            self.complete(job, Err(()));
+            Err(job) => self.complete(job, Err(())),
         }
     }
     fn drain(&mut self) {
@@ -411,9 +425,9 @@ impl Actions {
                 return Err(error);
             }
         };
-        self.trace_stage(OperationStage::Transcribing);
+        self.trace_stage(OperationStage::Queued);
         self.result = None;
-        self.status = "Transcribing".into();
+        self.status = "Queued".into();
         Ok(job)
     }
     pub fn complete(&mut self, job: Job, result: Result<String, ()>) {
@@ -539,6 +553,7 @@ impl Actions {
                 {
                     self.trace_stage(OperationStage::Retrying);
                     self.trace_finished = false;
+                    self.trace_stage(OperationStage::Queued);
                     self.result = None;
                     self.status = "Retrying".into();
                     self.enqueue(job);
@@ -586,5 +601,96 @@ impl Actions {
             Action::Poll => return self.poll(),
         }
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        Job,
+        capture::owner::CaptureOwner,
+        executor::{Executor, Service, ServiceFailure},
+    };
+    use std::sync::Arc;
+    use voiceport_control::trace::{
+        history,
+        operations::{Event, Journal, Outcome as TraceOutcome, Reason, Stage},
+    };
+    struct NoopService;
+    impl Service for NoopService {
+        fn run(&self, _: &Job) -> Result<String, ServiceFailure> {
+            Ok(String::new())
+        }
+    }
+    struct NoopSink;
+    impl ManualClipboard for NoopSink {
+        fn copy(&mut self, _: &str) -> Result<(), String> {
+            Ok(())
+        }
+    }
+    #[test]
+    fn failed_start_stays_failed_and_recovery_uses_finished_trace() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let journal =
+            Journal::for_socket_in(&root.join("ipc/control.sock"), &root.join("diagnostics"));
+        let mut ui = Actions::with_executor(Executor::new(Arc::new(NoopService)));
+        ui.bind_operations(journal.clone());
+        ui.capture = Some(Capture {
+            owner: CaptureOwner::default(),
+            start: Box::new(|_| Err(capture::Error::Start)),
+            generation: None,
+            stop_requested: false,
+            start_error: None,
+        });
+        let mut sink = NoopSink;
+        assert!(ui.can_start());
+        assert!(!ui.act(Action::Start, &mut sink));
+        let failed = ui.trace_id().unwrap();
+        let report = journal.query(failed).unwrap();
+        assert!(matches!(
+            report.events.last().unwrap().event,
+            Event::Finished {
+                outcome: TraceOutcome::Failed,
+                reason: Some(Reason::CaptureStart),
+                ..
+            }
+        ));
+        ui.recover_capture_with(|| Ok(()));
+        let recovered = ui.trace_id().unwrap();
+        assert_ne!(recovered, failed);
+        let report = journal.query(failed).unwrap();
+        assert!(matches!(
+            report.events.last().unwrap().event,
+            Event::Finished {
+                outcome: TraceOutcome::Failed,
+                reason: Some(Reason::CaptureStart),
+                ..
+            }
+        ));
+        let report = journal.query(recovered).unwrap();
+        assert!(matches!(report.events[0].event, Event::Started { .. }));
+        assert!(matches!(
+            report.events[1].event,
+            Event::Stage {
+                stage: Stage::Recovering,
+                ..
+            }
+        ));
+        assert!(matches!(
+            report.events[2].event,
+            Event::Finished {
+                outcome: TraceOutcome::Completed,
+                ..
+            }
+        ));
+        let entries = history::operations(&journal.records().unwrap());
+        let old = entries
+            .iter()
+            .find(|entry| entry.trace_id == failed)
+            .unwrap();
+        assert!(old.failed);
+        assert_eq!(old.reason, Some("capture_start"));
     }
 }

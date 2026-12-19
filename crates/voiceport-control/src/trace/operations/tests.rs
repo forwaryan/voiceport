@@ -122,7 +122,7 @@ fn instances_are_isolated_and_errors_are_fixed() {
     trace.copied(CopyRoute::DictationPage, Outcome::Completed, None, None);
     assert!(trace.write_failed());
     assert!(a.records().unwrap().is_empty());
-    let trace = Trace::copy(Some(a.clone()), CopyRoute::QuickPanel, None);
+    let trace = Trace::copy(Some(a.clone()), CopyRoute::QuickHistory, None);
     assert!(!trace.write_failed());
     assert_eq!(a.query(trace.id()).unwrap().events.len(), 2);
     assert_eq!(
@@ -133,7 +133,20 @@ fn instances_are_isolated_and_errors_are_fixed() {
     assert_eq!(file_error_reason("secret raw value"), Reason::Unknown);
     assert_eq!(Reason::Unknown.as_str(), "unknown");
     assert_eq!(Route::OnDevice.as_str(), "on_device");
+    assert_eq!(Route::ChatGpt.as_str(), "chatgpt");
+    assert_eq!(
+        serde_json::to_string(&Route::ChatGpt).unwrap(),
+        "\"chatgpt\""
+    );
+    assert_eq!(
+        serde_json::from_str::<Route>("\"chatgpt\"").unwrap(),
+        Route::ChatGpt
+    );
     assert_eq!(CopyRoute::FileTranscription.as_str(), "file_transcription");
+    assert_eq!(
+        serde_json::to_string(&CopyRoute::WindowsTray).unwrap(),
+        "\"windows_tray\""
+    );
     assert_eq!(Operation::WindowsDictation.as_str(), "windows_dictation");
     assert_eq!(Stage::CleanupPending.as_str(), "cleanup_pending");
     assert_eq!(Outcome::TimedOut.as_str(), "timed_out");

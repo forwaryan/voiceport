@@ -343,6 +343,7 @@ fn a_delayed_under_budget_completion_replaces_provisional_timeout() {
             finished: started + Duration::from_millis(100),
             completed_at: SystemTime::now(),
             result: Ok(()),
+            panicked: false,
             cleanup: None,
             _custody: HeldCustody(Custody::default()),
         }))
@@ -812,6 +813,117 @@ fn operations_trace_records_batch_counts_without_source_text() {
         "fails",
         "unavailable",
     ] {
+        assert!(!saved.contains(private), "leaked {private}");
+    }
+}
+
+#[test]
+fn operations_trace_second_batch_counts_only_current_entries() {
+    use std::os::unix::fs::PermissionsExt;
+    let scope = tempfile::Builder::new()
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir_in("/private/tmp")
+        .unwrap();
+    let socket = scope.path().join("control.sock");
+    let journal = operations::Journal::for_socket_in(&socket, &scope.path().join("diagnostics"));
+    let mut tests = SourceTests::with_executor(BUDGET, |source, _, _, _| {
+        if source_id(source) == "fails" {
+            Err("PRIVATE source detail".into())
+        } else {
+            Ok(())
+        }
+    });
+    tests.bind_operations(journal.clone());
+    let failed = entry("fails");
+    let works = entry("works");
+    tests.start(vec![failed.clone()], "zh".into()).unwrap();
+    let first = tests.trace_id().unwrap();
+    finish(&mut tests);
+    let report = journal.query(first).unwrap();
+    assert!(matches!(
+        report.events.last().unwrap().event,
+        operations::Event::Finished {
+            outcome: Outcome::Failed,
+            reason: Some(Reason::ProbeFailed),
+            counts: Some(counts),
+            ..
+        } if counts.total == 1 && counts.passed == 0 && counts.failed == 1
+    ));
+
+    tests.start(vec![works.clone()], "en".into()).unwrap();
+    let second = tests.trace_id().unwrap();
+    assert_ne!(first, second);
+    finish(&mut tests);
+    assert_eq!(tests.row(&failed).unwrap().status, Status::Failed);
+    assert_eq!(tests.row(&works).unwrap().status, Status::Success);
+    let report = journal.query(second).unwrap();
+    assert!(matches!(
+        report.events[0].event,
+        operations::Event::Started { count: Some(1), .. }
+    ));
+    assert!(matches!(
+        report.events.last().unwrap().event,
+        operations::Event::Finished {
+            outcome: Outcome::Completed,
+            reason: None,
+            counts: Some(counts),
+            ..
+        } if counts.total == 1
+            && counts.passed == 1
+            && counts.failed == 0
+            && counts.timed_out == 0
+            && counts.cancelled == 0
+            && counts.cleanup_pending == 0
+    ));
+    let saved = std::fs::read_to_string(journal.current_path()).unwrap();
+    for private in ["PRIVATE", "fails", "works"] {
+        assert!(!saved.contains(private), "leaked {private}");
+    }
+}
+
+#[test]
+fn operations_trace_marks_worker_panic_with_fixed_reason() {
+    use std::os::unix::fs::PermissionsExt;
+    let scope = tempfile::Builder::new()
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir_in("/private/tmp")
+        .unwrap();
+    let socket = scope.path().join("control.sock");
+    let journal = operations::Journal::for_socket_in(&socket, &scope.path().join("diagnostics"));
+    let mut tests = SourceTests::with_executor(BUDGET, |source, _, _, _| {
+        if source_id(source) == "panics" {
+            panic!("PRIVATE panic payload");
+        }
+        Ok(())
+    });
+    tests.bind_operations(journal.clone());
+    let panics = entry("panics");
+    let works = entry("works");
+    tests
+        .start(vec![panics.clone(), works.clone()], String::new())
+        .unwrap();
+    let id = tests.trace_id().unwrap();
+    finish(&mut tests);
+    let report = journal.query(id).unwrap();
+    assert!(report.events.iter().any(|row| matches!(
+        row.event,
+        operations::Event::Probe {
+            route: operations::Route::LocalSource,
+            outcome: Outcome::Failed,
+            reason: Some(Reason::ThreadPanicked),
+        }
+    )));
+    assert!(matches!(
+        report.events.last().unwrap().event,
+        operations::Event::Finished {
+            outcome: Outcome::Failed,
+            reason: Some(Reason::ProbeFailed),
+            counts: Some(counts),
+            ..
+        } if counts.total == 2 && counts.passed == 1 && counts.failed == 1
+    ));
+    let saved = std::fs::read_to_string(journal.current_path()).unwrap();
+    for private in ["PRIVATE", "panics", "works"] {
         assert!(!saved.contains(private), "leaked {private}");
     }
 }

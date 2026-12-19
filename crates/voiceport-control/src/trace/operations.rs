@@ -272,6 +272,7 @@ impl Reason {
 #[serde(rename_all = "snake_case")]
 pub enum Route {
     OnDevice,
+    #[serde(rename = "chatgpt")]
     ChatGpt,
     HttpLoopback,
     HttpRemote,
@@ -307,10 +308,8 @@ pub enum CopyRoute {
     DictationPage,
     RecentDictation,
     FileTranscription,
-    QuickPanel,
     QuickHistory,
     QuickRecovery,
-    Diagnostics,
     WindowsTray,
 }
 
@@ -320,10 +319,8 @@ impl CopyRoute {
             Self::DictationPage => "dictation_page",
             Self::RecentDictation => "recent_dictation",
             Self::FileTranscription => "file_transcription",
-            Self::QuickPanel => "quick_panel",
             Self::QuickHistory => "quick_history",
             Self::QuickRecovery => "quick_recovery",
-            Self::Diagnostics => "diagnostics",
             Self::WindowsTray => "windows_tray",
         }
     }
