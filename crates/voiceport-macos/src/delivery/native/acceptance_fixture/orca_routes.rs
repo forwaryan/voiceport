@@ -1299,6 +1299,10 @@ impl Fixture {
         }
     }
 
+    pub(crate) fn orca_terminal_without_echo() -> Self {
+        Self::field("Terminal input", "AXTextField", true, false)
+    }
+
     pub(crate) fn compatible_receiver() -> Self {
         let fixture = Self::field("兼容框", "AXGroup", false, true);
         STATE.with_borrow_mut(|s| s.as_mut().unwrap().bundle = "com.example.Editor");

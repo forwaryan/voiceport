@@ -30,13 +30,18 @@ fn long_dictation() {
     let run = |case: &str, text: &str, at: usize| {
         let terminal_case = case.strip_prefix("shortcut-terminal-");
         let terminal = case == "terminal" || terminal_case.is_some();
-        let receiver = AcceptanceFixture::orca_receiver(terminal);
+        let no_echo = terminal_case == Some("no-echo");
+        let receiver = if no_echo {
+            AcceptanceFixture::orca_terminal_without_echo()
+        } else {
+            AcceptanceFixture::orca_receiver(terminal)
+        };
         let draft = "左🙂草稿右";
         let selected = TextRange {
             location: 3,
             length: 2,
         };
-        if case != "terminal" {
+        if case != "terminal" && !no_echo {
             receiver.edit(draft, selected);
         }
         let clipboard = receiver.readback().2;
@@ -109,7 +114,25 @@ fn long_dictation() {
         }
         complete();
         c.poll();
-        if let Some(scenario) = terminal_case {
+        if no_echo {
+            let first = crate::delivery::model::unicode_chunks(text)[0];
+            assert_eq!(receiver.readback().0, first);
+            assert_eq!(receiver.readback().1, 1);
+            assert_eq!(c.delivery.receipt().submitted_operations, 1);
+            assert_eq!(
+                receiver.selection(),
+                TextRange {
+                    location: first.encode_utf16().count(),
+                    length: 0,
+                }
+            );
+            let waiting = c.delivery.receipt();
+            let before_wait = (receiver.readback(), receiver.selection());
+            c.poll();
+            assert_eq!(c.delivery.receipt(), waiting);
+            assert_eq!((receiver.readback(), receiver.selection()), before_wait);
+            std::thread::sleep(Duration::from_millis(810));
+        } else if let Some(scenario) = terminal_case {
             let first = crate::delivery::model::unicode_chunks(text)[0];
             let received = format!("左🙂{first}右");
             let caret = TextRange {
@@ -362,6 +385,7 @@ fn long_dictation() {
         assert!(receiver.readback() == after);
         let inserted = match case {
             "terminal" => Some(after.0.as_str()),
+            "shortcut-terminal-no-echo" if after.0 == unicode_chunks(text)[0] => Some(after.0.as_str()),
             "shortcut-terminal-dropped" if after.0 == draft => Some(""),
             _ => after
                 .0
@@ -413,7 +437,9 @@ fn long_dictation() {
                             "moved" | "selected" =>
                                 Some(SnapshotComparison::TextMatchedSelectionDiffers),
                             "late" => Some(SnapshotComparison::Matched),
-                            "hidden" | "dropped" => Some(SnapshotComparison::Unchanged),
+                            "hidden" | "dropped" | "no-echo" => {
+                                Some(SnapshotComparison::Unchanged)
+                            }
                             _ => None,
                         }
                     );
@@ -479,6 +505,7 @@ fn long_dictation() {
         ("shortcut-terminal-invalid", Some(DeliveryGuard::Selection)),
         ("shortcut-terminal-late", Some(DeliveryGuard::Readback)),
         ("shortcut-terminal-hidden", Some(DeliveryGuard::Readback)),
+        ("shortcut-terminal-no-echo", Some(DeliveryGuard::Readback)),
         ("shortcut-terminal-dropped", Some(DeliveryGuard::Readback)),
     ];
     let actual = cases.map(|(scenario, _)| (scenario, run(scenario, &terminal_text, 0).guard));

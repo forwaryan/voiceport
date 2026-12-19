@@ -180,6 +180,14 @@ pub(super) fn verify_terminal_ax_transitions() {
             assert_eq!((fixture.readback(), fixture.selection()), receiver_before_poll);
         }
         let seen = delivery.trace_observation();
+        if case == "expired-mix" {
+            assert_eq!(seen.guard, Some(DeliveryGuard::Readback));
+            assert_eq!(seen.check, Some(DeliveryCheck::PreWrite));
+            assert_eq!(
+                seen.progress.unwrap().comparison,
+                Some(SnapshotComparison::TextMatchedSelectionDiffers)
+            );
+        }
 
         fixture.delay_echo(None);
         fixture.show_field(true);
