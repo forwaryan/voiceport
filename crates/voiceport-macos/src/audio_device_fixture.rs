@@ -264,6 +264,10 @@ impl Backend {
         )
     }
 
+    pub(crate) fn references(&self) -> usize {
+        Arc::strong_count(&self.0)
+    }
+
     pub(crate) fn set_default(&self, id: u32) {
         self.0.default.store(id, Ordering::Release);
     }

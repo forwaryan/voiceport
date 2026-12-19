@@ -787,8 +787,10 @@ pub fn isolated_audio_start_regression(
 
     // After Prepared was accepted, pause in the last default-route query.
     // Both cancellation and expiry must revoke the already-created cache.
+    // Cancellation keeps the slot until the worker returns; expiry abandons it.
     for cancel in [true, false] {
         let first = backend.counts();
+        let baseline_references = backend.references();
         let resume_open = backend.block_next_open();
         let operation = cli_start(&fixture);
         until(|| backend.counts().0 == first.0 + 1);
@@ -822,19 +824,41 @@ pub fn isolated_audio_start_regression(
                 "starting"
             );
             assert_eq!(result["error"]["message"], "启动录音超时，本轮未开始录音。");
+            let failed = fixture.call(&["status"], 0);
+            assert_eq!(failed["data"]["audio_input_busy"], false);
+            let capture = &failed["data"]["audio_capture"];
+            assert_eq!(capture["stage"], "released");
+            assert_eq!(capture["lane_held"], false);
+            assert_eq!(capture["fault"]["stage"], "starting");
+            assert_eq!(capture["fault"]["outcome"], "timeout");
             (Phase::Failed, "timeout")
         };
-        assert_eq!(
-            fixture.call(&["microphone", "list"], 4)["error"]["code"],
-            "busy"
-        );
-        assert_eq!(
-            fixture.call(&["dictation", "start", "--source", CHATGPT], 4)["error"]["code"],
-            "busy"
-        );
+        if cancel {
+            assert_eq!(
+                fixture.call(&["microphone", "list"], 4)["error"]["code"],
+                "busy"
+            );
+            assert_eq!(
+                fixture.call(&["dictation", "start", "--source", CHATGPT], 4)["error"]["code"],
+                "busy"
+            );
+        } else {
+            assert_eq!(
+                fixture.call(&["microphone", "list"], 0)["data"]["devices"]
+                    .as_array()
+                    .unwrap()
+                    .len(),
+                2
+            );
+        }
         assert_eq!(std::fs::read_dir(storage.path()).unwrap().count(), 1);
         resume_query.send(()).unwrap();
-        released(&fixture);
+        if cancel {
+            released(&fixture);
+        } else {
+            until(|| backend.counts().3 == first.3 + 1);
+        }
+        until(|| backend.references() <= baseline_references);
         phase(&fixture, expected);
         assert_eq!(
             backend.counts(),
@@ -921,9 +945,11 @@ pub fn isolated_audio_start_regression(
     println!("audio-start Toggle: second shortcut cancelled during initialization");
 
     // Same shortcut, no return until after the real startup deadline. v0.3.32
-    // only surfaced its generic wait error, even with the audio lane still held.
+    // only surfaced its generic wait error while the audio lane stayed held.
+    // The deadline yields the slot immediately and ignores the late return.
     use crate::audio::capture_trace::Stage as AudioStage;
     let first = backend.counts();
+    let baseline_references = backend.references();
     let resume = backend.block_next_open();
     toggle();
     until(|| backend.counts().0 > first.0);
@@ -938,8 +964,10 @@ pub fn isolated_audio_start_regression(
     let failed = fixture.call(&["status"], 0);
     let failure = &failed["data"]["audio_capture"];
     assert_eq!(failed["data"]["busy"], false);
-    assert_eq!(failed["data"]["audio_input_busy"], true);
+    assert_eq!(failed["data"]["audio_input_busy"], false);
     assert_eq!(failure["attempt"], attempt);
+    assert_eq!(failure["stage"], "released");
+    assert_eq!(failure["lane_held"], false);
     assert_eq!(failure["fault"]["stage"], "input_node");
     assert_eq!(failure["fault"]["outcome"], "timeout");
     assert!(failure["fault"].get("system_error").is_none());
@@ -952,14 +980,19 @@ pub fn isolated_audio_start_regression(
             .filter(|record| record["attempt"] == attempt)
             .collect::<Vec<_>>()
     };
-    let blocked = records();
-    assert_eq!(blocked.len(), 1);
-    assert_eq!(blocked[0]["event"], "failure");
-    assert_eq!(blocked[0]["stage"], "input_node");
-    assert_eq!(blocked[0]["origin"], "shortcut");
-    assert_eq!(blocked[0]["lane_held"], true);
-    assert_eq!(blocked[0]["outcome"], "timeout");
-    assert_eq!(blocked[0]["elapsed_ms"], failure["fault"]["elapsed_ms"]);
+    let finished = records();
+    assert_eq!(finished.len(), 2);
+    assert_eq!(finished[0]["event"], "failure");
+    assert_eq!(finished[0]["stage"], "input_node");
+    assert_eq!(finished[0]["origin"], "shortcut");
+    assert_eq!(finished[0]["lane_held"], true);
+    assert_eq!(finished[0]["outcome"], "timeout");
+    assert_eq!(finished[0]["elapsed_ms"], failure["fault"]["elapsed_ms"]);
+    assert_eq!(finished[1]["event"], "released");
+    assert_eq!(finished[1]["stage"], "released");
+    assert_eq!(finished[1]["lane_held"], false);
+    assert!(finished[1]["elapsed_ms"].as_u64() >= finished[0]["elapsed_ms"].as_u64());
+    let total_records = journal(&fixture.socket).len();
     owner.with_controller(|c| {
         assert_eq!(
             Some(c.message.as_str()),
@@ -970,62 +1003,65 @@ pub fn isolated_audio_start_regression(
             c.overlay_snapshot().stage,
             Some(Stage::CaptureFailed(AudioStage::InputNode))
         );
-        assert!(c.audio_release_notice().is_some());
+        assert!(c.audio_release_notice().is_none());
         assert_eq!(c.transcript, "Previous result");
     });
-    toggle();
-    until(|| {
-        let mut refused = false;
-        owner.with_controller(|c| refused = c.message == crate::audio::worker::AUDIO_BUSY);
-        refused
-    });
-    assert_eq!(backend.counts().0, first.0 + 1);
-    // Keep the real receiver off the tick until the audio worker releases.
-    let mut released_generation = 0;
-    owner.with_controller(|c| released_generation = c.state.generation());
-    let parked = owner.ivars().hotkey_rx.take().unwrap();
-    toggle();
-    assert_eq!(
-        fixture.call(&["microphone", "list"], 4)["error"]["code"],
-        "busy"
-    );
-    resume.send(true).unwrap();
-    released(&fixture);
-    owner.ivars().hotkey_rx.replace(Some(parked));
-    owner.poll_toggle_shortcut();
-    owner.with_controller(|c| {
-        assert_eq!(c.state.phase, Phase::Failed);
-        assert_eq!(c.state.generation(), released_generation);
-    });
-    assert_eq!(backend.counts().0, first.0 + 1);
-    let released_status = fixture.call(&["status"], 0);
-    let released_capture = &released_status["data"]["audio_capture"];
-    assert_eq!(released_capture["attempt"], attempt);
-    assert_eq!(released_capture["stage"], "released");
-    assert_eq!(released_capture["lane_held"], false);
-    assert_eq!(released_capture["fault"], failure["fault"]);
-    until(|| records().len() == 2);
-    let finished = records();
-    assert_eq!(finished[0], blocked[0]);
-    assert_eq!(finished[1]["event"], "released");
-    assert_eq!(finished[1]["stage"], "released");
-    assert_eq!(finished[1]["lane_held"], false);
-    assert!(finished[1]["elapsed_ms"].as_u64() >= blocked[0]["elapsed_ms"].as_u64());
-    owner.with_controller(|c| assert!(c.audio_release_notice().is_none()));
-    assert_eq!(backend.counts().2, first.2);
-    asr.assert_no_job();
-    println!("audio-start diagnosed input-node stall and late release; attempt={attempt}");
-
-    // Only a new post-release edge may start a fresh attempt.
-    let resume = backend.block_next_open();
+    // A new shortcut may start while the old input-node call is still blocked.
+    let next_resume = backend.block_next_open();
     toggle();
     until(|| backend.counts().0 == first.0 + 2);
-    owner.with_controller(|c| assert!(c.state.generation() > released_generation));
-    toggle();
-    phase(&fixture, Phase::Idle);
+    let next = fixture.call(&["status"], 0);
+    let next_capture = &next["data"]["audio_capture"];
+    assert_eq!(next["data"]["opening_microphone"], true);
+    assert_eq!(next["data"]["audio_input_busy"], true);
+    assert_ne!(next_capture["attempt"], attempt);
+    assert_eq!(next_capture["stage"], "input_node");
+    assert_eq!(next_capture["origin"], "shortcut");
+    let next_attempt = next_capture["attempt"].as_str().unwrap().to_owned();
+    let mut next_generation = 0;
+    owner.with_controller(|c| {
+        next_generation = c.state.generation();
+        assert!(c.audio_release_notice().is_none());
+    });
+    // Let the orphaned worker return while the new reservation is still held.
+    let both_blocked_references = backend.references();
     resume.send(true).unwrap();
+    until(|| backend.references() < both_blocked_references);
+    assert_eq!(backend.counts(), (first.0 + 2, first.1, first.2, first.3));
+    let still = fixture.call(&["status"], 0);
+    assert_eq!(
+        still["data"]["audio_capture"]["attempt"],
+        next_attempt.as_str()
+    );
+    assert_eq!(still["data"]["audio_capture"]["stage"], "input_node");
+    assert_eq!(still["data"]["audio_input_busy"], true);
+    assert_eq!(still["data"]["opening_microphone"], true);
+    assert_eq!(records(), finished);
+    assert_eq!(journal(&fixture.socket).len(), total_records);
+    // The new attempt completes without duplicate release or stale failure.
+    next_resume.send(true).unwrap();
+    phase(&fixture, Phase::Recording);
+    sampled(&fixture);
+    let recording = fixture.call(&["status"], 0);
+    assert_eq!(
+        recording["data"]["audio_capture"]["attempt"],
+        next_attempt.as_str()
+    );
+    owner.with_controller(|c| assert_eq!(c.state.generation(), next_generation));
+    owner.cancel_action(sel!(cancel:), None);
+    phase(&fixture, Phase::Idle);
     released(&fixture);
+    until(|| backend.references() <= baseline_references);
+    assert_eq!(
+        backend.counts(),
+        (first.0 + 2, first.1 + 1, first.2 + 1, first.3 + 1)
+    );
+    assert_eq!(journal(&fixture.socket).len(), total_records);
+    owner.with_controller(|c| assert!(c.audio_release_notice().is_none()));
     asr.assert_no_job();
+    println!(
+        "audio-start diagnosed input-node stall; released slot, started next attempt while old worker stayed blocked, and ignored its late return; attempt={attempt}"
+    );
 
     backend.set_authorized(false);
     toggle();
@@ -2248,16 +2284,21 @@ pub fn isolated_audio_start_regression(
     let status = fixture.call(&["status"], 0);
     let capture = &status["data"]["audio_capture"];
     assert_eq!(capture["fault"]["stage"], "input_node");
-    assert_eq!(capture["lane_held"], true);
+    assert_eq!(capture["fault"]["outcome"], "timeout");
+    assert_eq!(capture["stage"], "released");
+    assert_eq!(capture["lane_held"], false);
+    assert_eq!(status["data"]["audio_input_busy"], false);
     let records: Vec<_> = journal(&fixture.socket)
         .into_iter()
         .filter(|record| record["attempt"] == capture["attempt"])
         .collect();
-    assert_eq!(records.len(), 1);
+    assert_eq!(records.len(), 2);
     assert_eq!(records[0]["event"], "failure");
     assert_eq!(records[0]["lane_held"], true);
+    assert_eq!(records[1]["event"], "released");
+    assert_eq!(records[1]["lane_held"], false);
     println!(
-        "audio-start quitting with unreleased input-node stall; attempt={}",
+        "audio-start quitting with timed-out input-node stall still blocked; attempt={}",
         capture["attempt"].as_str().unwrap()
     );
     assert_eq!(
@@ -2265,13 +2306,13 @@ pub fn isolated_audio_start_regression(
         NSApplicationTerminateReply::TerminateNow
     );
     owner.ivars().timer.get().unwrap().invalidate();
-    owner.with_controller(|c| assert!(!c.busy() && c.audio_input_busy()));
+    owner.with_controller(|c| assert!(!c.busy() && !c.audio_input_busy()));
     asr.assert_no_job();
     assert_eq!(backend.counts().2, first.2);
     folder.unwrap().close().unwrap();
     assert!(!root.exists());
     println!(
-        "audio-start shutdown: TerminateNow and isolated storage removed while initialization was still blocked"
+        "audio-start shutdown: TerminateNow and isolated storage removed while initialization was still blocked after timeout released the slot"
     );
     app.setDelegate(Some(ProtocolObject::from_ref(&**owner)));
     app.terminate(None);

@@ -34,14 +34,14 @@ pub(crate) struct Lane {
 }
 
 #[derive(Clone)]
-struct Reservation(Arc<ReservationState>);
+pub(super) struct Reservation(Arc<ReservationState>);
 struct ReservationState {
     reserved: Arc<AtomicBool>,
     trace: Option<Trace>,
     released: AtomicBool,
 }
 impl Reservation {
-    fn release(&self) {
+    pub(super) fn release(&self) {
         if self.0.released.swap(true, Ordering::AcqRel) {
             return;
         }
@@ -76,7 +76,7 @@ impl Lane {
         self.spawn_inner(None, run).map(|_| ())
     }
 
-    fn spawn_inner(
+    pub(super) fn spawn_inner(
         &self,
         trace: Option<Trace>,
         run: impl FnOnce() + Send + 'static,
