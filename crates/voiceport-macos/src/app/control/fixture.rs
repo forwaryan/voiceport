@@ -84,6 +84,11 @@ impl Fixture<'_> {
             assert_eq!(rows[1]["event"], "checked");
             assert_eq!(rows[1]["outcome"], expected);
             assert_eq!(rows[1]["latest_version"], json!(latest));
+            if expected == "lookup_failed" {
+                assert_eq!(rows[1]["reason"], "unknown");
+            } else {
+                assert!(rows[1].get("reason").is_none());
+            }
         }
         report.clone()
     }
@@ -348,6 +353,8 @@ fn run_control(mtm: MainThreadMarker, cli: &Path, updates_only: bool) {
     let folder = tempfile::tempdir_in("/tmp").unwrap();
     let folder = folder.path().canonicalize().unwrap();
     let socket = folder.join("ipc/control.sock");
+    // The diagnostics page resolves the same instance as the bound socket.
+    unsafe { std::env::set_var("VOICEPORT_CONTROL_SOCKET", &socket) };
     let owner = Delegate::new(mtm);
     let defaults = Defaults::new();
     defaults
@@ -389,7 +396,7 @@ fn run_control(mtm: MainThreadMarker, cli: &Path, updates_only: bool) {
     let capabilities = call(&["app", "capabilities"], 0);
     assert_eq!(
         capabilities["data"]["app_open_workbench"],
-        json!(["file", "history", "updates"])
+        json!(["file", "history", "updates", "diagnostics"])
     );
     assert_eq!(
         capabilities["data"]["history_filters"],
@@ -399,6 +406,7 @@ fn run_control(mtm: MainThreadMarker, cli: &Path, updates_only: bool) {
     for (name, page) in [
         ("history", workbench::Page::History),
         ("updates", workbench::Page::Updates),
+        ("diagnostics", workbench::Page::Diagnostics),
     ] {
         assert_eq!(
             call(&["app", "open", name], 0)["data"],
@@ -422,6 +430,7 @@ fn run_control(mtm: MainThreadMarker, cli: &Path, updates_only: bool) {
         json!({"enabled":true,"entries":[],"offset":0,"total":0})
     );
     latest_output::verify(&fixture, &mut rig);
+    crate::app::diagnostics::fixture_verify(&fixture.owner, &fixture.socket);
     assert_eq!(call(&["history", "list"], 0)["data"]["entries"], json!([]));
     assert_eq!(call(&["history", "settings"], 0)["data"]["enabled"], true);
     let pressed = crate::delivery::model::ApplicationTarget {

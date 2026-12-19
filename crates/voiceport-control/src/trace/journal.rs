@@ -3,8 +3,11 @@ use crate::{Response, transport::private_parent};
 use std::{
     fs::{self, File, OpenOptions, TryLockError},
     io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write},
-    os::unix::fs::{MetadataExt, OpenOptionsExt},
-    path::{Path, PathBuf},
+    os::unix::{
+        ffi::OsStrExt,
+        fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
+    },
+    path::{Component, Path, PathBuf},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -46,31 +49,72 @@ impl Drop for JournalLock {
 }
 
 #[derive(Clone, Debug)]
+struct Legacy {
+    current: PathBuf,
+    previous: PathBuf,
+    lock: PathBuf,
+}
+
+#[derive(Clone, Debug)]
 pub struct Journal {
     socket: PathBuf,
     current: PathBuf,
     previous: PathBuf,
     lock: PathBuf,
+    legacy: Option<Legacy>,
+    persistent: bool,
     write_order: Arc<Mutex<()>>,
 }
 
 impl Journal {
     pub fn for_socket(socket: &Path) -> Self {
-        Self::sidecar(socket, ".audio-capture")
+        Self::for_kind(socket, ".audio-capture")
+    }
+
+    /// Isolate tests and fixtures without reading or writing the user's App data.
+    pub fn for_socket_in(socket: &Path, root: &Path) -> Self {
+        Self::for_kind_in(socket, ".audio-capture", root)
+    }
+
+    pub(super) fn for_kind(socket: &Path, kind: &str) -> Self {
+        match diagnostics_root(socket) {
+            Some(root) => Self::persistent(socket, kind, &root),
+            None => Self::sidecar(socket, kind),
+        }
+    }
+
+    pub(super) fn for_kind_in(socket: &Path, kind: &str, root: &Path) -> Self {
+        Self::persistent(socket, kind, root)
+    }
+
+    fn persistent(socket: &Path, kind: &str, root: &Path) -> Self {
+        let label = kind.trim_start_matches('.');
+        let directory = root.join(instance_key(socket));
+        let (legacy_current, legacy_previous, legacy_lock) = sidecar_paths(socket, kind);
+        Self {
+            socket: socket.to_owned(),
+            current: directory.join(format!("{label}.jsonl")),
+            previous: directory.join(format!("{label}.jsonl.previous")),
+            lock: directory.join(format!("{label}.lock")),
+            legacy: Some(Legacy {
+                current: legacy_current,
+                previous: legacy_previous,
+                lock: legacy_lock,
+            }),
+            persistent: true,
+            write_order: Arc::new(Mutex::new(())),
+        }
     }
 
     pub(super) fn sidecar(socket: &Path, kind: &str) -> Self {
-        let sidecar = |suffix: &str| {
-            let mut name = socket.as_os_str().to_owned();
-            name.push(kind);
-            name.push(suffix);
-            PathBuf::from(name)
-        };
+        let (current, previous, lock) = sidecar_paths(socket, kind);
         Self {
             socket: socket.to_owned(),
-            current: sidecar(".jsonl"),
-            previous: sidecar(".jsonl.previous"),
-            lock: sidecar(".lock"),
+            current,
+            previous,
+            lock,
+            legacy: None,
+            persistent: false,
             write_order: Arc::new(Mutex::new(())),
         }
     }
@@ -79,9 +123,22 @@ impl Journal {
         &self.current
     }
 
+    pub fn lock_path(&self) -> &Path {
+        &self.lock
+    }
+
+    pub fn directory(&self) -> &Path {
+        self.current.parent().unwrap_or_else(|| Path::new("/"))
+    }
+
     pub(super) fn append(&self, record: impl serde::Serialize) -> io::Result<()> {
         let _order = self.write_order.lock().map_err(|_| io::ErrorKind::Other)?;
-        private_parent(&self.socket, false).map_err(|_| io::ErrorKind::PermissionDenied)?;
+        if self.persistent {
+            validate_diagnostics_parent(&self.current, true)
+                .map_err(|_| io::ErrorKind::PermissionDenied)?;
+        } else {
+            private_parent(&self.socket, false).map_err(|_| io::ErrorKind::PermissionDenied)?;
+        }
         let _lock = JournalLock::writer(&self.lock)?;
 
         let mut line = serde_json::to_vec(&record)?;
@@ -115,16 +172,62 @@ impl Journal {
         &self,
         matches: impl Fn(&T) -> bool,
     ) -> Result<Vec<T>, Response> {
-        private_parent(&self.socket, false).map_err(|error| {
+        let mut events = match self.rows_at(
+            &self.current,
+            &self.previous,
+            &self.lock,
+            self.persistent,
+            &matches,
+        ) {
+            Ok(events) => events,
+            Err(error) if is_not_found(&error) => Vec::new(),
+            Err(error) => return Err(error),
+        };
+        if let Some(legacy) = &self.legacy {
+            match self.rows_at(
+                &legacy.current,
+                &legacy.previous,
+                &legacy.lock,
+                false,
+                &matches,
+            ) {
+                Ok(mut older) => {
+                    older.append(&mut events);
+                    events = older;
+                }
+                Err(error) if is_not_found(&error) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        if events.is_empty() {
+            return Err(missing());
+        }
+        Ok(events)
+    }
+
+    fn rows_at<T: serde::de::DeserializeOwned>(
+        &self,
+        current: &Path,
+        previous: &Path,
+        lock: &Path,
+        persistent: bool,
+        matches: &impl Fn(&T) -> bool,
+    ) -> Result<Vec<T>, Response> {
+        let parent = if persistent {
+            validate_diagnostics_parent(current, false)
+        } else {
+            private_parent(&self.socket, false)
+        };
+        parent.map_err(|error| {
             if error.error.is_some_and(|e| e.code == "app_not_running") {
                 missing()
             } else {
                 unavailable()
             }
         })?;
-        let _lock = JournalLock::reader(&self.lock)?;
+        let _lock = JournalLock::reader(lock)?;
         let mut events = Vec::new();
-        for path in [&self.previous, &self.current] {
+        for path in [previous, current] {
             if let Some(file) = open_existing(path).map_err(|_| unavailable())? {
                 for line in BufReader::new(file.take(BATCH_LIMIT)).split(b'\n') {
                     let line = line.map_err(|_| unavailable())?;
@@ -143,6 +246,14 @@ impl Journal {
         Ok(events)
     }
 
+    pub fn records(&self) -> Result<Vec<Record>, Response> {
+        match self.rows(|row: &Record| row.schema == SCHEMA) {
+            Ok(rows) => Ok(rows),
+            Err(error) if is_not_found(&error) => Ok(Vec::new()),
+            Err(error) => Err(error),
+        }
+    }
+
     pub fn query(&self, id: TraceId) -> Result<Report, Response> {
         let events = self.rows(|row: &Record| row.schema == SCHEMA && row.attempt == id)?;
         let trigger_retained = events
@@ -154,6 +265,219 @@ impl Journal {
             events,
         })
     }
+}
+
+fn sidecar_paths(socket: &Path, kind: &str) -> (PathBuf, PathBuf, PathBuf) {
+    let sidecar = |suffix: &str| {
+        let mut name = socket.as_os_str().to_owned();
+        name.push(kind);
+        name.push(suffix);
+        PathBuf::from(name)
+    };
+    (
+        sidecar(".jsonl"),
+        sidecar(".jsonl.previous"),
+        sidecar(".lock"),
+    )
+}
+
+fn diagnostics_root(socket: &Path) -> Option<PathBuf> {
+    if let Some(value) = std::env::var_os("VOICEPORT_DIAGNOSTICS_PATH") {
+        let path = PathBuf::from(value);
+        if path.is_absolute()
+            && path.file_name().is_some()
+            && path
+                .components()
+                .all(|c| matches!(c, Component::RootDir | Component::Normal(_)))
+        {
+            return Some(path);
+        }
+        return None;
+    }
+    let home = std::env::var_os("HOME").filter(|home| !home.is_empty())?;
+    let home = PathBuf::from(home);
+    if !home.is_absolute() {
+        return None;
+    }
+    let app = if socket_namespace(socket, "voiceport-test-control-") || test_executable() {
+        "VoicePort Test"
+    } else if socket_namespace(socket, "voiceport-accept-control-") {
+        "VoicePort Acceptance"
+    } else {
+        "VoicePort"
+    };
+    let base = if cfg!(target_os = "macos") {
+        home.join("Library/Application Support").join(app)
+    } else {
+        home.join(".local/share").join(app)
+    };
+    Some(base.join("diagnostics"))
+}
+
+fn socket_namespace(socket: &Path, prefix: &str) -> bool {
+    socket
+        .parent()
+        .and_then(Path::file_name)
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.starts_with(prefix))
+}
+
+fn test_executable() -> bool {
+    std::env::current_exe().is_ok_and(|path| {
+        let path = path.canonicalize().unwrap_or(path);
+        path.file_name()
+            .is_some_and(|name| name == "voiceport-test-app" || name == "voiceport-test")
+    })
+}
+
+fn instance_key(socket: &Path) -> String {
+    let normalized = normalize_socket(socket);
+    let root = if cfg!(target_os = "macos") {
+        "/private/tmp"
+    } else {
+        "/tmp"
+    };
+    let uid = unsafe { libc::geteuid() };
+    let known = |namespace: &str| {
+        Path::new(root)
+            .join(format!("{namespace}-{uid}"))
+            .join("control.sock")
+    };
+    if normalized == known("voiceport-control") {
+        return "default".into();
+    }
+    if normalized == known("voiceport-test-control") {
+        return "test".into();
+    }
+    if normalized == known("voiceport-accept-control") {
+        return "acceptance".into();
+    }
+    let label = normalized
+        .parent()
+        .and_then(Path::file_name)
+        .and_then(|name| name.to_str())
+        .map(sanitize_label)
+        .filter(|label| !label.is_empty())
+        .unwrap_or_else(|| "instance".into());
+    let hash = fnv1a(normalized.as_os_str().as_bytes());
+    format!("{label}-{hash:016x}")
+}
+
+fn normalize_socket(socket: &Path) -> PathBuf {
+    if let (Some(parent), Some(name)) = (socket.parent(), socket.file_name())
+        && let Ok(parent) = parent.canonicalize()
+    {
+        return parent.join(name);
+    }
+    #[cfg(target_os = "macos")]
+    if let Ok(rest) = socket.strip_prefix("/tmp") {
+        return Path::new("/private/tmp").join(rest);
+    }
+    socket.to_path_buf()
+}
+
+fn sanitize_label(name: &str) -> String {
+    let mut label = String::new();
+    for character in name.chars() {
+        if character.is_ascii_alphanumeric() || matches!(character, '-' | '_') {
+            label.push(character);
+        } else {
+            label.push('_');
+        }
+        if label.len() >= 32 {
+            break;
+        }
+    }
+    label.trim_matches('_').to_owned()
+}
+
+fn fnv1a(bytes: &[u8]) -> u64 {
+    let mut hash = 0xcbf29ce484222325u64;
+    for &byte in bytes {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
+fn validate_diagnostics_parent(path: &Path, create: bool) -> Result<(), Response> {
+    if !path.is_absolute()
+        || path.file_name().is_none()
+        || path
+            .components()
+            .any(|c| !matches!(c, Component::RootDir | Component::Normal(_)))
+    {
+        return Err(diagnostics_error("unsafe_socket"));
+    }
+    let parent = path
+        .parent()
+        .ok_or_else(|| diagnostics_error("unsafe_socket"))?;
+    if create {
+        let mut missing = Vec::new();
+        let mut cursor = Some(parent);
+        while let Some(directory) = cursor {
+            match fs::symlink_metadata(directory) {
+                Ok(metadata) => {
+                    if !metadata.is_dir() || metadata.file_type().is_symlink() {
+                        return Err(diagnostics_error("unsafe_socket"));
+                    }
+                    break;
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    missing.push(directory.to_path_buf());
+                    cursor = directory.parent();
+                }
+                Err(_) => return Err(diagnostics_error("unsafe_socket")),
+            }
+        }
+        for directory in missing.into_iter().rev() {
+            match fs::DirBuilder::new().mode(0o700).create(&directory) {
+                Ok(()) => (),
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => (),
+                Err(_) => return Err(diagnostics_error("unsafe_socket")),
+            }
+        }
+    }
+    for ancestor in parent.ancestors() {
+        let metadata = fs::symlink_metadata(ancestor).map_err(|error| {
+            diagnostics_error(if error.kind() == io::ErrorKind::NotFound {
+                "app_not_running"
+            } else {
+                "unsafe_socket"
+            })
+        })?;
+        if !metadata.is_dir() || metadata.file_type().is_symlink() {
+            return Err(diagnostics_error("unsafe_socket"));
+        }
+    }
+    let metadata = fs::symlink_metadata(parent).map_err(|error| {
+        diagnostics_error(if error.kind() == io::ErrorKind::NotFound {
+            "app_not_running"
+        } else {
+            "unsafe_socket"
+        })
+    })?;
+    if !metadata.is_dir()
+        || metadata.uid() != unsafe { libc::geteuid() }
+        || metadata.mode() & 0o777 != 0o700
+    {
+        return Err(diagnostics_error("unsafe_socket"));
+    }
+    Ok(())
+}
+
+fn diagnostics_error(code: &str) -> Response {
+    Response::error(
+        code,
+        "Private diagnostics directory failed ownership/type/mode checks.",
+    )
+}
+
+fn is_not_found(response: &Response) -> bool {
+    response
+        .error
+        .as_ref()
+        .is_some_and(|error| error.code == "not_found")
 }
 
 fn open_existing(path: &Path) -> io::Result<Option<File>> {

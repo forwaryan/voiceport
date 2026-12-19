@@ -25,6 +25,7 @@ pub use control::{
     isolated_performance_baseline, isolated_update_regression,
 };
 mod control_probes;
+mod diagnostics;
 mod dictation_page;
 mod dictation_workflows;
 mod file_transcription;
@@ -59,6 +60,7 @@ pub fn isolated_shortcut_regression(mtm: MainThreadMarker) {
     #[cfg(debug_assertions)]
     {
         workbench::isolated_regression(mtm);
+        diagnostics::isolated_regression(mtm);
         source_page::fixture::native(mtm);
         microphone::fixture::native(mtm);
         dictation_workflows::isolated_dictionary_preview(mtm);
@@ -212,6 +214,7 @@ struct Ivars {
     file_page: OnceCell<file_transcription::Page>,
     history_page: OnceCell<Retained<recent_dictations::workbench::HistoryPage>>,
     source_page: OnceCell<Retained<source_page::Page>>,
+    diagnostics_page: OnceCell<Retained<diagnostics::Page>>,
     window: OnceCell<Retained<NSWindow>>,
     show_window_on_launch: Cell<bool>,
     show_models_on_launch: Cell<bool>,
@@ -1201,6 +1204,10 @@ impl Delegate {
         shell.mount(Page::Device, &device.view(), &device.tab_views());
         let (updates, keys) = self.build_update_page(frame);
         shell.mount(Page::Updates, &updates, &keys.each_ref().map(|key| &**key));
+        let diagnostics = iv
+            .diagnostics_page
+            .get_or_init(|| diagnostics::Page::build(self, frame));
+        shell.mount(Page::Diagnostics, diagnostics, &diagnostics.key_views());
         shell.select(Page::default());
         (window, shell)
     }
@@ -1252,6 +1259,9 @@ impl Delegate {
     }
     fn refresh(&self) {
         self.refresh_opened_update_page();
+        if let Some(diagnostics) = self.ivars().diagnostics_page.get() {
+            diagnostics.refresh_if_visible();
+        }
         let Ok(slot) = self.ivars().controller.try_borrow() else {
             return;
         };

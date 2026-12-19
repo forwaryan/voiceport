@@ -105,6 +105,14 @@ impl Journal {
         })
     }
 
+    #[cfg(test)]
+    pub(crate) fn for_socket_in(socket: &Path, root: &Path) -> Arc<Self> {
+        Arc::new(Self {
+            file: TraceJournal::for_socket_in(socket, root),
+            order: Mutex::new(()),
+        })
+    }
+
     pub(crate) fn path(&self) -> &Path {
         self.file.current_path()
     }
@@ -346,7 +354,10 @@ mod tests {
             .permissions(fs::Permissions::from_mode(0o700))
             .tempdir_in("/private/tmp")
             .unwrap();
-        let journal = Journal::for_socket(&dir.path().join("control.sock"));
+        let journal = Journal::for_socket_in(
+            &dir.path().join("control.sock"),
+            &dir.path().join("diagnostics"),
+        );
         let old = Trace::new(1, Origin::Shortcut, Some(journal.clone()));
         let next = Trace::new(2, Origin::Shortcut, Some(journal.clone()));
         let occupied = AtomicBool::new(true);

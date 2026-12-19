@@ -11,7 +11,7 @@ fn latest(tag: &str, asset: &str) -> Value {
     })
 }
 
-fn select(metadata: &Value, current: &str) -> Result<Check> {
+fn select(metadata: &Value, current: &str) -> CheckResult<Check> {
     release_update(
         metadata.to_string().as_bytes(),
         Version::parse(current).unwrap(),
@@ -20,7 +20,7 @@ fn select(metadata: &Value, current: &str) -> Result<Check> {
 }
 
 #[cfg(target_arch = "aarch64")]
-pub(crate) fn fixture_release_check(current: &str) -> Result<Check> {
+pub(crate) fn fixture_release_check(current: &str) -> CheckResult<Check> {
     select(
         &latest("v0.3.14", "VoicePort-v0.3.14-macos-arm64.zip"),
         current,
@@ -48,10 +48,12 @@ fn compares_the_bundle_to_the_actual_github_tag() {
 
 #[test]
 fn invalid_or_unstable_responses_are_query_failures() {
+    use voiceport_control::trace::update::LookupFailure;
     for key in ["draft", "prerelease"] {
         let mut release = latest("v0.3.14", "VoicePort-v0.3.14-macos-arm64.zip");
         release[key] = json!(true);
-        assert!(select(&release, "0.3.13").is_err(), "{key}");
+        let error = select(&release, "0.3.13").unwrap_err();
+        assert_eq!(error.code, LookupFailure::Parse, "{key}");
     }
     for tag in [
         "0.3.14",
@@ -61,12 +63,12 @@ fn invalid_or_unstable_responses_are_query_failures() {
         "v0.3.+14",
         "v0.3.4294967296",
     ] {
-        assert!(
-            select(&latest(tag, "VoicePort-macos-arm64.zip"), "0.3.13").is_err(),
-            "{tag}"
-        );
+        let error = select(&latest(tag, "VoicePort-macos-arm64.zip"), "0.3.13").unwrap_err();
+        assert_eq!(error.code, LookupFailure::Parse, "{tag}");
     }
-    assert!(release_update(b"not json", Version([0, 3, 13]), github::Source::Public).is_err());
+    let error =
+        release_update(b"not json", Version([0, 3, 13]), github::Source::Public).unwrap_err();
+    assert_eq!(error.code, LookupFailure::Parse);
 }
 
 #[test]

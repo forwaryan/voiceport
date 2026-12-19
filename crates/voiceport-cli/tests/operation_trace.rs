@@ -30,6 +30,10 @@ fn dictation_trace_exports_typed_records_without_a_running_app() {
         .tempdir_in("/private/tmp")
         .unwrap();
     fs::set_permissions(scope.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let diagnostics = scope.path().join("diagnostics");
+    // This integration test binary runs one test and spawns the CLI with the
+    // inherited environment. Keep every journal write inside the fixture.
+    unsafe { std::env::set_var("VOICEPORT_DIAGNOSTICS_PATH", &diagnostics) };
     let socket = scope.path().join("control.sock");
     let trace = Trace::new(8, Some(Journal::for_socket(&socket)));
     trace.trigger(Origin::Shortcut, true);
@@ -105,6 +109,7 @@ fn dictation_trace_exports_typed_records_without_a_running_app() {
 fn check_update_trace(socket: &Path) {
     use voiceport_control::trace::update::{CheckResult, Event, Journal, Origin, Trace};
     let journal = Journal::for_socket(socket);
+    let file = journal.current_path().to_path_buf();
     let private = "https://user:PRIVATE@example.invalid/path?signature=PRIVATE";
     let trace = Trace::start(Some(journal), Origin::CliCheck, private);
     let id = trace.id().to_string();
@@ -122,9 +127,9 @@ fn check_update_trace(socket: &Path) {
     trace.record(Event::Checked {
         outcome: CheckResult::UpdateAvailable,
         latest_version: Some("1.2.3".to_string().try_into().unwrap()),
+        reason: None,
     });
     drop(trace);
-    let file = socket.with_file_name("control.sock.update.jsonl");
     let saved = fs::read_to_string(&file).unwrap();
     assert!(!saved.contains("PRIVATE"));
     let mut row: Value = serde_json::from_str(saved.lines().last().unwrap()).unwrap();
@@ -204,6 +209,31 @@ fn check_update_trace(socket: &Path) {
     assert_eq!(read(&saved.to_string(), 0), report);
     assert_eq!(read(&id, 0), reply);
     assert!(!socket.exists());
+
+    // Old /tmp update journals remain readable through the offline CLI.
+    let legacy_socket = socket.with_file_name("legacy-update.sock");
+    let legacy_id = "11111111-1111-4111-8111-111111111111";
+    let legacy_file = legacy_socket.with_file_name("legacy-update.sock.update.jsonl");
+    let legacy_row = serde_json::json!({
+        "schema": 1,
+        "trace_id": legacy_id,
+        "elapsed_ms": 1,
+        "event": "started",
+        "origin": "cli_check",
+        "current_version": "1.0.0"
+    });
+    fs::write(&legacy_file, format!("{legacy_row}\n")).unwrap();
+    fs::set_permissions(&legacy_file, fs::Permissions::from_mode(0o600)).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_voiceport"))
+        .args(["--json", "--socket"])
+        .arg(&legacy_socket)
+        .args(["app", "update", "trace", legacy_id])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let legacy_reply: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(legacy_reply["data"]["events"][0]["origin"], "cli_check");
+    assert_eq!(legacy_reply["data"]["start_retained"], true);
 }
 
 fn check_legacy_and_unverified_rows(socket: &Path) {
@@ -245,6 +275,9 @@ fn check_legacy_and_unverified_rows(socket: &Path) {
     lagging["progress"]["submitted_utf16"] = 40.into();
     lagging["progress"]["comparison"] = "shorter_prefix".into();
     lagging["progress"]["observed_prefix_utf16"] = 20.into();
+    let parent = journal.current_path().parent().unwrap();
+    fs::create_dir_all(parent).unwrap();
+    fs::set_permissions(parent, fs::Permissions::from_mode(0o700)).unwrap();
     fs::write(
         journal.current_path(),
         format!("{old}\n{timeout}\n{terminal}\n{no_echo}\n{lagging}\n"),
@@ -262,4 +295,24 @@ fn check_legacy_and_unverified_rows(socket: &Path) {
     assert_eq!(rows[3], no_echo);
     assert_eq!(rows[4], lagging);
     assert!(!reply.to_string().contains("PRIVATE_"));
+
+    // Old /tmp dictation journals remain readable through the offline CLI.
+    let legacy_socket = socket.with_file_name("legacy-dictation.sock");
+    let legacy_id = "22222222-2222-4222-8222-222222222222";
+    let legacy_file = legacy_socket.with_file_name("legacy-dictation.sock.audio-capture.jsonl");
+    let legacy_row = serde_json::json!({
+        "schema": 1,
+        "attempt": legacy_id,
+        "generation": 1,
+        "elapsed_ms": 1,
+        "event": "triggered",
+        "origin": "shortcut",
+        "automatic": true,
+        "unix_ms": 1
+    });
+    fs::write(&legacy_file, format!("{legacy_row}\n")).unwrap();
+    fs::set_permissions(&legacy_file, fs::Permissions::from_mode(0o600)).unwrap();
+    let reply = query(&legacy_socket, legacy_id, 0);
+    assert_eq!(reply["data"]["events"][0]["event"], "triggered");
+    assert_eq!(reply["data"]["trigger_retained"], true);
 }

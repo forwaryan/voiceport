@@ -56,6 +56,7 @@ def main():
     cli = app / 'Contents/MacOS/voiceport'
     native = app / 'Contents/MacOS/voiceport-app'
     env = dict(os.environ, CODEX_HOME=str(codex), VOICEPORT_CONTROL_SOCKET=str(control_socket),
+               VOICEPORT_DIAGNOSTICS_PATH=str(private / 'diagnostics'),
                VOICEPORT_SOURCES_PATH=str(config))
     # No environment enumeration or auth data is logged.
     checks = []
