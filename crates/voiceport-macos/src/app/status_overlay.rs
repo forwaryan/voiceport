@@ -460,6 +460,17 @@ fn panel_frame(
     pointer: NSPoint,
     hint: Option<TargetHint>,
 ) -> Option<NSRect> {
+    if hint.is_some_and(TargetHint::pins_top_center) {
+        let screen = target_screen(screens, bounds, pointer)?;
+        return [
+            (HINT_WIDTH, HINT_HEIGHT),
+            (HINT_WIDTH, HEIGHT),
+            (HINT_WIDTH, SLIM_HEIGHT),
+            (WIDTH, HINT_HEIGHT),
+        ]
+        .into_iter()
+        .find_map(|(width, height)| top_center(screen.visible, NSSize::new(width, height)));
+    }
     if hint.is_none() {
         return place_sized(screens, bounds, pointer, NSSize::new(WIDTH, HEIGHT));
     }
@@ -472,6 +483,23 @@ fn panel_frame(
     ]
     .into_iter()
     .find_map(|(width, height)| place_sized(screens, bounds, pointer, NSSize::new(width, height)))
+}
+
+fn top_center(s: NSRect, size: NSSize) -> Option<NSRect> {
+    let margin = if size.height == SLIM_HEIGHT {
+        4.
+    } else {
+        MARGIN
+    };
+    if s.size.width < size.width + 2. * margin || s.size.height < size.height + 2. * margin {
+        return None;
+    }
+    Some(rect(
+        s.origin.x + (s.size.width - size.width) / 2.,
+        top(s) - size.height - margin,
+        size.width,
+        size.height,
+    ))
 }
 
 // At most one continuous edge warning per generation. The ordinary layouts
@@ -503,10 +531,7 @@ impl EdgeWarning {
         let normal = panel_frame(screens, bounds, pointer, hint);
         if normal.is_some()
             || bounds.field.is_none()
-            || !matches!(
-                hint,
-                Some(TargetHint::Unavailable | TargetHint::Unconfirmed)
-            )
+            || hint != Some(TargetHint::Unavailable)
             || !matches!(
                 stage,
                 Stage::Preparing
