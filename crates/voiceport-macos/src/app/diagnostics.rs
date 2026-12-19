@@ -114,12 +114,13 @@ impl TraceTable {
         table.setColumnAutoresizingStyle(NSTableViewColumnAutoresizingStyle::NoColumnAutoresizing);
         table.setAccessibilityIdentifier(Some(ns_string!("voiceport.diagnostics.table")));
         table.setAccessibilityLabel(Some(ns_string!("本地 Trace 记录")));
+        let [time, trace, stage, result, target] = column_widths(width);
         let columns = [
-            ("time", "时间", 86.),
-            ("trace", "Trace ID", width - 86. - 104. - 100. - 44.),
-            ("stage", "类型 / 阶段", 104.),
-            ("result", "结果 / 原因", 100.),
-            ("target", "目标 / 路由", 44.),
+            ("time", "时间", time),
+            ("trace", "Trace ID", trace),
+            ("stage", "类型 / 阶段", stage),
+            ("result", "结果 / 原因", result),
+            ("target", "目标 / 路由", target),
         ];
         for (id, title, column_width) in columns {
             let column = NSTableColumn::initWithIdentifier(
@@ -184,6 +185,7 @@ impl TraceTable {
 
 struct Controls {
     table: Retained<TraceTable>,
+    scroll: Retained<NSScrollView>,
     empty: Retained<NSTextField>,
     notice: Retained<NSTextField>,
     path: Retained<NSTextField>,
@@ -369,7 +371,6 @@ impl Page {
         feedback.setAutoresizingMask(top | wide);
         feedback.setAccessibilityIdentifier(Some(ns_string!("voiceport.diagnostics.feedback")));
 
-        let table = TraceTable::new(mtm, width - 32., &page);
         let scroll = NSScrollView::initWithFrame(
             NSScrollView::alloc(mtm),
             rect(16., 28., width - 32., (height - 124.).max(1.)),
@@ -379,6 +380,7 @@ impl Page {
         scroll.setHasHorizontalScroller(false);
         scroll.setAutohidesScrollers(true);
         scroll.setDrawsBackground(false);
+        let table = TraceTable::new(mtm, scroll.contentSize().width, &page);
         scroll.setDocumentView(Some(&table));
         scroll.setAccessibilityIdentifier(Some(ns_string!("voiceport.diagnostics.scroll")));
         page.addSubview(&scroll);
@@ -403,6 +405,7 @@ impl Page {
 
         let _ = page.ivars().controls.set(Controls {
             table,
+            scroll,
             empty,
             notice,
             path,
@@ -541,6 +544,15 @@ impl Page {
     fn controls(&self) -> &Controls {
         self.ivars().controls.get().expect("diagnostics controls")
     }
+}
+
+fn column_widths(width: f64) -> [f64; 5] {
+    const TIME: f64 = 100.;
+    const STAGE: f64 = 108.;
+    const RESULT: f64 = 108.;
+    const TARGET: f64 = 66.;
+    let trace = (width - TIME - STAGE - RESULT - TARGET).max(80.);
+    [TIME, trace, STAGE, RESULT, TARGET]
 }
 
 fn select_rows(entries: &[Entry], errors_only: bool) -> (Vec<Entry>, bool) {
@@ -864,7 +876,8 @@ pub(in crate::app) fn fixture_verify(owner: &Delegate, socket: &std::path::Path)
     let columns = controls.table.tableColumns();
     let total: f64 = columns.iter().map(|column| column.width()).sum();
     assert_eq!(total, controls.table.frame().size.width);
-    assert_eq!(total, page.bounds().size.width - 32.);
+    assert_eq!(total, controls.scroll.contentSize().width);
+    assert!(total <= page.bounds().size.width - 32.);
 
     // A hidden workbench window must skip the periodic refresh.
     page.ivars().last_refresh.set(None);
@@ -1064,7 +1077,8 @@ pub(in crate::app) fn isolated_regression(mtm: MainThreadMarker) {
     let columns = page.controls().table.tableColumns();
     let total: f64 = columns.iter().map(|column| column.width()).sum();
     assert_eq!(total, page.controls().table.frame().size.width);
-    assert_eq!(total, bounds.size.width - 32.);
+    assert_eq!(total, page.controls().scroll.contentSize().width);
+    assert!(total <= bounds.size.width - 32.);
     page.ivars().last_refresh.set(None);
     page.refresh_if_visible();
     assert!(page.ivars().last_refresh.get().is_none());
@@ -1192,6 +1206,19 @@ mod tests {
         assert_eq!(result_label(&progress), "尝试结束");
         assert_eq!(reason_label("first_frame"), "首帧");
         assert_eq!(reason_label("readback"), "读回未确认");
+    }
+
+    #[test]
+    fn columns_keep_visible_fields_readable_within_clip_width() {
+        for width in [491., 508., 523., 540.] {
+            let widths = column_widths(width);
+            assert_eq!(widths.iter().sum::<f64>(), width);
+            assert!(widths[0] >= 99., "time column fits full date and minutes");
+            assert!(widths[2] >= 107., "stage column fits two-word labels");
+            assert!(widths[3] >= 107., "result column fits failure reasons");
+            assert!(widths[4] >= 65., "target column fits application routes");
+            assert!(widths[1] >= 108., "Trace ID keeps both ends visible");
+        }
     }
 
     #[test]
