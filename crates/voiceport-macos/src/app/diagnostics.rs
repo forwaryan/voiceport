@@ -1407,7 +1407,7 @@ mod tests {
     fn label_text_width(text: &str) -> f64 {
         let font = NSFont::systemFontOfSize(11.);
         let attrs = NSDictionary::<NSString, AnyObject>::from_slices(
-            &[unsafe { &*NSFontAttributeName }],
+            &[unsafe { NSFontAttributeName }],
             &[&*font],
         );
         unsafe { NSString::from_str(text).sizeWithAttributes(Some(&attrs)) }.width
