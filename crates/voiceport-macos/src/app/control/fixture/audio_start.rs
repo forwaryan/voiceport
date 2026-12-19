@@ -411,9 +411,9 @@ fn operation_trace_failures(
     assert_eq!(export(id), retried);
     asr.assert_no_job();
 
-    let journal_lock = fixture
-        .socket
-        .with_file_name("control.sock.audio-capture.lock");
+    let journal_lock = voiceport_control::trace::Journal::for_socket(&fixture.socket)
+        .lock_path()
+        .to_path_buf();
     let held = std::fs::OpenOptions::new()
         .read(true)
         .write(true)

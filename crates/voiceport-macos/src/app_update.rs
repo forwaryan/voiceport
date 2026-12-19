@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 use voiceport_control::trace::update::{
-    Event as UpdateEvent, Failure as UpdateFailure, TransferStage,
+    Event as UpdateEvent, Failure as UpdateFailure, LookupFailure, TransferStage,
 };
 
 pub(super) use download_progress::{DownloadProgress, DownloadSnapshot};
@@ -24,6 +24,26 @@ const INVALID_DOWNLOAD: &str = "更新包不完整、格式异常或大小与发
 const HASH_MISMATCH: &str = "更新包未通过 SHA-256 校验，已停止安装。";
 pub(super) const TEST_BUILD_UPDATES_DISABLED: &str = "VoicePort Test 已停用软件更新。";
 pub(super) type Result<T> = std::result::Result<T, &'static str>;
+pub(super) type CheckResult<T> = std::result::Result<T, CheckError>;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct CheckError {
+    pub(super) message: &'static str,
+    pub(super) code: LookupFailure,
+}
+
+impl CheckError {
+    pub(super) fn local(message: &'static str) -> Self {
+        Self {
+            message,
+            code: LookupFailure::Unknown,
+        }
+    }
+
+    pub(super) fn lookup(message: &'static str, code: LookupFailure) -> Self {
+        Self { message, code }
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 struct Version([u32; 3]);
@@ -120,17 +140,21 @@ impl Release {
     }
 }
 
-fn release_update(bytes: &[u8], current: Version, source: github::Source) -> Result<Check> {
-    let release: Release =
-        serde_json::from_slice(bytes).map_err(|_| "无法读取 GitHub 发布信息。")?;
+fn release_update(bytes: &[u8], current: Version, source: github::Source) -> CheckResult<Check> {
+    let release: Release = serde_json::from_slice(bytes)
+        .map_err(|_| CheckError::lookup("无法读取 GitHub 发布信息。", LookupFailure::Parse))?;
     if release.draft || release.prerelease {
-        return Err("GitHub 未返回正式可用的发行版本。");
+        return Err(CheckError::lookup(
+            "GitHub 未返回正式可用的发行版本。",
+            LookupFailure::Parse,
+        ));
     }
     let latest = release
         .tag_name
         .strip_prefix('v')
-        .ok_or("GitHub 发布版本号无效。")?;
-    let next = Version::parse(latest).ok_or("GitHub 发布版本号无效。")?;
+        .ok_or_else(|| CheckError::lookup("GitHub 发布版本号无效。", LookupFailure::Parse))?;
+    let next = Version::parse(latest)
+        .ok_or_else(|| CheckError::lookup("GitHub 发布版本号无效。", LookupFailure::Parse))?;
     let (asset, digest) = match release.mac_asset() {
         Ok(asset) => asset,
         Err(reason) => {
@@ -157,22 +181,27 @@ fn release_update(bytes: &[u8], current: Version, source: github::Source) -> Res
     }))
 }
 
-pub(super) fn check(home: &Path, running: &str) -> Result<Check> {
+pub(super) fn check(home: &Path, running: &str) -> CheckResult<Check> {
     check_with(running, || github::latest(home))
 }
 
 fn check_with(
     running: &str,
-    fetch_latest: impl FnOnce() -> Result<(Vec<u8>, github::Source)>,
-) -> Result<Check> {
-    let current = Version::parse(running).ok_or("无法识别当前应用版本号。")?;
+    fetch_latest: impl FnOnce() -> CheckResult<(Vec<u8>, github::Source)>,
+) -> CheckResult<Check> {
+    let current =
+        Version::parse(running).ok_or_else(|| CheckError::local("无法识别当前应用版本号。"))?;
     let (bytes, source) = fetch_latest()?;
     release_update(&bytes, current, source)
 }
 
 #[cfg(debug_assertions)]
-pub(crate) fn check_fixture_release(running: &str, release: Result<Vec<u8>>) -> Result<Check> {
-    check_with(running, || Ok((release?, github::Source::Public)))
+pub(crate) fn check_fixture_release(running: &str, release: Result<Vec<u8>>) -> CheckResult<Check> {
+    check_with(running, || {
+        let bytes =
+            release.map_err(|message| CheckError::lookup(message, LookupFailure::Unknown))?;
+        Ok((bytes, github::Source::Public))
+    })
 }
 
 #[derive(Debug)]

@@ -755,6 +755,7 @@ impl Delegate {
                             | Page::File
                             | Page::History
                             | Page::Updates
+                            | Page::Diagnostics
                     ) || (matches!(page, Page::Models)
                         && self.ivars().model_manager.borrow().is_some())
                         || (matches!(page, Page::Sources)

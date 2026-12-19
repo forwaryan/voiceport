@@ -15,6 +15,7 @@ fn offline_help_and_invalid_arguments_never_connect() {
             ("app", "app open files"),
             ("app", "app open history"),
             ("app", "app open updates"),
+            ("app", "app open diagnostics"),
             ("preferences", "preferences set language"),
             ("shortcut", "shortcut set BINDING --confirm"),
             ("first-run", "first-run check-input"),
@@ -369,6 +370,11 @@ fn real_binaries_and_transport_carry_product_requests_and_mock_receipts() {
         Example {
             args: &["app", "open", "updates"],
             wire: json!({"command":"open", "page":"updates"}),
+            stdin: None,
+        },
+        Example {
+            args: &["app", "open", "diagnostics"],
+            wire: json!({"command":"open", "page":"diagnostics"}),
             stdin: None,
         },
         Example {

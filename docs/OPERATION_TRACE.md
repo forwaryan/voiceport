@@ -8,6 +8,8 @@ macOS 的普通听写在 Controller 接受快捷键、快捷面板或工作台�
 
 也可以从 `voiceport --json status` 的 `data.input.trace.trace_id` 读取最近一次 GUI 尝试的 ID。`generation` 对应 `data.input.gui_receipt.generation`。该 Trace 有过事件写入失败或未绑定到日志时，`write_failed` 为 `true`。安装版可用 `voiceport skills get trace` 离线查阅字段含义和定向复验命令。[随包排查指南](../skills/voiceport/references/operation-trace.md)
 
+工作台侧栏「系统 → 诊断记录」列出本机留存的最近 Trace：时间、Trace ID、操作类型/阶段、结果或失败原因、目标/路由。可切换「全部记录 / 仅错误」，选中后复制 Trace ID 或打开日志位置；超过 200 条时仅显示最近 200 条并提示完整记录在日志目录。支持该入口的版本也可用 `voiceport app open diagnostics` 直达。页面只读取与离线 CLI 相同的固定字段，不显示正文、剪贴板或输入框内容。
+
 ```bash
 voiceport --json dictation trace TRACE_ID
 voiceport --json --socket /absolute/path/control.sock dictation trace TRACE_ID
@@ -52,10 +54,14 @@ App 退出后可以继续查询。`not_found`（退出 6）表示这个实例的
 
 ## 留存和接入
 
-日志沿用录音诊断的 `<socket>.audio-capture.jsonl`，在实例的私有控制目录创建，一次保留当前与上一批，每批最多 64 KiB。目录由当前用户所有且权限为 `0700`，单链接普通文件权限为 `0600`。追加、轮转与读取有同一非阻塞锁。失败时继续听写；无权限、文件不可用、其他访问正在持锁时可能缺少事件。日记随 macOS 临时目录保留，仅在本机，无自动上传。导出由明确的 CLI 查询触发。
+听写 Trace 与音频捕获诊断持久保存在应用数据目录 `~/Library/Application Support/VoicePort/diagnostics/<实例>/`（非 macOS 为 `~/.local/share/VoicePort/diagnostics/<实例>/`）。普通实例为 `default/`，测试实例为 `test/`，验收实例为 `acceptance/`；自定义 `--socket` 按规范化后的 socket 路径生成独立目录 `<目录名>-<hash>`，不同实例互不覆盖。目录内 `audio-capture.jsonl` 与 `update.jsonl` 各保留当前和上一批，每批最多 64 KiB；`*.lock` 为同一非阻塞锁。目录由当前用户所有且权限为 `0700`，单链接普通文件权限为 `0600`。追加、轮转与读取有同一非阻塞锁。失败时继续听写；无权限、文件不可用、其他访问正在持锁时可能缺少事件。日记仅保存在本机，无自动上传；应用退出或重启后仍可查询。导出由明确的 CLI 查询或诊断页触发。
+
+旧版本留在 `<socket>.audio-capture.jsonl` / `<socket>.update.jsonl` 的记录仍可离线读取，并会并入诊断页列表；新事件只写入应用数据目录，不迁移或改写旧文件。`VOICEPORT_DIAGNOSTICS_PATH` 仅供测试和夹具指定隔离目录，普通使用无需设置。macOS 测试与验收构建分别使用 `VoicePort Test` 与 `VoicePort Acceptance` 应用数据目录。
 
 可持久化字段限定为随机 ID、代次、时间、固定阶段/枚举、状态和计数，另保留录音系统实际返回的固定错误域及数字状态。没有录音、转写或输入框正文、设备或应用标识、按键、凭据、剪贴板内容或自由文本错误。查询对日记按类型解析后重编码，未知字段不会随导出返回。
 
+更新检查 `checked` 事件在 `outcome=lookup_failed` 时附带固定 `reason` 码：`network`（连接/网络失败，含 TLS 或代理拒绝连接）、`timeout`（请求或 CLI 超时）、`http_status`（非成功 HTTP 状态或受限/限流响应）、`parse`（响应、版本或资源解析/校验失败，不含传输层连接失败）、`cli`（GitHub CLI 不可用、鉴权或退出失败）、`unknown`（本地条件或无法细分的失败）。旧日志没有 `reason` 字段仍可读取，此时按未知处理；成功结果不写 `reason`。
+
 分段诊断借鉴 OpenTelemetry 的[事件属性](https://github.com/open-telemetry/opentelemetry-specification/blob/f4e8561cda3d325bf588c9fc19ea13ed3e113a2b/specification/trace/api.md#add-events)、[低基数错误分类](https://github.com/open-telemetry/semantic-conventions/blob/2a74abc0e06bf342acd10730469043daaabc368f/docs/registry/attributes/error.md#error-type)和[已恢复状态及隐私处理](https://github.com/open-telemetry/semantic-conventions/blob/2a74abc0e06bf342acd10730469043daaabc368f/docs/general/recording-errors.md)。在原有里程碑附固定枚举与累计量，只在实际停写时报告守卫。无需引入 SDK、外部上报、自由文本错误或逐段日志。比较复用原有快照，不为诊断增加目标读取、写入、等待或重试。
 
-可复用入口在 `voiceport_control::trace`。生产者在开始时分配 `Trace`，给异步任务传递绑定代次的句柄，通过结构化 `Event` 记录实际观察。显式继续同一操作时用 `continuing` 绑定新的代次。采集原生错误继续通过录音诊断的 `CaptureRecord` 写到相同日记。覆盖面以 macOS GUI 听写及已绑定结果的显式复制为主。CLI 发起的听写仍用自己的 operation ID，音频故障保留可查询的 `audio_capture.attempt`。文件转写、来源测试、麦克风电平测试、手工从文本视图选择并复制正文和 Windows 暂未接入。记录自动投递里程碑和最终确认数，逐段输入事件不单独写盘。`result_ready` 表示当前结果已经可以显示，近期听写历史的独立保存状态由历史页管理。重启后从历史恢复的正文没有当前进程的代次。
+可复用入口在 `voiceport_control::trace`。生产者在开始时分配 `Trace`，给异步任务传递绑定代次的句柄，通过结构化 `Event` 记录实际观察。显式继续同一操作时用 `continuing` 绑定新的代次。采集原生错误继续通过录音诊断的 `CaptureRecord` 写到相同日记。覆盖面以 macOS GUI 听写、音频捕获与转写、投递各阶段与停止守卫、显式复制，以及软件更新检查/下载/安装为主。CLI 发起的听写仍用自己的 operation ID，音频故障保留可查询的 `audio_capture.attempt`。文件转写、来源测试、麦克风电平测试、手工从文本视图选择并复制正文和 Windows 暂未接入。记录自动投递里程碑和最终确认数，逐段输入事件不单独写盘。`result_ready` 表示当前结果已经可以显示，近期听写历史的独立保存状态由历史页管理。重启后从历史恢复的正文没有当前进程的代次。

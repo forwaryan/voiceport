@@ -19,7 +19,10 @@ fn long_dictation() {
         .permissions(std::fs::Permissions::from_mode(0o700))
         .tempdir_in("/private/tmp")
         .unwrap();
-    let journal = Journal::for_socket(&scope.path().join("control.sock"));
+    let journal = Journal::for_socket_in(
+        &scope.path().join("control.sock"),
+        &scope.path().join("diagnostics"),
+    );
     let chunk_prefix = |text: &str, chunks: usize| -> String {
         unicode_chunks(text).into_iter().take(chunks).collect()
     };

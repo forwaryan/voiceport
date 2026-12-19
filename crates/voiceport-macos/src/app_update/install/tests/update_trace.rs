@@ -50,7 +50,8 @@ fn helper_continues_only_the_handed_off_operation() {
     }
     let dir = private_dir();
     let socket = dir.path().join("control.sock");
-    let journal = Journal::for_socket(&socket);
+    let diagnostics = dir.path().join("diagnostics");
+    let journal = Journal::for_socket_in(&socket, &diagnostics);
     for (case, byte) in [
         ("confirmed", QUIT_ACK),
         ("manual", QUIT_ACK),
@@ -77,6 +78,7 @@ fn helper_continues_only_the_handed_off_operation() {
         let mut child = command
             .current_dir(dir.path())
             .env(CASE, case)
+            .env("VOICEPORT_DIAGNOSTICS_PATH", &diagnostics)
             .args(["--exact", &name])
             .stdin(Stdio::piped())
             .spawn()
@@ -85,7 +87,7 @@ fn helper_continues_only_the_handed_off_operation() {
         drop(trace);
         child.stdin.take().unwrap().write_all(&byte).unwrap();
         assert!(child.wait().unwrap().success());
-        let offline = Journal::for_socket(&socket);
+        let offline = Journal::for_socket_in(&socket, &diagnostics);
         let saved = offline.query(source).unwrap();
         let report = if case == "manual" {
             assert_eq!(saved.install_ids, [id]);
@@ -125,7 +127,7 @@ fn helper_continues_only_the_handed_off_operation() {
 fn requested_launch_needs_a_matching_live_instance_and_replacement() {
     let dir = private_dir();
     let socket = dir.path().join("control.sock");
-    let journal = Journal::for_socket(&socket);
+    let journal = Journal::for_socket_in(&socket, &dir.path().join("diagnostics"));
     let app = Path::new("/PRIVATE.app");
     let valid = json!({"version":VERSION,"pid":42,"bundle_path":app,"socket":socket});
     for (field, value) in [
@@ -187,7 +189,10 @@ fn requested_launch_needs_a_matching_live_instance_and_replacement() {
 #[test]
 fn uncertain_request_without_readback_cannot_confirm_or_blindly_retry() {
     let dir = private_dir();
-    let journal = Journal::for_socket(&dir.path().join("control.sock"));
+    let journal = Journal::for_socket_in(
+        &dir.path().join("control.sock"),
+        &dir.path().join("diagnostics"),
+    );
     let trace = Trace::install(Some(journal.clone()), VERSION, None);
     let launch = Err("PRIVATE timeout");
     let matched = observe_launch(Some(&trace), launch, || None, || panic!("no live bundle"));
@@ -220,7 +225,10 @@ fn synthetic_staging_classifies_extraction_and_identity_failures() {
 #[test]
 fn rejected_handoff_keeps_the_package_and_records_no_launch() {
     let dir = private_dir();
-    let journal = Journal::for_socket(&dir.path().join("control.sock"));
+    let journal = Journal::for_socket_in(
+        &dir.path().join("control.sock"),
+        &dir.path().join("diagnostics"),
+    );
     let trace = Trace::install(Some(journal.clone()), VERSION, None);
     let mut staged = Staged::fixture(VERSION);
     assert!(

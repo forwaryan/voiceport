@@ -24,6 +24,18 @@ mod alert_probe {
 
 #[cfg(all(target_os = "macos", debug_assertions))]
 fn main() {
+    let _diagnostics = if std::env::var_os("VOICEPORT_DIAGNOSTICS_PATH").is_none() {
+        let directory = tempfile::Builder::new()
+            .prefix("vp-fixture-diagnostics-")
+            .tempdir_in("/private/tmp")
+            .unwrap();
+        unsafe {
+            std::env::set_var("VOICEPORT_DIAGNOSTICS_PATH", directory.path());
+        }
+        Some(directory)
+    } else {
+        None
+    };
     let mut args = std::env::args_os().skip(1);
     let cli =
         std::path::PathBuf::from(args.next().expect("absolute path to a built voiceport CLI"));
