@@ -1,6 +1,8 @@
 //! Resolve AX focus and classify its ancestry using bounded metadata reads.
 use super::*;
-use core_foundation::array::{CFArrayGetCount, CFArrayGetTypeID, CFArrayGetValueAtIndex};
+use core_foundation::array::{
+    CFArrayContainsValue, CFArrayGetCount, CFArrayGetTypeID, CFArrayGetValueAtIndex,
+};
 use std::collections::VecDeque;
 
 // QQ's raw tree includes wrapper nodes omitted by compact accessibility tools.
@@ -163,6 +165,58 @@ impl Tree for NativeTree {
     fn within_budget(&self) -> bool {
         self.started.elapsed() < SEARCH_BUDGET
     }
+}
+
+/// Match the Lexical empty-paragraph structure, not an arbitrary newline.
+pub(super) fn empty_mf_paragraph(field: &OwnedCf) -> bool {
+    let tree = NativeTree {
+        started: Instant::now(),
+    };
+    // Require positive evidence on the same bound field. An unavailable
+    // attribute is not evidence of an empty accessibility node.
+    let Ok(children) = tree.attribute(field.0, "AXChildren") else {
+        return false;
+    };
+    let paragraph = unsafe {
+        if CFGetTypeID(children.0) != CFArrayGetTypeID() || CFArrayGetCount(children.0.cast()) != 1
+        {
+            return false;
+        }
+        let child = CFArrayGetValueAtIndex(children.0.cast(), 0);
+        if child.is_null() {
+            return false;
+        }
+        #[cfg(test)]
+        let fixture = acceptance_fixture::active();
+        #[cfg(not(test))]
+        let fixture = false;
+        if !fixture && CFGetTypeID(child) != AXUIElementGetTypeID() {
+            return false;
+        }
+        OwnedCf(core_foundation::base::CFRetain(child))
+    };
+    let Ok(classes) = tree.attribute(paragraph.0, "AXDOMClassList") else {
+        return false;
+    };
+    let marker = CFString::new("chat-input-paragraph");
+    let has_marker = unsafe {
+        CFGetTypeID(classes.0) == CFArrayGetTypeID()
+            && CFArrayContainsValue(
+                classes.0.cast(),
+                CFRange {
+                    location: 0,
+                    length: CFArrayGetCount(classes.0.cast()),
+                },
+                marker.as_CFTypeRef(),
+            ) != 0
+    };
+    has_marker
+        && tree
+            .attribute(paragraph.0, "AXChildren")
+            .is_ok_and(|children| unsafe {
+                CFGetTypeID(children.0) == CFArrayGetTypeID()
+                    && CFArrayGetCount(children.0.cast()) == 0
+            })
 }
 
 fn missing_application_focus(status: i32) -> bool {

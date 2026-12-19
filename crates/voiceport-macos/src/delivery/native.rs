@@ -78,7 +78,12 @@ const AX_UNSUPPORTED: i32 = -25205;
 const AX_NO_VALUE: i32 = -25212;
 const ORCA: &str = crate::acceptance::ORCA;
 const CODEX: &str = "com.openai.codex";
+const MYFLICKER: &str = "com.kuaishou.codeflicker.editor";
 const WECHAT: &str = "com.tencent.xinWeChat";
+const EMPTY_CARET: TextRange = TextRange {
+    location: 0,
+    length: 0,
+};
 
 struct OwnedCf(CFTypeRef);
 impl OwnedCf {
@@ -1049,6 +1054,8 @@ struct KeyboardTarget {
     // Only set after a transient focus read. Preserve the last observation
     // if the next timer turn comes too late to read again.
     focus_retry_expiry: Option<Failure>,
+    // Only true for a pending write whose final preflight saw this placeholder.
+    submitted_from_empty_mf: bool,
     modifiers: modifiers::ReleaseWait,
     placeholder: Option<String>,
 }
@@ -1061,6 +1068,7 @@ impl KeyboardTarget {
             comparison: None,
             pending: None,
             focus_retry_expiry: None,
+            submitted_from_empty_mf: false,
             modifiers: modifiers::ReleaseWait::default(),
             placeholder,
         }
@@ -1074,32 +1082,37 @@ impl KeyboardTarget {
         modifiers::physical()
     }
 
-    fn post(&mut self, text: &str, expected: &Snapshot) -> Result<(), Failure> {
+    fn post(&mut self, text: &str, expected: &Snapshot) -> Result<bool, Failure> {
+        let events = unicode_events(text)?;
+        let empty_paragraph = self.check_before_post(expected)?;
         #[cfg(test)]
         if acceptance_fixture::active() {
-            self.check_before_post(expected)?;
-            return acceptance_fixture::post(self.inner.pid, text);
+            return acceptance_fixture::post(self.inner.pid, text).map(|()| empty_paragraph);
         }
-        let (_source, down, up) = unicode_events(text)?;
-        self.check_before_post(expected)?;
+        let (_source, down, up) = events;
         unsafe {
             CGEventPostToPid(self.inner.pid, down.0);
             CGEventPostToPid(self.inner.pid, up.0);
         }
-        Ok(())
+        Ok(empty_paragraph)
     }
 
-    fn check_snapshot(&mut self, expected: &Snapshot) -> Result<(), Failure> {
-        let current = self.snapshot()?;
+    fn check_snapshot(&mut self, expected: &Snapshot) -> Result<bool, Failure> {
+        let (current, empty_paragraph) = self.snapshot()?;
         if current != *expected {
             self.comparison = Some(current.compared_with(expected));
             return Err(Failure::Ownership);
         }
-        Ok(())
+        Ok(empty_paragraph)
     }
 
-    fn check_before_post(&mut self, expected: &Snapshot) -> Result<(), Failure> {
-        self.check_snapshot(expected)?;
+    fn check_before_post(&mut self, expected: &Snapshot) -> Result<bool, Failure> {
+        let empty_paragraph = self.check_snapshot(expected)?;
+        // Structural AX reads can take several round trips after the snapshot
+        // validated focus. Recheck the bound field before sending to a PID.
+        if empty_paragraph {
+            self.inner.validate()?;
+        }
         if modifiers::held(Self::physical_modifiers()) {
             return Err(Failure::ModifiersHeld);
         }
@@ -1108,25 +1121,56 @@ impl KeyboardTarget {
         if let Some(binding) = &self.inner.acceptance {
             binding.validate(&self.inner.element)?;
         }
-        Ok(())
+        Ok(empty_paragraph)
     }
 
-    fn snapshot(&self) -> Result<Snapshot, Failure> {
+    fn mf_empty_paragraph(&self, text: &str) -> bool {
+        self.inner.bundle == MYFLICKER
+            && self
+                .route
+                .is_some_and(|route| route.basis == RouteBasis::WebAncestor)
+            && text == "\n"
+            && focus::empty_mf_paragraph(&self.inner.element)
+    }
+
+    fn normalize_snapshot(&self, mut snapshot: Snapshot) -> (Snapshot, bool) {
+        // Chromium exposes the sole empty Lexical paragraph as AXValue="\n".
+        // Do not include that generated character in the expected draft.
+        let empty_paragraph =
+            snapshot.selection == EMPTY_CARET && self.mf_empty_paragraph(&snapshot.text);
+        if empty_paragraph {
+            snapshot.text.clear();
+        }
+        if let Some(placeholder) = self.placeholder.as_deref() {
+            snapshot = normalize_composer_placeholder(snapshot, placeholder);
+        }
+        (snapshot, empty_paragraph)
+    }
+
+    fn snapshot(&self) -> Result<(Snapshot, bool), Failure> {
         let snapshot = self.inner.raw_snapshot()?;
         model::byte_range(&snapshot.text, snapshot.selection).ok_or(Failure::Selection)?;
-        Ok(match self.placeholder.as_deref() {
-            Some(placeholder) => normalize_composer_placeholder(snapshot, placeholder),
-            None => snapshot,
-        })
+        Ok(self.normalize_snapshot(snapshot))
     }
 
     fn read_for_confirm(&self, pending: &PendingWrite) -> Result<Snapshot, Failure> {
-        let snapshot = self.inner.raw_snapshot()?;
+        let mut snapshot = self.inner.raw_snapshot()?;
+        // The old synthetic newline can outlive the empty AX tree. It can
+        // appear with the old caret or with the exact new caret (a torn read).
+        // Neither snapshot can confirm this write.
+        if self.submitted_from_empty_mf
+            && snapshot.text == "\n"
+            && (snapshot.selection == EMPTY_CARET || snapshot.selection == pending.next.selection)
+        {
+            snapshot.text.clear();
+        }
         if model::byte_range(&snapshot.text, snapshot.selection).is_none()
             && !self.torn_readback(pending, &snapshot)
         {
             return Err(Failure::Selection);
         }
+        // Do not reinterpret newly observed text as an empty draft after
+        // submission. Only the preflight's known placeholder may be stale.
         Ok(match self.placeholder.as_deref() {
             Some(placeholder) => normalize_composer_placeholder(snapshot, placeholder),
             None => snapshot,
@@ -1173,7 +1217,7 @@ impl Target for KeyboardTarget {
     }
 
     fn read(&mut self) -> Result<Snapshot, Failure> {
-        self.snapshot()
+        self.snapshot().map(|(snapshot, _)| snapshot)
     }
 
     fn replace(
@@ -1196,8 +1240,8 @@ impl Target for KeyboardTarget {
             location: range.location + text.encode_utf16().count(),
             length: 0,
         };
-        // No AX text setter, clipboard, Delete or Return is used for Orca.
-        self.post(text, expected).map_err(BeforeWrite)?;
+        // Keyboard delivery never sets AX text, uses the clipboard or sends Return.
+        self.submitted_from_empty_mf = self.post(text, expected).map_err(BeforeWrite)?;
         if let Some(pin) = self.inner.shortcut() {
             pin.submitted();
         }
