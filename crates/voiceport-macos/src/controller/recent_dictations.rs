@@ -8,6 +8,7 @@ use std::{
     io,
     time::{Duration, Instant, SystemTime},
 };
+use unicode_segmentation::UnicodeSegmentation;
 use voiceport_control::{DeliveryReceipt, DeliveryState, HistoryDelivery};
 
 #[path = "recent_dictations/search.rs"]
@@ -22,7 +23,44 @@ use store::{ClearId, Store};
 #[path = "recent_dictations/fixture.rs"]
 pub(crate) mod fixture;
 
+#[cfg(test)]
+#[path = "recent_dictations/tests.rs"]
+mod tests;
+
 pub(crate) const PREVIEW_ROWS: usize = 5;
+
+/// Collapses whitespace and truncates to `limit` bytes on extended grapheme
+/// cluster boundaries. `complete` is false for a bounded prefix of a longer
+/// body; a prefix with no non-whitespace text is then unreadable, not blank.
+fn preview_from_text(text: &str, limit: usize, complete: bool) -> Option<String> {
+    let mut preview = String::new();
+    let mut has_content = false;
+    for word in text.split_whitespace() {
+        has_content = true;
+        if !preview.is_empty() {
+            if preview.len() >= limit {
+                break;
+            }
+            preview.push(' ');
+        }
+        for grapheme in word.graphemes(true) {
+            if preview.len() + grapheme.len() > limit {
+                if preview.ends_with(' ') {
+                    preview.pop();
+                }
+                return (!preview.is_empty()).then_some(preview);
+            }
+            preview.push_str(grapheme);
+        }
+    }
+    if !has_content {
+        return complete.then(String::new);
+    }
+    if preview.ends_with(' ') {
+        preview.pop();
+    }
+    Some(preview)
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -502,6 +540,32 @@ impl Controller {
             .as_ref()
             .ok_or(io::ErrorKind::NotFound)?
             .text_chunk(id, offset, limit)
+    }
+
+    pub(crate) fn history_previews(&self, ids: &[&str], limit: usize) -> Vec<Option<String>> {
+        let mut previews = vec![None; ids.len()];
+        let mut missing = Vec::new();
+        for (index, id) in ids.iter().enumerate() {
+            let Some(entry) = self.recent_dictation_entry(id) else {
+                continue;
+            };
+            if let Some(text) = &entry.text {
+                previews[index] = preview_from_text(text, limit, true);
+            } else if entry.metadata.text_available {
+                missing.push((index, *id));
+            }
+        }
+        if !missing.is_empty()
+            && let Some(store) = &self.recent_dictations.store
+        {
+            let missing_ids: Vec<&str> = missing.iter().map(|(_, id)| *id).collect();
+            for ((index, _), preview) in
+                missing.into_iter().zip(store.previews(&missing_ids, limit))
+            {
+                previews[index] = preview;
+            }
+        }
+        previews
     }
 
     pub(crate) fn recent_dictation_for_copy(&self, id: &str) -> Option<(Option<u64>, String)> {

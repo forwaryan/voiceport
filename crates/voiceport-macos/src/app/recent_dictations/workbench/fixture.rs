@@ -26,6 +26,39 @@ fn click(button: &NSButton) {
     unsafe { button.performClick(None) };
 }
 
+fn set_hovered(row: &NSButton, hovered: bool) {
+    let _: () = unsafe { msg_send![row, setHovered: hovered] };
+}
+
+fn is_hovered(row: &NSButton) -> bool {
+    unsafe { msg_send![row, isHovered] }
+}
+
+fn enter_exit_event(kind: NSEventType) -> Retained<NSEvent> {
+    unsafe {
+        NSEvent::enterExitEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_trackingNumber_userData(
+            kind,
+            NSPoint::ZERO,
+            NSEventModifierFlags::empty(),
+            0.,
+            0,
+            None,
+            0,
+            0,
+            std::ptr::null_mut(),
+        )
+    }
+    .unwrap()
+}
+
+fn row_title(controls: &Controls, index: usize) -> String {
+    format!(
+        "{}\n{}",
+        controls.row_previews[index].stringValue(),
+        controls.row_metas[index].stringValue()
+    )
+}
+
 fn apply_filter(control: &NSControl) {
     assert!(unsafe { control.sendAction_to(control.action(), control.target().as_deref()) });
 }
@@ -71,6 +104,11 @@ fn check_upgraded_workbench(mtm: MainThreadMarker, defaults: &NSUserDefaults, ou
     let controls = page.controls();
     page.refresh_from_owner();
     assert!(!controls.rows[0].isHidden());
+    let title = row_title(controls, 0);
+    assert!(
+        title.starts_with(body) && title.contains("未投递"),
+        "{title:?}"
+    );
     assert!(!contains_control(
         page,
         ns_string!("voiceport.workbench.history.keep")
@@ -174,13 +212,47 @@ pub(in crate::app) fn verify_restored_history(
     let window = owner.ivars().window.get().unwrap();
     let page = owner.ivars().history_page.get().unwrap();
     page.refresh_from_owner();
+    let all = cli_entries.as_array().unwrap();
     assert_eq!(
         serde_json::to_value(&*page.ivars().entries.borrow()).unwrap(),
-        serde_json::json!(&cli_entries.as_array().unwrap()[..PAGE_SIZE])
+        serde_json::json!(all)
     );
     let controls = page.controls();
-    assert!(controls.rows.iter().all(|row| !row.isHidden()));
-    assert!(!controls.previous.isEnabled() && controls.next.isEnabled());
+    assert!(
+        controls
+            .rows
+            .iter()
+            .take(all.len())
+            .all(|row| !row.isHidden())
+    );
+    assert!(
+        controls
+            .rows
+            .iter()
+            .skip(all.len())
+            .all(|row| row.isHidden())
+    );
+    let confirmed_title = row_title(controls, 0);
+    assert!(
+        confirmed_title.starts_with("Restart fixture confirmed 聽寫 🙂")
+            && confirmed_title.contains("已确认"),
+        "{confirmed_title:?}"
+    );
+    let long_title = row_title(controls, 1);
+    assert!(
+        long_title.starts_with("长篇听写，逐字核对🙂") && long_title.contains("未投递"),
+        "{long_title:?}"
+    );
+    let oldest_title = row_title(controls, 12);
+    assert!(
+        oldest_title.starts_with("Restart fixture 0") && oldest_title.contains("已确认"),
+        "{oldest_title:?}"
+    );
+    assert!(!controls.previous.isEnabled() && !controls.next.isEnabled());
+    assert_eq!(
+        controls.position.stringValue().to_string(),
+        format!("第 1 / 1 页  ·  共 {} 条", all.len())
+    );
     click(&controls.rows[1]);
     let long = controls.text.string().to_string();
     assert!(long.len() > voiceport_control::MAX_FRAME && long.ends_with("末尾检索标记"));
@@ -191,19 +263,7 @@ pub(in crate::app) fn verify_restored_history(
         });
         assert!(copy.is_some_and(|(generation, text)| generation.is_none() && text == long));
     }
-    for n in [1, 2] {
-        click(&controls.next);
-        assert!(controls.detail.isHidden() && controls.copy.isHidden());
-        let expected =
-            &cli_entries.as_array().unwrap()[n * PAGE_SIZE..((n + 1) * PAGE_SIZE).min(13)];
-        assert_eq!(
-            serde_json::to_value(&*page.ivars().entries.borrow()).unwrap(),
-            serde_json::json!(expected)
-        );
-        assert!(controls.previous.isEnabled());
-        assert_eq!(controls.next.isEnabled(), n == 1);
-    }
-    click(&controls.rows[2]);
+    click(&controls.rows[12]);
     assert_eq!(controls.text.string().to_string(), "Restart fixture 0");
     controls
         .application
@@ -217,7 +277,7 @@ pub(in crate::app) fn verify_restored_history(
         .setStringValue(ns_string!("  RESTART fixture  "));
     apply_filter(&controls.search);
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
-    while !controls.next.isEnabled() {
+    while page.ivars().entries.borrow().len() != 6 {
         assert!(
             std::time::Instant::now() < deadline,
             "background search did not return"
@@ -225,9 +285,12 @@ pub(in crate::app) fn verify_restored_history(
         std::thread::sleep(std::time::Duration::from_millis(2));
         page.refresh_from_owner();
     }
-    click(&controls.next);
-    assert_eq!(page.ivars().entries.borrow().len(), 1);
-    click(&controls.rows[0]);
+    assert!(!controls.previous.isEnabled() && !controls.next.isEnabled());
+    assert_eq!(
+        controls.position.stringValue().to_string(),
+        "第 1 / 1 页  ·  共 6 条"
+    );
+    click(&controls.rows[5]);
     assert_eq!(controls.text.string().to_string(), "Restart fixture 0");
     controls.search.setStringValue(ns_string!(""));
     apply_filter(&controls.search);
@@ -235,13 +298,13 @@ pub(in crate::app) fn verify_restored_history(
     apply_filter(&controls.application);
     controls.delivery.selectItemAtIndex(0);
     apply_filter(&controls.delivery);
-    assert!(!controls.previous.isEnabled() && controls.next.isEnabled());
+    assert!(!controls.previous.isEnabled() && !controls.next.isEnabled());
     assert_eq!(
         controls.position.stringValue().to_string(),
-        "第 1 / 3 页  ·  共 13 条"
+        "第 1 / 1 页  ·  共 13 条"
     );
     println!(
-        "PASS restored native history: three pages match CLI, long body copy, combined search and reset"
+        "PASS restored native history: one page matches CLI, long body copy, combined search and reset"
     );
     click(&controls.rows[0]);
     assert_eq!(controls.text.string().to_string(), body);
@@ -279,66 +342,213 @@ pub(in crate::app) fn capture_pages(mtm: MainThreadMarker, output: &Path) {
     let window = owner.ivars().window.get().unwrap();
     let content = window.contentView().unwrap();
     page.refresh_from_owner();
-    for n in 0..3 {
-        assert_eq!(controls.previous.isEnabled(), n > 0);
-        assert_eq!(controls.next.isEnabled(), n < 2);
-        assert_eq!(
-            &*page.ivars().entries.borrow(),
-            &expected[n * PAGE_SIZE..((n + 1) * PAGE_SIZE).min(13)]
-        );
-        click(&controls.rows[0]);
-        assert!(
-            controls
-                .text
-                .string()
-                .to_string()
-                .starts_with(&format!("第 {} 条", 13 - n * PAGE_SIZE))
-        );
-        capture_view(
-            window,
-            &content,
-            &output.join(format!("history-{}.png", n + 1)),
-        );
-        if n < 2 {
-            click(&controls.next);
-            assert!(controls.detail.isHidden() && controls.text.string().is_empty());
-        }
-    }
-    click(&controls.previous);
-    assert_eq!(page.ivars().page.get(), 1);
-    click(&controls.rows[4]);
+    assert!(!controls.previous.isEnabled() && !controls.next.isEnabled());
+    assert_eq!(&*page.ivars().entries.borrow(), &expected);
+    assert!(controls.rows.iter().take(13).all(|row| !row.isHidden()));
+    assert!(controls.rows.iter().skip(13).all(|row| row.isHidden()));
     assert_eq!(
-        page.ivars().selection.borrow().as_deref(),
-        Some(expected[9].id.as_str())
+        controls.position.stringValue().to_string(),
+        "第 1 / 1 页  ·  共 13 条"
     );
+    assert_eq!(controls.list.frame().size.height, 290.);
+    assert_eq!(controls.list_document.frame().size.height, 13. * ROW_PITCH);
+    let first_title = row_title(controls, 0);
+    let row_view: &NSView = &controls.rows[0];
+    assert!(
+        controls.rows[0]
+            .hitTest(NSPoint::new(20., 10.))
+            .is_some_and(|hit| std::ptr::eq(&*hit, row_view)),
+        "row preview label must pass clicks to its button"
+    );
+    assert!(
+        controls.rows[0]
+            .hitTest(NSPoint::new(20., 25.))
+            .is_some_and(|hit| std::ptr::eq(&*hit, row_view)),
+        "row meta label must pass clicks to its button"
+    );
+    assert!(
+        first_title.starts_with("第 13 条合成听写。今天整理了会议记录，明天继续核对细节。")
+            && first_title.contains("未投递"),
+        "{first_title:?}"
+    );
+    let hover_row = &controls.rows[1];
+    hover_row.updateTrackingAreas();
+    hover_row.updateTrackingAreas();
+    let areas = hover_row.trackingAreas();
+    assert_eq!(areas.len(), 1, "row must keep one tracking area");
+    let area = areas.objectAtIndex(0);
+    let options = area.options();
+    assert!(options.contains(NSTrackingAreaOptions::MouseEnteredAndExited));
+    assert!(options.contains(NSTrackingAreaOptions::ActiveInKeyWindow));
+    assert!(options.contains(NSTrackingAreaOptions::InVisibleRect));
+    let area_owner = area.owner().unwrap();
+    let hover_any: &AnyObject = hover_row;
+    assert!(std::ptr::eq(&*area_owner, hover_any));
+    assert!(!is_hovered(hover_row));
+    hover_row.mouseEntered(&enter_exit_event(NSEventType::MouseEntered));
+    assert!(is_hovered(hover_row));
+    hover_row.mouseExited(&enter_exit_event(NSEventType::MouseExited));
+    assert!(!is_hovered(hover_row));
+    set_hovered(hover_row, true);
+    assert!(is_hovered(hover_row));
+    capture_view(window, &content, &output.join("history-hover.png"));
+    set_hovered(hover_row, false);
+    assert!(!is_hovered(hover_row));
+    capture_view(window, &content, &output.join("history-1.png"));
+    assert_ne!(
+        std::fs::read(output.join("history-hover.png")).unwrap(),
+        std::fs::read(output.join("history-1.png")).unwrap(),
+        "hover row must render differently from normal"
+    );
+    set_hovered(hover_row, true);
+    click(&controls.rows[0]);
+    assert!(is_hovered(hover_row), "selection must not clear hover");
+    assert_eq!(controls.rows[0].state(), NSControlStateValueOn);
+    set_hovered(hover_row, false);
+    assert!(controls.text.string().to_string().starts_with("第 13 条"));
+    assert_eq!(controls.list.frame().size.height, 182.);
+    assert_eq!(controls.detail.frame().size.height, 66.);
+    assert_eq!(controls.context.frame().size.height, 30.);
+    assert!(controls.list.frame().origin.y >= controls.context.frame().max().y + 8.);
+    assert_eq!(controls.context.maximumNumberOfLines(), 2);
+    assert_eq!(
+        controls.context.lineBreakMode(),
+        NSLineBreakMode::ByTruncatingTail
+    );
+    assert!(
+        controls
+            .context
+            .cell()
+            .is_some_and(|cell| cell.truncatesLastVisibleLine())
+    );
+    assert_eq!(
+        controls.context.toolTip().unwrap().to_string(),
+        controls.context.stringValue().to_string()
+    );
+    let long_context = context_text(
+        &format!("应用：com.example.{}", "LongBundle".repeat(30)),
+        &"很长的来源名称".repeat(30),
+        &NSFont::systemFontOfSize(11.),
+        controls.context.bounds().size.width,
+    );
+    assert_eq!(long_context.lines().count(), 2);
+    assert!(
+        long_context.lines().all(|line| line.ends_with('…')),
+        "{long_context:?}"
+    );
+    let original_context = controls.context.stringValue();
+    controls
+        .context
+        .setStringValue(&NSString::from_str(&long_context));
+    let context_size = controls
+        .context
+        .cell()
+        .unwrap()
+        .cellSizeForBounds(controls.context.bounds());
+    assert!(
+        context_size.height <= controls.context.bounds().size.height,
+        "{context_size:?}"
+    );
+    controls.context.setStringValue(&original_context);
+    capture_view(window, &content, &output.join("history-2.png"));
     std::mem::swap(
         owner.ivars().controller.borrow_mut().as_mut().unwrap(),
         &mut source.controller,
     );
     let (g, _) = source.begin(true, false);
-    source.finish(g, "翻页时到达的新听写");
+    source.finish(g, "新到达的听写");
     std::mem::swap(
         owner.ivars().controller.borrow_mut().as_mut().unwrap(),
         &mut source.controller,
     );
     page.refresh_from_owner();
-    assert!(controls.detail.isHidden() && controls.copy.isHidden());
     assert_eq!(
         controls.position.stringValue().to_string(),
-        "第 2 / 3 页  ·  共 14 条"
+        "第 1 / 1 页  ·  共 14 条"
     );
+    assert_eq!(page.ivars().entries.borrow().len(), 14);
+    assert!(!controls.detail.isHidden());
+    assert!(controls.text.string().to_string().starts_with("第 13 条"));
+    let new_title = row_title(controls, 0);
+    assert!(
+        new_title.starts_with("新到达的听写") && new_title.contains("未投递"),
+        "{new_title:?}"
+    );
+    assert_eq!(controls.list.frame().size.height, 182.);
+    assert_eq!(controls.list_document.frame().size.height, 14. * ROW_PITCH);
+    capture_view(window, &content, &output.join("history-4.png"));
+    let clip = controls.list.contentView();
+    assert!(clip.postsBoundsChangedNotifications());
+    assert_eq!(page.ivars().scroll_y.get(), 0.);
+    set_hovered(&controls.rows[0], true);
+    clip.scrollToPoint(NSPoint::new(0., 120.));
+    controls.list.reflectScrolledClipView(&clip);
+    assert_eq!(clip.bounds().origin.y, 120.);
+    assert_eq!(page.ivars().scroll_y.get(), 120.);
+    assert!(
+        !is_hovered(&controls.rows[0]),
+        "clip bounds change must clear stale hover"
+    );
+    set_hovered(&controls.rows[0], true);
+    clip.scrollToPoint(NSPoint::new(0., 240.));
+    controls.list.reflectScrolledClipView(&clip);
+    assert_eq!(page.ivars().scroll_y.get(), 240.);
+    assert!(!is_hovered(&controls.rows[0]));
+    set_hovered(&controls.rows[0], true);
+    page.scroll_list_to_top();
+    assert_eq!(page.ivars().scroll_y.get(), 0.);
+    assert!(
+        !is_hovered(&controls.rows[0]),
+        "returning to the top after scrolling must clear stale hover"
+    );
+    set_hovered(&controls.rows[0], true);
+    page.focus(&controls.rows[10]);
+    assert!(clip.bounds().origin.y > 0.);
+    assert_eq!(page.ivars().scroll_y.get(), clip.bounds().origin.y);
+    assert!(
+        !is_hovered(&controls.rows[0]),
+        "focus scrollRectToVisible must clear stale hover"
+    );
+    page.scroll_list_to_top();
+    let tenth = page.ivars().entries.borrow()[10].id.clone();
+    set_hovered(&controls.rows[10], true);
+    click(&controls.rows[10]);
+    assert_eq!(
+        page.ivars().selection.borrow().as_deref(),
+        Some(tenth.as_str())
+    );
+    assert!(controls.list.contentView().bounds().origin.y > 0.);
+    assert!(
+        !is_hovered(&controls.rows[10]),
+        "scrolling must clear stale hover"
+    );
+    assert_eq!(
+        controls.text.string().to_string(),
+        "第 4 条合成听写。今天整理了会议记录，明天继续核对细节。"
+    );
+    capture_view(window, &content, &output.join("history-5.png"));
+    click(&controls.rows[10]);
+    assert!(controls.detail.isHidden() && page.ivars().selection.borrow().is_none());
+    assert_eq!(controls.list.frame().size.height, 290.);
+    set_hovered(&controls.rows[10], true);
+    page.scroll_list_to_top();
+    assert!(
+        !is_hovered(&controls.rows[10]),
+        "returning to the top must clear stale hover"
+    );
+    capture_view(window, &content, &output.join("history-3.png"));
     controls
         .application
         .selectItemWithTitle(ns_string!("com.example.Notes"));
     apply_filter(&controls.application);
-    click(&controls.next);
-    click(&controls.rows[0]);
-    let selected_body = controls.text.string().to_string();
-    assert!(!selected_body.is_empty());
     assert_eq!(
         controls.position.stringValue().to_string(),
-        "第 2 / 2 页  ·  共 7 条"
+        "第 1 / 1 页  ·  共 7 条"
     );
+    assert_eq!(page.ivars().entries.borrow().len(), 7);
+    click(&controls.rows[1]);
+    let selected_body = controls.text.string().to_string();
+    assert!(!selected_body.is_empty());
     assert_eq!(controls.clear.title().to_string(), "清空全部历史");
     page.clear_with(&controls.clear, |alert| {
         let scope = alert.informativeText().to_string();
@@ -351,7 +561,7 @@ pub(in crate::app) fn capture_pages(mtm: MainThreadMarker, output: &Path) {
     assert_eq!(controls.text.string().to_string(), selected_body);
     assert_eq!(
         controls.position.stringValue().to_string(),
-        "第 2 / 2 页  ·  共 7 条"
+        "第 1 / 1 页  ·  共 7 条"
     );
     assert_eq!(
         controls
@@ -393,9 +603,7 @@ pub(in crate::app) fn capture_pages(mtm: MainThreadMarker, output: &Path) {
     );
     assert!(!window.isVisible() && !window.isKeyWindow());
     window.close();
-    println!(
-        "PASS native history buttons 1→2→3→2, selection after insertion and empty after clear"
-    );
+    println!("PASS native history one page of 13, selection after insertion and empty after clear");
 }
 
 pub(in crate::app) fn run(mtm: MainThreadMarker, output: &Path) {
@@ -484,7 +692,11 @@ pub(in crate::app) fn run(mtm: MainThreadMarker, output: &Path) {
     source.finish(first, "第一条🙂");
     page.refresh(&source.controller);
     let first_id = page.ivars().entries.borrow()[0].id.clone();
-    assert!(controls.rows[0].title().to_string().contains("等待确认"));
+    let title = row_title(controls, 0);
+    assert!(
+        title.starts_with("第一条🙂") && title.contains("等待确认"),
+        "{title:?}"
+    );
     assert!(!controls.rows[0].isHidden() && controls.rows[1].isHidden());
     assert!(controls.detail.isHidden());
     assert!(window.makeFirstResponder(Some(&controls.rows[0])));
@@ -505,7 +717,11 @@ pub(in crate::app) fn run(mtm: MainThreadMarker, output: &Path) {
     source.poll();
     page.refresh(&source.controller);
     assert_eq!(page.ivars().entries.borrow()[0].id, first_id);
-    assert!(controls.rows[0].title().to_string().contains("已确认"));
+    let title = row_title(controls, 0);
+    assert!(
+        title.starts_with("第一条🙂") && title.contains("已确认"),
+        "{title:?}"
+    );
     assert_eq!(controls.text.string().to_string(), "第一条🙂");
     assert_eq!(target.borrow().writes, 1);
 
@@ -555,7 +771,11 @@ pub(in crate::app) fn run(mtm: MainThreadMarker, output: &Path) {
         unsafe { cancel.performClick(Some(&controls.search)) };
         assert!(controls.search.stringValue().is_empty());
         assert_eq!(page.ivars().entries.borrow()[0].id, first_id);
-        assert!(!controls.rows[0].title().to_string().contains("第一条"));
+        let title = row_title(controls, 0);
+        assert!(
+            title.starts_with("第一条🙂") && title.contains("已确认"),
+            "{title:?}"
+        );
         assert!(controls.detail.isHidden() && controls.copy.isHidden());
 
         controls.delivery.selectItemAtIndex(4);
@@ -600,14 +820,57 @@ pub(in crate::app) fn run(mtm: MainThreadMarker, output: &Path) {
         );
         assert_eq!(controls.text.string().to_string(), "第一条🙂");
     }
-    let (sixth, _) = source.begin(true, false);
-    source.finish(sixth, &"a".repeat(16 * 1024 + 1));
+    for index in 6..=PAGE_SIZE {
+        let (generation, _) = source.begin(true, false);
+        source.finish(generation, &format!("第 {index} 条"));
+        page.refresh(&source.controller);
+        assert_eq!(
+            controls.rows.iter().filter(|row| !row.isHidden()).count(),
+            index
+        );
+        assert_eq!(
+            page.ivars().selection.borrow().as_deref(),
+            Some(first_id.as_str())
+        );
+        assert_eq!(controls.text.string().to_string(), "第一条🙂");
+    }
+    assert_eq!(
+        controls.position.stringValue().to_string(),
+        "第 1 / 1 页  ·  共 20 条"
+    );
+    assert!(!controls.previous.isEnabled() && !controls.next.isEnabled());
+    let (overflow, _) = source.begin(true, false);
+    source.finish(overflow, &"a".repeat(16 * 1024 + 1));
     page.refresh(&source.controller);
     assert_eq!(page.ivars().entries.borrow().len(), PAGE_SIZE);
     assert_eq!(
         controls.rows.iter().filter(|row| !row.isHidden()).count(),
         PAGE_SIZE
     );
+    let title = row_title(controls, 0);
+    let mut lines = title.lines();
+    let preview = lines.next().unwrap();
+    assert!(
+        preview.ends_with('…') && preview.chars().count() < 256,
+        "{preview:?}"
+    );
+    let label = NSAccessibility::accessibilityLabel(&*controls.rows[0])
+        .unwrap()
+        .to_string();
+    assert!(
+        label.starts_with(&format!("{}，", "a".repeat(PREVIEW_BYTES))),
+        "{label:?}"
+    );
+    assert!(
+        lines.next().is_some_and(|line| line.contains("未投递")),
+        "{title:?}"
+    );
+    assert!(lines.next().is_none(), "{title:?}");
+    assert_eq!(
+        controls.position.stringValue().to_string(),
+        "第 1 / 2 页  ·  共 21 条"
+    );
+    assert!(!controls.previous.isEnabled() && controls.next.isEnabled());
     assert!(
         source
             .controller
@@ -623,14 +886,31 @@ pub(in crate::app) fn run(mtm: MainThreadMarker, output: &Path) {
     );
     assert!(!controls.copy.isHidden());
     with_controller(&owner, &mut source, || {
+        click(&controls.next);
+        assert_eq!(page.ivars().page.get(), 1);
+        assert_eq!(page.ivars().entries.borrow().len(), 1);
+        assert_eq!(
+            controls.position.stringValue().to_string(),
+            "第 2 / 2 页  ·  共 21 条"
+        );
+        assert!(controls.previous.isEnabled() && !controls.next.isEnabled());
+        assert!(controls.detail.isHidden() && controls.text.string().is_empty());
+        click(&controls.rows[0]);
+        assert_eq!(controls.text.string().to_string(), "第一条🙂");
+        click(&controls.previous);
+        assert_eq!(page.ivars().page.get(), 0);
+        assert_eq!(page.ivars().entries.borrow().len(), PAGE_SIZE);
+        assert!(controls.detail.isHidden());
         controls.delivery.selectItemAtIndex(4);
         apply_filter(&controls.delivery);
         controls.search.setStringValue(ns_string!("第二条"));
         apply_filter(&controls.search);
         click(&controls.rows[0]);
         assert_eq!(controls.text.string().to_string(), "第二条");
+        set_hovered(&controls.rows[0], true);
         page.setHidden(true);
     });
+    assert!(!is_hovered(&controls.rows[0]));
     assert!(controls.text.string().is_empty() && controls.detail.isHidden());
     assert!(controls.search.stringValue().is_empty());
     assert_eq!(controls.delivery.indexOfSelectedItem(), 0);
@@ -667,7 +947,7 @@ pub(in crate::app) fn run(mtm: MainThreadMarker, output: &Path) {
     receiver.borrow_mut().confirm = false;
     source.finish(confirming, "清空前等待确认");
     page.refresh(&source.controller);
-    assert!(controls.rows[0].title().to_string().contains("等待确认"));
+    assert!(row_title(controls, 0).contains("等待确认"));
     with_controller(&owner, &mut source, || {
         page.clear_with(&controls.clear, |_| NSAlertSecondButtonReturn)
     });
@@ -771,7 +1051,7 @@ pub(in crate::app) fn run(mtm: MainThreadMarker, output: &Path) {
     with_controller(&owner, &mut source, || {
         controls.delivery.selectItemAtIndex(5);
         apply_filter(&controls.delivery);
-        assert!(controls.rows[0].title().to_string().contains("等待确认"));
+        assert!(row_title(controls, 0).contains("等待确认"));
         click(&controls.rows[0]);
         assert_eq!(controls.text.string().to_string(), "等待中的写入");
     });
@@ -785,7 +1065,7 @@ pub(in crate::app) fn run(mtm: MainThreadMarker, output: &Path) {
         for (filter, label) in [(2, "明确失败"), (3, "结果不明")] {
             controls.delivery.selectItemAtIndex(filter);
             apply_filter(&controls.delivery);
-            assert!(controls.rows[0].title().to_string().contains(label));
+            assert!(row_title(controls, 0).contains(label));
             assert!(!controls.rows[0].isHidden() && controls.rows[1].isHidden());
         }
     });

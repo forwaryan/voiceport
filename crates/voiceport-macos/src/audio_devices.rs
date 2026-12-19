@@ -1231,7 +1231,9 @@ impl OpenInput {
         check()?;
         let node = {
             let _input_node = capture_trace::enter(Stage::InputNode);
-            unsafe { engine.inputNode() }
+            let node = unsafe { engine.inputNode() };
+            check()?;
+            node
         };
         check()?;
         let unit = unsafe { node.audioUnit() };
@@ -1318,7 +1320,10 @@ impl OpenInput {
             let _starting = capture_trace::enter(Stage::Starting);
             unsafe { native.engine.prepare() };
             check()?;
-            unsafe { native.engine.startAndReturnError() }.map_err(engine_start_error)
+            let started =
+                unsafe { native.engine.startAndReturnError() }.map_err(engine_start_error);
+            check()?;
+            started
         };
         input.verify_opened(device, check, started)?;
         Ok((input, prepared))

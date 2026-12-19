@@ -9,6 +9,8 @@ mod journal;
 #[cfg(unix)]
 pub use journal::{Journal, Trace};
 #[cfg(unix)]
+pub mod history;
+#[cfg(unix)]
 pub mod update;
 
 pub const SCHEMA: u8 = 1;

@@ -17,7 +17,7 @@ mod trace;
 #[doc(hidden)]
 pub use native::overlay_focus::ShortcutFocus;
 pub(crate) use native::overlay_focus::{DismissalWatch, Geometry, MenuFocus, OverlayFocus};
-use voiceport_control::trace::{DeliveryCheck, DeliveryProgress, DeliveryRoute};
+use voiceport_control::trace::{DeliveryCheck, DeliveryProgress, DeliveryRoute, DeliveryTarget};
 
 /// The controls for one menu recording, shared with the input monitor.
 pub(crate) type MenuInput = std::rc::Rc<MenuControls>;
@@ -359,14 +359,21 @@ impl Delivery {
         }
     }
 
-    pub(crate) fn target_hint(&self) -> crate::status_overlay::TargetHint {
+    pub(crate) fn target_hint(&self, same_field: bool) -> crate::status_overlay::TargetHint {
         use crate::status_overlay::TargetHint::*;
         match (&self.session, self.failure) {
             (_, Some(Failure::Sensitive | Failure::SecureInput)) => Protected,
             (_, Some(_)) => Unavailable,
             (Some(Session::Ordinary(_) | Session::Keyboard(_)), None) => Field,
-            // A terminal transport, a compatibility paste and pending AX discovery
-            // do not prove the presence of a writable text field.
+            (Some(Session::MenuPaste(_)), None) if same_field => Located,
+            (Some(Session::Terminal(_)), None)
+                if same_field
+                    && self
+                        .route
+                        .is_some_and(|route| route.target == DeliveryTarget::Terminal) =>
+            {
+                Located
+            }
             _ => Unconfirmed,
         }
     }
@@ -919,6 +926,14 @@ impl Delivery {
     /// Opt-in, content-free probe of the current input target. Never writes.
     pub fn diagnose_input() -> serde_json::Value {
         native::diagnose_input()
+    }
+
+    /// Opt-in, content-free emptiness guard for controlled Orca write probes.
+    /// Reports metadata plus whether the focused value is empty (or only the
+    /// supplied composer placeholder at caret 0/0) and character count is
+    /// zero. Never returns field text or writes.
+    pub fn diagnose_input_empty(placeholder: &str) -> serde_json::Value {
+        native::diagnose_input_empty(placeholder)
     }
 
     /// Metadata-only diagnosis for an explicitly selected running application.

@@ -147,6 +147,10 @@ impl Delegate {
                 self.show_workbench_page(workbench::Page::Updates);
                 shown(page)
             }
+            Page::Diagnostics => {
+                self.show_workbench_page(workbench::Page::Diagnostics);
+                shown(page)
+            }
             Page::Dictionary | Page::Scenes | Page::AppRules => {
                 pending.respond(user_action(page, "complete_native_dialog"));
                 match page {
@@ -910,7 +914,7 @@ pub(super) fn capabilities() -> Response {
         "gui_jobs":["list","dictation-result","dictation-retry","dictation-fragment","file-status","file-result","file-retry","batch-retry"],
         "scenes_plan":["preview","apply-plan"],
         "app_rule_local_source":["preview","local-source"],
-        "app_open_workbench":[Page::File, Page::History, Page::Updates],
+        "app_open_workbench":[Page::File, Page::History, Page::Updates, Page::Diagnostics],
         "history_filters":["query","delivery","application"],
         "history_pagination":{"offset":true,"default_limit":20,"max_limit":100},
         "dictionary_exchange":["import","import-preview","import-apply","import-cancel","export"],

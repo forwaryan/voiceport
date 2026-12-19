@@ -17,6 +17,7 @@ use core_foundation::{
     base::{CFEqual, CFGetTypeID, CFRange, CFRelease, CFTypeID, CFTypeRef, TCFType},
     boolean::{CFBooleanGetTypeID, kCFBooleanTrue},
     dictionary::CFDictionary,
+    number::{CFNumber, CFNumberGetTypeID, CFNumberIsFloatType},
     string::{CFString, CFStringGetCharacters, CFStringGetLength, CFStringGetTypeID},
 };
 use objc2::{MainThreadMarker, rc::Retained, runtime::AnyObject};
@@ -316,6 +317,17 @@ pub(super) fn history_focus(
 
 /// Explicit diagnostic: reads only target metadata, never field text or permissions.
 pub(super) fn diagnose_input() -> serde_json::Value {
+    diagnose_input_impl(None)
+}
+
+/// Opt-in, content-free emptiness guard for controlled Orca write probes.
+/// Report only whether the focused value is empty (or only the supplied
+/// placeholder at caret 0/0) and AXNumberOfCharacters is integer zero.
+pub(super) fn diagnose_input_empty(placeholder: &str) -> serde_json::Value {
+    diagnose_input_impl(Some(placeholder))
+}
+
+fn diagnose_input_impl(placeholder: Option<&str>) -> serde_json::Value {
     let mut result = serde_json::json!({
         "mainThread": main_thread(), "accessibilityTrusted": trusted(),
         "secureInput": secure_input(),
@@ -332,7 +344,7 @@ pub(super) fn diagnose_input() -> serde_json::Value {
     };
     result["pid"] = pid.into();
     result["bundle"] = bundle.into();
-    inspect_focus(pid, result)
+    inspect_focus_with(pid, result, placeholder)
 }
 
 /// Explicit metadata-only inspection of a running application without activation.
@@ -351,7 +363,15 @@ pub(super) fn diagnose_application(pid: libc::pid_t) -> serde_json::Value {
     inspect_focus(pid, result)
 }
 
-fn inspect_focus(pid: libc::pid_t, mut result: serde_json::Value) -> serde_json::Value {
+fn inspect_focus(pid: libc::pid_t, result: serde_json::Value) -> serde_json::Value {
+    inspect_focus_with(pid, result, None)
+}
+
+fn inspect_focus_with(
+    pid: libc::pid_t,
+    mut result: serde_json::Value,
+    placeholder: Option<&str>,
+) -> serde_json::Value {
     let resolved = match focus::resolve(pid, None, None) {
         Ok(resolved) => resolved,
         Err(failure) => {
@@ -397,6 +417,78 @@ fn inspect_focus(pid: libc::pid_t, mut result: serde_json::Value) -> serde_json:
         Ok(value) => value.into(),
         Err(failure) => failure.message().into(),
     };
+    if let Some(placeholder) = placeholder {
+        if result["bundle"] == ORCA {
+            let empty = inspect_empty_target(&element, placeholder);
+            if let Some(object) = result.as_object_mut()
+                && let Some(fields) = empty.as_object()
+            {
+                object.extend(fields.clone());
+            }
+        } else {
+            result["empty"] = false.into();
+            result["emptyRefusal"] = "empty target guard requires Orca".into();
+        }
+    }
+    result
+}
+
+fn inspect_empty_target(element: &OwnedCf, placeholder: &str) -> serde_json::Value {
+    let mut result = serde_json::json!({
+        "AXValueEmpty": false, "AXValuePlaceholderOnly": false,
+        "AXSelectedTextRangeEmpty": false, "AXNumberOfCharactersZero": false,
+        "empty": false,
+    });
+    let text = match attribute(element.0, "AXValue") {
+        Ok(value) => match value.string(model::MAX_FIELD) {
+            Some(text) => text,
+            None => {
+                result["AXValueError"] = "invalid or oversized string".into();
+                return result;
+            }
+        },
+        Err(status) => {
+            result["AXValueError"] = status.into();
+            return result;
+        }
+    };
+    let selection = match attribute(element.0, "AXSelectedTextRange")
+        .map_err(|_| Failure::Selection)
+        .and_then(|value| selection_range(&value))
+    {
+        Ok(selection) => selection,
+        Err(failure) => {
+            result["AXSelectedTextRangeError"] = failure.message().into();
+            return result;
+        }
+    };
+    let character_count_zero = match attribute(element.0, "AXNumberOfCharacters") {
+        Ok(value) => {
+            let is_integer = unsafe {
+                CFGetTypeID(value.0) == CFNumberGetTypeID()
+                    && CFNumberIsFloatType(value.0.cast()) == 0
+            };
+            is_integer
+                && unsafe { CFNumber::wrap_under_get_rule(value.0.cast()).to_i64() == Some(0) }
+        }
+        Err(status) => {
+            result["AXNumberOfCharactersError"] = status.into();
+            false
+        }
+    };
+    let value_empty = text.is_empty();
+    let placeholder_only = placeholder_visible(&text, placeholder);
+    let selection_empty = selection
+        == (TextRange {
+            location: 0,
+            length: 0,
+        });
+    let empty = (value_empty || placeholder_only) && selection_empty && character_count_zero;
+    result["AXValueEmpty"] = value_empty.into();
+    result["AXValuePlaceholderOnly"] = placeholder_only.into();
+    result["AXSelectedTextRangeEmpty"] = selection_empty.into();
+    result["AXNumberOfCharactersZero"] = character_count_zero.into();
+    result["empty"] = empty.into();
     result
 }
 
@@ -593,7 +685,7 @@ pub(super) fn keyboard_pacing(
     }
     match (bundle, role) {
         (CODEX, _) => Some(KeyboardPacing::Chunked),
-        (ORCA, "AXTextArea") => Some(KeyboardPacing::Scalar),
+        (ORCA, "AXTextArea") => Some(KeyboardPacing::Chunked),
         (_, "AXTextField" | "AXTextArea" | "AXComboBox") if web => Some(KeyboardPacing::Chunked),
         _ => None,
     }
@@ -607,14 +699,16 @@ fn wechat_window_fallback(bundle: &str, failure: Failure) -> bool {
         )
 }
 
+fn placeholder_visible(text: &str, placeholder: &str) -> bool {
+    !placeholder.is_empty() && text.strip_suffix('\n').unwrap_or(text) == placeholder
+}
+
 fn normalize_composer_placeholder(mut snapshot: Snapshot, placeholder: &str) -> Snapshot {
     // Orca's ProseMirror placeholder is CSS generated content: Chromium exposes
     // it as AXValue while the actual editable document and caret are empty.
     // Never select/delete that apparent text. Only normalize the empty caret;
     // subsequent writes are ordinary key events and must still be acknowledged.
-    let visible = snapshot.text.strip_suffix('\n').unwrap_or(&snapshot.text);
-    if !placeholder.is_empty()
-        && visible == placeholder
+    if placeholder_visible(&snapshot.text, placeholder)
         && snapshot.selection
             == (TextRange {
                 location: 0,
@@ -934,18 +1028,20 @@ fn captured_target(
             ),
         };
         match pacing {
-            Some(pacing) => Ok(Captured::Keyboard(
-                Box::new(KeyboardTarget::new(
-                    target,
-                    Some(route),
-                    if pacing == KeyboardPacing::Scalar {
-                        description
-                    } else {
-                        None
-                    },
-                )),
-                pacing,
-            )),
+            Some(pacing) => {
+                // Only Orca's AppEditor route exposes the composer placeholder
+                // in AXValue. WebEditor controls may use AXDescription as an
+                // ordinary label that happens to equal the draft text.
+                let placeholder = if route.target == DeliveryTarget::AppEditor {
+                    description
+                } else {
+                    None
+                };
+                Ok(Captured::Keyboard(
+                    Box::new(KeyboardTarget::new(target, Some(route), placeholder)),
+                    pacing,
+                ))
+            }
             None => Ok(Captured::Ordinary(Box::new(target))),
         }
     }
@@ -1022,11 +1118,48 @@ impl KeyboardTarget {
     }
 
     fn snapshot(&self) -> Result<Snapshot, Failure> {
-        let snapshot = self.inner.snapshot()?;
+        let snapshot = self.inner.raw_snapshot()?;
+        model::byte_range(&snapshot.text, snapshot.selection).ok_or(Failure::Selection)?;
         Ok(match self.placeholder.as_deref() {
             Some(placeholder) => normalize_composer_placeholder(snapshot, placeholder),
             None => snapshot,
         })
+    }
+
+    fn read_for_confirm(&self, pending: &PendingWrite) -> Result<Snapshot, Failure> {
+        let snapshot = self.inner.raw_snapshot()?;
+        if model::byte_range(&snapshot.text, snapshot.selection).is_none()
+            && !self.torn_readback(pending, &snapshot)
+        {
+            return Err(Failure::Selection);
+        }
+        Ok(match self.placeholder.as_deref() {
+            Some(placeholder) => normalize_composer_placeholder(snapshot, placeholder),
+            None => snapshot,
+        })
+    }
+
+    fn torn_readback(&self, pending: &PendingWrite, current: &Snapshot) -> bool {
+        let WriteStep::Text { before } = &pending.step else {
+            return false;
+        };
+        // AXValue and AXSelectedTextRange are separate reads. A key event
+        // processed between them leaves the pre-write text (or an empty
+        // composer's generated placeholder) beside the post-write caret.
+        if current.selection != pending.next.selection {
+            return false;
+        }
+        current.text == before.text
+            || (before.text.is_empty()
+                && before.selection
+                    == (TextRange {
+                        location: 0,
+                        length: 0,
+                    })
+                && self
+                    .placeholder
+                    .as_deref()
+                    .is_some_and(|placeholder| placeholder_visible(&current.text, placeholder)))
     }
 }
 
@@ -1101,7 +1234,7 @@ impl Target for KeyboardTarget {
             return Err(reason);
         }
         self.comparison = None;
-        let current = match self.read() {
+        let current = match self.read_for_confirm(&pending) {
             Err(error @ Failure::FocusedElementUnresponsive)
                 if self.inner.bundle == ORCA
                     && (self.inner.acceptance.is_some()
@@ -1123,17 +1256,34 @@ impl Target for KeyboardTarget {
         if self.focus_retry_expiry.is_some() && now >= pending.deadline {
             return Err(Failure::ReadbackTimeout);
         }
-        let action = pending.observe(&current, now).inspect_err(|_| {
-            if let WriteStep::Text { before } = &pending.step {
-                self.comparison = Some(if current == *before {
-                    SnapshotComparison::Unchanged
-                } else if current.text == expected.text {
-                    SnapshotComparison::TextMatchedSelectionDiffers
-                } else {
-                    current.compared_with(before)
-                });
+        let action = match pending.observe(&current, now) {
+            Ok(action) => action,
+            Err(Failure::Ownership) if self.torn_readback(&pending, &current) => {
+                if let WriteStep::Text { before } = &pending.step {
+                    self.comparison = Some(current.compared_with(before));
+                }
+                if now >= pending.deadline {
+                    return Err(Failure::ReadbackTimeout);
+                }
+                if self.focus_retry_expiry.is_some() {
+                    self.focus_retry_expiry = Some(Failure::ReadbackTimeout);
+                }
+                self.pending = Some(pending);
+                return Ok(false);
             }
-        })?;
+            Err(error) => {
+                if let WriteStep::Text { before } = &pending.step {
+                    self.comparison = Some(if current == *before {
+                        SnapshotComparison::Unchanged
+                    } else if current.text == expected.text {
+                        SnapshotComparison::TextMatchedSelectionDiffers
+                    } else {
+                        current.compared_with(before)
+                    });
+                }
+                return Err(error);
+            }
+        };
         match action {
             ConfirmationAction::Done => {
                 if let Some(pin) = self.inner.shortcut() {
@@ -1336,15 +1486,9 @@ fn selection_range(value: &OwnedCf) -> Result<TextRange, Failure> {
 }
 
 impl NativeTarget {
-    fn snapshot(&self) -> Result<Snapshot, Failure> {
-        let snapshot = self.read_ax_snapshot()?;
-        model::byte_range(&snapshot.text, snapshot.selection).ok_or(Failure::Selection)?;
-        Ok(snapshot)
-    }
-
     // AX reads text and range independently. The caller must check that they
     // form a valid pair before using the snapshot for any write.
-    fn read_ax_snapshot(&self) -> Result<Snapshot, Failure> {
+    fn raw_snapshot(&self) -> Result<Snapshot, Failure> {
         self.validate()?;
         let require_empty = self
             .acceptance
@@ -1367,6 +1511,12 @@ impl NativeTarget {
             return Err(Failure::AcceptanceEmpty);
         }
         Ok(Snapshot { text, selection })
+    }
+
+    fn snapshot(&self) -> Result<Snapshot, Failure> {
+        let snapshot = self.raw_snapshot()?;
+        model::byte_range(&snapshot.text, snapshot.selection).ok_or(Failure::Selection)?;
+        Ok(snapshot)
     }
 }
 
@@ -1562,7 +1712,7 @@ impl TerminalTarget for OrcaTerminal {
             .ok_or(Failure::Monitor)?
             .check("terminal")?;
         let snapshot = if self.pending.is_some() {
-            self.target.read_ax_snapshot()?
+            self.target.raw_snapshot()?
         } else {
             self.target.read()?
         };
@@ -1957,7 +2107,7 @@ mod tests {
         );
         assert_eq!(
             keyboard_pacing(ORCA, "AXTextArea", false, false),
-            Some(KeyboardPacing::Scalar)
+            Some(KeyboardPacing::Chunked)
         );
         assert_eq!(keyboard_pacing(ORCA, "AXTextArea", true, false), None);
         assert_eq!(keyboard_pacing(ORCA, "AXTextField", false, false), None);
@@ -1986,7 +2136,7 @@ mod tests {
         assert_eq!(keyboard_pacing(ORCA, "AXTextArea", true, true), None);
         assert_eq!(
             keyboard_pacing(ORCA, "AXTextArea", false, true),
-            Some(KeyboardPacing::Scalar)
+            Some(KeyboardPacing::Chunked)
         );
         assert_eq!(
             keyboard_pacing(CODEX, "AXTextArea", false, true),

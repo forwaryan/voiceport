@@ -8,6 +8,8 @@ macOS 的普通听写在 Controller 接受快捷键、快捷面板或工作台�
 
 也可以从 `voiceport --json status` 的 `data.input.trace.trace_id` 读取最近一次 GUI 尝试的 ID。`generation` 对应 `data.input.gui_receipt.generation`。该 Trace 有过事件写入失败或未绑定到日志时，`write_failed` 为 `true`。安装版可用 `voiceport skills get trace` 离线查阅字段含义和定向复验命令。[随包排查指南](../skills/voiceport/references/operation-trace.md)
 
+工作台侧栏「系统 → 诊断记录」列出本机留存的最近 Trace：时间、Trace ID、操作类型/阶段、结果或失败原因、目标/路由。可切换「全部记录 / 仅错误」，选中后复制 Trace ID 或打开日志位置；超过 200 条时仅显示最近 200 条并提示完整记录在日志目录。支持该入口的版本也可用 `voiceport app open diagnostics` 直达。页面只读取与离线 CLI 相同的固定字段，不显示正文、剪贴板或输入框内容。
+
 ```bash
 voiceport --json dictation trace TRACE_ID
 voiceport --json --socket /absolute/path/control.sock dictation trace TRACE_ID
@@ -19,9 +21,9 @@ App 退出后可以继续查询。`not_found`（退出 6）表示这个实例的
 
 ## 用证据定位
 
-1. 保存这次 Trace ID 和选择的实例，用同一 ID 读回事件。按 `generation` 看各次尝试，优先找第一条带失败/超时观测的阶段。保留后续事件。采集失败可能先报告超时，随后才观察到同一轮录音槽释放。
+1. 保存这次 Trace ID 和选择的实例，用同一 ID 读回事件。按 `generation` 看各次尝试，优先找第一条带失败/超时观测的阶段。保留后续事件。采集失败可能先报告超时，随后才观察到同一轮录音槽释放；打开或启动准备超时会先记录故障，再立即记录同一轮释放，顺序始终是 `failure`（`lane_held=true`）在前、`released`（`lane_held=false`）在后，旧线程迟到返回不会漏记或改写。
 2. `failure`、`released` 是录音故障诊断的原有观测。`opening`、`input_node`、`starting` 和 `first_frame` 区分打开、准备及首帧问题。`capture_sealed` 记录结束结果以及当时实际取得的摘要。普通取消可以只有 `outcome=cancelled`、`summary.signal=unknown`、回调/帧数与 `first_frame_ms` 为 `null`，即使实时电平已经出现。声音检查仍按麦克风页的指引操作。[录音诊断](MICROPHONE.md)
-3. `transcription` 的 `completed` 与 `result_ready` 分别表示转写已产出最终文字和结果已在面板可用。转写 `failed` 或 `empty` 时，先核对同一代次的采集与既有来源/语言设置。`recovery_available` 记录保留录音或片段的事实，随后显式重试的 `retry_requested` 使用新代次。`cancel_requested` 记录请求，`transcription.state=cancelled` 表示转写已经取消。普通取消可能没有 `released`。在新操作开始前读取同一 socket 和 PID 的 `status`，用 ID、代次对齐取消，检查 `data.state=idle`、`data.pending=false` 和 `data.audio_input_busy=false`，确认当前录音槽已经空闲。App 退出后的导出仍可证明记录到的取消阶段，普通取消的资源释放需要上述实时证据。
+3. `transcription` 的 `completed` 与 `result_ready` 分别表示转写已产出最终文字和结果已在面板可用。转写 `failed` 或 `empty` 时，先核对同一代次的采集与既有来源/语言设置。`recovery_available` 记录保留录音或片段的事实，随后显式重试的 `retry_requested` 使用新代次。`cancel_requested` 记录请求，`transcription.state=cancelled` 表示转写已经取消。普通取消可能没有 `released`。打开或启动准备期间的取消/停止同样只有取消与 `capture_sealed(outcome=cancelled)` 等事件，不记录 `failure`/`released`，但会立即让出音频槽，迟到返回的旧调用不追加记录。在新操作开始前读取同一 socket 和 PID 的 `status`，用 ID、代次对齐取消，检查 `data.state=idle`、`data.pending=false` 和 `data.audio_input_busy=false`，确认当前录音槽已经空闲。App 退出后的导出仍可证明记录到的取消阶段，普通取消的资源释放需要上述实时证据。
 4. 最后一条结算的 `delivery` 显示提交、确认、停写标志与观察到的守卫。`confirmed` 表示全部提交操作都已读回。`submitted` 只确认请求已提交。`partiallySent` 与 `uncertain` 需要在目标位置检查。若 `keyboard_final` 显示 2 次提交、1 次确认且 `check=readback`，说明第二次写入提交后未成功确认。`check=menu_focus_restore` 标明停在菜单回到原输入位置的检查，`menu_restore_expired` 表示回切超过时限。`focus_application_changed` 和 `focus_element_changed` 分别表示观测到了不同的应用或元素，`focus_read_cannot_complete` 表示焦点查询返回 AX 无法完成，`focus_unknown` 表示现有证据无法细分。守卫只说明实际观测，发起原因仍需独立证据。已有写入不明时请先检查原输入框；主动复制产生的 `copied` 可按同一个 ID 和代次读回。[投递回执与恢复](INPUT_DELIVERY.md)
 5. 经授权后，用合成短句在隔离目标里走原快捷键或快捷面板流程。保留稳定对照与失败复现的两个 ID。修复后用同样的入口、条件和合成句再取新的 ID，比较首次异常阶段、边界、先后时序、提交/确认计数以及手动复制。需要验证用户原输入框接收时，由操作者查看目标。查询 Trace 本身无需读取目标、正文或剪贴板。
 
@@ -40,7 +42,7 @@ App 退出后可以继续查询。`not_found`（退出 6）表示这个实例的
 | 同名空框提交两段后只回显第一段 | `terminal` 2 / 0，`partiallySent`，`check=pre_write`，`guard=ownership` | `ambiguous_web_field` / `unmarked_empty_final_only` | 100 / 40 / `null` | `shorter_prefix`，`observed_prefix_utf16=20` |
 | 同名网页框不支持类查询，已有草稿 | `keyboard_final` 5 / 5，`confirmed` | `web_editor` / `unmarked_nonempty` | 100 / 100 / 100 | `matched` |
 | 网页输入框逐段读回 | `keyboard_final` 5 / 5，`confirmed` | `web_editor` / `web_ancestor` | 100 / 100 / 100 | `matched` |
-| 应用编辑区逐标量读回 | `keyboard_final` 100 / 100，`confirmed` | `app_editor` / `app_rule` | 100 / 100 / 100 | `matched` |
+| 应用编辑区分块读回 | `keyboard_final` 5 / 5，`confirmed` | `app_editor` / `app_rule` | 100 / 100 / 100 | `matched` |
 
 首行用普通网页框固定截断时的键盘路径。合成接收器在首段后分别保留 20 或 0 个单元，返回的旧快照和整条诊断相同。Trace 可以证明后续 80 个单元未提交，无法推算目标实际收到多少。同名空框落后回显的例子中，第三段写前检查停止追加。此时只能证明已提交 40、快照显示前 20，后续 60 未提交。检查原目标后再决定是否补写。复验使用 `cargo test --offline --locked -p voiceport-macos --test stop_failure -- --case orca-input-routes`，覆盖真实选路和投递代码，焦点、AX 和接收器均为替身，不代表桌面实测。
 
@@ -48,14 +50,18 @@ App 退出后可以继续查询。`not_found`（退出 6）表示这个实例的
 - `progress.expected_utf16` 是经自动输入规整的最终载荷长度。`submitted_utf16` 累加成功提交段的长度，终端已提交的稳定预览只计一次。没有可用最终稿时总量未知。`confirmed_utf16` 只累计整段文字及选区都读回匹配的长度。终端没有内容确认，始终为 `null`。计数不含原字段或被替换的选区，`🙂` 占两个单元，`e` 加组合重音占两个，CRLF 规整为空格后占一个。普通 AX 替换、兼容粘贴和未进入分段会话的路径不提供该进度。边界报错可能已有副作用，即使提交计数为零也应检查原目标。
 - `progress.comparison` 只描述当前步骤取得的快照。`matched` 表示匹配预期，`unchanged` 表示仍与写前相同。`text_matched_selection_differs` 表示文字匹配预期而选区不符。`selection_changed`、`text_changed`、`text_and_selection_changed` 分别表示相对原快照只有选区、只有文字或两者变化。文字发生部分变化也不能推断某个前缀已被接收。失焦或读不到快照时不沿用上次比较。
 - 同名空框的追加保护只比较已有回显。`shorter_prefix` 表示可见文字恰好是已提交文字的非空严格前缀，只有此时 `progress.observed_prefix_utf16` 才给出可见长度。`prefix_mismatch` 表示其他文字不符，`echo_lost` 表示先前出现过回显、当前为空。文字完整而选区不符仍记 `text_matched_selection_differs`。这些观察均不增加确认量。`comparison=null` 本身也无法证明从未出现过回显。
-- `check=readback` 说明检查发生在读回阶段，`guard=readback` 表示读回超时。相同超时可能看到旧快照或文字已匹配而光标未跟上。`guard=ownership` 表示与允许的快照不符，`guard=selection` 表示选区无法读取或无效。明确终端等待上一段 AX 正文和光标的检查属于 `pre_write`，超时记为 `guard=readback`。终端在事件提交边界的失败记为 `submission`。取消结合 `cancel_requested` 检查。短暂无变化后成功读回按最终结果解释。
+- `check=readback` 说明检查发生在读回阶段，`guard=readback` 表示读回超时。相同超时可能看到旧快照或文字已匹配而光标未跟上。`guard=ownership` 表示与允许的快照不符，`guard=selection` 表示选区无法读取或无效。键盘读回时，两次 AX 读取之间按键被处理可能短暂得到写前文字（空 Orca 编辑区为占位文字）与写入后选区的混合快照；该快照按等待处理，持续到期限以 `guard=readback` 结算时，比较值可为 `selection_changed` 或 `text_and_selection_changed`，不按 `ownership` 停止。明确终端等待上一段 AX 正文和光标的检查属于 `pre_write`，超时记为 `guard=readback`。终端在事件提交边界的失败记为 `submission`。取消结合 `cancel_requested` 检查。短暂无变化后成功读回按最终结果解释。
 
 ## 留存和接入
 
-日志沿用录音诊断的 `<socket>.audio-capture.jsonl`，在实例的私有控制目录创建，一次保留当前与上一批，每批最多 64 KiB。目录由当前用户所有且权限为 `0700`，单链接普通文件权限为 `0600`。追加、轮转与读取有同一非阻塞锁。失败时继续听写；无权限、文件不可用、其他访问正在持锁时可能缺少事件。日记随 macOS 临时目录保留，仅在本机，无自动上传。导出由明确的 CLI 查询触发。
+听写 Trace 与音频捕获诊断持久保存在应用数据目录 `~/Library/Application Support/VoicePort/diagnostics/<实例>/`（非 macOS 为 `~/.local/share/VoicePort/diagnostics/<实例>/`）。普通实例为 `default/`，测试实例为 `test/`，验收实例为 `acceptance/`；自定义 `--socket` 按规范化后的 socket 路径生成独立目录 `<目录名>-<hash>`，不同实例互不覆盖。目录内 `audio-capture.jsonl` 与 `update.jsonl` 各保留当前和上一批，每批最多 64 KiB；`*.lock` 为同一非阻塞锁。目录由当前用户所有且权限为 `0700`，单链接普通文件权限为 `0600`。追加、轮转与读取有同一非阻塞锁。失败时继续听写；无权限、文件不可用、其他访问正在持锁时可能缺少事件。日记仅保存在本机，无自动上传；应用退出或重启后仍可查询。导出由明确的 CLI 查询或诊断页触发。
+
+旧版本留在 `<socket>.audio-capture.jsonl` / `<socket>.update.jsonl` 的记录仍可离线读取，并会并入诊断页列表；新事件只写入应用数据目录，不迁移或改写旧文件。`VOICEPORT_DIAGNOSTICS_PATH` 仅供测试和夹具指定隔离目录，普通使用无需设置。macOS 测试与验收构建分别使用 `VoicePort Test` 与 `VoicePort Acceptance` 应用数据目录。
 
 可持久化字段限定为随机 ID、代次、时间、固定阶段/枚举、状态和计数，另保留录音系统实际返回的固定错误域及数字状态。没有录音、转写或输入框正文、设备或应用标识、按键、凭据、剪贴板内容或自由文本错误。查询对日记按类型解析后重编码，未知字段不会随导出返回。
 
+更新检查 `checked` 事件在 `outcome=lookup_failed` 时附带固定 `reason` 码：`network`（连接/网络失败，含 TLS 或代理拒绝连接）、`timeout`（请求或 CLI 超时）、`http_status`（非成功 HTTP 状态或受限/限流响应）、`parse`（响应、版本或资源解析/校验失败，不含传输层连接失败）、`cli`（GitHub CLI 不可用、鉴权或退出失败）、`unknown`（本地条件或无法细分的失败）。旧日志没有 `reason` 字段仍可读取，此时按未知处理；成功结果不写 `reason`。
+
 分段诊断借鉴 OpenTelemetry 的[事件属性](https://github.com/open-telemetry/opentelemetry-specification/blob/f4e8561cda3d325bf588c9fc19ea13ed3e113a2b/specification/trace/api.md#add-events)、[低基数错误分类](https://github.com/open-telemetry/semantic-conventions/blob/2a74abc0e06bf342acd10730469043daaabc368f/docs/registry/attributes/error.md#error-type)和[已恢复状态及隐私处理](https://github.com/open-telemetry/semantic-conventions/blob/2a74abc0e06bf342acd10730469043daaabc368f/docs/general/recording-errors.md)。在原有里程碑附固定枚举与累计量，只在实际停写时报告守卫。无需引入 SDK、外部上报、自由文本错误或逐段日志。比较复用原有快照，不为诊断增加目标读取、写入、等待或重试。
 
-可复用入口在 `voiceport_control::trace`。生产者在开始时分配 `Trace`，给异步任务传递绑定代次的句柄，通过结构化 `Event` 记录实际观察。显式继续同一操作时用 `continuing` 绑定新的代次。采集原生错误继续通过录音诊断的 `CaptureRecord` 写到相同日记。覆盖面以 macOS GUI 听写及已绑定结果的显式复制为主。CLI 发起的听写仍用自己的 operation ID，音频故障保留可查询的 `audio_capture.attempt`。文件转写、来源测试、麦克风电平测试、手工从文本视图选择并复制正文和 Windows 暂未接入。记录自动投递里程碑和最终确认数，逐段输入事件不单独写盘。`result_ready` 表示当前结果已经可以显示，近期听写历史的独立保存状态由历史页管理。重启后从历史恢复的正文没有当前进程的代次。
+可复用入口在 `voiceport_control::trace`。生产者在开始时分配 `Trace`，给异步任务传递绑定代次的句柄，通过结构化 `Event` 记录实际观察。显式继续同一操作时用 `continuing` 绑定新的代次。采集原生错误继续通过录音诊断的 `CaptureRecord` 写到相同日记。覆盖面以 macOS GUI 听写、音频捕获与转写、投递各阶段与停止守卫、显式复制，以及软件更新检查/下载/安装为主。CLI 发起的听写仍用自己的 operation ID，音频故障保留可查询的 `audio_capture.attempt`。文件转写、来源测试、麦克风电平测试、手工从文本视图选择并复制正文和 Windows 暂未接入。记录自动投递里程碑和最终确认数，逐段输入事件不单独写盘。`result_ready` 表示当前结果已经可以显示，近期听写历史的独立保存状态由历史页管理。重启后从历史恢复的正文没有当前进程的代次。

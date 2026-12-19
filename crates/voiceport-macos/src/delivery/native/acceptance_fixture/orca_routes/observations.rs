@@ -280,7 +280,10 @@ pub(super) fn verify_keyboard_trace(long: &str) {
         .permissions(std::fs::Permissions::from_mode(0o700))
         .tempdir_in("/private/tmp")
         .unwrap();
-    let journal = Journal::for_socket(&scope.path().join("control.sock"));
+    let journal = Journal::for_socket_in(
+        &scope.path().join("control.sock"),
+        &scope.path().join("diagnostics"),
+    );
     // A delayed echo can resolve or be followed by a focus failure. Neither
     // outcome should inherit a timeout or the stale snapshot comparison.
     for recovered in [true, false] {

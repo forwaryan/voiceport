@@ -1,6 +1,6 @@
 //! Private profile history. The in-memory index and the `entries` table contain
 //! metadata only. Bodies are immutable and looked up by stable ID on demand.
-use super::{Entry, SaveEntry, order, sanitize, sqlite::Database};
+use super::{Entry, SaveEntry, order, preview_from_text, sanitize, sqlite::Database};
 use crate::file_acl::has_no_extended_acl;
 use serde::Deserialize;
 use std::{
@@ -14,6 +14,7 @@ use std::{
     },
     path::{Path, PathBuf},
 };
+use unicode_segmentation::UnicodeSegmentation;
 use uuid::Uuid;
 
 #[cfg(test)]
@@ -400,6 +401,15 @@ impl Store {
         self.database(false)?.text_chunk(id, offset, limit)
     }
 
+    pub(super) fn previews(&self, ids: &[&str], limit: usize) -> Vec<Option<String>> {
+        let Ok(db) = self.database(false) else {
+            return vec![None; ids.len()];
+        };
+        ids.iter()
+            .map(|id| preview_from_store(&db, id, limit))
+            .collect()
+    }
+
     pub(super) fn scan(&self, row: impl FnMut(&str, &str) -> io::Result<()>) -> io::Result<()> {
         self.database(false)?
             .query(c"SELECT id, body FROM bodies", &[], row)
@@ -569,6 +579,25 @@ fn merge_legacy(db: &Database, entry: &Entry, replay: bool) -> io::Result<()> {
         )?;
     }
     Ok(())
+}
+
+const PREVIEW_READ_BYTES: usize = 4 * 1024;
+
+fn preview_from_store(db: &Database, id: &str, limit: usize) -> Option<String> {
+    let (part, total) = db.text_chunk(id, 0, PREVIEW_READ_BYTES).ok().flatten()?;
+    let complete = part.len() >= total;
+    let text = if complete {
+        part.as_str()
+    } else {
+        // A bounded read can end inside a grapheme cluster; drop its last
+        // cluster so a partial cluster is never shown.
+        let end = part
+            .grapheme_indices(true)
+            .next_back()
+            .map_or(0, |(index, _)| index);
+        &part[..end]
+    };
+    preview_from_text(text, limit, complete)
 }
 
 fn new_id() -> String {

@@ -68,18 +68,13 @@ pub(super) fn run(mtm: MainThreadMarker, cli: &Path) {
     let menu = d.ivars().context_menu.get().unwrap();
     assert!(menu.itemArray().iter().all(|item| {
         item.action() != Some(sel!(refreshVoicePortUpdate:))
+            && item.action() != Some(sel!(toggleAutoUpdate:))
             && !item.title().to_string().contains("重贴")
     }));
     assert_eq!(
         d.ivars().update_item.get().unwrap().action(),
         Some(sel!(updateVoicePort:))
     );
-    if !test_build::active() {
-        assert_eq!(
-            d.ivars().update_auto_item.get().unwrap().action(),
-            Some(sel!(toggleAutoUpdate:))
-        );
-    }
     let panel = d.ivars().quick_panel.get_or_init(|| d.build_quick_panel());
     d.with_controller(|c| {
         c.automatic = false;

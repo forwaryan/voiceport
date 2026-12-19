@@ -10,8 +10,119 @@ fn instance() -> (tempfile::TempDir, Journal) {
             "/tmp"
         })
         .unwrap();
-    let journal = Journal::for_socket(&dir.path().canonicalize().unwrap().join("control.sock"));
+    let socket = dir.path().canonicalize().unwrap().join("control.sock");
+    let journal = Journal::for_socket_in(&socket, &dir.path().join("diagnostics"));
     (dir, journal)
+}
+
+#[test]
+fn checked_reason_codes_are_fixed_and_optional_for_old_rows() {
+    for (code, expected) in [
+        (LookupFailure::Network, "network"),
+        (LookupFailure::Timeout, "timeout"),
+        (LookupFailure::HttpStatus, "http_status"),
+        (LookupFailure::Parse, "parse"),
+        (LookupFailure::Cli, "cli"),
+        (LookupFailure::Unknown, "unknown"),
+    ] {
+        assert_eq!(serde_json::to_value(code).unwrap(), expected);
+    }
+    let (_dir, journal) = instance();
+    let trace = Trace::start(Some(journal.clone()), Origin::ManualCheck, "1.0.0");
+    trace.record(Event::Checked {
+        outcome: CheckResult::LookupFailed,
+        latest_version: None,
+        reason: Some(LookupFailure::Network),
+    });
+    trace.record(Event::Checked {
+        outcome: CheckResult::UpToDate,
+        latest_version: None,
+        reason: None,
+    });
+    let report = journal.query(trace.id()).unwrap();
+    let failed = serde_json::to_value(&report.events[1]).unwrap();
+    assert_eq!(failed["outcome"], "lookup_failed");
+    assert_eq!(failed["reason"], "network");
+    let success = serde_json::to_value(&report.events[2]).unwrap();
+    assert_eq!(success["outcome"], "up_to_date");
+    assert!(success.get("reason").is_none());
+    let old = serde_json::json!({
+        "schema": 1,
+        "trace_id": trace.id(),
+        "elapsed_ms": 1,
+        "event": "checked",
+        "outcome": "lookup_failed",
+        "latest_version": null
+    });
+    let parsed: Record = serde_json::from_value(old).unwrap();
+    assert!(matches!(
+        parsed.event,
+        Event::Checked {
+            outcome: CheckResult::LookupFailed,
+            reason: None,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn helper_events_written_in_persistent_journal_keep_legacy_upgrade_history() {
+    let (dir, journal) = instance();
+    let socket = dir.path().canonicalize().unwrap().join("control.sock");
+    let id = TraceId::new_v4();
+    let legacy = socket.with_file_name("control.sock.update.jsonl");
+    let rows = [
+        serde_json::json!({
+            "schema": 1, "trace_id": id, "elapsed_ms": 0,
+            "event": "download_started", "current_version": "1.0.0",
+            "target_version": "1.0.1", "check_id": null, "retry_of": null,
+            "unix_ms": 1_700_000_000_000u64
+        }),
+        serde_json::json!({
+            "schema": 1, "trace_id": id, "elapsed_ms": 10,
+            "event": "handoff"
+        }),
+        serde_json::json!({
+            "schema": 1, "trace_id": id, "elapsed_ms": 10,
+            "event": "helper_started"
+        }),
+    ];
+    let contents = rows
+        .iter()
+        .map(|row| row.to_string())
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    fs::write(&legacy, contents).unwrap();
+    fs::set_permissions(&legacy, fs::Permissions::from_mode(0o600)).unwrap();
+    let helper = journal.resume_install(id, "1.0.1").unwrap();
+    helper.record(Event::Shutdown { acknowledged: true });
+    helper.record(Event::Replaced);
+    helper.record(Event::LaunchRequested);
+    let raw = fs::read_to_string(journal.current_path()).unwrap();
+    assert_eq!(raw.lines().count(), 3);
+    assert_eq!(fs::read_to_string(&legacy).unwrap().lines().count(), 3);
+    let report = journal.query(id).unwrap();
+    assert!(report.start_retained);
+    let elapsed: Vec<_> = report.events.iter().map(|row| row.elapsed_ms).collect();
+    assert_eq!(&elapsed[..3], &[0, 10, 10]);
+    assert!(elapsed[3..].iter().all(|&value| value >= 10));
+    assert!(elapsed.windows(2).skip(2).all(|pair| pair[0] <= pair[1]));
+    assert!(matches!(
+        report.events[0].event,
+        Event::DownloadStarted { .. }
+    ));
+    assert!(matches!(
+        report.events.last().unwrap().event,
+        Event::LaunchRequested
+    ));
+    let records = journal.records().unwrap();
+    assert_eq!(records.len(), 6);
+    assert!(matches!(records[0].event, Event::DownloadStarted { .. }));
+    assert!(matches!(
+        records[3].event,
+        Event::Shutdown { acknowledged: true }
+    ));
 }
 
 #[test]

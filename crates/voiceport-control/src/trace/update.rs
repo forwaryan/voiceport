@@ -50,7 +50,7 @@ pub enum Origin {
     CliCheck,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CheckResult {
     UpdateAvailable,
@@ -61,6 +61,18 @@ pub enum CheckResult {
     WorkerUnavailable,
     Interrupted,
     LookupFailed,
+}
+
+/// Fixed, content-free classification for a failed release lookup.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LookupFailure {
+    Network,
+    Timeout,
+    HttpStatus,
+    Parse,
+    Cli,
+    Unknown,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -101,7 +113,7 @@ pub enum TransferStage {
     AttemptFinished,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Failure {
     WorkerUnavailable,
@@ -125,20 +137,28 @@ pub enum Event {
     Started {
         origin: Origin,
         current_version: Option<Version>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        unix_ms: Option<u64>,
     },
     Checked {
         outcome: CheckResult,
         latest_version: Option<Version>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<LookupFailure>,
     },
     DownloadStarted {
         current_version: Option<Version>,
         target_version: Option<Version>,
         check_id: Option<TraceId>,
         retry_of: Option<TraceId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        unix_ms: Option<u64>,
     },
     InstallStarted {
         target_version: Option<Version>,
         download_id: Option<TraceId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        unix_ms: Option<u64>,
     },
     Transfer {
         attempt: u8,
@@ -204,7 +224,34 @@ pub struct Journal(super::Journal);
 
 impl Journal {
     pub fn for_socket(socket: &Path) -> Self {
-        Self(super::Journal::sidecar(socket, ".update"))
+        Self(super::Journal::for_kind(socket, ".update"))
+    }
+
+    /// Isolate tests and fixtures without reading or writing the user's App data.
+    pub fn for_socket_in(socket: &Path, root: &Path) -> Self {
+        Self(super::Journal::for_kind_in(socket, ".update", root))
+    }
+
+    pub fn lock_path(&self) -> &Path {
+        self.0.lock_path()
+    }
+
+    pub fn current_path(&self) -> &Path {
+        self.0.current_path()
+    }
+
+    pub fn directory(&self) -> &Path {
+        self.0.directory()
+    }
+
+    pub fn records(&self) -> Result<Vec<Record>, Response> {
+        match self.0.rows(|r: &Record| r.schema == SCHEMA) {
+            Ok(rows) => Ok(rows),
+            Err(error) if error.error.as_ref().is_some_and(|e| e.code == "not_found") => {
+                Ok(Vec::new())
+            }
+            Err(error) => Err(error),
+        }
     }
 
     pub fn query(&self, id: TraceId) -> Result<Report, Response> {
@@ -348,6 +395,13 @@ pub enum Operation {
     Install,
 }
 
+fn now_unix_ms() -> Option<u64> {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .and_then(|duration| u64::try_from(duration.as_millis()).ok())
+}
+
 /// Bind to the operation before dispatch. A missing journal must never disable updates.
 pub struct Trace {
     id: TraceId,
@@ -384,6 +438,7 @@ impl Trace {
         trace.record(Event::Started {
             origin,
             current_version: Version::try_from(current_version.to_owned()).ok(),
+            unix_ms: now_unix_ms(),
         });
         trace
     }
@@ -401,6 +456,7 @@ impl Trace {
             target_version: target.to_owned().try_into().ok(),
             check_id,
             retry_of,
+            unix_ms: now_unix_ms(),
         });
         trace
     }
@@ -410,6 +466,7 @@ impl Trace {
         trace.record(Event::InstallStarted {
             target_version: target.to_owned().try_into().ok(),
             download_id,
+            unix_ms: now_unix_ms(),
         });
         trace
     }

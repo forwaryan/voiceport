@@ -1,0 +1,295 @@
+use super::*;
+
+fn metadata(id: &str) -> RecentDictationMetadata {
+    RecentDictationMetadata {
+        id: id.to_owned(),
+        created_at_unix_ms: 1000,
+        text_available: true,
+        delivery: Default::default(),
+        method: None,
+        failure_stage: None,
+        application_bundle_id: None,
+        source: None,
+    }
+}
+
+fn stored_entry(clear_id: ClearId, id: &str, body: &str) -> Entry {
+    Entry {
+        generation: None,
+        awaiting_delivery: false,
+        clear_id: Some(clear_id),
+        pending_save: Some(SaveEntry::Insert),
+        metadata: metadata(id),
+        completion_order: None,
+        text: Some(body.to_owned()),
+        possible_duplicate: false,
+        repasted: false,
+    }
+}
+
+#[test]
+fn history_previews_collapse_whitespace_and_trim_utf8_boundaries() {
+    let profile = tempfile::tempdir().unwrap();
+    let store = Store::for_sources(&profile.path().join("sources.json")).unwrap();
+    let epoch = store.begin_dictation().unwrap();
+    let stored_id = uuid::Uuid::new_v4().to_string();
+    let spaced_id = uuid::Uuid::new_v4().to_string();
+    let blank_id = uuid::Uuid::new_v4().to_string();
+    let stored = stored_entry(epoch.clone(), &stored_id, "汉字🙂abc");
+    let spaced = stored_entry(
+        epoch.clone(),
+        &spaced_id,
+        &format!("{}正文🙂", " \n\t".repeat(120)),
+    );
+    let blank = stored_entry(epoch, &blank_id, &" \n\t".repeat(200));
+    store
+        .flush([&stored, &spaced, &blank].into_iter(), &[])
+        .unwrap();
+
+    let mut controller = Controller::new();
+    controller.recent_dictations = RecentDictations::open(store);
+    assert_eq!(
+        controller.history_previews(&[&stored_id], 4),
+        vec![Some("汉".to_owned())]
+    );
+    assert_eq!(
+        controller.history_previews(&[&stored_id], 5),
+        vec![Some("汉".to_owned())]
+    );
+    assert_eq!(
+        controller.history_previews(&[&stored_id], 6),
+        vec![Some("汉字".to_owned())]
+    );
+    assert_eq!(
+        controller.history_previews(&[&stored_id], 9),
+        vec![Some("汉字".to_owned())]
+    );
+    assert_eq!(
+        controller.history_previews(&[&stored_id], 10),
+        vec![Some("汉字🙂".to_owned())]
+    );
+    assert_eq!(
+        controller.history_previews(&[&stored_id], 256),
+        vec![Some("汉字🙂abc".to_owned())]
+    );
+    assert_eq!(controller.history_previews(&["missing"], 16), vec![None]);
+    assert_eq!(
+        controller.history_previews(&[&stored_id, "missing"], 5),
+        vec![Some("汉".to_owned()), None]
+    );
+    assert_eq!(
+        controller.history_previews(&[&spaced_id], 6),
+        vec![Some("正文".to_owned())]
+    );
+    assert_eq!(
+        controller.history_previews(&[&spaced_id], 256),
+        vec![Some("正文🙂".to_owned())]
+    );
+    assert_eq!(
+        controller.history_previews(&[&blank_id], 16),
+        vec![Some(String::new())]
+    );
+
+    let memory_id = "memory".to_owned();
+    controller.recent_dictations.entries.push_back(Entry {
+        generation: None,
+        awaiting_delivery: false,
+        clear_id: None,
+        pending_save: None,
+        metadata: metadata(&memory_id),
+        completion_order: None,
+        text: Some(format!("{}内存正文🙂", " \n".repeat(200))),
+        possible_duplicate: false,
+        repasted: false,
+    });
+    assert_eq!(
+        controller.history_previews(&[&memory_id], 6),
+        vec![Some("内存".to_owned())]
+    );
+    assert_eq!(
+        controller.history_previews(&[&memory_id], 256),
+        vec![Some("内存正文🙂".to_owned())]
+    );
+    assert_eq!(
+        controller.history_previews(&[&memory_id], 4),
+        vec![Some("内".to_owned())]
+    );
+    let blank_memory = "blank-memory".to_owned();
+    controller.recent_dictations.entries.push_back(Entry {
+        generation: None,
+        awaiting_delivery: false,
+        clear_id: None,
+        pending_save: None,
+        metadata: metadata(&blank_memory),
+        completion_order: None,
+        text: Some(" \n\t".repeat(200)),
+        possible_duplicate: false,
+        repasted: false,
+    });
+    assert_eq!(
+        controller.history_previews(&[&blank_memory], 16),
+        vec![Some(String::new())]
+    );
+}
+
+#[test]
+fn history_previews_truncate_on_grapheme_boundaries() {
+    const FAMILY: &str = "👨‍👩‍👧‍👦";
+    let families = FAMILY.repeat(11);
+    assert_eq!(families.len(), 275);
+    let combining = format!("{}e\u{301}", "a".repeat(255));
+    assert_eq!(combining.len(), 258);
+
+    let profile = tempfile::tempdir().unwrap();
+    let store = Store::for_sources(&profile.path().join("sources.json")).unwrap();
+    let epoch = store.begin_dictation().unwrap();
+    let stored_families_id = uuid::Uuid::new_v4().to_string();
+    let stored_combining_id = uuid::Uuid::new_v4().to_string();
+    let stored_families = stored_entry(epoch.clone(), &stored_families_id, &families);
+    let stored_combining = stored_entry(epoch, &stored_combining_id, &combining);
+    store
+        .flush([&stored_families, &stored_combining].into_iter(), &[])
+        .unwrap();
+
+    let mut controller = Controller::new();
+    controller.recent_dictations = RecentDictations::open(store);
+    assert_eq!(
+        controller.history_previews(&[&stored_families_id], 256),
+        vec![Some(FAMILY.repeat(10))]
+    );
+    assert_eq!(
+        controller.history_previews(&[&stored_families_id], 249),
+        vec![Some(FAMILY.repeat(9))]
+    );
+    assert_eq!(
+        controller.history_previews(&[&stored_combining_id], 256),
+        vec![Some("a".repeat(255))]
+    );
+
+    let memory_families_id = "memory-families".to_owned();
+    controller.recent_dictations.entries.push_back(Entry {
+        generation: None,
+        awaiting_delivery: false,
+        clear_id: None,
+        pending_save: None,
+        metadata: metadata(&memory_families_id),
+        completion_order: None,
+        text: Some(families),
+        possible_duplicate: false,
+        repasted: false,
+    });
+    let memory_combining_id = "memory-combining".to_owned();
+    controller.recent_dictations.entries.push_back(Entry {
+        generation: None,
+        awaiting_delivery: false,
+        clear_id: None,
+        pending_save: None,
+        metadata: metadata(&memory_combining_id),
+        completion_order: None,
+        text: Some(combining),
+        possible_duplicate: false,
+        repasted: false,
+    });
+    assert_eq!(
+        controller.history_previews(&[&memory_families_id], 256),
+        vec![Some(FAMILY.repeat(10))]
+    );
+    assert_eq!(
+        controller.history_previews(&[&memory_families_id], 249),
+        vec![Some(FAMILY.repeat(9))]
+    );
+    assert_eq!(
+        controller.history_previews(&[&memory_combining_id], 256),
+        vec![Some("a".repeat(255))]
+    );
+}
+
+#[test]
+fn history_previews_reject_oversized_first_grapheme() {
+    let combining = format!("a{}", "\u{301}".repeat(200));
+    let zwj_chain = vec!["👨"; 40].join("\u{200D}");
+    let profile = tempfile::tempdir().unwrap();
+    let store = Store::for_sources(&profile.path().join("sources.json")).unwrap();
+    let epoch = store.begin_dictation().unwrap();
+    let stored_combining_id = uuid::Uuid::new_v4().to_string();
+    let stored_zwj_id = uuid::Uuid::new_v4().to_string();
+    let stored_combining = stored_entry(epoch.clone(), &stored_combining_id, &combining);
+    let stored_zwj = stored_entry(epoch, &stored_zwj_id, &zwj_chain);
+    store
+        .flush([&stored_combining, &stored_zwj].into_iter(), &[])
+        .unwrap();
+
+    let mut controller = Controller::new();
+    controller.recent_dictations = RecentDictations::open(store);
+    assert_eq!(
+        controller.history_previews(&[&stored_combining_id], 256),
+        vec![None]
+    );
+    assert_eq!(
+        controller.history_previews(&[&stored_zwj_id], 256),
+        vec![None]
+    );
+
+    let memory_combining_id = "memory-combining".to_owned();
+    controller.recent_dictations.entries.push_back(Entry {
+        generation: None,
+        awaiting_delivery: false,
+        clear_id: None,
+        pending_save: None,
+        metadata: metadata(&memory_combining_id),
+        completion_order: None,
+        text: Some(combining),
+        possible_duplicate: false,
+        repasted: false,
+    });
+    let memory_zwj_id = "memory-zwj".to_owned();
+    controller.recent_dictations.entries.push_back(Entry {
+        generation: None,
+        awaiting_delivery: false,
+        clear_id: None,
+        pending_save: None,
+        metadata: metadata(&memory_zwj_id),
+        completion_order: None,
+        text: Some(zwj_chain),
+        possible_duplicate: false,
+        repasted: false,
+    });
+    assert_eq!(
+        controller.history_previews(&[&memory_combining_id], 256),
+        vec![None]
+    );
+    assert_eq!(
+        controller.history_previews(&[&memory_zwj_id], 256),
+        vec![None]
+    );
+}
+
+#[test]
+fn history_previews_handle_long_single_grapheme_clusters_quickly() {
+    let combining = format!("a{}", "\u{301}".repeat(32_768));
+    let zwj_chain = vec!["👨"; 8_000].join("\u{200D}");
+    let mut controller = Controller::new();
+    for (id, text) in [("memory-combining", combining), ("memory-zwj", zwj_chain)] {
+        controller.recent_dictations.entries.push_back(Entry {
+            generation: None,
+            awaiting_delivery: false,
+            clear_id: None,
+            pending_save: None,
+            metadata: metadata(id),
+            completion_order: None,
+            text: Some(text),
+            possible_duplicate: false,
+            repasted: false,
+        });
+    }
+    let started = std::time::Instant::now();
+    assert_eq!(
+        controller.history_previews(&["memory-combining", "memory-zwj"], 256),
+        vec![None, None]
+    );
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(1),
+        "long single grapheme previews took {:?}",
+        started.elapsed()
+    );
+}

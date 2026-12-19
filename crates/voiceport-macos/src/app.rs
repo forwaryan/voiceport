@@ -25,6 +25,7 @@ pub use control::{
     isolated_performance_baseline, isolated_update_regression,
 };
 mod control_probes;
+mod diagnostics;
 mod dictation_page;
 mod dictation_workflows;
 mod file_transcription;
@@ -59,7 +60,9 @@ pub fn isolated_shortcut_regression(mtm: MainThreadMarker) {
     #[cfg(debug_assertions)]
     {
         workbench::isolated_regression(mtm);
+        diagnostics::isolated_regression(mtm);
         source_page::fixture::native(mtm);
+        microphone::fixture::native(mtm);
         dictation_workflows::isolated_dictionary_preview(mtm);
         menu_surface::isolated_recovery_regression(mtm);
     }
@@ -196,7 +199,6 @@ struct Ivars {
     menu_state: OnceCell<Retained<NSMenuItem>>,
     menu_recovery: RefCell<Option<(menu_surface::Recovery, Retained<NSMenuItem>)>>,
     menu_shortcut: OnceCell<Retained<NSMenuItem>>,
-    menu_cancel: OnceCell<Retained<NSMenuItem>>,
     menu_copy: OnceCell<Retained<NSMenuItem>>,
     menu_output_notice: OnceCell<Retained<NSMenuItem>>,
     overlay: RefCell<status_overlay::Overlay>,
@@ -204,7 +206,6 @@ struct Ivars {
     update: RefCell<update_ui::UpdateUi>,
     update_item: OnceCell<Retained<NSMenuItem>>,
     update_install_item: OnceCell<Retained<NSMenuItem>>,
-    update_auto_item: OnceCell<Retained<NSMenuItem>>,
     update_commit: RefCell<Option<std::process::ChildStdin>>,
     acceptance_stage: RefCell<Option<tempfile::TempDir>>,
     status_appearance: Cell<Option<StatusAppearance>>,
@@ -213,6 +214,7 @@ struct Ivars {
     file_page: OnceCell<file_transcription::Page>,
     history_page: OnceCell<Retained<recent_dictations::workbench::HistoryPage>>,
     source_page: OnceCell<Retained<source_page::Page>>,
+    diagnostics_page: OnceCell<Retained<diagnostics::Page>>,
     window: OnceCell<Retained<NSWindow>>,
     show_window_on_launch: Cell<bool>,
     show_models_on_launch: Cell<bool>,
@@ -608,8 +610,6 @@ define_class!(
         }
         #[unsafe(method(refreshVoicePortUpdate:))]
         fn refresh_voiceport_action(&self, _sender: Option<&AnyObject>) { self.start_update_check(true); }
-        #[unsafe(method(toggleAutoUpdate:))]
-        fn toggle_auto_update_action(&self, _sender: Option<&AnyObject>) { self.toggle_auto_update(); }
         #[unsafe(method(pollKeyboardDelivery:))]
         fn poll_keyboard_delivery(&self, timer: &NSTimer) {
             let iv = self.ivars();
@@ -797,30 +797,14 @@ impl Delegate {
         menu.addItem(&NSMenuItem::separatorItem(mtm));
         for (title, action, symbol) in [
             ("打开结果与设置…", sel!(showWindow:), "macwindow"),
-            ("音频文件转写…", sel!(showFileTranscription:), "waveform"),
-            (
-                "转写来源…",
-                sel!(showSources:),
-                "waveform.badge.magnifyingglass",
-            ),
-            (
-                "首次使用与自检…",
-                sel!(showFirstRunChecks:),
-                "checkmark.circle",
-            ),
-            ("语音模型…", sel!(manageModels:), "internaldrive"),
-            ("麦克风设置…", sel!(microphoneSettings:), "mic"),
             ("开始听写", sel!(toggle:), "mic"),
             ("复制最近听写", sel!(copyText:), "doc.on.doc"),
-            ("取消听写", sel!(cancel:), "xmark.circle"),
         ] {
             let item = self.menu_item(title, action, "");
             item.setImage(symbol_image(symbol, 15.).as_deref());
             menu.addItem(&item);
             if action == sel!(toggle:) {
                 let _ = self.ivars().menu_toggle.set(item);
-            } else if action == sel!(cancel:) {
-                let _ = self.ivars().menu_cancel.set(item);
             } else if action == sel!(copyText:) {
                 let _ = self.ivars().menu_copy.set(item);
             }
@@ -847,9 +831,6 @@ impl Delegate {
             install.setEnabled(false);
             menu.addItem(&install);
             let _ = self.ivars().update_install_item.set(install);
-            let automatic = self.menu_item("自动检查更新", sel!(toggleAutoUpdate:), "");
-            menu.addItem(&automatic);
-            let _ = self.ivars().update_auto_item.set(automatic);
         }
         menu.addItem(&NSMenuItem::separatorItem(mtm));
         menu.addItem(&self.menu_item(&format!("退出 {name}"), sel!(terminate:), ""));
@@ -1223,6 +1204,10 @@ impl Delegate {
         shell.mount(Page::Device, &device.view(), &device.tab_views());
         let (updates, keys) = self.build_update_page(frame);
         shell.mount(Page::Updates, &updates, &keys.each_ref().map(|key| &**key));
+        let diagnostics = iv
+            .diagnostics_page
+            .get_or_init(|| diagnostics::Page::build(self, frame));
+        shell.mount(Page::Diagnostics, diagnostics, &diagnostics.key_views());
         shell.select(Page::default());
         (window, shell)
     }
@@ -1274,6 +1259,9 @@ impl Delegate {
     }
     fn refresh(&self) {
         self.refresh_opened_update_page();
+        if let Some(diagnostics) = self.ivars().diagnostics_page.get() {
+            diagnostics.refresh_if_visible();
+        }
         let Ok(slot) = self.ivars().controller.try_borrow() else {
             return;
         };
@@ -1566,6 +1554,16 @@ pub fn run() {
             eprintln!("{error}");
             std::process::exit(1);
         }
+        return;
+    }
+    #[cfg(debug_assertions)]
+    if let [flag, directory] = arguments.as_slice()
+        && flag == "--device-fixture"
+    {
+        let mtm = MainThreadMarker::new().expect("fixture starts on the main thread");
+        objc2::rc::autoreleasepool(|_| {
+            microphone::fixture::run(mtm, std::path::Path::new(directory))
+        });
         return;
     }
     #[cfg(debug_assertions)]

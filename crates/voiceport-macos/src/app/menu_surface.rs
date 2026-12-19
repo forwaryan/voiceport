@@ -322,9 +322,6 @@ impl Delegate {
             set_menu_title(item, snapshot.toggle_title);
             set_menu_enabled(item, snapshot.can_toggle);
         }
-        if let Some(item) = iv.menu_cancel.get() {
-            set_menu_enabled(item, snapshot.can_cancel);
-        }
         if let Some(item) = iv.menu_copy.get() {
             set_menu_enabled(item, snapshot.can_copy);
         }
@@ -367,6 +364,39 @@ pub(super) fn isolated_recovery_regression(mtm: MainThreadMarker) {
 
     let d = Delegate::new(mtm);
     d.build_context_menu();
+    let menu = d.ivars().context_menu.get().unwrap();
+    let actions: Vec<_> = menu
+        .itemArray()
+        .iter()
+        .filter_map(|item| item.action())
+        .collect();
+    for removed in [
+        sel!(showFileTranscription:),
+        sel!(showSources:),
+        sel!(showFirstRunChecks:),
+        sel!(manageModels:),
+        sel!(microphoneSettings:),
+        sel!(cancel:),
+        sel!(toggleAutoUpdate:),
+    ] {
+        assert!(
+            !actions.contains(&removed),
+            "trimmed context menu still exposes a removed action"
+        );
+    }
+    for kept in [
+        sel!(showWindow:),
+        sel!(toggle:),
+        sel!(copyText:),
+        sel!(toggleDictationOverlay:),
+        sel!(updateVoicePort:),
+        sel!(terminate:),
+    ] {
+        assert!(
+            actions.contains(&kept),
+            "context menu is missing a core action"
+        );
+    }
     let mut rig = SyntheticDictations::new();
     let (generation, target) = rig.begin(true, true);
     target.borrow_mut().confirm = false;
@@ -375,7 +405,6 @@ pub(super) fn isolated_recovery_regression(mtm: MainThreadMarker) {
     d.ivars().context_menu_visible.set(true);
     d.prepare_context_menu();
     assert!(d.ivars().menu_recovery.borrow().is_none()); // Still awaiting readback.
-    let menu = d.ivars().context_menu.get().unwrap();
     let baseline_items = menu.numberOfItems();
     rig.controller = d.ivars().controller.take().unwrap();
     target.borrow_mut().failure = Some(Failure::FocusElementChanged);

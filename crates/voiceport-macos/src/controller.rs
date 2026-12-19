@@ -779,7 +779,7 @@ impl Controller {
     fn observe_shortcut_at(&self, now: Instant, display: impl FnOnce() -> bool) {
         if let Some(pin) = self.shortcut_focus.upgrade() {
             let mark = matches!(self.state.phase, Phase::Permissions | Phase::Recording)
-                && self.delivery.target_hint() == crate::status_overlay::TargetHint::Field;
+                && self.delivery.target_hint(false) == crate::status_overlay::TargetHint::Field;
             pin.observe(now, display(), mark);
         } else if let Some(watch) = &self.shortcut_watch {
             watch.observe(now, display());
@@ -846,7 +846,8 @@ impl Controller {
                 } else if pin.as_ref().is_some_and(|pin| pin.invalidated()) {
                     TargetHint::Unavailable
                 } else {
-                    self.delivery.target_hint()
+                    self.delivery
+                        .target_hint(snapshot.focus.is_some_and(|f| f.same_field))
                 });
             }
         }
@@ -1038,6 +1039,15 @@ impl Controller {
     }
 
     fn cancel_capture(&mut self, outcome: TraceOutcome) {
+        // An opening capture may still be blocked in the native input-node call.
+        // Cancel its activity and abandon the shared audio slot on drop so an
+        // early shortcut release, toggle stop or explicit cancel cannot pin the
+        // slot until the late worker returns; the late return is ignored.
+        if let Some(capture) = self.capture.as_mut()
+            && capture.opening()
+        {
+            capture.abandon();
+        }
         if self.capture.take().is_some() {
             self.seal_gui_capture(Some(CaptureDiagnostics::default()), outcome);
         }
@@ -2790,7 +2800,24 @@ impl Controller {
                 return;
             }
             if now >= capture.deadline {
-                let fault = self.note_audio_fault(None, AudioOutcome::Timeout);
+                // Record the input-node/opening fault before cancelling the
+                // worker, then let the dropped capture release the slot even if
+                // the native open is still blocked. Any late worker return
+                // therefore cannot overwrite the fault stage or skip a release
+                // record.
+                let fault = self
+                    .capture_trace
+                    .as_ref()
+                    .filter(|trace| self.state.accepts(trace.generation()))
+                    .map(|trace| trace.failure(None, AudioOutcome::Timeout));
+                if fault.is_some() {
+                    self.capture_failure_until = Some(Instant::now() + audio::WAIT);
+                }
+                capture.abandon();
+                #[cfg(debug_assertions)]
+                if let Some(backend) = &self.audio_lane.fixture {
+                    backend.after_timeout_abandon();
+                }
                 self.fail_start(
                     fault
                         .map_or(audio::START_TIMEOUT, |fault| fault.message)
@@ -2847,6 +2874,7 @@ impl Controller {
                 initial_frames,
                 meter,
             } if opening => {
+                capture.mark_started();
                 capture.initial_frames = initial_frames;
                 capture.meter = meter;
                 self.capture_route = Some(route);
@@ -3404,7 +3432,7 @@ impl Controller {
     fn update_paste_warning(&mut self) {
         if self.state.phase == Phase::Recording
             && self.message == crate::delivery::PASTE_RECORDING
-            && (self.delivery.target_hint() == crate::status_overlay::TargetHint::Unavailable
+            && (self.delivery.target_hint(false) == crate::status_overlay::TargetHint::Unavailable
                 || self
                     .shortcut_focus
                     .upgrade()
@@ -4150,6 +4178,169 @@ pub(crate) mod stop_failure_regression {
             assert!(visibility.observe(cancelled, enabled).is_none());
             assert!(visibility.observe(snapshot, enabled).is_none());
             assert_eq!((counts.get(), fixture.readback()), ((0, 0), initial));
+        }
+    }
+
+    fn shortcut_terminal_hint() {
+        use crate::delivery::AcceptanceFixture;
+        use crate::status_overlay::{CaptureStage, Stage, TargetHint, Visibility};
+        use std::{cell::Cell, rc::Rc};
+        use voiceport_control::DeliveryState;
+
+        let interval = Duration::from_millis(300);
+        for case in [
+            "editor",
+            "terminal",
+            "terminal-late",
+            "terminal-switched",
+            "clipboard",
+            "clipboard-late",
+            "clipboard-switched",
+            "clipboard-window",
+            "missing",
+        ] {
+            let clipboard = case.starts_with("clipboard");
+            let editor = case == "editor";
+            let app = ApplicationTarget {
+                pid: crate::acceptance::tests::preferences().orca_pid,
+                bundle: if clipboard {
+                    "com.example.Editor"
+                } else {
+                    crate::acceptance::ORCA
+                }
+                .into(),
+            };
+            let fixture = match case {
+                "clipboard-window" => AcceptanceFixture::missing_field(false, false),
+                _ if clipboard => AcceptanceFixture::compatible_receiver(),
+                _ => AcceptanceFixture::orca_receiver(!editor),
+            };
+            if editor {
+                fixture.field_bounds(100., 100., 400., 60.);
+            }
+            let late = case.ends_with("-late");
+            let preparing = late || case == "missing";
+            let has_field = !preparing && case != "clipboard-window";
+            fixture.show_field(has_field);
+            let before = fixture.readback();
+            let paste = Rc::new(Cell::new((0, 0)));
+            let mut c = Controller::new();
+            let (generation, _) = c
+                .prepare_gui_start(
+                    GuiStartOrigin::Shortcut(Some(&app)),
+                    None,
+                    |delivery, _, original| {
+                        fixture.begin_shortcut(delivery, original, paste.clone())
+                    },
+                    |_| None,
+                )
+                .unwrap();
+            assert_eq!(c.delivery.preparing_input(), preparing);
+            c.capture_started(generation, false, None, None);
+            let mut now = Instant::now();
+            c.observe_shortcut_at(now, || true);
+            let mut snapshot = c.overlay_snapshot();
+            if preparing {
+                assert_eq!(snapshot.hint, Some(TargetHint::Unconfirmed));
+                if late {
+                    fixture.show_field(true);
+                    now += interval;
+                    c.observe_shortcut_at(now, || true);
+                    assert_eq!(c.overlay_snapshot().hint, Some(TargetHint::Unconfirmed));
+                    c.poll_delivery();
+                    snapshot = c.overlay_snapshot();
+                    assert!(!c.delivery.preparing_input());
+                }
+            }
+            let hint = match case {
+                "editor" => TargetHint::Field,
+                "missing" | "clipboard-window" => TargetHint::Unconfirmed,
+                _ => TargetHint::Located,
+            };
+            assert_eq!(snapshot.hint, Some(hint), "{case}");
+            let focus = snapshot.focus.unwrap();
+            assert_eq!(focus.same_field, has_field || late);
+            assert_eq!(focus.field.is_some(), editor);
+            assert!(focus.caret.is_none());
+            if matches!(case, "terminal" | "clipboard") {
+                fixture.show_field(false);
+                now += interval;
+                c.observe_shortcut_at(now, || true);
+                assert_eq!(c.overlay_snapshot().hint, Some(TargetHint::Unconfirmed));
+                fixture.show_field(true);
+                now += interval;
+                c.observe_shortcut_at(now, || true);
+                assert_eq!(c.overlay_snapshot().hint, Some(TargetHint::Located));
+            }
+            if case.ends_with("-switched") {
+                let mut visibility = Visibility::default();
+                assert_eq!(
+                    visibility.observe(snapshot, true),
+                    Some(Stage::Capture(CaptureStage::Recording))
+                );
+                fixture.change_focus();
+                c.observe_shortcut_at(now + interval, || true);
+                assert!(visibility.observe(c.overlay_snapshot(), true).is_none());
+                fixture.show_field(true);
+                c.observe_shortcut_at(now + 2 * interval, || true);
+                assert!(c.overlay_snapshot().stage.is_none());
+                assert!(visibility.observe(snapshot, true).is_none());
+            }
+            assert_eq!(fixture.readback(), before);
+            assert!(c.state.transcribe());
+            c.active = Some(ActiveJob {
+                generation,
+                cancel: CancellationToken::new(),
+                custody: Custody::default(),
+                _recording: None,
+            });
+            let (jobs, _incoming) = mpsc::sync_channel(1);
+            let (outgoing, results) = mpsc::channel();
+            c.worker = Some(Worker { jobs, results });
+            outgoing
+                .send(Completion {
+                    generation,
+                    elapsed: None,
+                    result: Ok("测".into()),
+                })
+                .unwrap();
+            c.poll();
+            c.poll_delivery();
+            let receipt = c.delivery.receipt();
+            let (text, posts, clipboard_text) = fixture.readback();
+            assert_eq!(clipboard_text, before.2);
+            match case {
+                "terminal" | "terminal-late" => {
+                    assert_eq!(receipt.state, DeliveryState::Submitted);
+                    assert_eq!(receipt.submitted_operations, 1);
+                    assert_eq!(receipt.confirmed_operations, 0);
+                    assert_eq!((text, posts), (format!("{}测", before.0), 1));
+                    assert_eq!(paste.get(), (0, 0));
+                }
+                "clipboard" | "clipboard-late" | "clipboard-window" => {
+                    assert_eq!(receipt.state, DeliveryState::Submitted);
+                    assert_eq!(receipt.submitted_operations, 1);
+                    assert_eq!(receipt.confirmed_operations, 0);
+                    assert_eq!((text, posts), (before.0, 0));
+                    assert_eq!(paste.get(), (1, 1));
+                }
+                "editor" => {
+                    assert_eq!(receipt.state, DeliveryState::Confirmed);
+                    assert_eq!(receipt.confirmed_operations, 1);
+                    assert_eq!((text.as_str(), posts), ("测", 1));
+                    assert_eq!(paste.get(), (0, 0));
+                }
+                _ => {
+                    assert_eq!(receipt.submitted_operations, 0);
+                    assert_eq!((text, posts), (before.0, 0));
+                    assert_eq!(paste.get(), (0, 0));
+                }
+            }
+            assert!(
+                matches!(c.visible_transcript, Some(VisibleTranscript::Final(g)) if g == generation)
+            );
+            assert_eq!(c.transcript, "测");
+            println!("shortcut-terminal-hint: {case} passed");
         }
     }
 
@@ -5342,21 +5533,25 @@ pub(crate) mod stop_failure_regression {
         let receipt = c.gui_dictation_receipt().unwrap();
         assert_eq!(c.transcript, "Synthetic acceptance result");
         assert_eq!(receipt.transcription, TranscriptionState::Completed);
-        let (stage, state, expected_text) = match case {
+        let chunks = crate::delivery::model::unicode_chunks("Synthetic acceptance result");
+        let first_chunk = chunks[0];
+        let (stage, state, expected_text, posts) = match case {
             "stop-and-feedback" => (
                 None,
                 DeliveryState::Confirmed,
                 "Synthetic acceptance result",
+                chunks.len(),
             ),
             "key-before-write" | "click-before-write" => {
-                (Some("userInput"), DeliveryState::NotSent, "")
+                (Some("userInput"), DeliveryState::NotSent, "", 0)
             }
-            "focus-before-write" => (Some("focus"), DeliveryState::NotSent, ""),
-            "key-during-readback" => (Some("userInput"), DeliveryState::Uncertain, "S"),
-            "selection-during-readback" => (Some("ownership"), DeliveryState::Uncertain, "S"),
+            "focus-before-write" => (Some("focus"), DeliveryState::NotSent, "", 0),
+            "key-during-readback" => (Some("userInput"), DeliveryState::Uncertain, first_chunk, 1),
+            "selection-during-readback" => {
+                (Some("ownership"), DeliveryState::Uncertain, first_chunk, 1)
+            }
             _ => unreachable!(),
         };
-        let posts = expected_text.chars().count();
         let confirmations = if stage.is_none() { posts } else { 0 };
         assert_eq!(receipt.method.as_deref(), Some("keyboard_final"), "{case}");
         assert_eq!(receipt.failure_stage.as_deref(), stage, "{case}");
@@ -5469,7 +5664,9 @@ pub(crate) mod stop_failure_regression {
                         c.poll();
                         assert_eq!(field.borrow().writes.len(), expected_writes);
                         let next = c.poll_keyboard_delivery();
-                        if matches!(surface, Surface::WebRichText) && sample == "short" {
+                        if matches!(surface, Surface::WebRichText | Surface::OrcaComposer)
+                            && sample == "short"
+                        {
                             if expected_writes == 0 {
                                 assert!(matches!(next, KeyboardDeliveryPoll::ConfirmSingleChunk));
                             } else {
@@ -5761,6 +5958,7 @@ pub(crate) mod stop_failure_regression {
             "cli-session" => cli_start_stop_uses_pinned_policy_without_devices(),
             "orca-input-routes" => crate::delivery::AcceptanceFixture::verify_orca_routes(),
             "orca-long-dictation" => long_dictation(),
+            "shortcut-terminal-hint" => shortcut_terminal_hint(),
             "acceptance-start-stop" => {
                 for case in [
                     "stop-and-feedback",
@@ -5854,6 +6052,141 @@ pub(crate) mod tests {
             }
         }
     }
+    #[cfg(debug_assertions)]
+    #[test]
+    fn opening_cancel_stop_and_shortcut_release_slot_before_late_worker_returns() {
+        use crate::audio::capture_trace::Stage as AudioStage;
+        use crate::audio::devices::fixture::Backend;
+        use crate::storage::Storage;
+        use std::time::Duration;
+
+        fn wait(mut ready: impl FnMut() -> bool, case: &str) {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while !ready() {
+                assert!(Instant::now() < deadline, "{case}: synthetic deadline");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+
+        for case in ["cancel", "stop", "shortcut-release"] {
+            let root = tempfile::tempdir().unwrap();
+            let storage = Storage::at(root.path().canonicalize().unwrap().join("voiceport"));
+            let backend = Backend::new(storage);
+            let mut c = Controller::new();
+            c.automatic = false;
+            let _asr = c.install_audio_fixture(backend.clone());
+            let baseline = backend.references();
+
+            let old_open = backend.block_next_open();
+            assert!(
+                c.start_pinned(SessionSource::ChatGpt, "en".into(), false)
+                    .is_some()
+            );
+            wait(
+                || {
+                    c.poll_with_start_gate(|_| true);
+                    backend.counts().0 == 1
+                },
+                case,
+            );
+            assert_eq!(c.state.phase, Phase::Permissions, "{case}");
+            assert!(c.audio_input_busy() && c.opening_microphone(), "{case}");
+            let old_trace = c.current_capture_trace().unwrap().clone();
+            let old_generation = old_trace.generation();
+            match case {
+                "cancel" => c.cancel(),
+                "stop" => c.stop(),
+                "shortcut-release" => c.cancel_released_shortcut(),
+                _ => unreachable!(),
+            }
+            assert_eq!(c.state.phase, Phase::Idle, "{case}");
+            assert!(!c.audio_input_busy(), "{case}");
+            assert!(!c.opening_microphone(), "{case}");
+            assert!(c.audio_release_notice().is_none(), "{case}");
+            let snapshot = old_trace.snapshot();
+            assert!(!snapshot.lane_held, "{case}");
+            assert_eq!(snapshot.stage, AudioStage::Released, "{case}");
+            assert!(snapshot.fault.is_none(), "{case}");
+
+            // A microphone inventory operation can start before the old open returns.
+            let inventory = c.read_microphones().unwrap();
+            let inventory_deadline = Instant::now() + Duration::from_secs(3);
+            let devices = loop {
+                if let Some(result) = inventory.poll() {
+                    break result;
+                }
+                assert!(Instant::now() < inventory_deadline, "{case}");
+                std::thread::sleep(Duration::from_millis(2));
+            };
+            assert_eq!(devices.unwrap().len(), 2, "{case}");
+            wait(|| !c.audio_input_busy(), case);
+
+            // The next capture starts while the cancelled worker remains blocked.
+            let next_open = backend.block_next_open();
+            assert!(
+                c.start_pinned(SessionSource::ChatGpt, "en".into(), false)
+                    .is_some()
+            );
+            wait(
+                || {
+                    c.poll_with_start_gate(|_| true);
+                    backend.counts().0 == 2
+                },
+                case,
+            );
+            assert!(c.audio_input_busy(), "{case}");
+            let next_trace = c.current_capture_trace().unwrap().clone();
+            assert_ne!(next_trace.generation(), old_generation, "{case}");
+            wait(
+                || {
+                    c.poll_with_start_gate(|_| true);
+                    next_trace.snapshot().stage == AudioStage::InputNode
+                },
+                case,
+            );
+            let both_blocked = backend.references();
+            old_open.send(true).unwrap();
+            wait(|| backend.references() < both_blocked, case);
+            assert!(c.audio_input_busy(), "{case}");
+            assert!(c.opening_microphone(), "{case}");
+            assert_eq!(
+                c.current_capture_trace().unwrap().generation(),
+                next_trace.generation(),
+                "{case}"
+            );
+            assert_eq!(
+                c.current_capture_trace().unwrap().snapshot().stage,
+                AudioStage::InputNode,
+                "{case}"
+            );
+            let old_snapshot = old_trace.snapshot();
+            assert!(!old_snapshot.lane_held, "{case}");
+            assert_eq!(old_snapshot.stage, AudioStage::Released, "{case}");
+            assert!(old_snapshot.fault.is_none(), "{case}");
+
+            // Finish the next capture so no worker or shared slot remains.
+            next_open.send(true).unwrap();
+            wait(
+                || {
+                    c.poll_with_start_gate(|_| true);
+                    c.state.phase == Phase::Recording
+                },
+                case,
+            );
+            c.cancel();
+            wait(
+                || {
+                    c.poll_with_start_gate(|_| true);
+                    !c.audio_input_busy()
+                },
+                case,
+            );
+            wait(|| backend.references() <= baseline, case);
+            assert_eq!(backend.counts(), (2, 1, 1, 1), "{case}");
+            assert_eq!(c.state.phase, Phase::Idle, "{case}");
+        }
+    }
+
     fn disconnected_worker() -> Worker {
         let (jobs, incoming) = mpsc::sync_channel(1);
         let (outgoing, results) = mpsc::channel();

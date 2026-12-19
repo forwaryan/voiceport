@@ -17,7 +17,10 @@ impl Run {
             .permissions(fs::Permissions::from_mode(0o700))
             .tempdir_in("/private/tmp")
             .unwrap();
-        let journal = Journal::for_socket(&dir.path().join("control.sock"));
+        let journal = Journal::for_socket_in(
+            &dir.path().join("control.sock"),
+            &dir.path().join("diagnostics"),
+        );
         let trace = Arc::new(Trace::download(
             Some(journal.clone()),
             "1.0.0",
@@ -232,7 +235,7 @@ fn ui_sampling_races_the_same_download_without_losing_milestones() {
 #[test]
 fn busy_journal_does_not_hold_up_a_real_transfer() {
     let run = Run::new();
-    let lock = fs::File::open(run._dir.path().join("control.sock.update.lock")).unwrap();
+    let lock = fs::File::open(run.journal.lock_path()).unwrap();
     lock.try_lock().unwrap();
     let (tx, rx) = std::sync::mpsc::channel();
     thread::scope(|scope| {

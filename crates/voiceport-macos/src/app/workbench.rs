@@ -32,6 +32,7 @@ pub(super) enum Page {
     Sources,
     Device,
     Updates,
+    Diagnostics,
     Settings,
 }
 
@@ -70,6 +71,7 @@ impl Page {
             Self::Sources => language.text("转写来源", "Transcription Sources"),
             Self::Device => language.text("输入设备", "Input Device"),
             Self::Updates => language.text("软件更新", "Software Update"),
+            Self::Diagnostics => language.text("诊断记录", "Diagnostics"),
             Self::Settings => language.text("偏好设置", "Preferences"),
         }
     }
@@ -82,6 +84,7 @@ impl Page {
             Self::Sources => "sources",
             Self::Device => "device",
             Self::Updates => "updates",
+            Self::Diagnostics => "diagnostics",
             Self::Settings => "settings",
         }
     }
@@ -94,6 +97,7 @@ impl Page {
             Self::Sources => "square.stack",
             Self::Device => "mic",
             Self::Updates => "arrow.triangle.2.circlepath",
+            Self::Diagnostics => "stethoscope",
             Self::Settings => "gearshape",
         }
     }
@@ -114,7 +118,7 @@ impl Row {
     }
 }
 
-const ROWS: [Row; 10] = [
+const ROWS: [Row; 11] = [
     Row::Group("工作", "Work"),
     Row::Page(Page::Result),
     Row::Page(Page::History),
@@ -125,6 +129,7 @@ const ROWS: [Row; 10] = [
     Row::Page(Page::Settings),
     Row::Group("系统", "System"),
     Row::Page(Page::Updates),
+    Row::Page(Page::Diagnostics),
 ];
 
 fn row_at(index: isize) -> Option<Row> {

@@ -1,8 +1,10 @@
 //! One native audio operation at a time. AppKit owns only commands and plain
-//! replies. A blocked framework call keeps the slot until native teardown ends.
+//! replies. A blocked framework call normally keeps the slot until native
+//! teardown ends; an opening timeout, cancel or stop abandons the slot so the
+//! next operation can start while the orphaned worker's late return is ignored.
 use super::{
     CaptureMeter, EventSender, Recorder, Recovery,
-    capture_trace::{self, Stage, Trace},
+    capture_trace::{self, Outcome, Stage, Trace},
     devices,
 };
 use crate::{local_audio, storage::Recording};
@@ -31,14 +33,29 @@ pub(crate) struct Lane {
     pub(crate) fixture: Option<devices::fixture::Backend>,
 }
 
-struct Reservation(Arc<AtomicBool>, Option<Trace>);
-impl Drop for Reservation {
-    fn drop(&mut self) {
-        if let Some(trace) = &self.1 {
-            trace.release(&self.0);
-        } else {
-            self.0.store(false, Ordering::Release);
+#[derive(Clone)]
+pub(super) struct Reservation(Arc<ReservationState>);
+struct ReservationState {
+    reserved: Arc<AtomicBool>,
+    trace: Option<Trace>,
+    released: AtomicBool,
+}
+impl Reservation {
+    pub(super) fn release(&self) {
+        if self.0.released.swap(true, Ordering::AcqRel) {
+            return;
         }
+        if let Some(trace) = &self.0.trace {
+            trace.release(&self.0.reserved);
+        } else {
+            self.0.reserved.store(false, Ordering::Release);
+        }
+    }
+}
+struct ReservationGuard(Reservation);
+impl Drop for ReservationGuard {
+    fn drop(&mut self) {
+        self.0.release();
     }
 }
 
@@ -56,40 +73,48 @@ impl Lane {
     }
 
     pub(super) fn spawn(&self, run: impl FnOnce() + Send + 'static) -> Result<(), String> {
-        self.spawn_inner(None, run)
+        self.spawn_inner(None, run).map(|_| ())
     }
 
-    fn spawn_inner(
+    pub(super) fn spawn_inner(
         &self,
         trace: Option<Trace>,
         run: impl FnOnce() + Send + 'static,
-    ) -> Result<(), String> {
+    ) -> Result<Reservation, String> {
         if self.reserved.swap(true, Ordering::AcqRel) {
             return Err(AUDIO_BUSY.into());
         }
         if let Some(trace) = &trace {
             trace.reserve();
         }
-        let reservation = Reservation(self.reserved.clone(), trace);
+        let reservation = Reservation(Arc::new(ReservationState {
+            reserved: self.reserved.clone(),
+            trace,
+            released: AtomicBool::new(false),
+        }));
+        // The worker owns its guard; the caller receives a handle that can
+        // release the slot early without clearing a later reservation.
+        let guard = ReservationGuard(reservation.clone());
+        let worker_trace = reservation.0.trace.clone();
         #[cfg(debug_assertions)]
         let fixture = self.fixture.clone();
         std::thread::Builder::new()
             .name("voiceport-audio".into())
             .spawn(move || {
+                let _guard = guard;
                 #[cfg(debug_assertions)]
                 devices::fixture::set_current(fixture);
-                if let Some(trace) = &reservation.1 {
+                if let Some(trace) = &worker_trace {
                     trace.set_current();
                 }
                 objc2::rc::autoreleasepool(|_| {
                     run();
-                    if let Some(trace) = &reservation.1 {
+                    if let Some(trace) = &worker_trace {
                         trace.set_stage(Stage::Releasing);
                     }
                 });
-                drop(reservation);
             })
-            .map(|_| ()) // Dropping the handle never joins the native thread.
+            .map(|_| reservation) // Dropping the handle never joins the native thread.
             .map_err(|_| "无法启动音频线程，请重试。".into())
     }
 
@@ -230,6 +255,9 @@ pub(crate) struct Capture {
     pending_recording: Arc<Mutex<Option<Arc<Recording>>>>,
     checking: Arc<AtomicU64>,
     input_lost: Arc<AtomicBool>,
+    reservation: Reservation,
+    abandon: bool,
+    opening: bool,
 }
 
 impl Capture {
@@ -251,7 +279,7 @@ impl Capture {
             input_lost: input_lost.clone(),
         };
         let worker_recording = pending_recording.clone();
-        lane.spawn_inner(Some(trace.clone()), move || {
+        let reservation = lane.spawn_inner(Some(trace.clone()), move || {
             if let Err(error) = worker.run(start, deadline, &worker_recording, &trace)
                 && !worker.activity.cancelled()
             {
@@ -270,7 +298,28 @@ impl Capture {
             pending_recording,
             checking,
             input_lost,
+            reservation,
+            abandon: false,
+            opening: true,
         })
+    }
+
+    /// The opening deadline expired while the worker may still be blocked in a
+    /// native call. Cancel its activity now and release the shared slot when the
+    /// Controller drops this capture, so a late return cannot affect later work.
+    pub fn abandon(&mut self) {
+        self.abandon = true;
+        self.activity
+            .0
+            .store(Activity::CANCELLED, Ordering::Release);
+    }
+
+    pub fn opening(&self) -> bool {
+        self.opening
+    }
+
+    pub fn mark_started(&mut self) {
+        self.opening = false;
     }
 
     pub fn commit(&self) -> Result<(), String> {
@@ -366,6 +415,9 @@ impl Drop for Capture {
         {
             eprintln!("无法撤销未完成的录音缓存：{error}");
         }
+        if self.abandon {
+            self.reservation.release();
+        }
     }
 }
 
@@ -403,10 +455,13 @@ impl Worker {
             .map_err(|_| CANCELLED.into())
     }
 
-    fn check(&self, deadline: Instant) -> Result<(), String> {
+    fn check(&self, deadline: Instant, trace: &Trace) -> Result<(), String> {
         if !self.activity.accepting() {
             Err(CANCELLED.into())
         } else if Instant::now() >= deadline {
+            // Record the timeout while the native stage scope is still active,
+            // before this worker can enter its release path.
+            trace.failure(None, Outcome::Timeout);
             Err(START_TIMEOUT.into())
         } else {
             Ok(())
@@ -421,7 +476,7 @@ impl Worker {
         trace: &Trace,
     ) -> Result<(), String> {
         let push = |reply| self.replies.send(reply).map_err(|_| CANCELLED.to_owned());
-        let check = || self.check(deadline);
+        let check = || self.check(deadline, trace);
         check()?;
         let timer = super::StageTimer::start(Instant::now);
         let input = objc2::rc::autoreleasepool(|_| {
@@ -436,7 +491,10 @@ impl Worker {
                 .recv_timeout(deadline.saturating_duration_since(Instant::now()))
             {
                 Ok(Command::Commit) => check(),
-                Err(RecvTimeoutError::Timeout) => Err(START_TIMEOUT.into()),
+                Err(RecvTimeoutError::Timeout) => {
+                    trace.failure(None, Outcome::Timeout);
+                    Err(START_TIMEOUT.into())
+                }
                 _ => Err(CANCELLED.into()),
             }
         };
@@ -724,5 +782,95 @@ mod tests {
             }
         }
         assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    #[test]
+    fn worker_self_timeout_records_input_node_before_release() {
+        use super::*;
+        use crate::audio::capture_trace::{Journal, Origin};
+        use std::{fs, os::unix::fs::PermissionsExt};
+
+        let folder = tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir_in("/private/tmp")
+            .unwrap();
+        let root = folder.path().canonicalize().unwrap();
+        let backend =
+            devices::fixture::Backend::new(crate::storage::Storage::at(root.join("capture")));
+        let journal = Journal::for_socket(&root.join("control.sock"));
+        let trace = Trace::new(7, Origin::Shortcut, Some(journal.clone()));
+        let lane = Lane {
+            fixture: Some(backend.clone()),
+            ..Lane::default()
+        };
+        let baseline = backend.references();
+        let resume = backend.block_next_open();
+        let capture = Capture::begin(
+            &lane,
+            trace.clone(),
+            Start {
+                generation: 7,
+                events: mpsc::channel().0,
+                speech: false,
+                language: "en".into(),
+                preferred_uid: None,
+                local: None,
+            },
+        )
+        .unwrap();
+        let deadline = Instant::now() + WAIT;
+        while backend.counts().0 == 0 {
+            assert!(Instant::now() < deadline, "fixture did not block in open");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        while Instant::now() < capture.deadline + Duration::from_millis(20) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        resume.send(true).unwrap();
+        assert!(matches!(
+            capture.replies.recv_timeout(WAIT).unwrap(),
+            Reply::Failed(error) if error == START_TIMEOUT
+        ));
+        let exit_deadline = Instant::now() + WAIT;
+        while backend.references() > baseline {
+            assert!(
+                Instant::now() < exit_deadline,
+                "worker did not exit after timeout"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let snapshot = trace.snapshot();
+        assert!(!snapshot.lane_held);
+        assert_eq!(snapshot.stage, Stage::Released);
+        let fault = snapshot.fault.expect("self timeout must record a fault");
+        assert_eq!(
+            (fault.stage, fault.outcome),
+            (Stage::InputNode, Outcome::Timeout)
+        );
+        assert!(fault.message.contains("系统尚未返回输入节点"));
+        let rows: Vec<serde_json::Value> = fs::read_to_string(journal.path())
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(rows.len(), 2);
+        for (row, event, stage, held) in [
+            (&rows[0], "failure", "input_node", true),
+            (&rows[1], "released", "released", false),
+        ] {
+            assert_eq!(row["event"], event);
+            assert_eq!(row["stage"], stage);
+            assert_eq!(row["lane_held"], held);
+            assert_eq!(row["attempt"], snapshot.attempt.to_string());
+        }
+        assert_eq!(rows[0]["outcome"], "timeout");
+        assert_eq!(rows[1]["outcome"], "timeout");
+        assert!(rows[1]["elapsed_ms"].as_u64() >= rows[0]["elapsed_ms"].as_u64());
+        assert_eq!(backend.counts(), (1, 0, 0, 0));
+        drop(capture);
+        assert_eq!(
+            fs::read_to_string(journal.path()).unwrap().lines().count(),
+            2
+        );
     }
 }
