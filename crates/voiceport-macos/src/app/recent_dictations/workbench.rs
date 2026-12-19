@@ -2247,6 +2247,11 @@ impl HistoryPage {
 
     fn focus_panel_search(&self) {
         let controls = self.controls();
+        // Re-making the actively edited field first responder selects its
+        // whole query; keep the existing field editor untouched.
+        if controls.panel_search.currentEditor().is_some() {
+            return;
+        }
         if let Some(window) = self.window() {
             window.makeFirstResponder(Some(&*controls.panel_search));
         }

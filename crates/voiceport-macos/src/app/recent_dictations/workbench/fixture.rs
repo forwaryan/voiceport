@@ -3,6 +3,7 @@ use super::*;
 use crate::app::{quick_panel::fixture::capture_view, workbench::Page};
 use crate::controller::recent_dictations::fixture::SyntheticDictations;
 use objc2::AnyThread;
+use objc2_foundation::NSRange;
 use std::path::Path;
 
 fn with_controller<R>(
@@ -2062,6 +2063,55 @@ pub(in crate::app) fn run(mtm: MainThreadMarker, output: &Path) {
             controls.panel_search.currentEditor().is_some(),
             "Up must return focus to the panel search editor"
         );
+        // A row rebuild while the panel search is being edited must keep the
+        // field editor and its insertion point instead of selecting all text.
+        for ch in ["F", "i", "l", "t", "e", "r"] {
+            send_key(&window, 0, ch);
+        }
+        assert_eq!(controls.panel_search.stringValue().to_string(), "Filter");
+        let editor = controls
+            .panel_search
+            .currentEditor()
+            .expect("panel search field editor")
+            .downcast::<NSTextView>()
+            .expect("panel search editor is a text view");
+        assert_eq!(
+            NSTextInputClient::selectedRange(&*editor),
+            NSRange::new(6, 0)
+        );
+        let (edit_generation, _) = source.begin_in_application("com.example.FilterApp8", false);
+        source.finish(edit_generation, "搜索编辑态重建追加");
+        page.refresh(&source.controller);
+        assert_eq!(
+            page.ivars().open_panel.get(),
+            Some(FilterPanelKind::Application)
+        );
+        assert!(controls.panel_search.currentEditor().is_some());
+        let editor = controls
+            .panel_search
+            .currentEditor()
+            .expect("panel search field editor after rebuild")
+            .downcast::<NSTextView>()
+            .expect("panel search editor is a text view after rebuild");
+        assert_eq!(
+            NSTextInputClient::selectedRange(&*editor),
+            NSRange::new(6, 0),
+            "row rebuild must preserve the panel search insertion range"
+        );
+        assert!(
+            window
+                .firstResponder()
+                .is_some_and(|responder| responder.downcast::<NSWindow>().is_err()),
+            "row rebuild must keep the panel search editor"
+        );
+        send_key(&window, 0, "Z");
+        assert_eq!(
+            controls.panel_search.stringValue().to_string(),
+            "FilterZ",
+            "typing after a row rebuild must append to the query"
+        );
+        controls.panel_search.setStringValue(ns_string!(""));
+        apply_filter(&controls.panel_search);
     }
     with_controller(&owner, &mut source, || {
         let clip = controls.application_scroll.contentView();
@@ -2111,10 +2161,10 @@ pub(in crate::app) fn run(mtm: MainThreadMarker, output: &Path) {
             "第 1 / 1 页  ·  共 1 条"
         );
         click(&controls.application_chip);
-        assert_eq!(page.ivars().entries.borrow().len(), 11);
+        assert_eq!(page.ivars().entries.borrow().len(), 12);
         assert_eq!(
             controls.position.stringValue().to_string(),
-            "第 1 / 1 页  ·  共 11 条"
+            "第 1 / 1 页  ·  共 12 条"
         );
 
         // Real key events and first-responder paths operate the panel without a mouse.
@@ -2151,7 +2201,7 @@ pub(in crate::app) fn run(mtm: MainThreadMarker, output: &Path) {
         );
         assert!(page.has_focus(&controls.application_filter));
         click(&controls.application_chip);
-        assert_eq!(page.ivars().entries.borrow().len(), 11);
+        assert_eq!(page.ivars().entries.borrow().len(), 12);
 
         // Real Up/Down navigation between search and rows, and Escape back to the trigger.
         window.makeFirstResponder(None);
