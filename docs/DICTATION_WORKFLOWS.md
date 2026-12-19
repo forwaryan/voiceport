@@ -103,7 +103,7 @@ CARGO_TARGET_DIR="$PWD/.voiceport/target-workflow-review" cargo test --locked --
 |---|---|
 | 原生字段 | 一次范围替换和文字读回 |
 | 网页富文本 | Unicode 分段与写入后读回 |
-| Orca 编辑器形态 | 标量事件顺序，读回期间离焦停止余下片段 |
+| Orca 编辑器形态 | 每段最多 20 个 UTF-16 单元的分块事件顺序与逐段读回，读回期间离焦停止余下片段 |
 | Orca 终端形态 | 只追加，回执记录事件提交 |
 | 粘贴兼容形态 | 单次请求，回执记录事件提交 |
 

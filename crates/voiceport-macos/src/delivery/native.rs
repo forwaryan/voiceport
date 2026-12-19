@@ -17,6 +17,7 @@ use core_foundation::{
     base::{CFEqual, CFGetTypeID, CFRange, CFRelease, CFTypeID, CFTypeRef, TCFType},
     boolean::{CFBooleanGetTypeID, kCFBooleanTrue},
     dictionary::CFDictionary,
+    number::{CFNumber, CFNumberGetTypeID, CFNumberIsFloatType},
     string::{CFString, CFStringGetCharacters, CFStringGetLength, CFStringGetTypeID},
 };
 use objc2::{MainThreadMarker, rc::Retained, runtime::AnyObject};
@@ -316,6 +317,17 @@ pub(super) fn history_focus(
 
 /// Explicit diagnostic: reads only target metadata, never field text or permissions.
 pub(super) fn diagnose_input() -> serde_json::Value {
+    diagnose_input_impl(None)
+}
+
+/// Opt-in, content-free emptiness guard for controlled Orca write probes.
+/// Report only whether the focused value is empty (or only the supplied
+/// placeholder at caret 0/0) and AXNumberOfCharacters is integer zero.
+pub(super) fn diagnose_input_empty(placeholder: &str) -> serde_json::Value {
+    diagnose_input_impl(Some(placeholder))
+}
+
+fn diagnose_input_impl(placeholder: Option<&str>) -> serde_json::Value {
     let mut result = serde_json::json!({
         "mainThread": main_thread(), "accessibilityTrusted": trusted(),
         "secureInput": secure_input(),
@@ -332,7 +344,7 @@ pub(super) fn diagnose_input() -> serde_json::Value {
     };
     result["pid"] = pid.into();
     result["bundle"] = bundle.into();
-    inspect_focus(pid, result)
+    inspect_focus_with(pid, result, placeholder)
 }
 
 /// Explicit metadata-only inspection of a running application without activation.
@@ -351,7 +363,15 @@ pub(super) fn diagnose_application(pid: libc::pid_t) -> serde_json::Value {
     inspect_focus(pid, result)
 }
 
-fn inspect_focus(pid: libc::pid_t, mut result: serde_json::Value) -> serde_json::Value {
+fn inspect_focus(pid: libc::pid_t, result: serde_json::Value) -> serde_json::Value {
+    inspect_focus_with(pid, result, None)
+}
+
+fn inspect_focus_with(
+    pid: libc::pid_t,
+    mut result: serde_json::Value,
+    placeholder: Option<&str>,
+) -> serde_json::Value {
     let resolved = match focus::resolve(pid, None, None) {
         Ok(resolved) => resolved,
         Err(failure) => {
@@ -397,6 +417,78 @@ fn inspect_focus(pid: libc::pid_t, mut result: serde_json::Value) -> serde_json:
         Ok(value) => value.into(),
         Err(failure) => failure.message().into(),
     };
+    if let Some(placeholder) = placeholder {
+        if result["bundle"] == ORCA {
+            let empty = inspect_empty_target(&element, placeholder);
+            if let Some(object) = result.as_object_mut()
+                && let Some(fields) = empty.as_object()
+            {
+                object.extend(fields.clone());
+            }
+        } else {
+            result["empty"] = false.into();
+            result["emptyRefusal"] = "empty target guard requires Orca".into();
+        }
+    }
+    result
+}
+
+fn inspect_empty_target(element: &OwnedCf, placeholder: &str) -> serde_json::Value {
+    let mut result = serde_json::json!({
+        "AXValueEmpty": false, "AXValuePlaceholderOnly": false,
+        "AXSelectedTextRangeEmpty": false, "AXNumberOfCharactersZero": false,
+        "empty": false,
+    });
+    let text = match attribute(element.0, "AXValue") {
+        Ok(value) => match value.string(model::MAX_FIELD) {
+            Some(text) => text,
+            None => {
+                result["AXValueError"] = "invalid or oversized string".into();
+                return result;
+            }
+        },
+        Err(status) => {
+            result["AXValueError"] = status.into();
+            return result;
+        }
+    };
+    let selection = match attribute(element.0, "AXSelectedTextRange")
+        .map_err(|_| Failure::Selection)
+        .and_then(|value| selection_range(&value))
+    {
+        Ok(selection) => selection,
+        Err(failure) => {
+            result["AXSelectedTextRangeError"] = failure.message().into();
+            return result;
+        }
+    };
+    let character_count_zero = match attribute(element.0, "AXNumberOfCharacters") {
+        Ok(value) => {
+            let is_integer = unsafe {
+                CFGetTypeID(value.0) == CFNumberGetTypeID()
+                    && CFNumberIsFloatType(value.0.cast()) == 0
+            };
+            is_integer
+                && unsafe { CFNumber::wrap_under_get_rule(value.0.cast()).to_i64() == Some(0) }
+        }
+        Err(status) => {
+            result["AXNumberOfCharactersError"] = status.into();
+            false
+        }
+    };
+    let value_empty = text.is_empty();
+    let placeholder_only = placeholder_visible(&text, placeholder);
+    let selection_empty = selection
+        == (TextRange {
+            location: 0,
+            length: 0,
+        });
+    let empty = (value_empty || placeholder_only) && selection_empty && character_count_zero;
+    result["AXValueEmpty"] = value_empty.into();
+    result["AXValuePlaceholderOnly"] = placeholder_only.into();
+    result["AXSelectedTextRangeEmpty"] = selection_empty.into();
+    result["AXNumberOfCharactersZero"] = character_count_zero.into();
+    result["empty"] = empty.into();
     result
 }
 
@@ -593,7 +685,7 @@ pub(super) fn keyboard_pacing(
     }
     match (bundle, role) {
         (CODEX, _) => Some(KeyboardPacing::Chunked),
-        (ORCA, "AXTextArea") => Some(KeyboardPacing::Scalar),
+        (ORCA, "AXTextArea") => Some(KeyboardPacing::Chunked),
         (_, "AXTextField" | "AXTextArea" | "AXComboBox") if web => Some(KeyboardPacing::Chunked),
         _ => None,
     }
@@ -930,18 +1022,20 @@ fn captured_target(
             ),
         };
         match pacing {
-            Some(pacing) => Ok(Captured::Keyboard(
-                Box::new(KeyboardTarget::new(
-                    target,
-                    Some(route),
-                    if pacing == KeyboardPacing::Scalar {
-                        description
-                    } else {
-                        None
-                    },
-                )),
-                pacing,
-            )),
+            Some(pacing) => {
+                // Only Orca's AppEditor route exposes the composer placeholder
+                // in AXValue. WebEditor controls may use AXDescription as an
+                // ordinary label that happens to equal the draft text.
+                let placeholder = if route.target == DeliveryTarget::AppEditor {
+                    description
+                } else {
+                    None
+                };
+                Ok(Captured::Keyboard(
+                    Box::new(KeyboardTarget::new(target, Some(route), placeholder)),
+                    pacing,
+                ))
+            }
             None => Ok(Captured::Ordinary(Box::new(target))),
         }
     }
@@ -1930,7 +2024,7 @@ mod tests {
         );
         assert_eq!(
             keyboard_pacing(ORCA, "AXTextArea", false, false),
-            Some(KeyboardPacing::Scalar)
+            Some(KeyboardPacing::Chunked)
         );
         assert_eq!(keyboard_pacing(ORCA, "AXTextArea", true, false), None);
         assert_eq!(keyboard_pacing(ORCA, "AXTextField", false, false), None);
@@ -1959,7 +2053,7 @@ mod tests {
         assert_eq!(keyboard_pacing(ORCA, "AXTextArea", true, true), None);
         assert_eq!(
             keyboard_pacing(ORCA, "AXTextArea", false, true),
-            Some(KeyboardPacing::Scalar)
+            Some(KeyboardPacing::Chunked)
         );
         assert_eq!(
             keyboard_pacing(CODEX, "AXTextArea", false, true),

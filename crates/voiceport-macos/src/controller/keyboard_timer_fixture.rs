@@ -41,9 +41,9 @@ fn keyboard_timer_input_activity(mtm: MainThreadMarker) {
         bundle: crate::acceptance::ORCA.into(),
     };
     for (case, expected, state, text) in [
-        ("normal", (2, 2), DeliveryState::Confirmed, "A中"),
+        ("normal", (1, 1), DeliveryState::Confirmed, "A中"),
         ("pending-input", (0, 0), DeliveryState::NotSent, ""),
-        ("before-readback", (1, 0), DeliveryState::Uncertain, "A"),
+        ("before-readback", (1, 0), DeliveryState::Uncertain, "A中"),
     ] {
         let composer = AcceptanceFixture::new(prefs);
         let (_, _, clipboard) = composer.readback();
