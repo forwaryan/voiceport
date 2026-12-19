@@ -12,6 +12,8 @@ const WINDOW: i64 = 10;
 const OTHER_WINDOW: i64 = 11;
 const COMPOSER: i64 = 100;
 const OTHER_COMPOSER: i64 = 101;
+const PARAGRAPH: i64 = 102;
+const INLINE: i64 = 103;
 
 struct State {
     prefs: &'static Preferences,
@@ -39,6 +41,8 @@ struct State {
     role: &'static str,
     web: bool,
     dom_class: Option<&'static str>,
+    empty_paragraph_echo: bool,
+    move_focus_on_paragraph_read: Option<usize>,
     unreadable: Option<&'static str>,
     echo: bool,
     delayed_echo: Option<Snapshot>,
@@ -95,6 +99,8 @@ impl Fixture {
                 role: "AXTextArea",
                 web: true,
                 dom_class: None,
+                empty_paragraph_echo: false,
+                move_focus_on_paragraph_read: None,
                 unreadable: None,
                 echo: true,
                 delayed_echo: None,
@@ -425,6 +431,36 @@ pub(super) fn attribute(element: CFTypeRef, name: &str) -> Option<Result<OwnedCf
             )),
             (OTHER_COMPOSER, "AXIdentifier") => string("other-composer"),
             (COMPOSER | OTHER_COMPOSER, "AXRole") => string(state.role),
+            (COMPOSER, "AXChildren") if state.empty_paragraph_echo => {
+                owned(core_foundation::array::CFArray::from_CFTypes(&[
+                    CFNumber::from(PARAGRAPH),
+                ]))
+            }
+            (PARAGRAPH, "AXChildren") => {
+                if let Some(remaining) = &mut state.move_focus_on_paragraph_read {
+                    *remaining -= 1;
+                    if *remaining == 0 {
+                        state.move_focus_on_paragraph_read = None;
+                        state.focus = OTHER_COMPOSER;
+                    }
+                }
+                if state.text.is_empty() {
+                    owned(core_foundation::array::CFArray::<CFNumber>::from_CFTypes(
+                        &[],
+                    ))
+                } else {
+                    // A draft with real text or a newline exposes inline
+                    // content, unlike the empty Lexical paragraph.
+                    owned(core_foundation::array::CFArray::from_CFTypes(&[
+                        CFNumber::from(INLINE),
+                    ]))
+                }
+            }
+            (PARAGRAPH, "AXDOMClassList") => {
+                owned(core_foundation::array::CFArray::from_CFTypes(&[
+                    CFString::new("chat-input-paragraph"),
+                ]))
+            }
             (COMPOSER, "AXDOMClassList") => {
                 let Some(class) = state.dom_class else {
                     return Some(Err(AX_UNSUPPORTED));
@@ -445,6 +481,8 @@ pub(super) fn attribute(element: CFTypeRef, name: &str) -> Option<Result<OwnedCf
                     string("")
                 } else if let Some(snapshot) = &state.delayed_echo {
                     string(&snapshot.text)
+                } else if state.empty_paragraph_echo && state.text.is_empty() {
+                    string("\n")
                 } else {
                     string(&state.text)
                 }

@@ -114,7 +114,7 @@ impl Fixture {
     fn capture(&self, repaste: bool) -> Result<Captured, Failure> {
         captured_target(
             pid().unwrap(),
-            ORCA.into(),
+            bundle().into(),
             number(COMPOSER),
             UserMonitor::start(None, None)?,
             repaste,
@@ -941,8 +941,157 @@ impl Fixture {
             delivery.poll();
             assert_eq!(fixture.readback(), before_stop);
         }
+        Self::verify_mf_empty_paragraph();
         Self::verify_web_editor_label_not_placeholder();
         Self::verify_keyboard_torn_readback();
+    }
+
+    fn verify_mf_empty_paragraph() {
+        const BUNDLE: &str = "com.kuaishou.codeflicker.editor";
+        let route = DeliveryRoute {
+            target: DeliveryTarget::WebEditor,
+            basis: RouteBasis::WebAncestor,
+        };
+        // A real empty paragraph has no text in the receiver but AX reports
+        // a bare newline and an empty selection at offset zero. A genuine
+        // newline in a draft has no empty-paragraph structure and must remain.
+        for (bundle, draft, location, outcome) in [
+            (BUNDLE, "", 0, "confirmed"),
+            (BUNDLE, "\n", 0, "confirmed"),
+            (BUNDLE, "\n", 1, "confirmed"),
+            (BUNDLE, "草稿\n后缀", 2, "confirmed"),
+            (BUNDLE, "", 0, "changed"),
+            (BUNDLE, "", 0, "focus"),
+            (BUNDLE, "", 0, "preflight_focus"),
+            (BUNDLE, "", 0, "torn"),
+            (BUNDLE, "", 0, "no_echo"),
+            ("com.example.Editor", "", 0, "unmatched"),
+        ] {
+            let fixture = Self::field("编辑框", "AXTextArea", true, true);
+            let probes_structure = draft == "\n" && location == 0;
+            STATE.with_borrow_mut(|s| {
+                let state = s.as_mut().unwrap();
+                state.bundle = bundle;
+                state.text = draft.into();
+                state.selection.location = location;
+                state.empty_paragraph_echo = true;
+                state.focus_reads = probes_structure.then(Vec::new);
+            });
+            let text = "甲乙丙丁戊己庚辛壬癸".repeat(4) + "🙂";
+            let mut delivery = fixture.begin();
+            assert_eq!(delivery.method(), Some("keyboard_final"));
+            if outcome == "preflight_focus" {
+                // Enqueue check, poll pre-write check, replace check, then the
+                // final snapshot before posting. Move focus during that read.
+                STATE.with_borrow_mut(|s| {
+                    s.as_mut().unwrap().move_focus_on_paragraph_read = Some(4)
+                });
+            }
+            delivery.deliver(&text, true);
+            if probes_structure {
+                let reads = fixture.take_focus_reads();
+                assert!(
+                    reads.iter().any(|name| name == "AXDOMClassList"),
+                    "real newline draft must reach the paragraph structure check: {reads:?}"
+                );
+            }
+            assert_eq!(
+                fixture.readback().1,
+                usize::from(outcome != "preflight_focus")
+            );
+            match outcome {
+                "changed" => STATE.with_borrow_mut(|s| s.as_mut().unwrap().text.insert(0, '改')),
+                "focus" => fixture.change_focus(),
+                "no_echo" => {
+                    STATE.with_borrow_mut(|s| {
+                        s.as_mut().unwrap().delayed_echo = Some(Snapshot {
+                            text: "\n".into(),
+                            selection: EMPTY_CARET,
+                        })
+                    });
+                    delivery.poll();
+                    assert!(delivery.has_pending());
+                    std::thread::sleep(READBACK_TIMEOUT);
+                }
+                "torn" => {
+                    fixture.stale_text_once("\n");
+                    delivery.poll();
+                    assert!(delivery.has_pending());
+                    assert_eq!(
+                        (
+                            fixture.readback().1,
+                            delivery.receipt().confirmed_operations
+                        ),
+                        (1, 0)
+                    );
+                }
+                _ => {}
+            }
+            for _ in 0..4 {
+                delivery.poll();
+            }
+            let receipt = delivery.receipt();
+            let (received, posts, clipboard) = fixture.readback();
+            assert_eq!(clipboard, "untouched fixture clipboard");
+            if matches!(outcome, "confirmed" | "torn") {
+                observations::check_final(&delivery, route, &text, true);
+                let (left, right) = draft.split_at(
+                    model::byte_range(
+                        draft,
+                        TextRange {
+                            location,
+                            length: 0,
+                        },
+                    )
+                    .unwrap()
+                    .start,
+                );
+                assert_eq!(received, format!("{left}{text}{right}"), "{draft:?}");
+                assert_eq!(
+                    (
+                        posts,
+                        receipt.submitted_operations,
+                        receipt.confirmed_operations
+                    ),
+                    (3, 3, 3)
+                );
+            } else {
+                let queued = usize::from(outcome != "preflight_focus");
+                assert_eq!(
+                    receipt.state,
+                    if queued == 0 {
+                        DeliveryState::NotSent
+                    } else {
+                        DeliveryState::Uncertain
+                    },
+                    "{outcome}"
+                );
+                assert!(receipt.stopped && !delivery.has_pending());
+                assert_eq!(
+                    (
+                        posts,
+                        receipt.submitted_operations,
+                        receipt.confirmed_operations
+                    ),
+                    (queued, queued, 0)
+                );
+                assert_eq!(
+                    delivery.trace_observation().guard,
+                    Some(match outcome {
+                        "focus" | "preflight_focus" => DeliveryGuard::FocusElementChanged,
+                        "no_echo" => DeliveryGuard::Readback,
+                        _ => DeliveryGuard::Ownership,
+                    })
+                );
+            }
+            // Even if AX catches up after a timeout, this delivery stays stopped.
+            if outcome == "no_echo" {
+                STATE.with_borrow_mut(|s| s.as_mut().unwrap().delayed_echo = None);
+            }
+            delivery.deliver(&text, true);
+            delivery.poll();
+            assert_eq!(fixture.readback().1, posts);
+        }
     }
 
     fn verify_web_editor_label_not_placeholder() {
