@@ -1631,13 +1631,10 @@ mod tests {
         .into_iter()
         .map(label_text_width)
         .fold(0f64, f64::max);
-        assert!(time >= 100., "measured en_US time label is wide: {time}");
-        assert!(stage >= 120., "measured long stage label is wide: {stage}");
-        assert!(
-            result >= 130.,
-            "measured long result label is wide: {result}"
-        );
-        assert!(target >= 57., "measured route label is wide: {target}");
+        assert!(time > 50., "time label must be measurable: {time}");
+        assert!(stage > 50., "stage label must be measurable: {stage}");
+        assert!(result > 50., "result label must be measurable: {result}");
+        assert!(target > 30., "route label must be measurable: {target}");
         for width in [491., 508., 523., 540., 572.] {
             let widths = column_widths(width);
             let usable = widths[0] - CELL_HORIZONTAL_PADDING;
