@@ -42,6 +42,7 @@ struct State {
     unreadable: Option<&'static str>,
     echo: bool,
     delayed_echo: Option<Snapshot>,
+    stale_text_once: Option<String>,
     focus_error: Option<i32>,
     drop_post: Option<usize>,
     move_window_after_read: Option<usize>,
@@ -97,6 +98,7 @@ impl Fixture {
                 unreadable: None,
                 echo: true,
                 delayed_echo: None,
+                stale_text_once: None,
                 focus_error: None,
                 drop_post: None,
                 move_window_after_read: None,
@@ -173,6 +175,12 @@ impl Fixture {
             let state = slot.as_mut().unwrap();
             assert_eq!(state.posts, 0);
             state.after_first_post = Some(action);
+        });
+    }
+
+    pub(crate) fn stale_text_once(&self, text: &str) {
+        STATE.with_borrow_mut(|slot| {
+            slot.as_mut().unwrap().stale_text_once = Some(text.to_owned());
         });
     }
 
@@ -431,13 +439,15 @@ pub(super) fn attribute(element: CFTypeRef, name: &str) -> Option<Result<OwnedCf
             }
             (COMPOSER | OTHER_COMPOSER, "AXValue") => {
                 state.body_reads += 1;
-                string(if !state.echo {
-                    ""
+                if let Some(text) = state.stale_text_once.take() {
+                    string(&text)
+                } else if !state.echo {
+                    string("")
                 } else if let Some(snapshot) = &state.delayed_echo {
-                    &snapshot.text
+                    string(&snapshot.text)
                 } else {
-                    &state.text
-                })
+                    string(&state.text)
+                }
             }
             (COMPOSER | OTHER_COMPOSER, "AXSelectedTextRange") if !state.echo => {
                 NativeTarget::selection_value(TextRange {
