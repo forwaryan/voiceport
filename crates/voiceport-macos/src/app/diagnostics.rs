@@ -10,6 +10,9 @@ use voiceport_control::trace::{
 };
 
 const MAX_ROWS: usize = 200;
+const CELL_HORIZONTAL_INSET: f64 = 2.;
+const CELL_HORIZONTAL_PADDING: f64 = CELL_HORIZONTAL_INSET * 2.;
+const LABEL_FONT_SIZE: f64 = 11.;
 const REFRESH_INTERVAL: Duration = Duration::from_secs(1);
 
 struct TableIvars {
@@ -62,8 +65,13 @@ define_class!(
                 );
                 let title = NSString::from_str(&text);
                 let label = NSTextField::labelWithString(&title, self.mtm());
-                label.setFrame(rect(4., 3., column.width() - 8., 20.));
-                label.setFont(Some(&NSFont::systemFontOfSize(11.)));
+                label.setFrame(rect(
+                    CELL_HORIZONTAL_INSET,
+                    3.,
+                    column.width() - CELL_HORIZONTAL_PADDING,
+                    20.,
+                ));
+                label.setFont(Some(&NSFont::systemFontOfSize(LABEL_FONT_SIZE)));
                 label.setLineBreakMode(if middle {
                     NSLineBreakMode::ByTruncatingMiddle
                 } else {
@@ -114,12 +122,13 @@ impl TraceTable {
         table.setColumnAutoresizingStyle(NSTableViewColumnAutoresizingStyle::NoColumnAutoresizing);
         table.setAccessibilityIdentifier(Some(ns_string!("voiceport.diagnostics.table")));
         table.setAccessibilityLabel(Some(ns_string!("本地 Trace 记录")));
+        let [time, trace, stage, result, target] = column_widths(width);
         let columns = [
-            ("time", "时间", 86.),
-            ("trace", "Trace ID", width - 86. - 104. - 100. - 44.),
-            ("stage", "类型 / 阶段", 104.),
-            ("result", "结果 / 原因", 100.),
-            ("target", "目标 / 路由", 44.),
+            ("time", "时间", time),
+            ("trace", "Trace ID", trace),
+            ("stage", "类型 / 阶段", stage),
+            ("result", "结果 / 原因", result),
+            ("target", "目标 / 路由", target),
         ];
         for (id, title, column_width) in columns {
             let column = NSTableColumn::initWithIdentifier(
@@ -127,6 +136,7 @@ impl TraceTable {
                 &NSString::from_str(id),
             );
             column.setTitle(&NSString::from_str(title));
+            column.setMinWidth(0.);
             column.setWidth(column_width);
             column.setEditable(false);
             table.addTableColumn(&column);
@@ -146,6 +156,9 @@ impl TraceTable {
         self.ivars().replacing.set(true);
         self.ivars().rows.replace(rows);
         self.reloadData();
+        if let Some(owner) = self.ivars().owner.load() {
+            owner.reflow_columns();
+        }
         self.ivars().reloads.set(self.ivars().reloads.get() + 1);
         let restored = selected.and_then(|trace_id| {
             self.ivars()
@@ -182,8 +195,52 @@ impl TraceTable {
     }
 }
 
+struct ScrollIvars {
+    owner: Weak<Page>,
+}
+
+define_class!(
+    #[unsafe(super = NSScrollView)]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = ScrollIvars]
+    struct TraceScroll;
+    unsafe impl NSObjectProtocol for TraceScroll {}
+
+    impl TraceScroll {
+        #[unsafe(method(tile))]
+        fn tile(&self) {
+            let _: () = unsafe { msg_send![super(self), tile] };
+            if let Some(owner) = self.ivars().owner.load() {
+                owner.fit_columns_to_visible_width();
+            }
+        }
+
+        #[unsafe(method(layout))]
+        fn layout(&self) {
+            let _: () = unsafe { msg_send![super(self), layout] };
+            if let Some(owner) = self.ivars().owner.load() {
+                owner.fit_columns_to_visible_width();
+            }
+        }
+    }
+);
+
+impl TraceScroll {
+    fn new(mtm: MainThreadMarker, frame: NSRect, owner: &Page) -> Retained<Self> {
+        let scroll = Self::alloc(mtm).set_ivars(ScrollIvars {
+            owner: Weak::from_retained(&owner.retain()),
+        });
+        unsafe { msg_send![super(scroll), initWithFrame: frame] }
+    }
+
+    fn reflow(&self) {
+        let _: () = unsafe { msg_send![self, tile] };
+    }
+}
+
 struct Controls {
     table: Retained<TraceTable>,
+    scroll: Retained<TraceScroll>,
     empty: Retained<NSTextField>,
     notice: Retained<NSTextField>,
     path: Retained<NSTextField>,
@@ -201,6 +258,7 @@ pub(super) struct PageIvars {
     errors_only: Cell<bool>,
     last_refresh: Cell<Option<Instant>>,
     last_error: RefCell<Option<&'static str>>,
+    fitting: Cell<bool>,
     #[cfg(debug_assertions)]
     fixture_open: Cell<bool>,
     #[cfg(debug_assertions)]
@@ -289,6 +347,7 @@ impl Page {
             errors_only: Cell::new(false),
             last_refresh: Cell::new(None),
             last_error: RefCell::new(None),
+            fitting: Cell::new(false),
             #[cfg(debug_assertions)]
             fixture_open: Cell::new(false),
             #[cfg(debug_assertions)]
@@ -369,16 +428,17 @@ impl Page {
         feedback.setAutoresizingMask(top | wide);
         feedback.setAccessibilityIdentifier(Some(ns_string!("voiceport.diagnostics.feedback")));
 
-        let table = TraceTable::new(mtm, width - 32., &page);
-        let scroll = NSScrollView::initWithFrame(
-            NSScrollView::alloc(mtm),
+        let scroll = TraceScroll::new(
+            mtm,
             rect(16., 28., width - 32., (height - 124.).max(1.)),
+            &page,
         );
         scroll.setAutoresizingMask(wide | NSAutoresizingMaskOptions::ViewHeightSizable);
         scroll.setHasVerticalScroller(true);
         scroll.setHasHorizontalScroller(false);
         scroll.setAutohidesScrollers(true);
         scroll.setDrawsBackground(false);
+        let table = TraceTable::new(mtm, scroll.contentSize().width, &page);
         scroll.setDocumentView(Some(&table));
         scroll.setAccessibilityIdentifier(Some(ns_string!("voiceport.diagnostics.scroll")));
         page.addSubview(&scroll);
@@ -403,6 +463,7 @@ impl Page {
 
         let _ = page.ivars().controls.set(Controls {
             table,
+            scroll,
             empty,
             notice,
             path,
@@ -412,6 +473,7 @@ impl Page {
             copy,
             open,
         });
+        page.fit_columns_to_visible_width();
         page.render();
         page
     }
@@ -541,6 +603,64 @@ impl Page {
     fn controls(&self) -> &Controls {
         self.ivars().controls.get().expect("diagnostics controls")
     }
+
+    fn reflow_columns(&self) {
+        if let Some(controls) = self.ivars().controls.get() {
+            controls.scroll.reflow();
+        }
+        self.fit_columns_to_visible_width();
+    }
+
+    fn fit_columns_to_visible_width(&self) {
+        let Some(controls) = self.ivars().controls.get() else {
+            return;
+        };
+        if self.ivars().fitting.replace(true) {
+            return;
+        }
+        let width = controls.scroll.contentSize().width.max(0.);
+        let widths = column_widths(width);
+        let columns = controls.table.tableColumns();
+        let mut changed = (controls.table.frame().size.width - width).abs() > 0.01;
+        for (column, column_width) in columns.iter().zip(widths) {
+            if (column.width() - column_width).abs() > 0.01 {
+                column.setWidth(column_width);
+                changed = true;
+            }
+        }
+        if changed {
+            let frame = controls.table.frame();
+            controls
+                .table
+                .setFrameSize(NSSize::new(width, frame.size.height));
+        }
+        self.ivars().fitting.set(false);
+    }
+}
+
+fn column_widths(width: f64) -> [f64; 5] {
+    const TIME: f64 = 114.;
+    const STAGE: f64 = 132.;
+    const RESULT: f64 = 143.;
+    const TARGET: f64 = 69.;
+    const MIN_TRACE: f64 = 32.;
+    let width = width.max(0.);
+    let fixed = TIME + STAGE + RESULT + TARGET;
+    let trace = (width - fixed).max(MIN_TRACE);
+    let widths = [TIME, trace, STAGE, RESULT, TARGET];
+    let total: f64 = widths.iter().sum();
+    if total <= width {
+        return widths;
+    }
+    // Narrow widths shrink proportionally, with the last column absorbing the
+    // floating point remainder so the columns never exceed the visible width.
+    let scale = width / total;
+    let time = TIME * scale;
+    let trace = trace * scale;
+    let stage = STAGE * scale;
+    let result = RESULT * scale;
+    let target = (width - time - trace - stage - result).max(0.);
+    [time, trace, stage, result, target]
 }
 
 fn select_rows(entries: &[Entry], errors_only: bool) -> (Vec<Entry>, bool) {
@@ -826,6 +946,105 @@ fn target_label(target: Option<&str>) -> String {
 }
 
 #[cfg(debug_assertions)]
+fn assert_table_layout(controls: &Controls, context: &str) {
+    let columns = controls.table.tableColumns();
+    let total: f64 = columns.iter().map(|column| column.width()).sum();
+    let visible = controls.scroll.contentSize().width;
+    let table_width = controls.table.frame().size.width;
+    let clip_width = controls.scroll.contentView().frame().size.width;
+    assert!(
+        (total - visible).abs() < 0.05,
+        "{context}: column total {total} must match visible content width {visible}"
+    );
+    assert!(
+        (table_width - visible).abs() < 0.05,
+        "{context}: table width {table_width} must match visible content width {visible}"
+    );
+    assert!(
+        (clip_width - visible).abs() < 0.05,
+        "{context}: clip width {clip_width} must match visible content width {visible}"
+    );
+    assert!(
+        total <= visible + 0.05,
+        "{context}: column total {total} overflows visible content width {visible}"
+    );
+    let visible_rect = controls.scroll.documentVisibleRect();
+    assert!(
+        visible_rect.origin.x.abs() < 0.05,
+        "{context}: unexpected horizontal offset {}",
+        visible_rect.origin.x
+    );
+    assert!(
+        visible_rect.size.width <= visible + 0.05,
+        "{context}: visible rect width {} exceeds content width {visible}",
+        visible_rect.size.width
+    );
+}
+
+#[cfg(debug_assertions)]
+fn tile_scroll(scroll: &TraceScroll) {
+    scroll.reflow();
+}
+
+#[cfg(debug_assertions)]
+fn native_label_cell_width(mtm: MainThreadMarker, text: &str) -> f64 {
+    let label = NSTextField::labelWithString(&NSString::from_str(text), mtm);
+    label.setFont(Some(&NSFont::systemFontOfSize(LABEL_FONT_SIZE)));
+    label.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
+    label.setMaximumNumberOfLines(1);
+    label.cell().expect("native label cell").cellSize().width
+}
+
+#[cfg(debug_assertions)]
+fn assert_native_labels_fit_cells(mtm: MainThreadMarker, controls: &Controls, context: &str) {
+    let widths = column_widths(controls.scroll.contentSize().width.max(0.));
+    let samples: [(usize, &[&str]); 4] = [
+        (
+            0,
+            &[
+                "2026/10/30 22:49",
+                "10/30/26, 10:49 AM",
+                "12/19/26, 10:00 AM",
+                "12/19/26, 10:14 PM",
+            ],
+        ),
+        (2, &["更新检查 · 取消自动安装", "更新下载 · 取消自动安装"]),
+        (
+            3,
+            &[
+                "结果不明 · 焦点读取未完成",
+                "部分投递 · 焦点读取未完成",
+                "失败 · 安装身份复核失败",
+            ],
+        ),
+        (4, &["GitHub CLI", "网页输入框", "应用编辑区"]),
+    ];
+    for (column, texts) in samples {
+        let frame = widths[column] - CELL_HORIZONTAL_PADDING;
+        for text in texts {
+            let cell = native_label_cell_width(mtm, text);
+            assert!(
+                cell <= frame,
+                "{context}: {text:?} native cell width {cell} exceeds label frame {frame} in column {column}"
+            );
+        }
+    }
+}
+
+#[cfg(debug_assertions)]
+fn assert_table_layout_in_scroller_styles(controls: &Controls, context: &str) {
+    let original = controls.scroll.scrollerStyle();
+    for style in [NSScrollerStyle::Overlay, NSScrollerStyle::Legacy] {
+        controls.scroll.setScrollerStyle(style);
+        tile_scroll(&controls.scroll);
+        assert_table_layout(controls, &format!("{context} scrollerStyle={style:?}"));
+    }
+    controls.scroll.setScrollerStyle(original);
+    tile_scroll(&controls.scroll);
+    assert_table_layout(controls, &format!("{context} restored scrollerStyle"));
+}
+
+#[cfg(debug_assertions)]
 pub(in crate::app) fn fixture_verify(owner: &Delegate, socket: &std::path::Path) {
     assert!(
         owner.ivars().latest_output_fixture.get().is_some(),
@@ -861,10 +1080,8 @@ pub(in crate::app) fn fixture_verify(owner: &Delegate, socket: &std::path::Path)
             "diagnostics button target must be Page"
         );
     }
-    let columns = controls.table.tableColumns();
-    let total: f64 = columns.iter().map(|column| column.width()).sum();
-    assert_eq!(total, controls.table.frame().size.width);
-    assert_eq!(total, page.bounds().size.width - 32.);
+    assert_table_layout(controls, "fixture initial");
+    assert!(controls.table.frame().size.width <= page.bounds().size.width - 32.);
 
     // A hidden workbench window must skip the periodic refresh.
     page.ivars().last_refresh.set(None);
@@ -1033,8 +1250,10 @@ pub(in crate::app) fn fixture_verify(owner: &Delegate, socket: &std::path::Path)
         "{notice}"
     );
     assert!(controls.empty.isHidden());
+    assert_table_layout(controls, "fixture MAX_ROWS rows");
+    assert_table_layout_in_scroller_styles(controls, "fixture MAX_ROWS rows");
     println!(
-        "PASS diagnostics page: Page button targets, hidden-window refresh skip, {MAX_ROWS}-row truncation, errors filter, Trace ID selection restore, copy and open directory"
+        "PASS diagnostics page: Page button targets, hidden-window refresh skip, {MAX_ROWS}-row truncation, scroller-style layout fit, errors filter, Trace ID selection restore, copy and open directory"
     );
 }
 
@@ -1061,10 +1280,10 @@ pub(in crate::app) fn isolated_regression(mtm: MainThreadMarker) {
             "diagnostics button target must be Page"
         );
     }
-    let columns = page.controls().table.tableColumns();
-    let total: f64 = columns.iter().map(|column| column.width()).sum();
-    assert_eq!(total, page.controls().table.frame().size.width);
-    assert_eq!(total, bounds.size.width - 32.);
+    let initial_style = page.controls().scroll.scrollerStyle();
+    let original_scroll_frame = page.controls().scroll.frame();
+    assert_table_layout(page.controls(), "isolated initial");
+    assert!(page.controls().table.frame().size.width <= bounds.size.width - 32.);
     page.ivars().last_refresh.set(None);
     page.refresh_if_visible();
     assert!(page.ivars().last_refresh.get().is_none());
@@ -1139,14 +1358,108 @@ pub(in crate::app) fn isolated_regression(mtm: MainThreadMarker) {
     assert_eq!(table.numberOfRows(), 1);
     assert_eq!(table.selectedRow(), -1);
     assert!(!page.controls().copy.isEnabled());
+
+    page.controls().filter.selectItemAtIndex(0);
+    page.apply_filter(false);
+    // Many rows show the vertical scroller; the columns must follow every
+    // visible-content width change, including scroller style switches.
+    let many: Vec<Entry> = (0..120)
+        .map(|index| entry(1_000 + index as u128, 1_000 + index as u64, index % 9 == 0))
+        .collect();
+    set_entries(many.clone());
+    assert_eq!(table.numberOfRows(), 120);
+    assert_table_layout(page.controls(), "isolated 120 rows");
+    assert_native_labels_fit_cells(mtm, page.controls(), "isolated 120 rows");
+    assert_table_layout_in_scroller_styles(page.controls(), "isolated 120 rows");
+    for style in [NSScrollerStyle::Overlay, NSScrollerStyle::Legacy] {
+        page.controls().scroll.setScrollerStyle(style);
+        tile_scroll(&page.controls().scroll);
+        assert_table_layout(
+            page.controls(),
+            &format!("isolated 120 rows style={style:?}"),
+        );
+        assert_native_labels_fit_cells(
+            mtm,
+            page.controls(),
+            &format!("isolated 120 rows style={style:?}"),
+        );
+        table.selectRowIndexes_byExtendingSelection(&NSIndexSet::indexSetWithIndex(80), false);
+        table.scrollRowToVisible(80);
+        assert_eq!(
+            page.controls().scroll.documentVisibleRect().origin.x,
+            0.,
+            "scrolling a row must not shift horizontally with style={style:?}"
+        );
+        table.scrollRowToVisible(0);
+        assert_eq!(page.controls().scroll.documentVisibleRect().origin.x, 0.);
+        assert_table_layout(
+            page.controls(),
+            &format!("isolated 120 rows scrolled style={style:?}"),
+        );
+    }
+    page.controls().scroll.setScrollerStyle(initial_style);
+    tile_scroll(&page.controls().scroll);
+    set_entries(vec![a.clone(), b.clone(), c.clone()]);
+    assert_eq!(table.numberOfRows(), 3);
+    assert_table_layout(page.controls(), "isolated rows hidden scroller");
+    assert_table_layout_in_scroller_styles(page.controls(), "isolated rows hidden scroller");
+    set_entries(many);
+    assert_eq!(table.numberOfRows(), 120);
+    assert_table_layout(page.controls(), "isolated rows shown again");
+    assert_native_labels_fit_cells(mtm, page.controls(), "isolated rows shown again");
+
+    // Extremely narrow scroll views must still converge without hitting the
+    // default 10pt NSTableColumn minimum width.
+    page.controls()
+        .scroll
+        .setScrollerStyle(NSScrollerStyle::Overlay);
+    page.controls()
+        .scroll
+        .setFrameSize(NSSize::new(100., original_scroll_frame.size.height));
+    tile_scroll(&page.controls().scroll);
+    assert_table_layout(page.controls(), "isolated narrow 100pt");
+    let narrow_widths: Vec<f64> = page
+        .controls()
+        .table
+        .tableColumns()
+        .iter()
+        .map(|column| column.width())
+        .collect();
+    assert!(
+        narrow_widths.iter().any(|width| *width < 10.),
+        "narrow view exercises the disabled column minimum: {narrow_widths:?}"
+    );
+    tile_scroll(&page.controls().scroll);
+    let repeated_widths: Vec<f64> = page
+        .controls()
+        .table
+        .tableColumns()
+        .iter()
+        .map(|column| column.width())
+        .collect();
+    for (before, after) in narrow_widths.iter().zip(&repeated_widths) {
+        assert!(
+            (before - after).abs() < 0.01,
+            "narrow column widths must converge: {narrow_widths:?} vs {repeated_widths:?}"
+        );
+    }
+    page.controls()
+        .scroll
+        .setFrameSize(original_scroll_frame.size);
+    page.controls().scroll.setScrollerStyle(initial_style);
+    tile_scroll(&page.controls().scroll);
+    assert_table_layout(page.controls(), "isolated restored after narrow");
     println!(
-        "diagnostics_native: same-Trace-ID selection, selection delegate, filter and change-only reload passed offscreen"
+        "diagnostics_native: same-Trace-ID selection, selection delegate, filter, change-only reload, scroller-style layout fit, native cell widths and narrow-width convergence passed offscreen"
     );
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use objc2::runtime::AnyObject;
+    use objc2_app_kit::{NSFontAttributeName, NSStringDrawing};
+    use objc2_foundation::NSDictionary;
 
     #[test]
     fn labels_are_content_free_and_compact() {
@@ -1192,6 +1505,294 @@ mod tests {
         assert_eq!(result_label(&progress), "尝试结束");
         assert_eq!(reason_label("first_frame"), "首帧");
         assert_eq!(reason_label("readback"), "读回未确认");
+    }
+
+    // NSTextField labels need 4pt beyond the string width for their cell
+    // padding; the native regression below also measures the real cell below.
+    const LABEL_CELL_PADDING: f64 = 4.;
+
+    fn label_text_width(text: &str) -> f64 {
+        let font = NSFont::systemFontOfSize(LABEL_FONT_SIZE);
+        let attrs = NSDictionary::<NSString, AnyObject>::from_slices(
+            &[unsafe { NSFontAttributeName }],
+            &[&*font],
+        );
+        unsafe { NSString::from_str(text).sizeWithAttributes(Some(&attrs)) }.width
+            + LABEL_CELL_PADDING
+    }
+
+    fn sample_entry(
+        kind: &'static str,
+        operation: &'static str,
+        stage: &'static str,
+        outcome: &'static str,
+        failed: bool,
+        reason: Option<&'static str>,
+    ) -> Entry {
+        Entry {
+            trace_id: TraceId::from_u128(1),
+            kind,
+            operation,
+            started_unix_ms: None,
+            elapsed_ms: 0,
+            stage,
+            outcome,
+            failed,
+            reason,
+            target: None,
+        }
+    }
+
+    fn widest_stage_label_width() -> f64 {
+        const STAGES: &[&str] = &[
+            "triggered",
+            "stop_requested",
+            "cancel_requested",
+            "capture_started",
+            "capture_sealed",
+            "transcription_started",
+            "transcription",
+            "result_ready",
+            "delivery_started",
+            "delivery",
+            "copied",
+            "capture_failure",
+            "capture_released",
+            "retry_requested",
+            "recovery_available",
+            "started",
+            "checked",
+            "download_started",
+            "install_started",
+            "transfer",
+            "verification_started",
+            "digest_verified",
+            "ready",
+            "waiting_for_install",
+            "auto_install_cancelled",
+            "install_deferred",
+            "install_blocked",
+            "handoff",
+            "helper_started",
+            "shutdown",
+            "old_process_exited",
+            "replaced",
+            "launch_requested",
+            "launch_uncertain",
+            "restart_confirmed",
+            "restart_unconfirmed",
+            "rollback_restored",
+            "failed",
+        ];
+        let mut widest = 0f64;
+        for (kind, operation) in [
+            ("dictation", "dictation"),
+            ("update", "check"),
+            ("update", "download"),
+            ("update", "install"),
+            ("update", "other"),
+        ] {
+            for stage in STAGES {
+                let entry = sample_entry(kind, operation, stage, "completed", false, None);
+                widest = widest.max(label_text_width(&stage_label(&entry)));
+            }
+        }
+        widest
+    }
+
+    fn widest_reachable_result_label_width() -> f64 {
+        let samples = [
+            sample_entry(
+                "update",
+                "install",
+                "failed",
+                "failed",
+                true,
+                Some("installation_identity"),
+            ),
+            sample_entry(
+                "update",
+                "check",
+                "checked",
+                "lookup_failed",
+                true,
+                Some("unknown"),
+            ),
+            sample_entry(
+                "update",
+                "check",
+                "checked",
+                "lookup_failed",
+                true,
+                Some("http_status"),
+            ),
+            sample_entry(
+                "update",
+                "install",
+                "failed",
+                "failed",
+                true,
+                Some("installation"),
+            ),
+            sample_entry(
+                "dictation",
+                "dictation",
+                "delivery",
+                "uncertain",
+                true,
+                Some("focus_read_cannot_complete"),
+            ),
+            sample_entry(
+                "dictation",
+                "dictation",
+                "delivery",
+                "partially_sent",
+                true,
+                Some("focus_read_cannot_complete"),
+            ),
+            sample_entry(
+                "dictation",
+                "dictation",
+                "delivery",
+                "partially_sent",
+                true,
+                Some("ownership"),
+            ),
+            sample_entry(
+                "dictation",
+                "dictation",
+                "delivery",
+                "awaiting_confirmation",
+                true,
+                Some("menu_restore_expired"),
+            ),
+            sample_entry(
+                "dictation",
+                "dictation",
+                "delivery",
+                "stopped",
+                true,
+                Some("clipboard_changed"),
+            ),
+            sample_entry(
+                "dictation",
+                "dictation",
+                "delivery",
+                "not_sent",
+                true,
+                Some("interrupted_panel_only"),
+            ),
+            sample_entry(
+                "dictation",
+                "dictation",
+                "transcription",
+                "failed",
+                true,
+                Some("transcription_failed"),
+            ),
+            sample_entry(
+                "dictation",
+                "dictation",
+                "copied",
+                "failed",
+                true,
+                Some("raw"),
+            ),
+            sample_entry(
+                "dictation",
+                "dictation",
+                "capture_failure",
+                "timeout",
+                true,
+                Some("first_frame"),
+            ),
+        ];
+        samples
+            .iter()
+            .map(|entry| label_text_width(&result_label(entry)))
+            .fold(0f64, f64::max)
+    }
+
+    #[test]
+    fn columns_fit_measured_localized_labels_without_truncation() {
+        let time = [
+            "2026/12/19 04:00",
+            "2026/10/30 22:49",
+            "12/19/26, 10:00 AM",
+            "12/19/26, 10:14 PM",
+            "10/30/26, 10:49 AM",
+        ]
+        .into_iter()
+        .map(label_text_width)
+        .fold(0f64, f64::max);
+        let stage = widest_stage_label_width();
+        let result = widest_reachable_result_label_width();
+        let target = [
+            "终端",
+            "网页输入框",
+            "应用编辑区",
+            "同名空框",
+            "发布页",
+            "资源 API",
+            "GitHub CLI",
+            "—",
+        ]
+        .into_iter()
+        .map(label_text_width)
+        .fold(0f64, f64::max);
+        assert!(time > 50., "time label must be measurable: {time}");
+        assert!(stage > 50., "stage label must be measurable: {stage}");
+        assert!(result > 50., "result label must be measurable: {result}");
+        assert!(target > 30., "route label must be measurable: {target}");
+        for width in [491., 508., 523., 540., 572.] {
+            let widths = column_widths(width);
+            let usable = widths[0] - CELL_HORIZONTAL_PADDING;
+            assert!(
+                usable >= time,
+                "time label frame {usable} fits cell width {time} at clip width {width}"
+            );
+            assert!(
+                widths[2] - CELL_HORIZONTAL_PADDING >= stage,
+                "stage label frame {} fits cell width {stage} at clip width {width}",
+                widths[2] - CELL_HORIZONTAL_PADDING
+            );
+            assert!(
+                widths[3] - CELL_HORIZONTAL_PADDING >= result,
+                "result label frame {} fits cell width {result} at clip width {width}",
+                widths[3] - CELL_HORIZONTAL_PADDING
+            );
+            assert!(
+                widths[4] - CELL_HORIZONTAL_PADDING >= target,
+                "target label frame {} fits cell width {target} at clip width {width}",
+                widths[4] - CELL_HORIZONTAL_PADDING
+            );
+            assert!(
+                widths[1] >= 30.,
+                "Trace ID keeps its middle elision at {width}"
+            );
+            if width >= 523. {
+                assert!(
+                    widths[1] >= 60.,
+                    "Trace ID column keeps its header readable at {width}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn column_widths_always_sum_to_visible_width_including_narrow_clips() {
+        for width in [
+            0., 1., 80., 100., 123., 200., 400., 461., 462., 485., 486., 488., 490., 491., 508.,
+            523., 540., 800.,
+        ] {
+            let widths = column_widths(width);
+            let total: f64 = widths.iter().sum();
+            assert!(widths.iter().all(|width| *width >= 0. && width.is_finite()));
+            assert!(
+                (total - width).abs() < 1e-9,
+                "columns {widths:?} sum {total} must equal visible width {width}"
+            );
+        }
     }
 
     #[test]
