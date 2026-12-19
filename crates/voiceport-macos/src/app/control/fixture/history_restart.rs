@@ -984,6 +984,7 @@ fn verify_history_during_audio_fault(
     let list = || fixture.call(&["history", "list"], 0)["data"]["entries"].clone();
     let history_file = root.join(HISTORY_FILE);
     let stored = fs::read(&history_file).unwrap();
+    let baseline_references = backend.references();
     let resume = backend.block_next_open();
     let operation = audio_start::cli_start(fixture);
     let poll_until = |matches: &dyn Fn(&Controller) -> bool| {
@@ -1007,12 +1008,13 @@ fn verify_history_during_audio_fault(
     let failed = status();
     let capture = &failed["audio_capture"];
     assert_eq!(failed["busy"], false);
-    assert_eq!(failed["audio_input_busy"], true);
+    assert_eq!(failed["audio_input_busy"], false);
     assert_eq!(failed["input"]["repaste"], repaste);
     assert_eq!(capture["attempt"], opening["audio_capture"]["attempt"]);
+    assert_eq!(capture["stage"], "released");
     assert_eq!(capture["fault"]["stage"], "input_node");
     assert_eq!(capture["fault"]["outcome"], "timeout");
-    assert_eq!(capture["lane_held"], true);
+    assert_eq!(capture["lane_held"], false);
     let journal = voiceport_control::trace::Journal::for_socket(&fixture.socket);
     let path = journal.current_path();
     assert_eq!(failed["audio_capture_log"].as_str(), path.to_str());
@@ -1020,19 +1022,26 @@ fn verify_history_during_audio_fault(
     assert_eq!(result["data"]["capture_failure"]["fault"], capture["fault"]);
     assert_eq!(&list(), entries);
     assert_eq!(fs::read(&history_file).unwrap(), stored);
+    let records = audio_start::journal(&fixture.socket);
+    assert_eq!(records.len(), 2);
+    assert_eq!(records[0]["attempt"], capture["attempt"]);
+    assert_eq!(records[1]["attempt"], capture["attempt"]);
+    assert_eq!(records[0]["event"], "failure");
+    assert_eq!(records[0]["lane_held"], true);
+    assert_eq!(records[1]["event"], "released");
+    assert_eq!(records[1]["lane_held"], false);
+    assert_eq!(backend.counts(), (1, 0, 0, 0));
 
+    let blocked_references = backend.references();
+    assert!(blocked_references > baseline_references);
     resume.send(true).unwrap();
-    audio_start::until(|| audio_start::journal(&fixture.socket).len() == 2);
+    audio_start::until(|| backend.references() < blocked_references);
     let released = status();
     assert_eq!(released["audio_input_busy"], false);
     assert_eq!(released["audio_capture"]["stage"], "released");
     assert_eq!(released["audio_capture"]["attempt"], capture["attempt"]);
     assert_eq!(released["audio_capture"]["fault"], capture["fault"]);
-    let records = audio_start::journal(&fixture.socket);
-    assert_eq!(records[0]["attempt"], capture["attempt"]);
-    assert_eq!(records[1]["attempt"], capture["attempt"]);
-    assert_eq!(records[0]["event"], "failure");
-    assert_eq!(records[1]["event"], "released");
+    assert_eq!(audio_start::journal(&fixture.socket), records);
     assert_eq!(backend.counts(), (1, 0, 0, 0));
     println!("PASS restored profile: status, repaste receipt, history and audio failure coexist");
 }
