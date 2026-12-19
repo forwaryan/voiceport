@@ -679,11 +679,11 @@ fn level_test_records_trace_id_and_fixed_stages_without_device_text() {
         }
     ));
 
+    backend.set_authorized(false);
     c.start_microphone_test();
     let operation = c.last_microphone_test_id().unwrap().to_owned();
     let failed = c.microphone_test_trace_id(Some(&operation)).unwrap();
     assert_ne!(failed, id);
-    backend.set_authorized(false);
     until(|| {
         c.poll();
         !c.microphone_test_running() && !c.audio_input_busy()

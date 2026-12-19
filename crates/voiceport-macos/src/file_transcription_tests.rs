@@ -910,3 +910,107 @@ fn operations_trace_shutdown_writes_one_cancelling_and_finished() {
     let saved = fs::read_to_string(journal.current_path()).unwrap();
     assert!(!saved.contains("PRIVATE"));
 }
+
+#[test]
+fn operations_trace_repeat_shutdown_does_not_append_cleanup_after_finished() {
+    use crate::plugin_process::cleanup_fixture::PendingChild;
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::{Mutex, OnceLock};
+    type Channels = (
+        mpsc::Sender<()>,
+        mpsc::Receiver<()>,
+        mpsc::Sender<PendingChild>,
+    );
+    static SHUTDOWN_CLEANUP_GATE: OnceLock<Mutex<Option<Channels>>> = OnceLock::new();
+    fn blocked_with_unresolved(
+        _: &Plan,
+        _: &Path,
+        cancel: &CancellationToken,
+        custody: &Custody,
+    ) -> Result<FileTranscript, Error> {
+        let (entered, released, children) = SHUTDOWN_CLEANUP_GATE
+            .get()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .take()
+            .unwrap();
+        entered.send(()).unwrap();
+        released.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(cancel.is_cancelled());
+        children
+            .send(PendingChild::in_custody(custody.clone()))
+            .unwrap();
+        Ok(FileTranscript::plain("PRIVATE late transcript"))
+    }
+    let (entered, wait_for_entry) = mpsc::channel();
+    let (release_worker, released) = mpsc::channel();
+    let (children, unresolved_children) = mpsc::channel();
+    SHUTDOWN_CLEANUP_GATE
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .unwrap()
+        .replace((entered, released, children));
+    let scope = tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir_in("/private/tmp")
+        .unwrap();
+    let socket = scope.path().join("control.sock");
+    let journal = operations::Journal::for_socket_in(&socket, &scope.path().join("diagnostics"));
+    let folder = tempfile::tempdir().unwrap();
+    let path = wav(folder.path());
+    let mut jobs = Jobs::default();
+    jobs.bind_operations(journal.clone());
+    jobs.use_test_transcriber(blocked_with_unresolved);
+    let plan = Plan::resolve(&Catalog::pending(CHATGPT), CHATGPT, "").unwrap();
+    let status = jobs.start(Input::open(&path).unwrap(), plan, true).unwrap();
+    wait_for_entry.recv_timeout(Duration::from_secs(5)).unwrap();
+    jobs.cancel_for_shutdown();
+    release_worker.send(()).unwrap();
+    let pending = unresolved_children
+        .recv_timeout(Duration::from_secs(5))
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        jobs.poll();
+        if jobs.status(&status.operation).unwrap().error.as_ref() == Some(&CLEANUP) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "unresolved cleanup was not observed"
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    jobs.cancel_for_shutdown();
+    let report = journal.query(status.trace_id).unwrap();
+    assert!(
+        report.events.iter().all(|row| !matches!(
+            row.event,
+            operations::Event::Stage {
+                stage: operations::Stage::CleanupPending,
+                ..
+            }
+        )),
+        "finished trace must not gain a later cleanup stage"
+    );
+    assert!(matches!(
+        report.events.last().unwrap().event,
+        operations::Event::Finished {
+            outcome: Outcome::Cancelled,
+            reason: Some(Reason::Shutdown),
+            ..
+        }
+    ));
+    assert_eq!(
+        report
+            .events
+            .iter()
+            .filter(|row| matches!(row.event, operations::Event::Finished { .. }))
+            .count(),
+        1
+    );
+    let saved = fs::read_to_string(journal.current_path()).unwrap();
+    assert!(!saved.contains("PRIVATE"));
+    drop(pending);
+}

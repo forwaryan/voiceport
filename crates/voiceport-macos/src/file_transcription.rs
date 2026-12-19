@@ -1158,7 +1158,7 @@ impl Jobs {
                 active.cancel_traced = true;
             }
             if active.completion.is_some() && active.custody.unresolved() {
-                if !active.cleanup_traced {
+                if !active.cleanup_traced && !active.finished_traced {
                     active.trace.stage_reason(
                         Stage::CleanupPending,
                         None,

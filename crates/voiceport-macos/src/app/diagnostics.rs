@@ -650,7 +650,7 @@ fn stage_label(entry: &Entry) -> String {
         "admitting" => "接入麦克风",
         "checking_input" => "检查输入",
         "revalidated" => "输入已复核",
-        "queued" => "等待测试",
+        "queued" => "队列中",
         "probing" => "测试中",
         "probed" => "测试结果",
         "cleanup_pending" => "等待清理确认",
