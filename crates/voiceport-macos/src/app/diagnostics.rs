@@ -10,7 +10,9 @@ use voiceport_control::trace::{
 };
 
 const MAX_ROWS: usize = 200;
-const CELL_HORIZONTAL_PADDING: f64 = 8.;
+const CELL_HORIZONTAL_INSET: f64 = 2.;
+const CELL_HORIZONTAL_PADDING: f64 = CELL_HORIZONTAL_INSET * 2.;
+const LABEL_FONT_SIZE: f64 = 11.;
 const REFRESH_INTERVAL: Duration = Duration::from_secs(1);
 
 struct TableIvars {
@@ -63,8 +65,13 @@ define_class!(
                 );
                 let title = NSString::from_str(&text);
                 let label = NSTextField::labelWithString(&title, self.mtm());
-                label.setFrame(rect(4., 3., column.width() - CELL_HORIZONTAL_PADDING, 20.));
-                label.setFont(Some(&NSFont::systemFontOfSize(11.)));
+                label.setFrame(rect(
+                    CELL_HORIZONTAL_INSET,
+                    3.,
+                    column.width() - CELL_HORIZONTAL_PADDING,
+                    20.,
+                ));
+                label.setFont(Some(&NSFont::systemFontOfSize(LABEL_FONT_SIZE)));
                 label.setLineBreakMode(if middle {
                     NSLineBreakMode::ByTruncatingMiddle
                 } else {
@@ -129,6 +136,7 @@ impl TraceTable {
                 &NSString::from_str(id),
             );
             column.setTitle(&NSString::from_str(title));
+            column.setMinWidth(0.);
             column.setWidth(column_width);
             column.setEditable(false);
             table.addTableColumn(&column);
@@ -631,11 +639,11 @@ impl Page {
 }
 
 fn column_widths(width: f64) -> [f64; 5] {
-    const TIME: f64 = 110.;
-    const STAGE: f64 = 130.;
-    const RESULT: f64 = 142.;
-    const TARGET: f64 = 68.;
-    const MIN_TRACE: f64 = 40.;
+    const TIME: f64 = 114.;
+    const STAGE: f64 = 132.;
+    const RESULT: f64 = 143.;
+    const TARGET: f64 = 69.;
+    const MIN_TRACE: f64 = 32.;
     let width = width.max(0.);
     let fixed = TIME + STAGE + RESULT + TARGET;
     let trace = (width - fixed).max(MIN_TRACE);
@@ -979,6 +987,51 @@ fn tile_scroll(scroll: &TraceScroll) {
 }
 
 #[cfg(debug_assertions)]
+fn native_label_cell_width(mtm: MainThreadMarker, text: &str) -> f64 {
+    let label = NSTextField::labelWithString(&NSString::from_str(text), mtm);
+    label.setFont(Some(&NSFont::systemFontOfSize(LABEL_FONT_SIZE)));
+    label.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
+    label.setMaximumNumberOfLines(1);
+    label.cell().expect("native label cell").cellSize().width
+}
+
+#[cfg(debug_assertions)]
+fn assert_native_labels_fit_cells(mtm: MainThreadMarker, controls: &Controls, context: &str) {
+    let widths = column_widths(controls.scroll.contentSize().width.max(0.));
+    let samples: [(usize, &[&str]); 4] = [
+        (
+            0,
+            &[
+                "2026/10/30 22:49",
+                "10/30/26, 10:49 AM",
+                "12/19/26, 10:00 AM",
+                "12/19/26, 10:14 PM",
+            ],
+        ),
+        (2, &["更新检查 · 取消自动安装", "更新下载 · 取消自动安装"]),
+        (
+            3,
+            &[
+                "结果不明 · 焦点读取未完成",
+                "部分投递 · 焦点读取未完成",
+                "失败 · 安装身份复核失败",
+            ],
+        ),
+        (4, &["GitHub CLI", "网页输入框", "应用编辑区"]),
+    ];
+    for (column, texts) in samples {
+        let frame = widths[column] - CELL_HORIZONTAL_PADDING;
+        for text in texts {
+            let cell = native_label_cell_width(mtm, text);
+            assert!(
+                cell <= frame,
+                "{context}: {text:?} native cell width {cell} exceeds label frame {frame} in column {column}"
+            );
+        }
+    }
+}
+
+#[cfg(debug_assertions)]
 fn assert_table_layout_in_scroller_styles(controls: &Controls, context: &str) {
     let original = controls.scroll.scrollerStyle();
     for style in [NSScrollerStyle::Overlay, NSScrollerStyle::Legacy] {
@@ -1228,6 +1281,7 @@ pub(in crate::app) fn isolated_regression(mtm: MainThreadMarker) {
         );
     }
     let initial_style = page.controls().scroll.scrollerStyle();
+    let original_scroll_frame = page.controls().scroll.frame();
     assert_table_layout(page.controls(), "isolated initial");
     assert!(page.controls().table.frame().size.width <= bounds.size.width - 32.);
     page.ivars().last_refresh.set(None);
@@ -1315,11 +1369,17 @@ pub(in crate::app) fn isolated_regression(mtm: MainThreadMarker) {
     set_entries(many.clone());
     assert_eq!(table.numberOfRows(), 120);
     assert_table_layout(page.controls(), "isolated 120 rows");
+    assert_native_labels_fit_cells(mtm, page.controls(), "isolated 120 rows");
     assert_table_layout_in_scroller_styles(page.controls(), "isolated 120 rows");
     for style in [NSScrollerStyle::Overlay, NSScrollerStyle::Legacy] {
         page.controls().scroll.setScrollerStyle(style);
         tile_scroll(&page.controls().scroll);
         assert_table_layout(
+            page.controls(),
+            &format!("isolated 120 rows style={style:?}"),
+        );
+        assert_native_labels_fit_cells(
+            mtm,
             page.controls(),
             &format!("isolated 120 rows style={style:?}"),
         );
@@ -1346,8 +1406,51 @@ pub(in crate::app) fn isolated_regression(mtm: MainThreadMarker) {
     set_entries(many);
     assert_eq!(table.numberOfRows(), 120);
     assert_table_layout(page.controls(), "isolated rows shown again");
+    assert_native_labels_fit_cells(mtm, page.controls(), "isolated rows shown again");
+
+    // Extremely narrow scroll views must still converge without hitting the
+    // default 10pt NSTableColumn minimum width.
+    page.controls()
+        .scroll
+        .setScrollerStyle(NSScrollerStyle::Overlay);
+    page.controls()
+        .scroll
+        .setFrameSize(NSSize::new(100., original_scroll_frame.size.height));
+    tile_scroll(&page.controls().scroll);
+    assert_table_layout(page.controls(), "isolated narrow 100pt");
+    let narrow_widths: Vec<f64> = page
+        .controls()
+        .table
+        .tableColumns()
+        .iter()
+        .map(|column| column.width())
+        .collect();
+    assert!(
+        narrow_widths.iter().any(|width| *width < 10.),
+        "narrow view exercises the disabled column minimum: {narrow_widths:?}"
+    );
+    tile_scroll(&page.controls().scroll);
+    let repeated_widths: Vec<f64> = page
+        .controls()
+        .table
+        .tableColumns()
+        .iter()
+        .map(|column| column.width())
+        .collect();
+    for (before, after) in narrow_widths.iter().zip(&repeated_widths) {
+        assert!(
+            (before - after).abs() < 0.01,
+            "narrow column widths must converge: {narrow_widths:?} vs {repeated_widths:?}"
+        );
+    }
+    page.controls()
+        .scroll
+        .setFrameSize(original_scroll_frame.size);
+    page.controls().scroll.setScrollerStyle(initial_style);
+    tile_scroll(&page.controls().scroll);
+    assert_table_layout(page.controls(), "isolated restored after narrow");
     println!(
-        "diagnostics_native: same-Trace-ID selection, selection delegate, filter, change-only reload and scroller-style layout fit passed offscreen"
+        "diagnostics_native: same-Trace-ID selection, selection delegate, filter, change-only reload, scroller-style layout fit, native cell widths and narrow-width convergence passed offscreen"
     );
 }
 
@@ -1404,13 +1507,18 @@ mod tests {
         assert_eq!(reason_label("readback"), "读回未确认");
     }
 
+    // NSTextField labels need 4pt beyond the string width for their cell
+    // padding; the native regression below also measures the real cell below.
+    const LABEL_CELL_PADDING: f64 = 4.;
+
     fn label_text_width(text: &str) -> f64 {
-        let font = NSFont::systemFontOfSize(11.);
+        let font = NSFont::systemFontOfSize(LABEL_FONT_SIZE);
         let attrs = NSDictionary::<NSString, AnyObject>::from_slices(
             &[unsafe { NSFontAttributeName }],
             &[&*font],
         );
         unsafe { NSString::from_str(text).sizeWithAttributes(Some(&attrs)) }.width
+            + LABEL_CELL_PADDING
     }
 
     fn sample_entry(
@@ -1609,9 +1717,10 @@ mod tests {
     fn columns_fit_measured_localized_labels_without_truncation() {
         let time = [
             "2026/12/19 04:00",
+            "2026/10/30 22:49",
             "12/19/26, 10:00 AM",
-            "2026/12/19 22:14",
             "12/19/26, 10:14 PM",
+            "10/30/26, 10:49 AM",
         ]
         .into_iter()
         .map(label_text_width)
@@ -1640,34 +1749,41 @@ mod tests {
             let usable = widths[0] - CELL_HORIZONTAL_PADDING;
             assert!(
                 usable >= time,
-                "time column {usable} fits measured {time} at clip width {width}"
+                "time label frame {usable} fits cell width {time} at clip width {width}"
             );
             assert!(
                 widths[2] - CELL_HORIZONTAL_PADDING >= stage,
-                "stage column {} fits measured {stage} at clip width {width}",
+                "stage label frame {} fits cell width {stage} at clip width {width}",
                 widths[2] - CELL_HORIZONTAL_PADDING
             );
             assert!(
                 widths[3] - CELL_HORIZONTAL_PADDING >= result,
-                "result column {} fits measured {result} at clip width {width}",
+                "result label frame {} fits cell width {result} at clip width {width}",
                 widths[3] - CELL_HORIZONTAL_PADDING
             );
             assert!(
                 widths[4] - CELL_HORIZONTAL_PADDING >= target,
-                "target column {} fits measured {target} at clip width {width}",
+                "target label frame {} fits cell width {target} at clip width {width}",
                 widths[4] - CELL_HORIZONTAL_PADDING
             );
             assert!(
-                widths[1] >= 40.,
+                widths[1] >= 30.,
                 "Trace ID keeps its middle elision at {width}"
             );
+            if width >= 523. {
+                assert!(
+                    widths[1] >= 60.,
+                    "Trace ID column keeps its header readable at {width}"
+                );
+            }
         }
     }
 
     #[test]
     fn column_widths_always_sum_to_visible_width_including_narrow_clips() {
         for width in [
-            0., 1., 80., 200., 400., 461., 462., 485., 486., 490., 491., 508., 523., 540., 800.,
+            0., 1., 80., 100., 123., 200., 400., 461., 462., 485., 486., 488., 490., 491., 508.,
+            523., 540., 800.,
         ] {
             let widths = column_widths(width);
             let total: f64 = widths.iter().sum();
