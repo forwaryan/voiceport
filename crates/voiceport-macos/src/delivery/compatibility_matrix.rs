@@ -187,7 +187,7 @@ impl Surface {
             Self::OrcaComposer => {
                 let pacing =
                     native::keyboard_pacing("com.stablyai.orca", "AXTextArea", false, true);
-                assert_eq!(pacing, Some(KeyboardPacing::Scalar));
+                assert_eq!(pacing, Some(KeyboardPacing::Chunked));
                 native::Captured::Keyboard(Box::new(receiver), pacing.unwrap())
             }
             Self::Terminal => native::Captured::Terminal(Box::new(receiver)),
@@ -292,7 +292,8 @@ fn trace_distinguishes_keyboard_readback_stops_with_the_same_counts() {
         (None, None),
     ] {
         let (mut delivery, field) = Surface::OrcaComposer.start();
-        delivery.deliver_inner("中🙂文", true);
+        let text = "中".repeat(45);
+        delivery.deliver_inner(&text, true);
         delivery.poll_captured();
         assert_eq!(delivery.receipt().submitted_operations, 2);
         assert_eq!(delivery.receipt().confirmed_operations, 1);
@@ -363,7 +364,6 @@ fn compatibility_matrix_caret_emoji_and_exactly_one_logical_final() {
         assert_eq!(field.borrow().snapshot.text, "A中🙂B", "{surface:?}");
         assert_eq!(field.borrow().snapshot.selection.location, 4, "{surface:?}");
         let (state, operations) = match surface {
-            Surface::OrcaComposer => (DeliveryState::Confirmed, 2),
             Surface::Terminal | Surface::ClipboardFallback => (DeliveryState::Submitted, 1),
             _ => (DeliveryState::Confirmed, 1),
         };
@@ -425,11 +425,7 @@ fn compatibility_matrix_unknown_write_stops_every_transport_without_retry() {
         } else {
             assert!(observed.progress.is_none());
         }
-        let expected = if matches!(surface, Surface::OrcaComposer) {
-            "A中B"
-        } else {
-            "A中🙂B"
-        };
+        let expected = "A中🙂B";
         assert_eq!(field.borrow().snapshot.text, expected, "{surface:?}");
         assert_eq!(field.borrow().writes.len(), 1, "{surface:?}");
         field.borrow_mut().ambiguous = false;
@@ -443,16 +439,18 @@ fn compatibility_matrix_unknown_write_stops_every_transport_without_retry() {
 #[test]
 fn compatibility_matrix_focus_leaving_during_queued_delivery_stops_remaining_chunks() {
     let (mut delivery, field) = Surface::OrcaComposer.start();
-    delivery.deliver_inner(TEXT, true);
+    let first = "中".repeat(20);
+    let text = format!("{first}🙂");
+    delivery.deliver_inner(&text, true);
     assert!(delivery.has_pending());
-    // submit sends the first scalar immediately, then waits for readback.
-    assert_eq!(field.borrow().snapshot.text, "A中B");
+    // submit sends the first chunk immediately, then waits for readback.
+    assert_eq!(field.borrow().snapshot.text, format!("A{first}B"));
     field.borrow_mut().focused = false;
     settle(&mut delivery);
     assert_eq!(delivery.failure_stage(), Some("focus"));
     assert!(delivery.receipt().stopped);
     field.borrow_mut().focused = true;
     send_duplicates(&mut delivery);
-    assert_eq!(field.borrow().writes.as_slice(), ["中"]);
-    assert_eq!(field.borrow().snapshot.text, "A中B");
+    assert_eq!(field.borrow().writes.as_slice(), [first.as_str()]);
+    assert_eq!(field.borrow().snapshot.text, format!("A{first}B"));
 }

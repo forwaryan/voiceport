@@ -5523,21 +5523,25 @@ pub(crate) mod stop_failure_regression {
         let receipt = c.gui_dictation_receipt().unwrap();
         assert_eq!(c.transcript, "Synthetic acceptance result");
         assert_eq!(receipt.transcription, TranscriptionState::Completed);
-        let (stage, state, expected_text) = match case {
+        let chunks = crate::delivery::model::unicode_chunks("Synthetic acceptance result");
+        let first_chunk = chunks[0];
+        let (stage, state, expected_text, posts) = match case {
             "stop-and-feedback" => (
                 None,
                 DeliveryState::Confirmed,
                 "Synthetic acceptance result",
+                chunks.len(),
             ),
             "key-before-write" | "click-before-write" => {
-                (Some("userInput"), DeliveryState::NotSent, "")
+                (Some("userInput"), DeliveryState::NotSent, "", 0)
             }
-            "focus-before-write" => (Some("focus"), DeliveryState::NotSent, ""),
-            "key-during-readback" => (Some("userInput"), DeliveryState::Uncertain, "S"),
-            "selection-during-readback" => (Some("ownership"), DeliveryState::Uncertain, "S"),
+            "focus-before-write" => (Some("focus"), DeliveryState::NotSent, "", 0),
+            "key-during-readback" => (Some("userInput"), DeliveryState::Uncertain, first_chunk, 1),
+            "selection-during-readback" => {
+                (Some("ownership"), DeliveryState::Uncertain, first_chunk, 1)
+            }
             _ => unreachable!(),
         };
-        let posts = expected_text.chars().count();
         let confirmations = if stage.is_none() { posts } else { 0 };
         assert_eq!(receipt.method.as_deref(), Some("keyboard_final"), "{case}");
         assert_eq!(receipt.failure_stage.as_deref(), stage, "{case}");
@@ -5650,7 +5654,9 @@ pub(crate) mod stop_failure_regression {
                         c.poll();
                         assert_eq!(field.borrow().writes.len(), expected_writes);
                         let next = c.poll_keyboard_delivery();
-                        if matches!(surface, Surface::WebRichText) && sample == "short" {
+                        if matches!(surface, Surface::WebRichText | Surface::OrcaComposer)
+                            && sample == "short"
+                        {
                             if expected_writes == 0 {
                                 assert!(matches!(next, KeyboardDeliveryPoll::ConfirmSingleChunk));
                             } else {
