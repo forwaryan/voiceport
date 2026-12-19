@@ -201,6 +201,10 @@ pub(super) struct PageIvars {
     errors_only: Cell<bool>,
     last_refresh: Cell<Option<Instant>>,
     last_error: RefCell<Option<&'static str>>,
+    #[cfg(debug_assertions)]
+    fixture_open: Cell<bool>,
+    #[cfg(debug_assertions)]
+    fixture_opened: RefCell<Option<std::path::PathBuf>>,
 }
 
 define_class!(
@@ -257,6 +261,12 @@ define_class!(
                 self.set_feedback("日志目录尚未创建");
                 return;
             };
+            #[cfg(debug_assertions)]
+            if self.ivars().fixture_open.get() {
+                self.ivars().fixture_opened.replace(Some(target));
+                self.set_feedback("已打开日志位置");
+                return;
+            }
             let url = objc2_foundation::NSURL::fileURLWithPath(&NSString::from_str(
                 target.to_string_lossy().as_ref(),
             ));
@@ -279,6 +289,10 @@ impl Page {
             errors_only: Cell::new(false),
             last_refresh: Cell::new(None),
             last_error: RefCell::new(None),
+            #[cfg(debug_assertions)]
+            fixture_open: Cell::new(false),
+            #[cfg(debug_assertions)]
+            fixture_opened: RefCell::new(None),
         });
         let page: Retained<Self> = unsafe { msg_send![super(page), initWithFrame: frame] };
         let width = frame.size.width;
@@ -342,6 +356,12 @@ impl Page {
             112.,
         );
         open.setAccessibilityIdentifier(Some(ns_string!("voiceport.diagnostics.open")));
+        // Delegate::button targets the Delegate; these selectors live on Page.
+        unsafe {
+            refresh.setTarget(Some(&page));
+            copy.setTarget(Some(&page));
+            open.setTarget(Some(&page));
+        }
         let feedback = owner.caption(&page, "", rect(328., height - 86., width - 344., 17.));
         feedback.setAlignment(NSTextAlignment::Right);
         feedback.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
@@ -409,6 +429,13 @@ impl Page {
 
     pub(super) fn refresh_if_visible(&self) {
         if self.isHiddenOrHasHiddenAncestor() {
+            return;
+        }
+        let visible = match self.window() {
+            Some(window) => window.isVisible() && !window.isMiniaturized(),
+            None => cfg!(debug_assertions) && unsafe { self.superview().is_some() },
+        };
+        if !visible {
             return;
         }
         self.refresh(false);
@@ -527,8 +554,7 @@ fn select_rows(entries: &[Entry], errors_only: bool) -> (Vec<Entry>, bool) {
 }
 
 fn control_socket() -> std::path::PathBuf {
-    Delegate::control_path()
-        .unwrap_or_else(|_| std::path::PathBuf::from("/private/tmp/voiceport-control/control.sock"))
+    Delegate::control_path().unwrap_or_else(|_| voiceport_control::transport::default_path())
 }
 
 fn diagnostics_directory() -> Option<std::path::PathBuf> {
@@ -800,11 +826,248 @@ fn target_label(target: Option<&str>) -> String {
 }
 
 #[cfg(debug_assertions)]
+pub(in crate::app) fn fixture_verify(owner: &Delegate, socket: &std::path::Path) {
+    assert!(
+        owner.ivars().latest_output_fixture.get().is_some(),
+        "diagnostics fixture copy must not touch the real clipboard"
+    );
+    let page = owner
+        .ivars()
+        .diagnostics_page
+        .get()
+        .expect("diagnostics page mounted");
+    assert_eq!(control_socket(), socket);
+    let journal = trace::Journal::for_socket(socket);
+    assert_eq!(
+        diagnostics_directory().as_deref(),
+        Some(journal.directory())
+    );
+
+    let controls = page.controls();
+    let page_ptr = &**page as *const Page as *const AnyObject;
+    for (button, action) in [
+        (&controls.refresh, sel!(refreshDiagnostics:)),
+        (&controls.copy, sel!(copyDiagnosticTrace:)),
+        (&controls.open, sel!(openDiagnosticLogs:)),
+    ] {
+        assert_eq!(button.action(), Some(action));
+        assert!(page.respondsToSelector(action));
+        assert!(!owner.respondsToSelector(action));
+        assert!(
+            button
+                .target()
+                .as_deref()
+                .is_some_and(|target| std::ptr::eq(target, page_ptr)),
+            "diagnostics button target must be Page"
+        );
+    }
+    let columns = controls.table.tableColumns();
+    let total: f64 = columns.iter().map(|column| column.width()).sum();
+    assert_eq!(total, controls.table.frame().size.width);
+    assert_eq!(total, page.bounds().size.width - 32.);
+
+    // A hidden workbench window must skip the periodic refresh.
+    page.ivars().last_refresh.set(None);
+    page.refresh_if_visible();
+    assert!(page.ivars().last_refresh.get().is_none());
+
+    let seed = |unix_ms: u64, failed: bool| -> TraceId {
+        let trace = trace::Trace::new(1, Some(journal.clone()));
+        trace.record(trace::Event::Triggered {
+            origin: trace::Origin::Shortcut,
+            automatic: true,
+            unix_ms: Some(unix_ms),
+        });
+        if failed {
+            trace.capture(
+                5,
+                trace::CaptureRecord {
+                    event: trace::CaptureEvent::Failure,
+                    origin: trace::Origin::Shortcut,
+                    stage: trace::CaptureStage::FirstFrame,
+                    lane_held: true,
+                    outcome: trace::CaptureFailure::Timeout,
+                    system_error: None,
+                },
+            );
+        }
+        assert!(
+            !trace.write_failed(),
+            "fixture diagnostics journal is writable"
+        );
+        trace.id()
+    };
+    let a = seed(5_000, false);
+    let b = seed(5_001, true);
+    let c = seed(5_002, false);
+    let update_journal = trace::update::Journal::for_socket(socket);
+    let update_trace = trace::update::Trace::start(
+        Some(update_journal),
+        trace::update::Origin::ManualCheck,
+        "1.0.0",
+    );
+    update_trace.record(trace::update::Event::Checked {
+        outcome: trace::update::CheckResult::LookupFailed,
+        latest_version: None,
+        reason: Some(trace::update::LookupFailure::Network),
+    });
+    assert!(
+        !update_trace.write_failed(),
+        "fixture update journal is writable"
+    );
+    let u = update_trace.id();
+
+    page.refresh(true);
+    let rows = || controls.table.ivars().rows.borrow().clone();
+    let row_of = |id: TraceId| -> usize {
+        controls
+            .table
+            .ivars()
+            .rows
+            .borrow()
+            .iter()
+            .position(|entry| entry.trace_id == id)
+            .unwrap_or_else(|| panic!("trace {id} is not visible"))
+    };
+    let selected = || controls.table.selected_trace();
+    let copy_enabled = || controls.copy.isEnabled();
+    let feedback = || controls.feedback.stringValue().to_string();
+    let reloads = || controls.table.ivars().reloads.get();
+
+    let initial = rows();
+    assert!(initial.len() >= 4);
+    assert!(row_of(c) < row_of(b) && row_of(b) < row_of(a));
+    let b_entry = initial.iter().find(|entry| entry.trace_id == b).unwrap();
+    assert!(b_entry.failed);
+    assert_eq!(b_entry.stage, "capture_failure");
+    assert_eq!(b_entry.reason, Some("first_frame"));
+    assert_eq!(result_label(b_entry), "超时 · 首帧");
+    let u_entry = initial.iter().find(|entry| entry.trace_id == u).unwrap();
+    assert_eq!(u_entry.kind, "update");
+    assert!(u_entry.failed);
+    assert_eq!(u_entry.reason, Some("network"));
+    assert_eq!(result_label(u_entry), "查询失败 · 网络");
+    assert_eq!(stage_label(u_entry), "更新检查 · 检查完成");
+
+    assert_eq!(selected(), None);
+    assert!(!copy_enabled());
+    let before_reloads = reloads();
+    page.refresh(true);
+    assert_eq!(reloads(), before_reloads, "identical rows must not reload");
+
+    controls
+        .table
+        .selectRowIndexes_byExtendingSelection(&NSIndexSet::indexSetWithIndex(row_of(b)), false);
+    assert_eq!(selected(), Some(b));
+    assert!(copy_enabled());
+    unsafe { controls.copy.performClick(None) };
+    assert_eq!(feedback(), "已复制 Trace ID");
+
+    // A new record inserted above keeps selection on the same Trace ID.
+    let d = seed(6_000, false);
+    unsafe { controls.refresh.performClick(None) };
+    assert_eq!(reloads(), before_reloads + 1);
+    assert_eq!(row_of(d) + 1, row_of(c));
+    assert_eq!(selected(), Some(b));
+    assert_eq!(controls.table.selectedRow(), row_of(b) as isize);
+    assert!(copy_enabled());
+
+    // Errors-only filter keeps a surviving selection and drops removed ones.
+    controls.filter.selectItemAtIndex(1);
+    page.apply_filter(true);
+    assert_eq!(controls.table.numberOfRows(), 2);
+    assert_eq!(selected(), Some(b));
+    assert!(copy_enabled());
+    controls.filter.selectItemAtIndex(0);
+    page.apply_filter(false);
+    assert_eq!(selected(), Some(b));
+
+    controls
+        .table
+        .selectRowIndexes_byExtendingSelection(&NSIndexSet::indexSetWithIndex(row_of(d)), false);
+    assert_eq!(selected(), Some(d));
+    controls.filter.selectItemAtIndex(1);
+    page.apply_filter(true);
+    assert_eq!(controls.table.numberOfRows(), 2);
+    assert_eq!(selected(), None);
+    assert_eq!(controls.table.selectedRow(), -1);
+    assert!(!copy_enabled());
+    let app = NSApplication::sharedApplication(page.mtm());
+    assert!(unsafe {
+        app.sendAction_to_from(
+            sel!(copyDiagnosticTrace:),
+            Some(&*page_ptr),
+            Some(&*controls.copy),
+        )
+    });
+    assert_eq!(feedback(), "请先选择一条 Trace 记录");
+    controls.filter.selectItemAtIndex(0);
+    page.apply_filter(false);
+    controls
+        .table
+        .selectRowIndexes_byExtendingSelection(&NSIndexSet::indexSetWithIndex(row_of(b)), false);
+    assert_eq!(selected(), Some(b));
+
+    // Open directory resolves the same instance directory without launching Finder.
+    assert!(controls.open.isEnabled());
+    page.ivars().fixture_open.set(true);
+    unsafe { controls.open.performClick(None) };
+    assert_eq!(
+        page.ivars().fixture_opened.borrow().as_deref(),
+        Some(journal.directory())
+    );
+    assert_eq!(feedback(), "已打开日志位置");
+
+    // More than MAX_ROWS entries truncate to the newest 200 and note it.
+    for index in 0..MAX_ROWS {
+        seed(1_000 + index as u64, false);
+    }
+    page.refresh(true);
+    assert!(page.ivars().entries.borrow().len() > MAX_ROWS);
+    assert_eq!(controls.table.numberOfRows(), MAX_ROWS as isize);
+    assert_eq!(selected(), Some(b));
+    assert!(copy_enabled());
+    let notice = controls.notice.stringValue().to_string();
+    assert!(
+        notice.contains(&format!("仅显示最近 {MAX_ROWS} 条")),
+        "{notice}"
+    );
+    assert!(controls.empty.isHidden());
+    println!(
+        "PASS diagnostics page: Page button targets, hidden-window refresh skip, {MAX_ROWS}-row truncation, errors filter, Trace ID selection restore, copy and open directory"
+    );
+}
+
+#[cfg(debug_assertions)]
 pub(in crate::app) fn isolated_regression(mtm: MainThreadMarker) {
     let _application = NSApplication::sharedApplication(mtm);
     let owner = crate::app::Delegate::new(mtm);
     let bounds = rect(0., 0., 540., 392.);
     let page = Page::build(&owner, bounds);
+    let page_ptr = &*page as *const Page as *const AnyObject;
+    for (button, action) in [
+        (&page.controls().refresh, sel!(refreshDiagnostics:)),
+        (&page.controls().copy, sel!(copyDiagnosticTrace:)),
+        (&page.controls().open, sel!(openDiagnosticLogs:)),
+    ] {
+        assert_eq!(button.action(), Some(action));
+        assert!(page.respondsToSelector(action));
+        assert!(!owner.respondsToSelector(action));
+        assert!(
+            button
+                .target()
+                .as_deref()
+                .is_some_and(|target| std::ptr::eq(target, page_ptr)),
+            "diagnostics button target must be Page"
+        );
+    }
+    let columns = page.controls().table.tableColumns();
+    let total: f64 = columns.iter().map(|column| column.width()).sum();
+    assert_eq!(total, page.controls().table.frame().size.width);
+    assert_eq!(total, bounds.size.width - 32.);
+    page.ivars().last_refresh.set(None);
+    page.refresh_if_visible();
+    assert!(page.ivars().last_refresh.get().is_none());
     let entry = |index: u128, started: u64, failed: bool| Entry {
         trace_id: TraceId::from_u128(index),
         kind: "dictation",

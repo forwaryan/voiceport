@@ -56,7 +56,7 @@ App 退出后可以继续查询。`not_found`（退出 6）表示这个实例的
 
 听写 Trace 与音频捕获诊断持久保存在应用数据目录 `~/Library/Application Support/VoicePort/diagnostics/<实例>/`（非 macOS 为 `~/.local/share/VoicePort/diagnostics/<实例>/`）。普通实例为 `default/`，测试实例为 `test/`，验收实例为 `acceptance/`；自定义 `--socket` 按规范化后的 socket 路径生成独立目录 `<目录名>-<hash>`，不同实例互不覆盖。目录内 `audio-capture.jsonl` 与 `update.jsonl` 各保留当前和上一批，每批最多 64 KiB；`*.lock` 为同一非阻塞锁。目录由当前用户所有且权限为 `0700`，单链接普通文件权限为 `0600`。追加、轮转与读取有同一非阻塞锁。失败时继续听写；无权限、文件不可用、其他访问正在持锁时可能缺少事件。日记仅保存在本机，无自动上传；应用退出或重启后仍可查询。导出由明确的 CLI 查询或诊断页触发。
 
-旧版本留在 `<socket>.audio-capture.jsonl` / `<socket>.update.jsonl` 的记录仍可离线读取；新事件只写入应用数据目录，不迁移或改写旧文件。`VOICEPORT_DIAGNOSTICS_PATH` 仅供测试和夹具指定隔离目录，普通使用无需设置。macOS 测试与验收构建分别使用 `VoicePort Test` 与 `VoicePort Acceptance` 应用数据目录。
+旧版本留在 `<socket>.audio-capture.jsonl` / `<socket>.update.jsonl` 的记录仍可离线读取，并会并入诊断页列表；新事件只写入应用数据目录，不迁移或改写旧文件。`VOICEPORT_DIAGNOSTICS_PATH` 仅供测试和夹具指定隔离目录，普通使用无需设置。macOS 测试与验收构建分别使用 `VoicePort Test` 与 `VoicePort Acceptance` 应用数据目录。
 
 可持久化字段限定为随机 ID、代次、时间、固定阶段/枚举、状态和计数，另保留录音系统实际返回的固定错误域及数字状态。没有录音、转写或输入框正文、设备或应用标识、按键、凭据、剪贴板内容或自由文本错误。查询对日记按类型解析后重编码，未知字段不会随导出返回。
 

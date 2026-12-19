@@ -353,6 +353,8 @@ fn run_control(mtm: MainThreadMarker, cli: &Path, updates_only: bool) {
     let folder = tempfile::tempdir_in("/tmp").unwrap();
     let folder = folder.path().canonicalize().unwrap();
     let socket = folder.join("ipc/control.sock");
+    // The diagnostics page resolves the same instance as the bound socket.
+    unsafe { std::env::set_var("VOICEPORT_CONTROL_SOCKET", &socket) };
     let owner = Delegate::new(mtm);
     let defaults = Defaults::new();
     defaults
@@ -428,6 +430,7 @@ fn run_control(mtm: MainThreadMarker, cli: &Path, updates_only: bool) {
         json!({"enabled":true,"entries":[],"offset":0,"total":0})
     );
     latest_output::verify(&fixture, &mut rig);
+    crate::app::diagnostics::fixture_verify(&fixture.owner, &fixture.socket);
     assert_eq!(call(&["history", "list"], 0)["data"]["entries"], json!([]));
     assert_eq!(call(&["history", "settings"], 0)["data"]["enabled"], true);
     let pressed = crate::delivery::model::ApplicationTarget {
