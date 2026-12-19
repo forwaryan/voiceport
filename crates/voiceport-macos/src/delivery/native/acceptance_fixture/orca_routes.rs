@@ -736,11 +736,7 @@ impl Fixture {
                         (false, _) => TargetHint::Field,
                     }
                 );
-                let count = if role == "AXTextArea" {
-                    expected.chars().count()
-                } else {
-                    chunks
-                };
+                let count = chunks;
                 if terminal && label != "Terminal input" {
                     delivery.preview("初稿甲");
                     delivery.preview("初稿乙");
@@ -979,19 +975,11 @@ impl Fixture {
             );
             assert_eq!(fixture.readback().1, 1);
             delivery.poll();
-            assert_eq!(
-                (
-                    delivery.receipt().submitted_operations,
-                    delivery.receipt().confirmed_operations
-                ),
-                (2, 1)
-            );
-            delivery.poll();
             let receipt = delivery.receipt();
             assert_eq!(receipt.state, DeliveryState::Confirmed);
             assert_eq!(
                 (receipt.submitted_operations, receipt.confirmed_operations),
-                (2, 2)
+                (1, 1)
             );
             assert!(!receipt.stopped && !delivery.has_pending());
             assert_eq!(fixture.readback().0, "甲乙");
@@ -1021,12 +1009,11 @@ impl Fixture {
                 Some(SnapshotComparison::SelectionChanged)
             );
             delivery.poll();
-            delivery.poll();
             let receipt = delivery.receipt();
             assert_eq!(receipt.state, DeliveryState::Confirmed);
             assert_eq!(
                 (receipt.submitted_operations, receipt.confirmed_operations),
-                (2, 2)
+                (1, 1)
             );
             assert_eq!(fixture.readback().0, "草稿甲乙");
             observations::check_final(&delivery, route, "甲乙", true);
@@ -1071,7 +1058,7 @@ impl Fixture {
             fixture.stale_text_once(placeholder);
             STATE.with_borrow_mut(|s| {
                 s.as_mut().unwrap().selection = TextRange {
-                    location: 2,
+                    location: 1,
                     length: 0,
                 };
             });
@@ -1084,7 +1071,7 @@ impl Fixture {
             assert_eq!(fixture.readback().1, 1);
         }
         // A split read that never resolves times out as readback without
-        // resending the first scalar.
+        // resending the first chunk.
         {
             let fixture = Self::field(placeholder, "AXTextArea", true, true);
             let mut delivery = fixture.begin();
@@ -1108,7 +1095,7 @@ impl Fixture {
                 ),
                 (1, 0)
             );
-            assert_eq!(fixture.readback().0, "甲");
+            assert_eq!(fixture.readback().0, "甲乙");
             assert_eq!(fixture.readback().1, 1);
         }
         println!("keyboard torn readback: placeholder and draft recover; foreign changes stop");
