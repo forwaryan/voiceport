@@ -62,6 +62,10 @@ pub(super) fn check_failure(
         let output = Command::new(cli)
             .env_clear()
             .env("HOME", run._dir.path())
+            .env(
+                "VOICEPORT_DIAGNOSTICS_PATH",
+                run._dir.path().join("diagnostics"),
+            )
             .args(["--json", "--socket"])
             .arg(socket)
             .args(["app", "update", "trace"])

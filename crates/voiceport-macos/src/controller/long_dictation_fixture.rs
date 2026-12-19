@@ -18,7 +18,10 @@ fn long_dictation() {
         .permissions(std::fs::Permissions::from_mode(0o700))
         .tempdir_in("/private/tmp")
         .unwrap();
-    let journal = Journal::for_socket(&scope.path().join("control.sock"));
+    let journal = Journal::for_socket_in(
+        &scope.path().join("control.sock"),
+        &scope.path().join("diagnostics"),
+    );
     let run = |case: &str, text: &str, at: usize| {
         let terminal = case == "terminal";
         let receiver = AcceptanceFixture::orca_receiver(terminal);

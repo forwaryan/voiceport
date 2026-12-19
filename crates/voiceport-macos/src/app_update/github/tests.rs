@@ -939,19 +939,56 @@ fn restricted_or_rate_limited_requests_find_home_gh_with_minimal_path() {
     for (exit_code, expected) in [(4, "尚未登录 GitHub"), (1, "GitHub 登录状态")] {
         fs::write(&path, format!("#!/bin/sh\nexit {exit_code}\n")).unwrap();
         let error = latest_with(home.path(), Err(PublicError::Restricted), find_cli).unwrap_err();
-        assert!(error.contains(expected));
+        assert!(error.message.contains(expected));
+        assert_eq!(
+            error.code,
+            voiceport_control::trace::update::LookupFailure::Cli
+        );
     }
 }
 
 #[test]
 fn distinct_public_and_missing_cli_failures_do_not_report_a_version() {
-    for (failure, message) in [
-        (PublicError::Restricted, "未找到 GitHub CLI"),
-        (PublicError::RateLimited, "限制了公开查询"),
-        (PublicError::Connection, "无法连接 GitHub"),
-        (PublicError::Response, "异常的发布响应"),
+    use voiceport_control::trace::update::LookupFailure;
+    for (failure, message, code) in [
+        (
+            PublicError::Restricted,
+            "未找到 GitHub CLI",
+            LookupFailure::HttpStatus,
+        ),
+        (
+            PublicError::RateLimited,
+            "限制了公开查询",
+            LookupFailure::HttpStatus,
+        ),
+        (
+            PublicError::Connection,
+            "无法连接 GitHub",
+            LookupFailure::Network,
+        ),
+        (
+            PublicError::TimedOut,
+            "无法连接 GitHub",
+            LookupFailure::Timeout,
+        ),
+        (
+            PublicError::Deadline,
+            "无法连接 GitHub",
+            LookupFailure::Timeout,
+        ),
+        (
+            PublicError::HttpStatus,
+            "异常的发布响应",
+            LookupFailure::HttpStatus,
+        ),
+        (
+            PublicError::Response,
+            "异常的发布响应",
+            LookupFailure::Parse,
+        ),
     ] {
         let error = latest_with(Path::new("/nonexistent"), Err(failure), |_| None).unwrap_err();
-        assert!(error.contains(message), "{error}");
+        assert!(error.message.contains(message), "{}", error.message);
+        assert_eq!(error.code, code, "{failure:?}");
     }
 }

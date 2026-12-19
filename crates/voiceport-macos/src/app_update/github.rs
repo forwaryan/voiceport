@@ -1,7 +1,7 @@
 use super::download_progress::{DownloadRoute, TransferOutcome};
 use super::{
-    CommandFailed, DownloadProgress, INVALID_DOWNLOAD, RELEASES_PAGE, Result, Update,
-    bounded_output, bounded_output_with_progress,
+    CheckError, CheckResult, CommandFailed, DownloadProgress, INVALID_DOWNLOAD, RELEASES_PAGE,
+    Result, Update, bounded_output, bounded_output_with_progress,
 };
 use reqwest::{Client, Response, StatusCode, Url, header, redirect::Policy};
 use std::fs;
@@ -31,6 +31,7 @@ enum PublicError {
     Connection,
     TimedOut,
     Deadline,
+    HttpStatus,
     Response,
     InvalidAsset,
 }
@@ -102,7 +103,7 @@ async fn get(
         .await
         .map_err(|error| {
             if error.is_redirect() {
-                PublicError::Response
+                PublicError::HttpStatus
             } else {
                 network_error(&error, PublicError::Response)
             }
@@ -125,7 +126,7 @@ async fn get(
         StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN | StatusCode::NOT_FOUND => {
             return Err(PublicError::Restricted);
         }
-        _ => return Err(PublicError::Response),
+        _ => return Err(PublicError::HttpStatus),
     }
     read_body(response, limit, progress).await
 }
@@ -220,7 +221,7 @@ async fn download_public(
             Err(PublicError::InvalidAsset) => TransferOutcome::InvalidAsset,
             Err(PublicError::Restricted) => TransferOutcome::Restricted,
             Err(PublicError::RateLimited) => TransferOutcome::RateLimited,
-            Err(PublicError::Response) => TransferOutcome::Response,
+            Err(PublicError::HttpStatus | PublicError::Response) => TransferOutcome::Response,
         };
         if !progress.finish_attempt(outcome) || tokio::time::Instant::now() >= until {
             return result;
@@ -281,48 +282,84 @@ fn latest_with(
     home: &Path,
     public: std::result::Result<Vec<u8>, PublicError>,
     find_cli: impl FnOnce(&Path) -> Option<PathBuf>,
-) -> Result<(Vec<u8>, Source)> {
+) -> CheckResult<(Vec<u8>, Source)> {
+    use voiceport_control::trace::update::LookupFailure;
     let unavailable = match public {
         Ok(bytes) => return Ok((bytes, Source::Public)),
-        Err(PublicError::Restricted) => {
-            "GitHub 未公开可用发行，且未找到 GitHub CLI（gh）；私有发布需要登录并拥有仓库权限。"
+        Err(PublicError::Restricted) => (
+            "GitHub 未公开可用发行，且未找到 GitHub CLI（gh）；私有发布需要登录并拥有仓库权限。",
+            LookupFailure::HttpStatus,
+        ),
+        Err(PublicError::RateLimited) => (
+            "GitHub 限制了公开查询，且未找到 GitHub CLI（gh）；请稍后重试。",
+            LookupFailure::HttpStatus,
+        ),
+        Err(PublicError::Connection) => {
+            return Err(CheckError::lookup(
+                "无法连接 GitHub 或查询超时，请检查网络后重试。",
+                LookupFailure::Network,
+            ));
         }
-        Err(PublicError::RateLimited) => {
-            "GitHub 限制了公开查询，且未找到 GitHub CLI（gh）；请稍后重试。"
+        Err(PublicError::TimedOut | PublicError::Deadline) => {
+            return Err(CheckError::lookup(
+                "无法连接 GitHub 或查询超时，请检查网络后重试。",
+                LookupFailure::Timeout,
+            ));
         }
-        Err(PublicError::Connection | PublicError::TimedOut | PublicError::Deadline) => {
-            return Err("无法连接 GitHub 或查询超时，请检查网络后重试。");
+        Err(PublicError::HttpStatus) => {
+            return Err(CheckError::lookup(
+                "GitHub 返回了异常的发布响应，请稍后重试。",
+                LookupFailure::HttpStatus,
+            ));
         }
         Err(PublicError::Response | PublicError::InvalidAsset) => {
-            return Err("GitHub 返回了异常的发布响应，请稍后重试。");
+            return Err(CheckError::lookup(
+                "GitHub 返回了异常的发布响应，请稍后重试。",
+                LookupFailure::Parse,
+            ));
         }
     };
-    let gh = find_cli(home).ok_or(unavailable)?;
+    let gh = find_cli(home).ok_or_else(|| CheckError::lookup(unavailable.0, unavailable.1))?;
     let bytes = bounded_output(
         &mut github(&gh, home, LATEST, "Accept: application/vnd.github+json"),
         MAX_METADATA,
         REQUEST_TIMEOUT,
     )
-    .map_err(|error| match error.kind() {
-        io::ErrorKind::TimedOut => "GitHub CLI 查询超时，请检查网络后重试。",
-        io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied => {
-            "无法启动 GitHub CLI（gh），请检查其安装。"
-        }
-        io::ErrorKind::InvalidData => "GitHub CLI 返回了异常的发布响应。",
-        // gh documents exit 4 as authentication required. Never surface stderr.
-        _ if error
-            .get_ref()
-            .and_then(|e| e.downcast_ref::<CommandFailed>())
-            .is_some_and(|failed| failed.0.code() == Some(4)) =>
-        {
-            "GitHub CLI 尚未登录 GitHub，请使用有仓库访问权限的账号登录。"
-        }
-        _ => "GitHub CLI 查询失败，请检查 GitHub 登录状态、仓库权限和网络。",
+    .map_err(|error| {
+        let (message, code) = match error.kind() {
+            io::ErrorKind::TimedOut => (
+                "GitHub CLI 查询超时，请检查网络后重试。",
+                LookupFailure::Timeout,
+            ),
+            io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied => (
+                "无法启动 GitHub CLI（gh），请检查其安装。",
+                LookupFailure::Cli,
+            ),
+            io::ErrorKind::InvalidData => {
+                ("GitHub CLI 返回了异常的发布响应。", LookupFailure::Parse)
+            }
+            // gh documents exit 4 as authentication required. Never surface stderr.
+            _ if error
+                .get_ref()
+                .and_then(|e| e.downcast_ref::<CommandFailed>())
+                .is_some_and(|failed| failed.0.code() == Some(4)) =>
+            {
+                (
+                    "GitHub CLI 尚未登录 GitHub，请使用有仓库访问权限的账号登录。",
+                    LookupFailure::Cli,
+                )
+            }
+            _ => (
+                "GitHub CLI 查询失败，请检查 GitHub 登录状态、仓库权限和网络。",
+                LookupFailure::Cli,
+            ),
+        };
+        CheckError::lookup(message, code)
     })?;
     Ok((bytes, Source::Cli(gh)))
 }
 
-pub(super) fn latest(home: &Path) -> Result<(Vec<u8>, Source)> {
+pub(super) fn latest(home: &Path) -> CheckResult<(Vec<u8>, Source)> {
     let response = public_runtime().and_then(|runtime| {
         let client = public_client()
             .redirect(Policy::none())
@@ -397,7 +434,9 @@ fn public_download_message(error: PublicError, progress: &DownloadProgress) -> &
         PublicError::Deadline => "更新包下载已达总时限，请检查网络后重试。",
         PublicError::InvalidAsset => INVALID_DOWNLOAD,
         PublicError::RateLimited => "GitHub 限制了更新包下载，请稍后重试。",
-        PublicError::Response => "GitHub 返回了异常的下载响应，请重新检查更新。",
+        PublicError::HttpStatus | PublicError::Response => {
+            "GitHub 返回了异常的下载响应，请重新检查更新。"
+        }
         PublicError::Restricted => "无法访问更新包，请重新检查更新或查看发布页。",
     }
 }

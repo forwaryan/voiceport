@@ -17,6 +17,10 @@ fn scope() -> (tempfile::TempDir, PathBuf) {
     (dir, socket)
 }
 
+fn diagnostics(dir: &tempfile::TempDir) -> PathBuf {
+    dir.path().join("diagnostics")
+}
+
 fn trigger(trace: &Trace) {
     trace.trigger(Origin::Shortcut, true);
 }
@@ -47,8 +51,9 @@ fn inherited_descriptors_do_not_extend_a_completed_journal_operation() {
 
 #[test]
 fn persisted_capture_and_operation_records_keep_their_original_generation() {
-    let (_dir, socket) = scope();
-    let journal = Journal::for_socket(&socket);
+    let (dir, socket) = scope();
+    let root = diagnostics(&dir);
+    let journal = Journal::for_socket_in(&socket, &root);
     let first = Trace::new(1, Some(journal.clone()));
     trigger(&first);
     assert!(first.capture(
@@ -83,7 +88,7 @@ fn persisted_capture_and_operation_records_keep_their_original_generation() {
     first.continuing(3).record(Event::CancelRequested);
     let (first, second) = (first.id(), second.id());
 
-    let reopened = Journal::for_socket(&socket);
+    let reopened = Journal::for_socket_in(&socket, &root);
     let report = reopened.query(first).unwrap();
     assert!(report.trigger_retained);
     assert_eq!(
@@ -109,12 +114,13 @@ fn persisted_capture_and_operation_records_keep_their_original_generation() {
     ));
     assert_eq!(reopened.query(second).unwrap().events.len(), 1);
     assert_eq!(
-        Journal::for_socket(&socket.with_file_name("other.sock"))
+        Journal::for_socket_in(&socket.with_file_name("other.sock"), &root)
             .query(first)
             .unwrap_err()
             .exit_code(),
         6
     );
+    assert!(reopened.current_path().starts_with(&root));
     assert_eq!(
         fs::metadata(reopened.current_path()).unwrap().mode() & 0o777,
         0o600
@@ -125,10 +131,11 @@ fn persisted_capture_and_operation_records_keep_their_original_generation() {
 fn updates_keep_their_ids_under_contention_and_rotate_separately() {
     use crate::trace::update::{CheckResult, Event, Journal, Origin, Trace};
     let (dir, socket) = scope();
-    let audio = super::Journal::for_socket(&socket);
+    let root = diagnostics(&dir);
+    let audio = super::Journal::for_socket_in(&socket, &root);
     let dictation = super::Trace::new(1, Some(audio.clone()));
     trigger(&dictation);
-    let journal = Journal::for_socket(&socket);
+    let journal = Journal::for_socket_in(&socket, &root);
     let start = |origin| Trace::start(Some(journal.clone()), origin, "1.0.0");
     let first = start(Origin::ManualCheck);
     let second = start(Origin::AutomaticCheck);
@@ -137,6 +144,7 @@ fn updates_keep_their_ids_under_contention_and_rotate_separately() {
         trace.record(Event::Checked {
             outcome,
             latest_version: None,
+            reason: None,
         });
     };
     std::thread::scope(|s| {
@@ -148,7 +156,7 @@ fn updates_keep_their_ids_under_contention_and_rotate_separately() {
         assert_eq!(rows.len(), 2);
         assert_eq!(serde_json::json!(rows[1])["outcome"], expected);
     }
-    let lock = open_private(&dir.path().join("control.sock.update.lock"), false).unwrap();
+    let lock = open_private(journal.lock_path(), false).unwrap();
     lock.try_lock().unwrap();
     let missing = start(Origin::CliCheck);
     assert!(missing.write_failed());
@@ -159,8 +167,9 @@ fn updates_keep_their_ids_under_contention_and_rotate_separately() {
     for _ in 0..1000 {
         assert!(!start(Origin::CliCheck).write_failed());
     }
-    for suffix in [".update.jsonl", ".update.jsonl.previous"] {
-        let meta = fs::metadata(dir.path().join(format!("control.sock{suffix}"))).unwrap();
+    let previous = journal.current_path().with_added_extension("previous");
+    for path in [journal.current_path(), previous.as_path()] {
+        let meta = fs::metadata(path).unwrap();
         assert!(meta.len() <= BATCH_LIMIT);
         assert_eq!(meta.mode() & 0o777, 0o600);
     }
@@ -170,8 +179,8 @@ fn updates_keep_their_ids_under_contention_and_rotate_separately() {
 
 #[test]
 fn rotates_with_a_fixed_byte_bound_and_preserves_the_previous_batch() {
-    let (_dir, socket) = scope();
-    let journal = Journal::for_socket(&socket);
+    let (dir, socket) = scope();
+    let journal = Journal::for_socket_in(&socket, &diagnostics(&dir));
     let first = Trace::new(1, Some(journal.clone()));
     trigger(&first);
     let traffic = Trace::new(2, Some(journal.clone()));
@@ -192,7 +201,8 @@ fn rotates_with_a_fixed_byte_bound_and_preserves_the_previous_batch() {
 #[test]
 fn lock_contention_and_unsafe_files_fail_without_destroying_evidence() {
     let (dir, socket) = scope();
-    let journal = Journal::for_socket(&socket);
+    let root = diagnostics(&dir);
+    let journal = Journal::for_socket_in(&socket, &root);
     let first = Trace::new(1, Some(journal.clone()));
     trigger(&first);
     let lock = open_private(&journal.lock, true).unwrap();
@@ -210,7 +220,13 @@ fn lock_contention_and_unsafe_files_fail_without_destroying_evidence() {
     fs::write(&outside, "keep").unwrap();
     fs::set_permissions(&outside, fs::Permissions::from_mode(0o600)).unwrap();
     let socket = dir.path().join("symlink.sock");
-    let journal = Journal::for_socket(&socket);
+    let journal = Journal::for_socket_in(&socket, &root);
+    fs::create_dir_all(journal.current_path().parent().unwrap()).unwrap();
+    fs::set_permissions(
+        journal.current_path().parent().unwrap(),
+        fs::Permissions::from_mode(0o700),
+    )
+    .unwrap();
     symlink(&outside, journal.current_path()).unwrap();
     let trace = Trace::new(1, Some(journal.clone()));
     trigger(&trace);
@@ -219,31 +235,41 @@ fn lock_contention_and_unsafe_files_fail_without_destroying_evidence() {
         journal.query(trace.id()).unwrap_err().error.unwrap().code,
         "trace_unavailable"
     );
-    let hard_link = Journal::for_socket(&dir.path().join("linked.sock"));
+    let hard_link = Journal::for_socket_in(&dir.path().join("linked.sock"), &root);
+    fs::create_dir_all(hard_link.current_path().parent().unwrap()).unwrap();
+    fs::set_permissions(
+        hard_link.current_path().parent().unwrap(),
+        fs::Permissions::from_mode(0o700),
+    )
+    .unwrap();
     fs::hard_link(&outside, hard_link.current_path()).unwrap();
     let trace = Trace::new(2, Some(hard_link));
     trigger(&trace);
     assert!(trace.write_failed());
     assert_eq!(fs::read_to_string(outside).unwrap(), "keep");
 
-    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o755)).unwrap();
+    let parent = journal.current_path().parent().unwrap().to_path_buf();
+    fs::set_permissions(&parent, fs::Permissions::from_mode(0o755)).unwrap();
     assert_eq!(
         journal.query(trace.id()).unwrap_err().error.unwrap().code,
         "trace_unavailable"
     );
-    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).unwrap();
 }
 
 #[test]
 fn sanitizes_legacy_rows_and_recovers_after_a_torn_append() {
-    let (_dir, socket) = scope();
-    let journal = Journal::for_socket(&socket);
+    let (dir, socket) = scope();
+    let journal = Journal::for_socket_in(&socket, &diagnostics(&dir));
     let trace = Trace::new(1, Some(journal.clone()));
     let row = serde_json::json!({
         "schema": 1, "event": "failure", "attempt": trace.id(), "generation": 1,
         "origin": "shortcut", "stage": "first_frame", "elapsed_ms": 100,
         "lane_held": true, "outcome": "timeout", "text": "SYNTHETIC_PRIVATE_VALUE"
     });
+    let parent = journal.current_path().parent().unwrap();
+    fs::create_dir_all(parent).unwrap();
+    fs::set_permissions(parent, fs::Permissions::from_mode(0o700)).unwrap();
     let mut file = open_private(journal.current_path(), true).unwrap();
     writeln!(file, "{row}").unwrap();
     file.write_all(b"{\"torn\":").unwrap();
@@ -257,4 +283,29 @@ fn sanitizes_legacy_rows_and_recovers_after_a_torn_append() {
             .unwrap()
             .contains("SYNTHETIC_PRIVATE_VALUE")
     );
+}
+
+#[test]
+fn persistent_journal_reads_legacy_sidecar_rows_but_writes_only_to_app_data() {
+    let (dir, socket) = scope();
+    let root = diagnostics(&dir);
+    let journal = Journal::for_socket_in(&socket, &root);
+    let legacy_trace = Trace::new(1, Some(journal.clone()));
+    let legacy = socket.with_file_name("control.sock.audio-capture.jsonl");
+    let row = serde_json::json!({
+        "schema": 1, "event": "failure", "attempt": legacy_trace.id(), "generation": 1,
+        "origin": "shortcut", "stage": "first_frame", "elapsed_ms": 100,
+        "lane_held": true, "outcome": "timeout"
+    });
+    fs::write(&legacy, format!("{row}\n")).unwrap();
+    fs::set_permissions(&legacy, fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(journal.query(legacy_trace.id()).unwrap().events.len(), 1);
+
+    let current = Trace::new(2, Some(journal.clone()));
+    current.record(Event::CancelRequested);
+    assert!(journal.current_path().starts_with(&root));
+    assert_eq!(fs::read_to_string(&legacy).unwrap().lines().count(), 1);
+    assert_eq!(journal.query(current.id()).unwrap().events.len(), 1);
+    // A persistent journal with other rows still falls back for an old trace ID.
+    assert_eq!(journal.query(legacy_trace.id()).unwrap().events.len(), 1);
 }

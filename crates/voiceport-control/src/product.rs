@@ -21,6 +21,7 @@ pub enum Page {
     AppRules,
     History,
     Updates,
+    Diagnostics,
 }
 
 #[derive(Clone, Copy, Deserialize, Serialize)]

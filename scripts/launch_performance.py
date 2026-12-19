@@ -217,6 +217,7 @@ def sample(native, session, bundle, binary, cli, out, row, *, idle_seconds=IDLE_
         sock = Path(private) / 'control.sock'
         inherited = {'HOME': private, 'PATH': os.defpath} if 'side' in row else os.environ
         env = dict(inherited, VOICEPORT_CONTROL_SOCKET=str(sock), TMPDIR=private,
+                   VOICEPORT_DIAGNOSTICS_PATH=str(Path(private) / 'diagnostics'),
                    VOICEPORT_SOURCES_PATH=str(Path(private) / 'sources.json'),
                    VOICEPORT_MODELS_PATH=str(Path(private) / 'models'),
                    CODEX_HOME=str(Path(private) / 'absent-codex'))

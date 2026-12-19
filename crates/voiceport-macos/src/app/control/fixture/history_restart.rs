@@ -26,7 +26,8 @@ const PEER_TIME_MS: u64 = 2_000;
 const FIRST_UNDER_LOCK: &str = "First synthetic result in a profile initialized while locked";
 
 fn run_phase(cli: &Path, profile: &Path, phase: &str) {
-    let status = Command::new(std::env::current_exe().unwrap())
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command
         .arg(cli)
         .args(["--history-restart", phase])
         .env_clear()
@@ -34,9 +35,11 @@ fn run_phase(cli: &Path, profile: &Path, phase: &str) {
         .env(
             "VOICEPORT_SOURCES_PATH",
             profile.join("fixture-sources.json"),
-        )
-        .status()
-        .unwrap();
+        );
+    if let Some(diagnostics) = std::env::var_os("VOICEPORT_DIAGNOSTICS_PATH") {
+        command.env("VOICEPORT_DIAGNOSTICS_PATH", diagnostics);
+    }
+    let status = command.status().unwrap();
     assert!(status.success(), "history restart phase {phase}: {status}");
 }
 

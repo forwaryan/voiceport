@@ -84,6 +84,11 @@ impl Fixture<'_> {
             assert_eq!(rows[1]["event"], "checked");
             assert_eq!(rows[1]["outcome"], expected);
             assert_eq!(rows[1]["latest_version"], json!(latest));
+            if expected == "lookup_failed" {
+                assert_eq!(rows[1]["reason"], "unknown");
+            } else {
+                assert!(rows[1].get("reason").is_none());
+            }
         }
         report.clone()
     }
@@ -389,7 +394,7 @@ fn run_control(mtm: MainThreadMarker, cli: &Path, updates_only: bool) {
     let capabilities = call(&["app", "capabilities"], 0);
     assert_eq!(
         capabilities["data"]["app_open_workbench"],
-        json!(["file", "history", "updates"])
+        json!(["file", "history", "updates", "diagnostics"])
     );
     assert_eq!(
         capabilities["data"]["history_filters"],
@@ -399,6 +404,7 @@ fn run_control(mtm: MainThreadMarker, cli: &Path, updates_only: bool) {
     for (name, page) in [
         ("history", workbench::Page::History),
         ("updates", workbench::Page::Updates),
+        ("diagnostics", workbench::Page::Diagnostics),
     ] {
         assert_eq!(
             call(&["app", "open", name], 0)["data"],
