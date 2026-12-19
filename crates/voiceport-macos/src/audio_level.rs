@@ -4,7 +4,7 @@ use super::{
     MAXIMUM_TAP_FRAMES, Recorder,
     devices::{InputHealth, OpenError, OpenInput, Route, StartupRevalidation},
     pcm_samples,
-    worker::{Lane, WAIT},
+    worker::{Lane, Reservation, WAIT},
 };
 use objc2_avf_audio::AVAudioPCMBuffer;
 use std::{
@@ -95,7 +95,7 @@ impl Fault {
     pub(crate) fn next_step(self) -> &'static str {
         match (self.stage, self.reason) {
             (_, "permission_denied") => "在「首次使用与自检」修复麦克风权限，再重新测试。",
-            ("opening", "timeout") => "待音频输入释放后刷新设备，重新选择麦克风再测。",
+            ("opening", "timeout") => "请刷新设备，重新选择麦克风再测。",
             ("admitting", "timeout") => "关闭正在使用麦克风的其他应用，再重新测试。",
             ("checking_input", "timeout") => "检查麦克风连接和系统输入电平，再重新测试。",
             (_, "disconnected" | "input_unavailable" | "input_unverified") => {
@@ -404,6 +404,7 @@ pub(crate) struct Job {
     result: Receiver<End>,
     deadline: Instant,
     last_update: Option<Instant>,
+    reservation: Option<Reservation>,
 }
 
 impl Job {
@@ -414,7 +415,7 @@ impl Job {
         let snapshot = status.clone();
         let worker_state = state.clone();
         let deadline = Instant::now() + WAIT;
-        lane.spawn(move || {
+        let reservation = lane.spawn_inner(None, move || {
             let run = || {
                 let mut input =
                     LevelTest::start(preferred.as_deref(), worker_state.clone(), deadline)?;
@@ -441,6 +442,7 @@ impl Job {
             result,
             deadline,
             last_update: None,
+            reservation: Some(reservation),
         })
     }
 
@@ -486,11 +488,18 @@ impl Job {
             }
         }
         if now >= self.deadline {
-            return Err(End::fault(
-                self.state.stage().name(),
-                "timeout",
-                "等待麦克风测试超时。",
-            ));
+            let stage = self.state.stage();
+            if matches!(stage, Stage::Opening)
+                && let Some(reservation) = &self.reservation
+            {
+                // The opening call may still be blocked in the system. Stop
+                // accepting this test and let the next operation use the slot;
+                // the orphaned worker's late return cannot publish a reading or
+                // clear a later reservation.
+                self.state.cancel();
+                reservation.release();
+            }
+            return Err(End::fault(stage.name(), "timeout", "等待麦克风测试超时。"));
         }
         Ok(None)
     }
@@ -618,6 +627,7 @@ mod tests {
                 result,
                 deadline: now,
                 last_update: None,
+                reservation: None,
             };
             job.state.enter(phase, None);
             let end = job.status(now).unwrap_err();
@@ -628,6 +638,60 @@ mod tests {
             assert!(fault.timeout_detail().unwrap().contains(message));
             assert!(fault.next_step().contains(next_step));
         }
+    }
+
+    #[test]
+    fn opening_timeout_releases_the_lane_while_an_old_open_is_blocked() {
+        use super::*;
+        use crate::{audio::devices::fixture, storage::Storage};
+
+        let root = tempfile::tempdir().unwrap();
+        let backend = fixture::Backend::new(Storage::at(root.path()));
+        let mut lane = Lane::default();
+        lane.fixture = Some(backend.clone());
+        let baseline = backend.references();
+        let deadline = Instant::now() + WAIT;
+        let wait = |condition: &dyn Fn() -> bool| {
+            while !condition() {
+                assert!(Instant::now() < deadline, "fixture deadline");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+
+        let resume_old = backend.block_next_open();
+        let mut old = Job::start(&lane, None).unwrap();
+        wait(&|| backend.counts().0 == 1);
+        assert!(lane.busy());
+        old.deadline = Instant::now();
+        let end = old.status(Instant::now()).unwrap_err();
+        let fault = end.fault.unwrap();
+        assert_eq!((fault.stage, fault.reason), ("opening", "timeout"));
+        assert!(fault.timeout_detail().unwrap().contains("打开麦克风超时"));
+        assert!(!lane.busy());
+        drop(old);
+
+        let mut next = Job::start(&lane, None).unwrap();
+        while next.status(Instant::now()).unwrap().is_none() {
+            assert!(Instant::now() < deadline, "fixture deadline");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(lane.busy());
+        assert_eq!(backend.counts().0, 2);
+        let next_and_blocked = backend.references();
+        resume_old.send(true).unwrap();
+        wait(&|| backend.references() < next_and_blocked);
+        assert!(
+            lane.busy(),
+            "late old return must not clear the next reservation"
+        );
+        assert!(next.status(Instant::now()).unwrap().is_some());
+
+        next.stop();
+        drop(next);
+        wait(&|| !lane.busy());
+        wait(&|| backend.references() <= baseline);
+        assert_eq!(backend.counts().2, 1);
+        assert_eq!(backend.counts().3, 1);
     }
 
     #[test]

@@ -235,7 +235,7 @@ fn check_level_capacity(panel: &Panel) {
     let level = &panel.controls().level;
     assert_eq!(level.maximumNumberOfLines(), 5);
     let original = level.stringValue();
-    let long = "测试麦克风：Synthetic input 2 · 042896DC · 指定设备不可用，临时使用系统输入 · 已恢复录音\n最后一次读数 · 峰值：-6 dBFS\n打开麦克风超时，测试未开始。\n待音频输入释放后刷新设备，重新选择麦克风再测。";
+    let long = "测试麦克风：Synthetic input 2 · 042896DC · 指定设备不可用，临时使用系统输入 · 已恢复录音\n最后一次读数 · 峰值：-6 dBFS\n打开麦克风超时，测试未开始。\n请刷新设备，重新选择麦克风再测。";
     level.setStringValue(&NSString::from_str(long));
     let needed = level
         .cell()
