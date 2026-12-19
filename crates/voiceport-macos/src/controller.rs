@@ -2791,6 +2791,10 @@ impl Controller {
                 return;
             }
             if now >= capture.deadline {
+                // Stop the worker from delivering anything later and let the
+                // dropped capture release the slot even if the native open is
+                // still blocked. The timeout and fault stay on this attempt.
+                capture.abandon();
                 let fault = self.note_audio_fault(None, AudioOutcome::Timeout);
                 self.fail_start(
                     fault
