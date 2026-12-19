@@ -593,7 +593,7 @@ pub(super) fn keyboard_pacing(
     }
     match (bundle, role) {
         (CODEX, _) => Some(KeyboardPacing::Chunked),
-        (ORCA, "AXTextArea") => Some(KeyboardPacing::Scalar),
+        (ORCA, "AXTextArea") => Some(KeyboardPacing::Chunked),
         (_, "AXTextField" | "AXTextArea" | "AXComboBox") if web => Some(KeyboardPacing::Chunked),
         _ => None,
     }
@@ -934,11 +934,9 @@ fn captured_target(
                 Box::new(KeyboardTarget::new(
                     target,
                     Some(route),
-                    if pacing == KeyboardPacing::Scalar {
-                        description
-                    } else {
-                        None
-                    },
+                    // Only Orca carries a description here, including when
+                    // chunked typing needs its composer placeholder normalized.
+                    description,
                 )),
                 pacing,
             )),
@@ -1930,7 +1928,7 @@ mod tests {
         );
         assert_eq!(
             keyboard_pacing(ORCA, "AXTextArea", false, false),
-            Some(KeyboardPacing::Scalar)
+            Some(KeyboardPacing::Chunked)
         );
         assert_eq!(keyboard_pacing(ORCA, "AXTextArea", true, false), None);
         assert_eq!(keyboard_pacing(ORCA, "AXTextField", false, false), None);
@@ -1959,7 +1957,7 @@ mod tests {
         assert_eq!(keyboard_pacing(ORCA, "AXTextArea", true, true), None);
         assert_eq!(
             keyboard_pacing(ORCA, "AXTextArea", false, true),
-            Some(KeyboardPacing::Scalar)
+            Some(KeyboardPacing::Chunked)
         );
         assert_eq!(
             keyboard_pacing(CODEX, "AXTextArea", false, true),
