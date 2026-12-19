@@ -63,6 +63,88 @@ fn apply_filter(control: &NSControl) {
     assert!(unsafe { control.sendAction_to(control.action(), control.target().as_deref()) });
 }
 
+fn open_application_panel(page: &HistoryPage) {
+    let controls = page.controls();
+    if page.ivars().open_panel.get() != Some(FilterPanelKind::Application) {
+        assert!(
+            controls.application_filter.isEnabled(),
+            "application filter must be enabled before opening its panel"
+        );
+        click(&controls.application_filter);
+    }
+    assert_eq!(
+        page.ivars().open_panel.get(),
+        Some(FilterPanelKind::Application)
+    );
+    assert!(!controls.panel.isHidden());
+}
+
+fn choose_application(page: &HistoryPage, matches: impl Fn(&ApplicationOption) -> bool) {
+    open_application_panel(page);
+    let (button, choice) = {
+        let rows = page.ivars().application_rows.borrow();
+        let options = page.ivars().application_options.borrow();
+        let (row, option) = rows
+            .iter()
+            .zip(options.iter())
+            .find(|(_, option)| matches(option))
+            .expect("matching application option");
+        (row.button.clone(), option.choice.clone())
+    };
+    let button: &NSButton = &button;
+    click(button);
+    let controls = page.controls();
+    assert!(controls.panel.isHidden());
+    assert_eq!(page.ivars().open_panel.get(), None);
+    assert_eq!(
+        *page.ivars().application_choice.borrow(),
+        choice,
+        "clicking an application row must select its choice"
+    );
+}
+
+fn choose_application_title(page: &HistoryPage, title: &str) {
+    choose_application(page, |option| option.title == title);
+}
+
+fn choose_application_bundle(page: &HistoryPage, bundle: Option<&str>) {
+    match bundle {
+        Some(bundle) => {
+            choose_application(page, |option| option.subtitle.as_deref() == Some(bundle))
+        }
+        None => choose_application_title(page, UNKNOWN_APPLICATION),
+    }
+}
+
+fn choose_delivery(page: &HistoryPage, index: usize) {
+    let controls = page.controls();
+    if page.ivars().open_panel.get() != Some(FilterPanelKind::Delivery) {
+        assert!(
+            controls.delivery_filter.isEnabled(),
+            "delivery filter must be enabled before opening its panel"
+        );
+        click(&controls.delivery_filter);
+    }
+    assert_eq!(
+        page.ivars().open_panel.get(),
+        Some(FilterPanelKind::Delivery)
+    );
+    assert!(!controls.panel.isHidden());
+    let button: &NSButton = &controls.delivery_rows[index].button;
+    click(button);
+    assert!(controls.panel.isHidden());
+    assert_eq!(page.ivars().open_panel.get(), None);
+    assert_eq!(
+        page.ivars().delivery_choice.get(),
+        DELIVERY_FILTERS[index].0,
+        "clicking a delivery row must select its filter"
+    );
+}
+
+fn cancel_filter_panel(page: &HistoryPage) {
+    let _: () = unsafe { msg_send![&**page, cancelOperation: std::ptr::null_mut::<AnyObject>()] };
+}
+
 fn contains_control(view: &NSView, id: &NSString) -> bool {
     NSAccessibility::accessibilityIdentifier(view).as_deref() == Some(id)
         || view
@@ -178,8 +260,7 @@ pub(in crate::app) fn verify_search_recovery(
         }
     };
     let displaced = database.with_extension("moved");
-    let retries: [&NSControl; 3] = [&controls.search, &controls.delivery, &controls.application];
-    for (attempt, retry) in retries.into_iter().enumerate() {
+    for attempt in 0..3 {
         controls.search.setStringValue(ns_string!(""));
         apply_filter(&controls.search);
         std::fs::rename(database, &displaced).unwrap();
@@ -191,14 +272,12 @@ pub(in crate::app) fn verify_search_recovery(
             page.refresh_from_owner();
             assert!(page.ivars().search.borrow().as_ref().unwrap().failed());
         }
-        if attempt == 1 {
-            controls.delivery.selectItemAtIndex(1);
-        } else if attempt == 2 {
-            controls
-                .application
-                .selectItemWithTitle(ns_string!("com.example.VoicePortFixture"));
+        match attempt {
+            0 => apply_filter(&controls.search),
+            1 => choose_delivery(page, 1),
+            2 => choose_application_bundle(page, Some("com.example.VoicePortFixture")),
+            _ => unreachable!(),
         }
-        apply_filter(retry);
         wait(false);
     }
     assert!(!owner.ivars().window.get().unwrap().isVisible());
@@ -265,13 +344,11 @@ pub(in crate::app) fn verify_restored_history(
     }
     click(&controls.rows[12]);
     assert_eq!(controls.text.string().to_string(), "Restart fixture 0");
-    controls
-        .application
-        .selectItemWithTitle(ns_string!("com.example.Old"));
-    apply_filter(&controls.application);
+    choose_application_bundle(page, Some("com.example.Old"));
     assert_eq!(page.ivars().page.get(), 0);
-    controls.delivery.selectItemAtIndex(1);
-    apply_filter(&controls.delivery);
+    choose_delivery(page, 1);
+    assert!(controls.application_chip.isHidden());
+    assert!(controls.delivery_chip.isHidden());
     controls
         .search
         .setStringValue(ns_string!("  RESTART fixture  "));
@@ -294,10 +371,14 @@ pub(in crate::app) fn verify_restored_history(
     assert_eq!(controls.text.string().to_string(), "Restart fixture 0");
     controls.search.setStringValue(ns_string!(""));
     apply_filter(&controls.search);
-    controls.application.selectItemAtIndex(0);
-    apply_filter(&controls.application);
-    controls.delivery.selectItemAtIndex(0);
-    apply_filter(&controls.delivery);
+    choose_application_title(page, ALL_APPLICATIONS);
+    choose_delivery(page, 0);
+    assert_eq!(
+        *page.ivars().application_choice.borrow(),
+        ApplicationChoice::Any
+    );
+    assert_eq!(page.ivars().delivery_choice.get(), None);
+    assert!(controls.application_chip.isHidden() && controls.delivery_chip.isHidden());
     assert!(!controls.previous.isEnabled() && !controls.next.isEnabled());
     assert_eq!(
         controls.position.stringValue().to_string(),
@@ -537,10 +618,334 @@ pub(in crate::app) fn capture_pages(mtm: MainThreadMarker, output: &Path) {
         "returning to the top must clear stale hover"
     );
     capture_view(window, &content, &output.join("history-3.png"));
+    let application_filter: &NSButton = &controls.application_filter;
+    let delivery_filter: &NSButton = &controls.delivery_filter;
+    assert_eq!(
+        NSAccessibility::accessibilityLabel(application_filter)
+            .unwrap()
+            .to_string(),
+        "筛选应用"
+    );
+    assert_eq!(
+        NSAccessibility::accessibilityIdentifier(application_filter)
+            .unwrap()
+            .to_string(),
+        "voiceport.workbench.history.application"
+    );
+    assert_eq!(
+        NSAccessibility::accessibilityLabel(delivery_filter)
+            .unwrap()
+            .to_string(),
+        "筛选投递状态"
+    );
+    assert_eq!(
+        NSAccessibility::accessibilityIdentifier(delivery_filter)
+            .unwrap()
+            .to_string(),
+        "voiceport.workbench.history.delivery"
+    );
+    assert!(!controls.application_filter.isAccessibilityExpanded());
+    assert!(!controls.delivery_filter.isAccessibilityExpanded());
+    assert!(controls.panel.isHidden());
+    assert!(controls.application_chip.isHidden() && controls.delivery_chip.isHidden());
+
+    click(&controls.application_filter);
+    assert_eq!(
+        page.ivars().open_panel.get(),
+        Some(FilterPanelKind::Application)
+    );
+    assert!(!controls.panel.isHidden());
+    assert!(controls.application_filter.isAccessibilityExpanded());
+    assert!(!controls.delivery_filter.isAccessibilityExpanded());
+    assert!(controls.application_filter_chevron.image().is_some());
+    assert!(!controls.panel_search.isHidden());
+    assert!(!controls.application_scroll.isHidden());
+    assert!(controls.delivery_scroll.isHidden());
+    assert_eq!(controls.panel.frame().size.width, PANEL_WIDTH);
+    let page_bounds = page.bounds();
+    assert!(controls.panel.frame().min().x >= PAGE_MARGIN);
+    assert!(controls.panel.frame().max().x <= page_bounds.size.width - PAGE_MARGIN);
+    assert!(controls.panel.frame().min().y >= PANEL_BOTTOM_MARGIN);
+    assert!(controls.panel.frame().max().y <= page_bounds.size.height);
+    assert_eq!(
+        controls.panel.frame().size.height,
+        PANEL_CHROME_HEIGHT + 4. * APPLICATION_OPTION_PITCH
+    );
+    assert_eq!(
+        controls.application_scroll.frame().size.height,
+        4. * APPLICATION_OPTION_PITCH
+    );
+    {
+        let options = page.ivars().application_options.borrow();
+        let rows = page.ivars().application_rows.borrow();
+        assert_eq!(options.len(), 4);
+        assert_eq!(rows.len(), 4);
+        let titles: Vec<String> = rows
+            .iter()
+            .map(|row| row.title.stringValue().to_string())
+            .collect();
+        assert_eq!(titles, ["所有应用", "应用未知", "Notes", "Editor"]);
+        let subtitles: Vec<Option<String>> = options
+            .iter()
+            .map(|option| option.subtitle.clone())
+            .collect();
+        assert_eq!(
+            subtitles,
+            [
+                None,
+                None,
+                Some("com.example.Notes".to_owned()),
+                Some("com.example.Editor".to_owned()),
+            ]
+        );
+        let counts: Vec<usize> = options.iter().map(|option| option.count).collect();
+        assert_eq!(counts, [14, 1, 7, 6]);
+        assert!(rows.iter().all(|row| !row.button.isHidden()));
+        assert!(rows.iter().all(|row| row.icon.image().is_some()));
+        assert!(rows.iter().all(|row| !row.icon.isHidden()));
+        for (index, row) in rows.iter().enumerate() {
+            assert_eq!(
+                row.button.frame().origin.y,
+                index as f64 * APPLICATION_OPTION_PITCH
+            );
+            let selected = index == 0;
+            assert_eq!(row.button.state() == NSControlStateValueOn, selected);
+            assert_eq!(!row.check.isHidden(), selected);
+            let expected = match index {
+                2 => "Notes，com.example.Notes，7 条",
+                3 => "Editor，com.example.Editor，6 条",
+                _ => "",
+            };
+            if !expected.is_empty() {
+                let button: &NSButton = &row.button;
+                assert_eq!(
+                    NSAccessibility::accessibilityLabel(button)
+                        .unwrap()
+                        .to_string(),
+                    expected
+                );
+            }
+        }
+        let all_button: &NSButton = &rows[0].button;
+        let unknown_button: &NSButton = &rows[1].button;
+        assert_eq!(
+            NSAccessibility::accessibilityLabel(all_button)
+                .unwrap()
+                .to_string(),
+            "所有应用，14 条"
+        );
+        assert_eq!(
+            NSAccessibility::accessibilityLabel(unknown_button)
+                .unwrap()
+                .to_string(),
+            "应用未知，1 条"
+        );
+    }
+    assert_eq!(
+        controls.application_document.frame().size.height,
+        4. * APPLICATION_OPTION_PITCH
+    );
+    capture_view(
+        window,
+        &content,
+        &output.join("history-filter-application.png"),
+    );
+    controls.panel_search.setStringValue(ns_string!("EDITOR"));
+    apply_filter(&controls.panel_search);
+    {
+        let rows = page.ivars().application_rows.borrow();
+        let visible: Vec<bool> = rows.iter().map(|row| !row.button.isHidden()).collect();
+        assert_eq!(visible, [false, false, false, true]);
+        assert_eq!(rows[3].button.frame().origin.y, 0.);
+    }
+    assert_eq!(
+        controls.application_document.frame().size.height,
+        APPLICATION_OPTION_PITCH
+    );
+    assert!(controls.panel_empty.isHidden());
+    controls.panel_search.setStringValue(ns_string!(".notes"));
+    apply_filter(&controls.panel_search);
+    {
+        let rows = page.ivars().application_rows.borrow();
+        let visible: Vec<bool> = rows.iter().map(|row| !row.button.isHidden()).collect();
+        assert_eq!(visible, [false, false, true, false]);
+    }
     controls
-        .application
-        .selectItemWithTitle(ns_string!("com.example.Notes"));
-    apply_filter(&controls.application);
+        .panel_search
+        .setStringValue(ns_string!("no-such-app"));
+    apply_filter(&controls.panel_search);
+    {
+        let rows = page.ivars().application_rows.borrow();
+        assert!(rows.iter().all(|row| row.button.isHidden()));
+    }
+    assert!(!controls.panel_empty.isHidden());
+    assert_eq!(
+        controls.panel_empty.stringValue().to_string(),
+        "没有匹配的应用"
+    );
+    assert_eq!(controls.application_document.frame().size.height, 1.);
+    controls.panel_search.setStringValue(ns_string!(""));
+    apply_filter(&controls.panel_search);
+    assert!(controls.panel_empty.isHidden());
+    assert_eq!(
+        controls.application_document.frame().size.height,
+        4. * APPLICATION_OPTION_PITCH
+    );
+    choose_application_title(page, "Notes");
+    assert!(!controls.application_filter.isAccessibilityExpanded());
+    assert!(!controls.application_chip.isHidden());
+    let application_chip_text = controls.application_chip_label.stringValue().to_string();
+    assert!(
+        application_chip_text.starts_with("应用：Notes") && application_chip_text.ends_with('×'),
+        "{application_chip_text:?}"
+    );
+    assert!(!application_chip_text.contains("com.example.Notes"));
+    assert!(controls.application_chip.frame().size.width <= CHIP_MAX_APPLICATION_WIDTH);
+    let application_chip: &NSButton = &controls.application_chip;
+    assert_eq!(
+        NSAccessibility::accessibilityLabel(application_chip)
+            .unwrap()
+            .to_string(),
+        "清除应用筛选：Notes"
+    );
+    assert!(controls.delivery_chip.isHidden());
+    assert_eq!(
+        page.ivars().entries.borrow().len(),
+        7,
+        "application filter must select installed display-name rows"
+    );
+    assert!(
+        page.ivars()
+            .entries
+            .borrow()
+            .iter()
+            .all(|entry| { entry.application_bundle_id.as_deref() == Some("com.example.Notes") })
+    );
+    assert_eq!(
+        controls.position.stringValue().to_string(),
+        "第 1 / 1 页  ·  共 7 条"
+    );
+    assert_eq!(
+        controls.list.frame().size.height,
+        page.bounds().size.height - FILTERED_LIST_TOP_INSET - LIST_BOTTOM_INSET
+    );
+    click(&controls.application_filter);
+    assert_eq!(
+        page.ivars().open_panel.get(),
+        Some(FilterPanelKind::Application)
+    );
+    {
+        let rows = page.ivars().application_rows.borrow();
+        assert_eq!(rows[0].button.state(), NSControlStateValueOff);
+        assert!(rows[0].check.isHidden());
+        assert_eq!(rows[2].button.state(), NSControlStateValueOn);
+        assert!(!rows[2].check.isHidden());
+    }
+    click(&controls.application_filter);
+    assert!(controls.panel.isHidden());
+    assert_eq!(page.ivars().open_panel.get(), None);
+    assert!(!controls.application_filter.isAccessibilityExpanded());
+
+    click(&controls.delivery_filter);
+    assert_eq!(
+        page.ivars().open_panel.get(),
+        Some(FilterPanelKind::Delivery)
+    );
+    assert!(controls.panel_search.isHidden());
+    assert!(controls.application_scroll.isHidden());
+    assert!(!controls.delivery_scroll.isHidden());
+    assert_eq!(
+        controls.panel.frame().size.height,
+        2. * PANEL_PADDING + 6. * DELIVERY_OPTION_PITCH
+    );
+    for (index, (_, label)) in DELIVERY_FILTERS.iter().enumerate() {
+        let row = &controls.delivery_rows[index];
+        assert_eq!(row.title.stringValue().to_string(), *label);
+        let selected = index == 0;
+        assert_eq!(row.button.state() == NSControlStateValueOn, selected);
+        assert_eq!(!row.check.isHidden(), selected);
+    }
+    capture_view(
+        window,
+        &content,
+        &output.join("history-filter-delivery.png"),
+    );
+    cancel_filter_panel(page);
+    assert!(controls.panel.isHidden());
+    assert_eq!(page.ivars().open_panel.get(), None);
+    assert!(!controls.delivery_filter.isAccessibilityExpanded());
+
+    choose_delivery(page, 1);
+    assert!(!controls.application_chip.isHidden() && !controls.delivery_chip.isHidden());
+    let application_chip_frame = controls.application_chip.frame();
+    let delivery_chip_frame = controls.delivery_chip.frame();
+    assert_eq!(application_chip_frame.origin.x, PAGE_MARGIN);
+    assert_eq!(
+        delivery_chip_frame.origin.x,
+        application_chip_frame.max().x + CHIP_GAP
+    );
+    assert!(delivery_chip_frame.max().x <= page.bounds().size.width - PAGE_MARGIN);
+    assert_eq!(
+        controls.delivery_chip_label.stringValue().to_string(),
+        "投递：已确认  ×"
+    );
+    let delivery_chip: &NSButton = &controls.delivery_chip;
+    assert_eq!(
+        NSAccessibility::accessibilityLabel(delivery_chip)
+            .unwrap()
+            .to_string(),
+        "清除投递状态筛选：已确认"
+    );
+    assert_eq!(
+        page.ivars().entries.borrow().len(),
+        4,
+        "Notes plus confirmed must keep only the confirmed Notes rows"
+    );
+    assert_eq!(
+        controls.position.stringValue().to_string(),
+        "第 1 / 1 页  ·  共 4 条"
+    );
+    assert_eq!(
+        controls.list.frame().size.height,
+        page.bounds().size.height - FILTERED_LIST_TOP_INSET - LIST_BOTTOM_INSET
+    );
+    capture_view(window, &content, &output.join("history-filter-chips.png"));
+    assert_ne!(
+        std::fs::read(output.join("history-filter-application.png")).unwrap(),
+        std::fs::read(output.join("history-filter-delivery.png")).unwrap()
+    );
+    assert_ne!(
+        std::fs::read(output.join("history-filter-delivery.png")).unwrap(),
+        std::fs::read(output.join("history-filter-chips.png")).unwrap()
+    );
+    click(&controls.application_chip);
+    assert_eq!(
+        *page.ivars().application_choice.borrow(),
+        ApplicationChoice::Any
+    );
+    assert!(controls.application_chip.isHidden());
+    assert!(!controls.delivery_chip.isHidden());
+    assert_eq!(controls.delivery_chip.frame().origin.x, PAGE_MARGIN);
+    assert_eq!(page.ivars().entries.borrow().len(), 8);
+    assert_eq!(
+        controls.position.stringValue().to_string(),
+        "第 1 / 1 页  ·  共 8 条"
+    );
+    assert_eq!(
+        controls.list.frame().size.height,
+        page.bounds().size.height - FILTERED_LIST_TOP_INSET - LIST_BOTTOM_INSET
+    );
+    click(&controls.delivery_chip);
+    assert_eq!(page.ivars().delivery_choice.get(), None);
+    assert!(controls.delivery_chip.isHidden());
+    assert_eq!(page.ivars().entries.borrow().len(), 14);
+    assert_eq!(
+        controls.position.stringValue().to_string(),
+        "第 1 / 1 页  ·  共 14 条"
+    );
+    assert_eq!(controls.list.frame().size.height, 290.);
+
+    choose_application_title(page, "Notes");
     assert_eq!(
         controls.position.stringValue().to_string(),
         "第 1 / 1 页  ·  共 7 条"
@@ -564,12 +969,16 @@ pub(in crate::app) fn capture_pages(mtm: MainThreadMarker, output: &Path) {
         "第 1 / 1 页  ·  共 7 条"
     );
     assert_eq!(
-        controls
-            .application
-            .titleOfSelectedItem()
-            .unwrap()
-            .to_string(),
-        "com.example.Notes"
+        *page.ivars().application_choice.borrow(),
+        ApplicationChoice::Bundle("com.example.Notes".to_owned())
+    );
+    assert!(
+        !controls.application_chip.isHidden()
+            && controls
+                .application_chip_label
+                .stringValue()
+                .to_string()
+                .starts_with("应用：Notes")
     );
     assert_eq!(
         owner
@@ -588,7 +997,20 @@ pub(in crate::app) fn capture_pages(mtm: MainThreadMarker, output: &Path) {
         controls.retention.stringValue().to_string(),
         "已删除 14 条历史记录"
     );
-    assert_eq!(controls.application.indexOfSelectedItem(), 0);
+    assert_eq!(
+        *page.ivars().application_choice.borrow(),
+        ApplicationChoice::Any
+    );
+    assert_eq!(page.ivars().delivery_choice.get(), None);
+    assert!(controls.application_chip.isHidden() && controls.delivery_chip.isHidden());
+    assert!(controls.panel.isHidden());
+    {
+        let options = page.ivars().application_options.borrow();
+        assert_eq!(options.len(), 1);
+        assert_eq!(options[0].title, ALL_APPLICATIONS);
+        assert_eq!(options[0].count, 0);
+        assert_eq!(page.ivars().application_rows.borrow().len(), 1);
+    }
     assert!(!controls.next.isEnabled() && !controls.previous.isEnabled());
     assert!(controls.detail.isHidden() && page.ivars().entries.borrow().is_empty());
     assert!(
@@ -778,10 +1200,9 @@ pub(in crate::app) fn run(mtm: MainThreadMarker, output: &Path) {
         );
         assert!(controls.detail.isHidden() && controls.copy.isHidden());
 
-        controls.delivery.selectItemAtIndex(4);
-        apply_filter(&controls.delivery);
+        choose_delivery(&page, 4);
         assert!(controls.rows[0].isHidden());
-        controls.delivery.selectItemAtIndex(1);
+        choose_delivery(&page, 1);
         controls.search.setStringValue(ns_string!("  第一条🙂  "));
         apply_filter(&controls.search);
         assert_eq!(page.ivars().entries.borrow()[0].id, first_id);
@@ -796,8 +1217,7 @@ pub(in crate::app) fn run(mtm: MainThreadMarker, output: &Path) {
             );
         }
         unsafe { cancel.performClick(Some(&controls.search)) };
-        controls.delivery.selectItemAtIndex(0);
-        apply_filter(&controls.delivery);
+        choose_delivery(&page, 0);
     });
     println!(
         "workbench recent dictations: search and status filters, native cancellation, explicit selection and copy reachability"
@@ -901,8 +1321,7 @@ pub(in crate::app) fn run(mtm: MainThreadMarker, output: &Path) {
         assert_eq!(page.ivars().page.get(), 0);
         assert_eq!(page.ivars().entries.borrow().len(), PAGE_SIZE);
         assert!(controls.detail.isHidden());
-        controls.delivery.selectItemAtIndex(4);
-        apply_filter(&controls.delivery);
+        choose_delivery(&page, 4);
         controls.search.setStringValue(ns_string!("第二条"));
         apply_filter(&controls.search);
         click(&controls.rows[0]);
@@ -913,7 +1332,13 @@ pub(in crate::app) fn run(mtm: MainThreadMarker, output: &Path) {
     assert!(!is_hovered(&controls.rows[0]));
     assert!(controls.text.string().is_empty() && controls.detail.isHidden());
     assert!(controls.search.stringValue().is_empty());
-    assert_eq!(controls.delivery.indexOfSelectedItem(), 0);
+    assert_eq!(page.ivars().delivery_choice.get(), None);
+    assert_eq!(
+        *page.ivars().application_choice.borrow(),
+        ApplicationChoice::Any
+    );
+    assert!(controls.application_chip.isHidden() && controls.delivery_chip.isHidden());
+    assert!(controls.panel.isHidden());
     with_controller(&owner, &mut source, || page.setHidden(false));
     assert!(!controls.rows[0].isHidden() && controls.detail.isHidden());
 
@@ -922,18 +1347,24 @@ pub(in crate::app) fn run(mtm: MainThreadMarker, output: &Path) {
     with_controller(&owner, &mut source, || {
         controls.search.setStringValue(ns_string!("无匹配"));
         apply_filter(&controls.search);
-        controls.delivery.selectItemAtIndex(2);
-        apply_filter(&controls.delivery);
+        choose_delivery(&page, 2);
         page.clear_with(&controls.clear, |_| NSAlertSecondButtonReturn);
     });
     assert!(!page.has_focus(&controls.clear));
     assert!(
         !controls.clear.isEnabled()
             && !controls.search.isEnabled()
-            && !controls.delivery.isEnabled()
+            && !controls.application_filter.isEnabled()
+            && !controls.delivery_filter.isEnabled()
     );
     assert!(controls.search.stringValue().is_empty());
-    assert_eq!(controls.delivery.indexOfSelectedItem(), 0);
+    assert_eq!(page.ivars().delivery_choice.get(), None);
+    assert_eq!(
+        *page.ivars().application_choice.borrow(),
+        ApplicationChoice::Any
+    );
+    assert!(controls.application_chip.isHidden() && controls.delivery_chip.isHidden());
+    assert!(controls.panel.isHidden());
     assert_eq!(controls.empty.stringValue().to_string(), "暂无听写记录");
     source.finish(in_flight, "清空前开始");
     assert!(
@@ -1004,19 +1435,37 @@ pub(in crate::app) fn run(mtm: MainThreadMarker, output: &Path) {
         (0, 0)
     );
     page.refresh(&source.controller);
-    assert_eq!(controls.application.numberOfItems(), 3);
+    {
+        let options = page.ivars().application_options.borrow();
+        assert_eq!(options.len(), 3);
+        let summary: Vec<(&str, Option<&str>, usize)> = options
+            .iter()
+            .map(|option| {
+                (
+                    option.title.as_str(),
+                    option.subtitle.as_deref(),
+                    option.count,
+                )
+            })
+            .collect();
+        assert_eq!(
+            summary,
+            [
+                (ALL_APPLICATIONS, None, 2),
+                ("Notes", Some("com.example.Notes"), 1),
+                ("Editor", Some("com.example.Editor"), 1),
+            ]
+        );
+    }
     assert!(controls.context.isHidden());
     with_controller(&owner, &mut source, || {
         controls.search.setStringValue(ns_string!("相同听写"));
-        controls.delivery.selectItemAtIndex(4);
+        choose_delivery(&page, 4);
         for (bundle, origin) in [
             ("com.example.Notes", "合成 HTTP 来源"),
             ("com.example.Editor", "ChatGPT"),
         ] {
-            controls
-                .application
-                .selectItemWithTitle(&NSString::from_str(bundle));
-            apply_filter(&controls.application);
+            choose_application_bundle(&page, Some(bundle));
             assert!(controls.rows[1].isHidden() && controls.context.isHidden());
             click(&controls.rows[0]);
             let context = controls.context.stringValue().to_string();
@@ -1029,12 +1478,113 @@ pub(in crate::app) fn run(mtm: MainThreadMarker, output: &Path) {
         }
         page.clear_with(&controls.clear, |_| NSAlertSecondButtonReturn);
     });
-    assert_eq!(controls.application.numberOfItems(), 1);
+    assert_eq!(
+        *page.ivars().application_choice.borrow(),
+        ApplicationChoice::Any
+    );
+    assert_eq!(page.ivars().delivery_choice.get(), None);
+    assert!(controls.application_chip.isHidden() && controls.delivery_chip.isHidden());
+    assert!(controls.panel.isHidden());
+    {
+        let options = page.ivars().application_options.borrow();
+        assert_eq!(options.len(), 1);
+        assert_eq!(options[0].title, ALL_APPLICATIONS);
+        assert_eq!(options[0].count, 0);
+    }
     assert!(controls.context.isHidden() && controls.context.stringValue().is_empty());
     assert!(controls.context.toolTip().is_none() && controls.text.string().is_empty());
     assert!(page.ivars().entries.borrow().is_empty());
     println!(
         "workbench recent dictations: same panel-only text by app, frozen source, in-memory copy and clear removes metadata"
+    );
+
+    page.refresh(&source.controller);
+    for index in 0..9 {
+        let bundle = format!("com.example.FilterApp{index}");
+        let (generation, _) = source.begin_in_application(&bundle, false);
+        source.finish(generation, &format!("长列表第 {index} 条"));
+    }
+    page.refresh(&source.controller);
+    assert_eq!(page.ivars().application_options.borrow().len(), 10);
+    with_controller(&owner, &mut source, || {
+        click(&controls.application_filter);
+        assert_eq!(
+            page.ivars().open_panel.get(),
+            Some(FilterPanelKind::Application)
+        );
+        assert_eq!(page.ivars().application_rows.borrow().len(), 10);
+        assert_eq!(
+            controls.application_document.frame().size.height,
+            10. * APPLICATION_OPTION_PITCH
+        );
+        assert!(
+            controls.application_document.frame().size.height
+                > controls.application_scroll.frame().size.height
+        );
+        assert_eq!(
+            controls.application_scroll.frame().size.height,
+            APPLICATION_VISIBLE_ROWS as f64 * APPLICATION_OPTION_PITCH
+        );
+        let clip = controls.application_scroll.contentView();
+        clip.scrollToPoint(NSPoint::new(0., 5. * APPLICATION_OPTION_PITCH));
+        controls.application_scroll.reflectScrolledClipView(&clip);
+        assert_eq!(clip.bounds().origin.y, 5. * APPLICATION_OPTION_PITCH);
+        controls
+            .panel_search
+            .setStringValue(ns_string!("FilterApp7"));
+        apply_filter(&controls.panel_search);
+        assert_eq!(clip.bounds().origin.y, 0.);
+        {
+            let rows = page.ivars().application_rows.borrow();
+            assert_eq!(rows.iter().filter(|row| !row.button.isHidden()).count(), 1);
+            assert!(!rows[2].button.isHidden());
+            assert_eq!(rows[2].button.frame().origin.y, 0.);
+        }
+        assert_eq!(
+            controls.application_document.frame().size.height,
+            APPLICATION_OPTION_PITCH
+        );
+        controls
+            .panel_search
+            .setStringValue(ns_string!("com.example.FilterApp3"));
+        apply_filter(&controls.panel_search);
+        {
+            let rows = page.ivars().application_rows.borrow();
+            assert!(!rows[6].button.isHidden());
+            assert_eq!(rows.iter().filter(|row| !row.button.isHidden()).count(), 1);
+        }
+        controls.panel_search.setStringValue(ns_string!("不存在"));
+        apply_filter(&controls.panel_search);
+        assert!(!controls.panel_empty.isHidden());
+        assert_eq!(controls.application_document.frame().size.height, 1.);
+        controls.panel_search.setStringValue(ns_string!(""));
+        apply_filter(&controls.panel_search);
+        assert!(controls.panel_empty.isHidden());
+        let row = page.ivars().application_rows.borrow()[2].button.clone();
+        let row: &NSButton = &row;
+        click(row);
+        assert!(controls.panel.isHidden());
+        assert_eq!(page.ivars().entries.borrow().len(), 1);
+        assert_eq!(
+            controls.application_chip_label.stringValue().to_string(),
+            "应用：FilterApp7  ×"
+        );
+        assert_eq!(
+            controls.position.stringValue().to_string(),
+            "第 1 / 1 页  ·  共 1 条"
+        );
+        click(&controls.application_chip);
+        assert_eq!(page.ivars().entries.borrow().len(), 9);
+        assert_eq!(
+            controls.position.stringValue().to_string(),
+            "第 1 / 1 页  ·  共 9 条"
+        );
+        page.clear_with(&controls.clear, |_| NSAlertSecondButtonReturn);
+    });
+    assert!(page.ivars().entries.borrow().is_empty());
+    assert_eq!(
+        *page.ivars().application_choice.borrow(),
+        ApplicationChoice::Any
     );
 
     let (failed, target) = source.begin(true, true);
@@ -1049,8 +1599,7 @@ pub(in crate::app) fn run(mtm: MainThreadMarker, output: &Path) {
     source.finish(unknown, "等待中的写入");
     page.refresh(&source.controller);
     with_controller(&owner, &mut source, || {
-        controls.delivery.selectItemAtIndex(5);
-        apply_filter(&controls.delivery);
+        choose_delivery(&page, 5);
         assert!(row_title(controls, 0).contains("等待确认"));
         click(&controls.rows[0]);
         assert_eq!(controls.text.string().to_string(), "等待中的写入");
@@ -1063,8 +1612,7 @@ pub(in crate::app) fn run(mtm: MainThreadMarker, output: &Path) {
     assert!(controls.rows[0].isHidden() && controls.detail.isHidden() && controls.copy.isHidden());
     with_controller(&owner, &mut source, || {
         for (filter, label) in [(2, "明确失败"), (3, "结果不明")] {
-            controls.delivery.selectItemAtIndex(filter);
-            apply_filter(&controls.delivery);
+            choose_delivery(&page, filter);
             assert!(row_title(controls, 0).contains(label));
             assert!(!controls.rows[0].isHidden() && controls.rows[1].isHidden());
         }
