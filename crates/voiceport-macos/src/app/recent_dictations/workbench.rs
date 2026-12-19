@@ -619,8 +619,10 @@ impl HistoryPage {
         detail.setHasVerticalScroller(true);
         detail.setAutohidesScrollers(true);
         detail.setBorderType(NSBorderType::BezelBorder);
-        let text = NSTextView::initWithFrame(
-            NSTextView::alloc(mtm),
+        let text = crate::app::manual_copy::ManualCopyText::view(
+            mtm,
+            owner,
+            voiceport_control::trace::operations::CopyRoute::RecentDictation,
             rect(0., 0., detail.contentSize().width, DETAIL_BODY_HEIGHT),
         );
         text.setAutoresizingMask(wide);

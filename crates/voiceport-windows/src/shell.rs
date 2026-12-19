@@ -216,6 +216,7 @@ pub fn run() -> Result<(), String> {
             )),
             crate::capture::owner::NativeFactory::default,
         );
+        actions.bind_operations(voiceport_control::trace::operations::Journal::for_default());
         let hotkey = if actions.can_start() {
             Some(Hotkey::register())
         } else {

@@ -3,6 +3,10 @@ use super::{
     CaptureEvent, CaptureFailure, CaptureStage, CopyKind, DeliveryCheck, DeliveryGuard,
     DeliveryTarget, DictationBlockReason, Event, Evidence, Outcome, Record, ResultKind, TraceId,
     TranscriptionState,
+    operations::{
+        Event as OperationEvent, Outcome as OperationOutcome, Record as OperationRecord,
+        Stage as OperationStage,
+    },
     update::{
         CheckResult, DownloadRoute, Event as UpdateEvent, Failure as UpdateFailure, LookupFailure,
         Record as UpdateRecord, TransferOutcome, TransferStage,
@@ -179,6 +183,139 @@ fn apply_dictation_event(entry: &mut Entry, event: Event) {
             entry.reason = Some(copy_kind(kind));
         }
     }
+}
+
+pub fn operations(records: &[OperationRecord]) -> Vec<Entry> {
+    let mut entries: Vec<(usize, Entry)> = Vec::new();
+    let mut index: HashMap<TraceId, usize> = HashMap::new();
+    for (position, record) in records.iter().enumerate() {
+        let operation = record.operation.as_str();
+        let slot = *index.entry(record.trace_id).or_insert_with(|| {
+            entries.push((
+                position,
+                Entry::new(record.trace_id, "operations", operation),
+            ));
+            entries.len() - 1
+        });
+        entries[slot].0 = position;
+        let entry = &mut entries[slot].1;
+        entry.operation = operation;
+        entry.elapsed_ms = entry.elapsed_ms.max(record.elapsed_ms);
+        apply_operation_event(entry, &record.event);
+    }
+    entries.sort_by_key(|entry| std::cmp::Reverse(entry.0));
+    entries.into_iter().map(|(_, entry)| entry).collect()
+}
+
+fn apply_operation_event(entry: &mut Entry, event: &OperationEvent) {
+    match event {
+        OperationEvent::Started { route, unix_ms, .. } => {
+            entry.stage = "started";
+            entry.outcome = "started";
+            entry.failed = false;
+            entry.reason = None;
+            if unix_ms.is_some() {
+                entry.started_unix_ms = *unix_ms;
+            }
+            if let Some(route) = route {
+                entry.target = Some(route.as_str());
+            }
+        }
+        OperationEvent::Stage {
+            stage,
+            route,
+            reason,
+            ..
+        } => {
+            entry.stage = stage.as_str();
+            entry.outcome = operation_stage_outcome(*stage);
+            entry.failed = *stage == OperationStage::CleanupPending
+                || matches!(reason, Some(super::operations::Reason::CleanupPending));
+            entry.reason = reason.map(|reason| reason.as_str());
+            if let Some(route) = route {
+                entry.target = Some(route.as_str());
+            }
+        }
+        OperationEvent::Finished {
+            outcome,
+            stage,
+            reason,
+            ..
+        } => {
+            entry.stage = stage.map(OperationStage::as_str).unwrap_or("finished");
+            entry.outcome = operation_outcome(*outcome);
+            entry.failed = matches!(
+                outcome,
+                OperationOutcome::Failed
+                    | OperationOutcome::TimedOut
+                    | OperationOutcome::CleanupPending
+            );
+            entry.reason = reason.map(|reason| reason.as_str());
+        }
+        OperationEvent::Export {
+            outcome, reason, ..
+        } => {
+            entry.stage = "exported";
+            entry.outcome = operation_outcome(*outcome);
+            entry.failed = *outcome == OperationOutcome::Failed;
+            entry.reason = reason.map(|reason| reason.as_str());
+        }
+        OperationEvent::Probe {
+            route,
+            outcome,
+            reason,
+        } => {
+            entry.stage = "probed";
+            entry.outcome = operation_outcome(*outcome);
+            entry.failed = matches!(
+                outcome,
+                OperationOutcome::Failed | OperationOutcome::TimedOut
+            );
+            entry.reason = reason.map(|reason| reason.as_str());
+            entry.target = Some(route.as_str());
+        }
+        OperationEvent::Copy {
+            route,
+            outcome,
+            reason,
+            ..
+        } => {
+            entry.stage = "copied";
+            entry.outcome = operation_outcome(*outcome);
+            entry.failed = *outcome == OperationOutcome::Failed;
+            entry.reason = reason.map(|reason| reason.as_str());
+            entry.target = Some(route.as_str());
+        }
+    }
+}
+
+fn operation_stage_outcome(stage: OperationStage) -> &'static str {
+    match stage {
+        OperationStage::Preparing => "preparing",
+        OperationStage::Working => "working",
+        OperationStage::Exporting => "exporting",
+        OperationStage::Ready => "ready",
+        OperationStage::Waiting => "waiting",
+        OperationStage::Recording => "recording",
+        OperationStage::Transcribing => "transcribing",
+        OperationStage::Stopping => "stopping",
+        OperationStage::Opening => "opening",
+        OperationStage::Admitting => "admitting",
+        OperationStage::CheckingInput => "checking_input",
+        OperationStage::Revalidated => "revalidated",
+        OperationStage::Queued => "queued",
+        OperationStage::Probing => "probing",
+        OperationStage::CleanupPending => "cleanup_pending",
+        OperationStage::Cancelling => "cancelling",
+        OperationStage::Recovering => "recovering",
+        OperationStage::Recovered => "recovered",
+        OperationStage::Retrying => "retrying",
+        OperationStage::Closed => "closed",
+    }
+}
+
+fn operation_outcome(outcome: OperationOutcome) -> &'static str {
+    outcome.as_str()
 }
 
 pub fn update(records: &[UpdateRecord]) -> Vec<Entry> {

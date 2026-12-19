@@ -444,6 +444,24 @@ exit. Each recovery selection retries the failed step once. Interrupted or
 unverifiable release keeps capture blocked. These actions leave the existing
 on-disk retention policy in place.
 
+## Local operations trace
+
+The Windows actions adapter binds the shared content-free operations journal in
+`--run` to `%LOCALAPPDATA%\VoicePort\diagnostics\default\operations.jsonl`
+(current and previous batches, 64 KiB each, regular-file and reparse-point
+checks; Windows relies on the default ACL of `%LOCALAPPDATA%` rather than Unix
+0700/0600 modes, and reads no legacy sidecar). A Start action creates a `windows_dictation` trace; capture
+stages, start/stop/recover/retry outcomes, fixed capture reasons, transcription
+success/failure, cancellation/shutdown and manual copy outcomes are written
+with fixed enums and counts only. Manual Copy records a separate `manual_copy`
+trace with the `windows_tray` route and links the source dictation trace ID; it
+never records transcript or clipboard text. Default/help/smoke still do not bind
+a production journal unless a host binds one, so tests and fixture callers can
+use an isolated journal. `Actions::trace_id()` exposes the latest dictation Trace
+ID; `voiceport --json trace TRACE_ID` reads the default Windows journal offline.
+These records are compiled/tested on the host and Windows target check; real
+Windows runtime validation remains pending.
+
 ## Native Windows CI
 
 [Windows CI](../.github/workflows/windows-ci.yml) runs on every pull request and
