@@ -48,7 +48,7 @@ App 退出后可以继续查询。`not_found`（退出 6）表示这个实例的
 - `progress.expected_utf16` 是经自动输入规整的最终载荷长度。`submitted_utf16` 累加成功提交段的长度，终端已提交的稳定预览只计一次。没有可用最终稿时总量未知。`confirmed_utf16` 只累计整段文字及选区都读回匹配的长度。终端没有内容确认，始终为 `null`。计数不含原字段或被替换的选区，`🙂` 占两个单元，`e` 加组合重音占两个，CRLF 规整为空格后占一个。普通 AX 替换、兼容粘贴和未进入分段会话的路径不提供该进度。边界报错可能已有副作用，即使提交计数为零也应检查原目标。
 - `progress.comparison` 只描述当前步骤取得的快照。`matched` 表示匹配预期，`unchanged` 表示仍与写前相同。`text_matched_selection_differs` 表示文字匹配预期而选区不符。`selection_changed`、`text_changed`、`text_and_selection_changed` 分别表示相对原快照只有选区、只有文字或两者变化。文字发生部分变化也不能推断某个前缀已被接收。失焦或读不到快照时不沿用上次比较。
 - 同名空框的追加保护只比较已有回显。`shorter_prefix` 表示可见文字恰好是已提交文字的非空严格前缀，只有此时 `progress.observed_prefix_utf16` 才给出可见长度。`prefix_mismatch` 表示其他文字不符，`echo_lost` 表示先前出现过回显、当前为空。文字完整而选区不符仍记 `text_matched_selection_differs`。这些观察均不增加确认量。`comparison=null` 本身也无法证明从未出现过回显。
-- `check=readback` 只说明检查位置，`guard=readback` 才表示读回超时。相同超时可能看到旧快照或文字已匹配而光标未跟上。`guard=ownership` 表示与允许的快照不符，`guard=selection` 表示选区无法读取或无效。终端检查原目标时的失败在 `pre_write`，调用提交边界时的失败在 `submission`。取消结合 `cancel_requested` 检查。短暂无变化后成功读回按最终结果解释。
+- `check=readback` 只说明检查位置，`guard=readback` 才表示读回超时。相同超时可能看到旧快照或文字已匹配而光标未跟上。`guard=ownership` 表示与允许的快照不符，`guard=selection` 表示选区无法读取或无效。键盘读回时，两次 AX 读取之间按键被处理可能短暂得到写前文字（空 Orca 编辑区为占位文字）与写入后选区的混合快照；该快照按等待处理，持续到期限以 `guard=readback` 结算时，比较值可为 `selection_changed` 或 `text_and_selection_changed`，不按 `ownership` 停止。终端检查原目标时的失败在 `pre_write`，调用提交边界时的失败在 `submission`。取消结合 `cancel_requested` 检查。短暂无变化后成功读回按最终结果解释。
 
 ## 留存和接入
 
