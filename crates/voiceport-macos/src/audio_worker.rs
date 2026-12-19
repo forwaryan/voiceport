@@ -4,7 +4,7 @@
 //! start while the orphaned worker's late return is ignored.
 use super::{
     CaptureMeter, EventSender, Recorder, Recovery,
-    capture_trace::{self, Stage, Trace},
+    capture_trace::{self, Outcome, Stage, Trace},
     devices,
 };
 use crate::{local_audio, storage::Recording};
@@ -445,10 +445,13 @@ impl Worker {
             .map_err(|_| CANCELLED.into())
     }
 
-    fn check(&self, deadline: Instant) -> Result<(), String> {
+    fn check(&self, deadline: Instant, trace: &Trace) -> Result<(), String> {
         if !self.activity.accepting() {
             Err(CANCELLED.into())
         } else if Instant::now() >= deadline {
+            // Record the timeout while the native stage scope is still active,
+            // before this worker can enter its release path.
+            trace.failure(None, Outcome::Timeout);
             Err(START_TIMEOUT.into())
         } else {
             Ok(())
@@ -463,7 +466,7 @@ impl Worker {
         trace: &Trace,
     ) -> Result<(), String> {
         let push = |reply| self.replies.send(reply).map_err(|_| CANCELLED.to_owned());
-        let check = || self.check(deadline);
+        let check = || self.check(deadline, trace);
         check()?;
         let timer = super::StageTimer::start(Instant::now);
         let input = objc2::rc::autoreleasepool(|_| {
@@ -478,7 +481,10 @@ impl Worker {
                 .recv_timeout(deadline.saturating_duration_since(Instant::now()))
             {
                 Ok(Command::Commit) => check(),
-                Err(RecvTimeoutError::Timeout) => Err(START_TIMEOUT.into()),
+                Err(RecvTimeoutError::Timeout) => {
+                    trace.failure(None, Outcome::Timeout);
+                    Err(START_TIMEOUT.into())
+                }
                 _ => Err(CANCELLED.into()),
             }
         };
@@ -766,5 +772,95 @@ mod tests {
             }
         }
         assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    #[test]
+    fn worker_self_timeout_records_input_node_before_release() {
+        use super::*;
+        use crate::audio::capture_trace::{Journal, Origin};
+        use std::{fs, os::unix::fs::PermissionsExt};
+
+        let folder = tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir_in("/private/tmp")
+            .unwrap();
+        let root = folder.path().canonicalize().unwrap();
+        let backend =
+            devices::fixture::Backend::new(crate::storage::Storage::at(root.join("capture")));
+        let journal = Journal::for_socket(&root.join("control.sock"));
+        let trace = Trace::new(7, Origin::Shortcut, Some(journal.clone()));
+        let lane = Lane {
+            fixture: Some(backend.clone()),
+            ..Lane::default()
+        };
+        let baseline = backend.references();
+        let resume = backend.block_next_open();
+        let capture = Capture::begin(
+            &lane,
+            trace.clone(),
+            Start {
+                generation: 7,
+                events: mpsc::channel().0,
+                speech: false,
+                language: "en".into(),
+                preferred_uid: None,
+                local: None,
+            },
+        )
+        .unwrap();
+        let deadline = Instant::now() + WAIT;
+        while backend.counts().0 == 0 {
+            assert!(Instant::now() < deadline, "fixture did not block in open");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        while Instant::now() < capture.deadline + Duration::from_millis(20) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        resume.send(true).unwrap();
+        assert!(matches!(
+            capture.replies.recv_timeout(WAIT).unwrap(),
+            Reply::Failed(error) if error == START_TIMEOUT
+        ));
+        let exit_deadline = Instant::now() + WAIT;
+        while backend.references() > baseline {
+            assert!(
+                Instant::now() < exit_deadline,
+                "worker did not exit after timeout"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let snapshot = trace.snapshot();
+        assert!(!snapshot.lane_held);
+        assert_eq!(snapshot.stage, Stage::Released);
+        let fault = snapshot.fault.expect("self timeout must record a fault");
+        assert_eq!(
+            (fault.stage, fault.outcome),
+            (Stage::InputNode, Outcome::Timeout)
+        );
+        assert!(fault.message.contains("系统尚未返回输入节点"));
+        let rows: Vec<serde_json::Value> = fs::read_to_string(journal.path())
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(rows.len(), 2);
+        for (row, event, stage, held) in [
+            (&rows[0], "failure", "input_node", true),
+            (&rows[1], "released", "released", false),
+        ] {
+            assert_eq!(row["event"], event);
+            assert_eq!(row["stage"], stage);
+            assert_eq!(row["lane_held"], held);
+            assert_eq!(row["attempt"], snapshot.attempt.to_string());
+        }
+        assert_eq!(rows[0]["outcome"], "timeout");
+        assert_eq!(rows[1]["outcome"], "timeout");
+        assert!(rows[1]["elapsed_ms"].as_u64() >= rows[0]["elapsed_ms"].as_u64());
+        assert_eq!(backend.counts(), (1, 0, 0, 0));
+        drop(capture);
+        assert_eq!(
+            fs::read_to_string(journal.path()).unwrap().lines().count(),
+            2
+        );
     }
 }

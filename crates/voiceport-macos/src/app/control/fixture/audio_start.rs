@@ -1063,6 +1063,59 @@ pub fn isolated_audio_start_regression(
         "audio-start diagnosed input-node stall; released slot, started next attempt while old worker stayed blocked, and ignored its late return; attempt={attempt}"
     );
 
+    // A worker whose blocked native open returns immediately after timeout
+    // cancellation must not race the fault record: input_node/timeout remains
+    // first, followed by the same attempt's release.
+    let race_first = backend.counts();
+    let race_baseline = backend.references();
+    backend.block_next_open_until_abandon();
+    toggle();
+    phase(&fixture, Phase::Failed);
+    let raced = fixture.call(&["status"], 0);
+    let race_capture = &raced["data"]["audio_capture"];
+    assert_eq!(raced["data"]["audio_input_busy"], false);
+    assert_eq!(race_capture["stage"], "released");
+    assert_eq!(race_capture["lane_held"], false);
+    assert_eq!(race_capture["fault"]["stage"], "input_node");
+    assert_eq!(race_capture["fault"]["outcome"], "timeout");
+    let raced_attempt = race_capture["attempt"].as_str().unwrap().to_owned();
+    let race_rows = journal(&fixture.socket)
+        .into_iter()
+        .filter(|record| record["attempt"] == raced_attempt.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(race_rows.len(), 2);
+    assert_eq!(race_rows[0]["event"], "failure");
+    assert_eq!(race_rows[0]["stage"], "input_node");
+    assert_eq!(race_rows[0]["origin"], "shortcut");
+    assert_eq!(race_rows[0]["lane_held"], true);
+    assert_eq!(race_rows[0]["outcome"], "timeout");
+    assert_eq!(
+        race_rows[0]["elapsed_ms"],
+        race_capture["fault"]["elapsed_ms"]
+    );
+    assert_eq!(race_rows[1]["event"], "released");
+    assert_eq!(race_rows[1]["stage"], "released");
+    assert_eq!(race_rows[1]["lane_held"], false);
+    assert!(race_rows[1]["elapsed_ms"].as_u64() >= race_rows[0]["elapsed_ms"].as_u64());
+    owner.with_controller(|c| {
+        assert!(c.message.contains("系统尚未返回输入节点"));
+        assert_eq!(
+            c.overlay_snapshot().stage,
+            Some(Stage::CaptureFailed(AudioStage::InputNode))
+        );
+        assert!(c.audio_release_notice().is_none());
+    });
+    assert_eq!(
+        backend.counts(),
+        (race_first.0 + 1, race_first.1, race_first.2, race_first.3)
+    );
+    until(|| backend.references() <= race_baseline);
+    asr.assert_no_job();
+    println!(
+        "audio-start late return during timeout abandon kept input_node fault and ordered release; attempt={raced_attempt}"
+    );
+    let opened_before_denial = backend.counts().0;
+
     backend.set_authorized(false);
     toggle();
     until(|| {
@@ -1081,7 +1134,7 @@ pub fn isolated_audio_start_regression(
     );
     assert_eq!(denied["data"]["audio_input_busy"], false);
     assert_ne!(denied["data"]["audio_capture"]["attempt"], attempt);
-    assert_eq!(backend.counts().0, first.0 + 2);
+    assert_eq!(backend.counts().0, opened_before_denial);
     backend.set_authorized(true);
 
     hold_reconfiguration::regression(&fixture, &backend, &asr);

@@ -2791,11 +2791,24 @@ impl Controller {
                 return;
             }
             if now >= capture.deadline {
-                // Stop the worker from delivering anything later and let the
-                // dropped capture release the slot even if the native open is
-                // still blocked. The timeout and fault stay on this attempt.
+                // Record the input-node/opening fault before cancelling the
+                // worker, then let the dropped capture release the slot even if
+                // the native open is still blocked. Any late worker return
+                // therefore cannot overwrite the fault stage or skip a release
+                // record.
+                let fault = self
+                    .capture_trace
+                    .as_ref()
+                    .filter(|trace| self.state.accepts(trace.generation()))
+                    .map(|trace| trace.failure(None, AudioOutcome::Timeout));
+                if fault.is_some() {
+                    self.capture_failure_until = Some(Instant::now() + audio::WAIT);
+                }
                 capture.abandon();
-                let fault = self.note_audio_fault(None, AudioOutcome::Timeout);
+                #[cfg(debug_assertions)]
+                if let Some(backend) = &self.audio_lane.fixture {
+                    backend.after_timeout_abandon();
+                }
                 self.fail_start(
                     fault
                         .map_or(audio::START_TIMEOUT, |fault| fault.message)

@@ -5,7 +5,7 @@ use objc2::AllocAnyThread;
 use std::{
     cell::RefCell,
     collections::VecDeque,
-    sync::{Weak, atomic::AtomicU32, mpsc},
+    sync::{Condvar, Weak, atomic::AtomicU32, mpsc},
 };
 
 thread_local! { static BACKEND: RefCell<Option<Backend>> = const { RefCell::new(None) }; }
@@ -21,6 +21,13 @@ pub(in crate::audio) fn set_current(backend: Option<Backend>) {
 #[derive(Clone)]
 pub(crate) struct Backend(Arc<State>);
 
+type AbandonGate = Arc<(Mutex<bool>, Condvar)>;
+
+enum OpenGate {
+    Manual(mpsc::Receiver<bool>),
+    Abandon(AbandonGate),
+}
+
 struct State {
     pub storage: Storage,
     default: AtomicU32,
@@ -33,7 +40,8 @@ struct State {
     starts: AtomicU32,
     attached: AtomicU32,
     released: AtomicU32,
-    open_gates: Mutex<VecDeque<mpsc::Receiver<bool>>>,
+    open_gates: Mutex<VecDeque<OpenGate>>,
+    abandon_gate: Mutex<Option<(AbandonGate, usize)>>,
     next_start_changes: Mutex<VecDeque<(u32, bool)>>,
     next_binding_status: Mutex<VecDeque<i32>>,
     #[cfg(test)]
@@ -87,6 +95,7 @@ impl Backend {
             attached: AtomicU32::new(0),
             released: AtomicU32::new(0),
             open_gates: Mutex::default(),
+            abandon_gate: Mutex::default(),
             next_start_changes: Mutex::default(),
             next_binding_status: Mutex::default(),
             #[cfg(test)]
@@ -111,8 +120,41 @@ impl Backend {
 
     pub(crate) fn block_next_open(&self) -> mpsc::SyncSender<bool> {
         let (tx, rx) = mpsc::sync_channel(1);
-        self.0.open_gates.lock().unwrap().push_back(rx);
+        self.0
+            .open_gates
+            .lock()
+            .unwrap()
+            .push_back(OpenGate::Manual(rx));
         tx
+    }
+
+    pub(crate) fn block_next_open_until_abandon(&self) {
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        *self.0.abandon_gate.lock().unwrap() = Some((gate.clone(), Arc::strong_count(&self.0)));
+        self.0
+            .open_gates
+            .lock()
+            .unwrap()
+            .push_back(OpenGate::Abandon(gate));
+    }
+
+    pub(crate) fn after_timeout_abandon(&self) {
+        let Some((gate, baseline)) = self.0.abandon_gate.lock().unwrap().take() else {
+            return;
+        };
+        {
+            let (released, ready) = &*gate;
+            *released.lock().unwrap() = true;
+            ready.notify_all();
+        }
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Arc::strong_count(&self.0) > baseline {
+            assert!(
+                Instant::now() < deadline,
+                "synthetic audio worker did not return after timeout abandon"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
     }
 
     pub(crate) fn reject_next_binding(&self, code: i32) {
@@ -342,11 +384,24 @@ impl Backend {
             let _input_node = capture_trace::enter(Stage::InputNode);
             let gate = self.0.open_gates.lock().unwrap().pop_front();
             self.0.opens.fetch_add(1, Ordering::Release);
-            if gate.is_some_and(|gate| gate.recv() != Ok(true)) {
+            let released = match gate {
+                Some(OpenGate::Manual(gate)) => gate.recv() == Ok(true),
+                Some(OpenGate::Abandon(gate)) => {
+                    let (released, ready) = &*gate;
+                    let mut released = released.lock().unwrap();
+                    while !*released {
+                        released = ready.wait(released).unwrap();
+                    }
+                    true
+                }
+                None => true,
+            };
+            if !released {
                 return Err(OpenError::Unavailable(
                     "Synthetic input initialization failed.".into(),
                 ));
             }
+            check()?;
         }
         check()?;
         let binding = self.0.next_binding_status.lock().unwrap().pop_front();
