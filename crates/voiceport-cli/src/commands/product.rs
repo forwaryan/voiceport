@@ -75,6 +75,7 @@ pub(super) fn parse(words: &[&str]) -> Result<Action, Response> {
                 "file" | "files" => Page::File,
                 "history" => Page::History,
                 "updates" => Page::Updates,
+                "diagnostics" => Page::Diagnostics,
                 _ => return Err(invalid()),
             },
         },

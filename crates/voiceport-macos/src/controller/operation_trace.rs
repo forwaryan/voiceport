@@ -119,7 +119,10 @@ mod tests {
             .tempdir_in("/private/tmp")
             .unwrap();
         let mut traces = GuiTraces::default();
-        traces.bind(Journal::for_socket(&scope.path().join("control.sock")));
+        traces.bind(Journal::for_socket_in(
+            &scope.path().join("control.sock"),
+            &scope.path().join("diagnostics"),
+        ));
         let journal = traces.journal().unwrap();
         traces.begin(11, Origin::Shortcut, true);
         let id = traces.get(11).unwrap().id();

@@ -19,7 +19,7 @@ pub(in crate::app) fn isolated_regression(mtm: MainThreadMarker) {
         window.contentView().unwrap().layoutSubtreeIfNeeded();
         assert!(!window.isVisible());
         assert!(!window.isKeyWindow());
-        assert_eq!(sidebar.numberOfRows(), 10);
+        assert_eq!(sidebar.numberOfRows(), 11);
         assert_eq!(
             NSAccessibility::accessibilityLabel(sidebar)
                 .unwrap()
@@ -150,7 +150,7 @@ pub(in crate::app) fn isolated_regression(mtm: MainThreadMarker) {
     assert_eq!(shell.ivars().selected.get(), Some(Page::Result));
     {
         let pages = shell.ivars().pages.borrow();
-        assert_eq!(pages.len(), 7);
+        assert_eq!(pages.len(), 8);
         for page in ROWS.iter().filter_map(|row| row.page()) {
             assert!(std::ptr::eq(window, owner.prepare_workbench(Some(page))));
             let mounted = &pages[&page];

@@ -144,7 +144,10 @@ pub(super) fn verify(fixture: &Fixture<'_>, folder: &Path) -> [Value; 6] {
     let recovering = status(fixture);
     let recovery_id = recovering["trace"]["trace_id"].as_str().unwrap();
     let start_only = fixture.verify_check_trace(&recovering, None, None);
-    let held = fs::File::open(fixture.socket.with_added_extension("update.lock")).unwrap();
+    let held = fs::File::open(
+        voiceport_control::trace::update::Journal::for_socket(&fixture.socket).lock_path(),
+    )
+    .unwrap();
     held.try_lock().unwrap();
     pending_end.send(Ok(release(newer, true))).unwrap();
     let recovered = wait_for(fixture, "update_available");
@@ -187,7 +190,10 @@ pub(super) fn verify(fixture: &Fixture<'_>, folder: &Path) -> [Value; 6] {
     fixture.verify_check_trace(&interrupted, Some("interrupted"), None);
 
     // Losing the start to a busy journal must not prevent a successful check.
-    let lock = fs::File::open(fixture.socket.with_added_extension("update.lock")).unwrap();
+    let lock = fs::File::open(
+        voiceport_control::trace::update::Journal::for_socket(&fixture.socket).lock_path(),
+    )
+    .unwrap();
     lock.try_lock().unwrap();
     let pending = begin();
     let partial = status(fixture);

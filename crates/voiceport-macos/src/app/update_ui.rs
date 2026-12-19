@@ -52,7 +52,7 @@ impl UpdateUi {
     fn finish_check(
         &mut self,
         manual: bool,
-        result: app_update::Result<Check>,
+        result: app_update::CheckResult<Check>,
         previous: Option<Cached>,
     ) -> State {
         let event = self.last_check.record(&result);
@@ -120,13 +120,14 @@ const CHECK_UNAVAILABLE: &str = "无法启动后台检查，请稍后重试。";
 const CHECK_INTERRUPTED: &str = "检查更新已中断。";
 
 impl CheckSummary {
-    fn record(&mut self, result: &app_update::Result<Check>) -> diagnostics::Event {
+    fn record(&mut self, result: &app_update::CheckResult<Check>) -> diagnostics::Event {
         use diagnostics::CheckResult::*;
-        let (state, outcome, latest, reason) = match result {
+        let (state, outcome, latest, reason, lookup) = match result {
             Ok(Check::Available(update)) => (
                 "update_available",
                 UpdateAvailable,
                 Some(&update.version),
+                None,
                 None,
             ),
             Ok(Check::Current {
@@ -138,19 +139,23 @@ impl CheckSummary {
                 } else {
                     ("up_to_date", UpToDate)
                 };
-                (state, outcome, Some(latest), None)
+                (state, outcome, Some(latest), None, None)
             }
-            Ok(Check::Incompatible { latest, reason }) => {
-                ("incompatible", Incompatible, Some(latest), Some(*reason))
-            }
-            Err(reason) => {
-                let outcome = match *reason {
-                    UNSUPPORTED_LOCATION => UnsupportedInstallation,
-                    CHECK_UNAVAILABLE => WorkerUnavailable,
-                    CHECK_INTERRUPTED => Interrupted,
-                    _ => LookupFailed,
+            Ok(Check::Incompatible { latest, reason }) => (
+                "incompatible",
+                Incompatible,
+                Some(latest),
+                Some(*reason),
+                None,
+            ),
+            Err(error) => {
+                let (outcome, lookup) = match error.message {
+                    UNSUPPORTED_LOCATION => (UnsupportedInstallation, None),
+                    CHECK_UNAVAILABLE => (WorkerUnavailable, None),
+                    CHECK_INTERRUPTED => (Interrupted, None),
+                    _ => (LookupFailed, Some(error.code)),
                 };
-                ("failed", outcome, None, Some(*reason))
+                ("failed", outcome, None, Some(error.message), lookup)
             }
         };
         self.state = Some(state);
@@ -162,6 +167,7 @@ impl CheckSummary {
         diagnostics::Event::Checked {
             outcome,
             latest_version: latest.and_then(|v| v.clone().try_into().ok()),
+            reason: lookup,
         }
     }
 }
@@ -183,7 +189,7 @@ enum State {
     Idle,
     Checking {
         manual: bool,
-        receiver: Receiver<app_update::Result<Check>>,
+        receiver: Receiver<app_update::CheckResult<Check>>,
         previous: Option<Cached>,
     },
     Offered(Offer),
@@ -364,7 +370,11 @@ impl State {
         }
     }
 
-    fn checked(manual: bool, result: app_update::Result<Check>, previous: Option<Cached>) -> Self {
+    fn checked(
+        manual: bool,
+        result: app_update::CheckResult<Check>,
+        previous: Option<Cached>,
+    ) -> Self {
         match result {
             Ok(Check::Available(candidate)) => Self::Offered(Offer::new(candidate, !manual)),
             Ok(Check::Current {
@@ -390,16 +400,16 @@ impl State {
                 latest: Some(latest),
                 show_release: true,
             }),
-            Err(reason) => match previous {
+            Err(error) => match previous {
                 Some(Cached::Offer(mut offer)) => {
-                    offer.refresh_error = Some(reason);
+                    offer.refresh_error = Some(error.message);
                     Self::Offered(offer)
                 }
                 Some(Cached::Download(mut prepared)) => {
-                    prepared.refresh_error = Some(reason);
+                    prepared.refresh_error = Some(error.message);
                     Self::Ready(prepared)
                 }
-                None if manual => Self::Notice(Notice::failure("无法检查更新", reason)),
+                None if manual => Self::Notice(Notice::failure("无法检查更新", error.message)),
                 None => Self::Idle,
             },
             Ok(_) => Self::Idle,
@@ -900,7 +910,11 @@ impl Delegate {
             _ => None,
         };
         if !app_update::checkable_installation(&installed, &home) {
-            update.state = update.finish_check(manual, Err(UNSUPPORTED_LOCATION), previous);
+            update.state = update.finish_check(
+                manual,
+                Err(app_update::CheckError::local(UNSUPPORTED_LOCATION)),
+                previous,
+            );
             drop(update);
             self.refresh_update_views();
             return Err(("unsupported", UNSUPPORTED_LOCATION));
@@ -933,7 +947,11 @@ impl Delegate {
             };
             Ok(())
         } else {
-            update.state = update.finish_check(manual, Err(CHECK_UNAVAILABLE), previous);
+            update.state = update.finish_check(
+                manual,
+                Err(app_update::CheckError::local(CHECK_UNAVAILABLE)),
+                previous,
+            );
             Err(("update_check_failed", CHECK_UNAVAILABLE))
         };
         drop(update);
@@ -1314,7 +1332,7 @@ impl Delegate {
             return;
         }
         enum Completion {
-            Check(bool, app_update::Result<Check>),
+            Check(bool, app_update::CheckResult<Check>),
             Stage(app_update::StageResult),
         }
         let mut update = self.ivars().update.borrow_mut();
@@ -1331,9 +1349,10 @@ impl Delegate {
                 manual, receiver, ..
             } => match receiver.try_recv() {
                 Ok(result) => Some(Completion::Check(*manual, result)),
-                Err(TryRecvError::Disconnected) => {
-                    Some(Completion::Check(*manual, Err(CHECK_INTERRUPTED)))
-                }
+                Err(TryRecvError::Disconnected) => Some(Completion::Check(
+                    *manual,
+                    Err(app_update::CheckError::local(CHECK_INTERRUPTED)),
+                )),
                 Err(TryRecvError::Empty) => None,
             },
             State::Downloading {
@@ -1473,14 +1492,22 @@ mod tests {
             receiver,
         };
         assert_eq!(checking.menu_title("0.3.13"), "正在检查更新… · 当前 0.3.13");
-        let failed = State::checked(true, Err("无法连接 GitHub。"), None);
+        let failed = State::checked(
+            true,
+            Err(app_update::CheckError::local("无法连接 GitHub。")),
+            None,
+        );
         assert_eq!(failed.menu_title("0.3.13"), "无法检查更新… · 当前 0.3.13");
         let State::Notice(notice) = failed else {
             panic!("expected a query failure notice")
         };
         assert_eq!(notice.detail("0.3.13"), "当前 0.3.13\n\n无法连接 GitHub。");
         assert!(matches!(
-            State::checked(false, Err("无法连接 GitHub。"), None),
+            State::checked(
+                false,
+                Err(app_update::CheckError::local("无法连接 GitHub。")),
+                None
+            ),
             State::Idle
         ));
     }
@@ -1503,7 +1530,7 @@ mod tests {
         };
         let state = State::checked(
             true,
-            Err("无法连接 GitHub。"),
+            Err(app_update::CheckError::local("无法连接 GitHub。")),
             Some(Cached::Download(ready)),
         );
         assert!(
@@ -1539,9 +1566,11 @@ mod tests {
         let attempt = TraceId::new_v4();
         offer.download_id = Some(attempt);
         ui.trace = Some(start());
-        let State::Offered(cached) =
-            ui.finish_check(true, Err("PRIVATE"), Some(Cached::Offer(offer)))
-        else {
+        let State::Offered(cached) = ui.finish_check(
+            true,
+            Err(app_update::CheckError::local("PRIVATE")),
+            Some(Cached::Offer(offer)),
+        ) else {
             panic!()
         };
         assert_eq!(
@@ -1599,7 +1628,11 @@ mod tests {
         let State::Offered(offer) = std::mem::take(&mut ui.state) else {
             panic!()
         };
-        ui.state = ui.finish_check(true, Err(UNSUPPORTED_LOCATION), Some(Cached::Offer(offer)));
+        ui.state = ui.finish_check(
+            true,
+            Err(app_update::CheckError::local(UNSUPPORTED_LOCATION)),
+            Some(Cached::Offer(offer)),
+        );
         let status = ui.status_snapshot(false);
         assert_eq!(status["state"], "download_failed");
         assert_eq!(status["last_check_state"], "failed");
@@ -1621,8 +1654,11 @@ mod tests {
             let State::Offered(offer) = State::checked(manual, candidate, None) else {
                 panic!("expected offer")
             };
-            let state =
-                State::checked(manual, Err("无法连接 GitHub。"), Some(Cached::Offer(offer)));
+            let state = State::checked(
+                manual,
+                Err(app_update::CheckError::local("无法连接 GitHub。")),
+                Some(Cached::Offer(offer)),
+            );
             assert!(state.can_refresh());
             assert_eq!(
                 state.menu_title("0.3.13"),
