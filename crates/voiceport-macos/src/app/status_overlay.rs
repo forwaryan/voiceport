@@ -14,6 +14,7 @@ use objc2_foundation::{
 #[path = "status_overlay_fixture.rs"]
 pub(super) mod fixture;
 use std::time::{Duration, Instant};
+use voiceport_control::trace::OverlayHideReason;
 
 const WIDTH: f64 = 180.;
 const HEIGHT: f64 = 36.;
@@ -51,6 +52,7 @@ pub(super) struct Overlay {
     marked_at: Option<Instant>,
     edge: EdgeWarning,
     notice_pointer: Option<NSPoint>,
+    presented: bool,
 }
 
 impl Overlay {
@@ -60,10 +62,10 @@ impl Overlay {
         snapshot: Snapshot,
         enabled: bool,
         capture_level: impl FnOnce() -> Option<u8>,
-    ) {
+    ) -> Option<OverlayHideReason> {
         self.update_with_motion(mtm, snapshot, enabled, capture_level, || {
             NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion()
-        });
+        })
     }
 
     fn update_with_motion(
@@ -73,12 +75,12 @@ impl Overlay {
         enabled: bool,
         capture_level: impl FnOnce() -> Option<u8>,
         reduce_motion: impl FnOnce() -> bool,
-    ) {
+    ) -> Option<OverlayHideReason> {
         if self
             .generation
             .is_some_and(|current| current > snapshot.generation)
         {
-            return;
+            return None;
         }
         if self.generation != Some(snapshot.generation) {
             self.hide();
@@ -88,11 +90,14 @@ impl Overlay {
             self.notice_pointer = None;
         }
         let Some(stage) = self.visibility.observe(snapshot, enabled) else {
-            self.hide();
-            return;
+            return self.hide_for(if enabled {
+                OverlayHideReason::NoStage
+            } else {
+                OverlayHideReason::Disabled
+            });
         };
         if snapshot.stage != Some(stage) {
-            return;
+            return None;
         }
         if snapshot.hint == Some(TargetHint::NoTarget) {
             // A rejected press has no input identity. Choose a display once,
@@ -101,28 +106,23 @@ impl Overlay {
                 .notice_pointer
                 .get_or_insert_with(NSEvent::mouseLocation);
             let frame = panel_frame(&screens(mtm), Bounds::default(), pointer, snapshot.hint);
-            self.present(mtm, frame, stage, None, snapshot.hint);
-            return;
+            return self.present(mtm, frame, stage, None, snapshot.hint);
         }
         if self.anchor.is_none() {
             let Some(pid) = snapshot.origin_pid else {
-                self.hide();
-                return;
+                return self.hide_for(OverlayHideReason::FocusUnavailable);
             };
             // Only a confirmed change dismisses this generation. A transient
             // missing foreground observation can recover on the next refresh.
             let Some(app) = NSWorkspace::sharedWorkspace().frontmostApplication() else {
-                self.hide();
-                return;
+                return self.hide_for(OverlayHideReason::FocusUnavailable);
             };
             if app.processIdentifier() <= 0 {
-                self.hide();
-                return;
+                return self.hide_for(OverlayHideReason::FocusUnavailable);
             }
             if app.processIdentifier() != pid {
                 self.visibility.dismiss();
-                self.hide();
-                return;
+                return self.hide_for(OverlayHideReason::FocusGuard);
             }
             self.anchor = Some(Anchor::capture(mtm, app, snapshot));
         }
@@ -132,8 +132,7 @@ impl Overlay {
                 .is_none_or(|start| start.elapsed() < MARK_TIME);
         if !self.anchor.as_mut().unwrap().update(mtm, snapshot.focus) {
             self.visibility.dismiss();
-            self.hide();
-            return;
+            return self.hide_for(OverlayHideReason::FocusGuard);
         }
         let anchor = self.anchor.as_ref().unwrap();
         let mut hint = snapshot.hint;
@@ -173,7 +172,7 @@ impl Overlay {
         let level = (frame.is_some() && stage.shows_level() && !reduce_motion())
             .then(capture_level)
             .flatten();
-        self.present(mtm, frame, stage, level, hint);
+        self.present(mtm, frame, stage, level, hint)
     }
 
     fn present(
@@ -183,12 +182,12 @@ impl Overlay {
         stage: Stage,
         level: Option<u8>,
         hint: Option<TargetHint>,
-    ) {
+    ) -> Option<OverlayHideReason> {
         let Some(frame) = frame else {
             if let Some(panel) = &self.panel {
                 panel.hide();
             }
-            return;
+            return std::mem::take(&mut self.presented).then_some(OverlayHideReason::NoPlacement);
         };
         let size = frame.size;
         if let Some(panel) = &self.panel
@@ -200,9 +199,18 @@ impl Overlay {
         self.panel
             .get_or_insert_with(|| Panel::new(mtm, size))
             .show(frame, stage, level, hint);
+        self.presented = true;
+        None
+    }
+
+    fn hide_for(&mut self, reason: OverlayHideReason) -> Option<OverlayHideReason> {
+        let was_presented = self.presented;
+        self.hide();
+        was_presented.then_some(reason)
     }
 
     fn hide(&mut self) {
+        self.presented = false;
         self.edge.end();
         self.anchor = None;
         if let Some(marker) = &self.marker
@@ -218,6 +226,15 @@ impl Overlay {
     pub(super) fn close(&mut self) {
         self.visibility.close();
         self.hide();
+    }
+
+    #[cfg(debug_assertions)]
+    pub(super) fn fixture_assume_presented(&mut self, snapshot: Snapshot) {
+        // Exercise the real refresh-to-hide path without ordering a native window.
+        assert!(self.panel.is_none());
+        assert!(snapshot.stage.is_some());
+        self.generation = Some(snapshot.generation);
+        self.presented = true;
     }
 }
 

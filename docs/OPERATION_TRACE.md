@@ -22,7 +22,7 @@ voiceport --json trace TRACE_ID
 
 用创建该 Trace 的实例 socket。`--json` 输出标准 CLI JSON 响应，按需重定向即可留存机器可读的副本。`data.events` 以本机日记写入顺序返回。`elapsed_ms` 是同一 Trace 内的单调时间，`triggered.unix_ms` 是收到触发时的 Unix 毫秒。不同线程写入的顺序可能与观察时间略有交错。`duration_ms` 只在现有计时能测到这一阶段时出现有效值。读回成功表示查询完成，听写与投递结果各看自己的事件。
 
-App 退出后可以继续查询。`not_found`（退出 6）表示这个实例的留存中找不到 ID。`busy`（退出 4）表示读回时日记正被写入，稍后可重查。权限或文件异常返回 `trace_unavailable`。`trigger_retained: false` 表示起点已不在可读记录中，或只有旧版本的录音故障记录。中断、写入失败和轮转均可能造成缺项。
+App 退出后可以继续查询。`not_found`（退出 6）表示这个实例的留存中找不到 ID。`busy`（退出 4）表示读回时日记正被写入，稍后可重查。权限或文件异常返回 `trace_unavailable`。`trigger_retained: false` 表示当前记录未包含 `triggered`，例如 GUI 起点已轮转，或本轮通过独立 CLI 采集 ID 查询。中断、写入失败和轮转均可能造成缺项。
 
 ## 用证据定位
 
@@ -31,6 +31,13 @@ App 退出后可以继续查询。`not_found`（退出 6）表示这个实例的
 3. `transcription` 的 `completed` 与 `result_ready` 分别表示转写已产出最终文字和结果已在面板可用。转写 `failed` 或 `empty` 时，先核对同一代次的采集与既有来源/语言设置。`recovery_available` 记录保留录音或片段的事实，随后显式重试的 `retry_requested` 使用新代次。`cancel_requested` 记录请求，`transcription.state=cancelled` 表示转写已经取消。普通取消可能没有 `released`。打开或启动准备期间的取消/停止同样只有取消与 `capture_sealed(outcome=cancelled)` 等事件，不记录 `failure`/`released`，但会立即让出音频槽，迟到返回的旧调用不追加记录。在新操作开始前读取同一 socket 和 PID 的 `status`，用 ID、代次对齐取消，检查 `data.state=idle`、`data.pending=false` 和 `data.audio_input_busy=false`，确认当前录音槽已经空闲。App 退出后的导出仍可证明记录到的取消阶段，普通取消的资源释放需要上述实时证据。
 4. 最后一条结算的 `delivery` 显示提交、确认、停写标志与观察到的守卫。`confirmed` 表示全部提交操作都已读回。`submitted` 只确认请求已提交。`partiallySent` 与 `uncertain` 需要在目标位置检查。若 `keyboard_final` 显示 2 次提交、1 次确认且 `check=readback`，说明第二次写入提交后未成功确认。`check=menu_focus_restore` 标明停在菜单回到原输入位置的检查，`menu_restore_expired` 表示回切超过时限。`focus_application_changed` 和 `focus_element_changed` 分别表示观测到了不同的应用或元素，`focus_read_cannot_complete` 表示焦点查询返回 AX 无法完成，`focus_unknown` 表示现有证据无法细分。守卫只说明实际观测，发起原因仍需独立证据。已有写入不明时请先检查原输入框；主动复制产生的 `copied` 可按同一个 ID 和代次读回。[投递回执与恢复](INPUT_DELIVERY.md)
 5. 经授权后，用合成短句在隔离目标里走原快捷键或快捷面板流程。保留稳定对照与失败复现的两个 ID。修复后用同样的入口、条件和合成句再取新的 ID，比较首次异常阶段、边界、先后时序、提交/确认计数以及手动复制。需要验证用户原输入框接收时，由操作者查看目标。查询 Trace 本身无需读取目标、正文或剪贴板。
+
+## 区分开麦超时、停录和浮层隐藏
+
+- 同一代次的 `failure` 指向 `input_node/timeout`，`capture_sealed` 的首帧与帧数字段为空，且没有 `capture_started`，可定位到开麦准备超时，本轮未接纳首帧。随后的 `released` 记录共享录音槽何时让出。系统调用是否返回、为何超时仍待现场证据。
+- `stop_requested.source` 记录控制器接受停止请求的入口：`shortcut_release`（按住模式，系统松键事件和按键状态补偿共用此值）、`shortcut_toggle`、`space`、`menu`、`ui_toggle`（普通窗口或菜单的共用切换动作）、`control`、`limit`、`capture_error` 或 `transcription_worker`。`unknown` 表示入口未细分，旧 schema 1 无 `source` 的记录也按 `unknown` 读回。`triggered.origin` 只说明开始入口。开麦时收到停止可能走取消，尚未发出的请求不会记录；有停止请求不代表用户原本就想在此刻停止。
+- 对 `dictation start` 发起的听写，在录音中从同一实例的 `status.data.audio_capture.attempt` 保存采集 ID。正常的 `dictation stop` 在该 ID 下记录 `stop_requested.source=control`，封存时用同一代次写入 `capture_sealed`；CLI 的操作 ID 用于 `stop` 和 `result`，不是 Trace ID。开麦准备中执行 `stop` 仍走取消，不记作正常停录。
+- `overlay_hidden` 只在本轮已呈现的浮层被程序撤下时记录一次，随后若重新呈现，再隐藏时才产生新事件。`reason` 是 `disabled`、`no_stage`（状态投影不再提供浮层，可能包括投影侧焦点保护）、`focus_unavailable`、`focus_guard` 或 `no_placement`。`recording` 表示撤下时控制器是否仍在录音阶段，不能证明此刻已收到音频；结合后续停止和封存证据判读。系统遮盖、会话换轮和退出清理不在此事件的覆盖范围。此事件不改变采集、转写或诊断历史的状态。
 
 ## 分段写入停在哪里
 
