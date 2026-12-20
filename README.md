@@ -4,11 +4,11 @@
 
 通过适配插件复用已有 App 或服务的转写能力，在文档、终端和聊天输入框里听写。VoicePort 负责录音、接收转写结果，并可把文字写回原光标位置。转写也可以交给本机模型或兼容的 API。
 
-[下载 macOS 开发预览](https://github.com/forwaryan/voiceport/releases/latest) · [快速开始](#快速开始) · [插件接入](#通过插件接入-app) · [命令行与集成](#命令行与集成)
+[下载 macOS 开发预览](https://github.com/forwaryan/voiceport/releases/latest) · [快速开始](#快速开始) · [插件接入](#通过插件接入-app) · [命令行与集成](#命令行与集成) · [English](README.en.md)
 
 <table>
   <tr>
-    <td align="center" valign="top"><strong>快捷面板</strong><br><a href="docs/images/voiceport-quick-panel-configured-macos.png"><img src="docs/images/voiceport-quick-panel-configured-macos.png" alt="VoicePort 快捷面板显示自动输入已开启、当前来源为 ChatGPT，并提供工作台、文件转写和添加来源的入口。" width="390"></a></td>
+    <td align="center" valign="top"><strong>快捷面板</strong><br><a href="docs/images/voiceport-quick-panel-preview-macos.webp"><img src="docs/images/voiceport-quick-panel-preview-macos.webp" alt="VoicePort 快捷面板显示自动输入已开启、当前来源为 ChatGPT，以及开始或停止听写的快捷键。" width="390"></a></td>
     <td align="center" valign="top"><strong>语音模型</strong><br><a href="docs/images/voiceport-speech-models-macos.png"><img src="docs/images/voiceport-speech-models-macos.png" alt="语音模型窗口显示本机模型、语言筛选，以及 Whisper 和 SenseVoice 等模型的导入或下载入口。" width="390"></a></td>
   </tr>
 </table>
@@ -29,6 +29,8 @@
 
 ## 听写如何工作
 
+<img src="docs/images/voiceport-voice-to-cursor.webp" alt="语音气泡通过箭头指向一段文字和它末尾的插入光标。" width="680">
+
 自动输入开启时，VoicePort 会尝试把文字写回本轮开始时的输入位置。切换目标、移动光标或编辑文字可能停止后续写入。看到「已提交」时，先查看原输入框是否收到文字，再决定要不要手动粘贴。「听写结果」保留可复制的正文。输入到终端或聊天框后，由你检查并执行或发送。[投递状态与兼容性](docs/INPUT_DELIVERY.md)
 
 ## 已有来源
@@ -37,7 +39,7 @@
 
 - **本机模型。** 下载或导入 SenseVoice、Whisper 等模型后，转写在本机完成。可按语言和预览方式筛选，部分模型支持流式文字预览。[本机模型目录](docs/LOCAL_MODELS.md)
 - **ChatGPT。** 默认来源沿用 Codex 的 ChatGPT 登录，停录后将音频发往 ChatGPT 转写端点。可选的设备端文字预览使用 macOS 语音识别权限。[登录与网络](docs/USAGE.md#chatgpt-登录与网络)
-- **兼容 HTTP API。** 使用兼容的转写端点，例如 GPT Transcribe。音频发往你配置的完整 URL，凭据按服务要求填写。[HTTP 来源配置](docs/CUSTOM_SOURCES.md#添加兼容服务)
+- **兼容 HTTP API。** 可使用 GPT Transcribe 或其他兼容服务。音频发往所配置服务的转写端点，凭据按服务要求填写。[HTTP 来源配置](docs/CUSTOM_SOURCES.md#添加兼容服务)
 - **App 或服务插件。** 录音交给本机适配程序，程序可能把音频转发给它调用的 App 或服务。[如何接入插件](#通过插件接入-app)
 
 ## 通过插件接入 App
