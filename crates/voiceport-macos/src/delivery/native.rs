@@ -11,7 +11,6 @@ mod focus;
 mod modifiers;
 pub(crate) mod overlay_focus;
 mod paste_key;
-mod terminal_focus;
 mod wechat;
 use block2::RcBlock;
 use core_foundation::{
@@ -200,9 +199,6 @@ fn bundle_identifier(app: &NSRunningApplication) -> String {
 fn frontmost() -> Result<(libc::pid_t, String), Failure> {
     #[cfg(test)]
     if let Some(pid) = acceptance_fixture::pid() {
-        if acceptance_fixture::menu_focus().is_some_and(|(own, _)| own) {
-            return Err(Failure::Application);
-        }
         return Ok((pid, acceptance_fixture::bundle().into()));
     }
     let app = frontmost_application()?;
@@ -529,7 +525,6 @@ pub(super) enum Captured {
     Keyboard(Box<dyn Target>, KeyboardPacing),
     Terminal(Box<dyn TerminalTarget>),
     ClipboardPaste(Box<dyn PasteTarget>),
-    OrcaXtermPaste(Box<dyn PasteTarget>),
     Preparing(Box<dyn Preparation>),
 }
 
@@ -858,7 +853,6 @@ pub(super) fn capture_repaste(expected: &model::ApplicationTarget) -> Result<Cap
 enum OrcaField {
     Editor,
     Terminal,
-    Xterm,
     // A localized name alone also matches ordinary web inputs. Bind the
     // original label but decide the route only after a guarded snapshot.
     Unmarked(String),
@@ -868,24 +862,19 @@ fn orca_field(element: &OwnedCf, description: &str) -> Result<OrcaField, Failure
     if !crate::acceptance::orca_terminal_label(description) {
         return Ok(OrcaField::Editor);
     }
-    let english = description == "Terminal input";
-    let fallback = || {
-        if english {
-            OrcaField::Terminal
-        } else {
-            OrcaField::Editor
-        }
-    };
+    if description == "Terminal input" {
+        return Ok(OrcaField::Terminal);
+    }
     let role = attribute(element.0, "AXRole")
         .ok()
         .and_then(|value| value.string(100))
         .ok_or(Failure::Role)?;
     if role != "AXTextField" || !focus::web_content(element)? {
-        return Ok(fallback());
+        return Ok(OrcaField::Editor);
     }
     match attribute(element.0, "AXDOMClassList") {
-        Err(AX_UNSUPPORTED) if !english => Ok(OrcaField::Unmarked(description.to_owned())),
-        Err(AX_UNSUPPORTED | AX_NO_VALUE) => Ok(fallback()),
+        Err(AX_UNSUPPORTED) => Ok(OrcaField::Unmarked(description.to_owned())),
+        Err(AX_NO_VALUE) => Ok(OrcaField::Editor),
         Err(_) => Err(Failure::Role),
         Ok(classes) => {
             use core_foundation::array::{CFArrayContainsValue, CFArrayGetCount, CFArrayGetTypeID};
@@ -901,9 +890,9 @@ fn orca_field(element: &OwnedCf, description: &str) -> Result<OrcaField, Failure
                     length: CFArrayGetCount(array),
                 };
                 if CFArrayContainsValue(array, range, marker.as_CFTypeRef()) != 0 {
-                    Ok(OrcaField::Xterm)
+                    Ok(OrcaField::Terminal)
                 } else {
-                    Ok(fallback())
+                    Ok(OrcaField::Editor)
                 }
             }
         }
@@ -937,13 +926,8 @@ fn captured_target(
     if repaste && field != OrcaField::Editor {
         return Err(Failure::Selection);
     }
-    if field == OrcaField::Xterm {
-        return clipboard::ClipboardTarget::capture_xterm(
-            pid, bundle, element, monitor, menu_focus,
-        )
-        .map(|target| Captured::OrcaXtermPaste(Box::new(target)));
-    }
-    // Choose the generic route before any mutation.
+    // Fix the generic route before mutation, but never replace Orca's dedicated
+    // keyboard/terminal validation with a less specific clipboard target.
     if !repaste
         && generic_clipboard_fallback(&bundle)
         && clipboard::needs_compatibility(&element, monitor.shortcut.as_deref())?

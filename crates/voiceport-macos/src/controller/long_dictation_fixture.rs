@@ -29,12 +29,9 @@ fn long_dictation() {
     let chunk_count = |text: &str| unicode_chunks(text).len();
     let run = |case: &str, text: &str, at: usize| {
         let terminal_case = case.strip_prefix("shortcut-terminal-");
-        let xterm = case == "shortcut-xterm";
-        let terminal = case == "terminal" || terminal_case.is_some() || xterm;
+        let terminal = case == "terminal" || terminal_case.is_some();
         let no_echo = terminal_case == Some("no-echo");
-        let receiver = if xterm {
-            AcceptanceFixture::xterm_paste_fixture("终端输入").0
-        } else if no_echo {
+        let receiver = if no_echo {
             AcceptanceFixture::orca_terminal_without_echo()
         } else {
             AcceptanceFixture::orca_receiver(terminal)
@@ -44,7 +41,7 @@ fn long_dictation() {
             location: 3,
             length: 2,
         };
-        if case != "terminal" && !no_echo && !xterm {
+        if case != "terminal" && !no_echo {
             receiver.edit(draft, selected);
         }
         let clipboard = receiver.readback().2;
@@ -117,22 +114,6 @@ fn long_dictation() {
         }
         complete();
         c.poll();
-        if xterm {
-            c.poll();
-            complete();
-            c.poll();
-            assert_eq!(paste_counts.get(), (1, 1));
-            assert_eq!(receiver.terminal_draft(), (format!("HEAD{text}TAIL"), 4 + text.len()));
-            assert_eq!(receiver.readback(), (String::new(), 0, text.into()));
-            assert!(!c.delivery.has_pending());
-            let seen = c.delivery.trace_observation();
-            assert_eq!(seen.method, Some(DeliveryMethod::ClipboardFinal));
-            assert_eq!(seen.route.unwrap().target, DeliveryTarget::Terminal);
-            assert_eq!(seen.receipt.state, DeliveryState::Submitted);
-            assert_eq!((seen.receipt.submitted_operations, seen.receipt.confirmed_operations), (1, 0));
-            println!("shortcut-xterm final: {} bytes, one paste, zero AX-confirmed operations", text.len());
-            return seen;
-        }
         if no_echo {
             let first = crate::delivery::model::unicode_chunks(text)[0];
             assert_eq!(receiver.readback().0, first);
@@ -513,7 +494,6 @@ fn long_dictation() {
     };
 
     let long: String = ('一'..).take(168).collect();
-    run("shortcut-xterm", &format!("{}🙂", "界".repeat(1449)), 0);
     run("terminal", &long, 0);
     let terminal_text = format!("🙂{}", long.chars().take(40).collect::<String>());
     let cases = [
@@ -528,7 +508,15 @@ fn long_dictation() {
         ("shortcut-terminal-no-echo", Some(DeliveryGuard::Readback)),
         ("shortcut-terminal-dropped", Some(DeliveryGuard::Readback)),
     ];
-    let actual = cases.map(|(scenario, _)| (scenario, run(scenario, &terminal_text, 0).guard));
+    let long_xterm_text = format!("{}🙂", "界".repeat(1449));
+    let actual = cases.map(|(scenario, _)| {
+        let text = if scenario == "shortcut-terminal-no-echo" {
+            &long_xterm_text
+        } else {
+            &terminal_text
+        };
+        (scenario, run(scenario, text, 0).guard)
+    });
     assert_eq!(actual, cases);
     run("bot", &long, 0);
     for (case, comparison) in [

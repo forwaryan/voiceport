@@ -42,7 +42,7 @@ App 退出后可以继续查询。`not_found`（退出 6）表示这个实例的
 | --- | --- | --- | --- | --- |
 | 网页输入框持续返回旧快照 | `keyboard_final` 1 / 0，`uncertain`，`check=readback`，`guard=readback` | `web_editor` / `web_ancestor` | 100 / 20 / 0 | `unchanged` |
 | 英文标签命中终端 | `terminal` 5 / 0，`submitted` | `terminal` / `terminal_label` | 100 / 100 / `null` | `null` |
-| 英文或简繁中文标签、网页文本框和 xterm 类均匹配 | `clipboard_final` 1 / 0，`submitted` | `terminal` / `terminal_label_web_field_class` | 无分段进度 | `null` |
+| 简繁中文标签、网页文本框和终端类均匹配 | `terminal` 5 / 0，`submitted` | `terminal` / `terminal_label_web_field_class` | 100 / 100 / `null` | `null` |
 | 同名空框不支持类查询，始终无回显 | `terminal` 5 / 0，`submitted` | `ambiguous_web_field` / `unmarked_empty_final_only` | 100 / 100 / `null` | `null` |
 | 同名空框提交两段后只回显第一段 | `terminal` 2 / 0，`partiallySent`，`check=pre_write`，`guard=ownership` | `ambiguous_web_field` / `unmarked_empty_final_only` | 100 / 40 / `null` | `shorter_prefix`，`observed_prefix_utf16=20` |
 | 同名网页框不支持类查询，已有草稿 | `keyboard_final` 5 / 5，`confirmed` | `web_editor` / `unmarked_nonempty` | 100 / 100 / 100 | `matched` |
@@ -51,7 +51,7 @@ App 退出后可以继续查询。`not_found`（退出 6）表示这个实例的
 
 首行用普通网页框固定截断时的键盘路径。合成接收器在首段后分别保留 20 或 0 个单元，返回的旧快照和整条诊断相同。Trace 可以证明后续 80 个单元未提交，无法推算目标实际收到多少。同名空框落后回显的例子中，第三段写前检查停止追加。此时只能证明已提交 40、快照显示前 20，后续 60 未提交。检查原目标后再决定是否补写。复验使用 `cargo test --offline --locked -p voiceport-macos --test stop_failure -- --case orca-input-routes`，覆盖真实选路和投递代码，焦点、AX 和接收器均为替身，不代表桌面实测。
 
-- `route.target` 是捕获时的分类。`route.basis` 是实际命中的分支。`app_rule` 表示应用兼容规则，`web_ancestor` 表示网页控件检查。`method=terminal` 包含兼容分段的终端与只投递最终稿的同名歧义空框。同名歧义空框的真实用途未知，预览和停录时都不向它追加本地草稿。已识别 xterm 使用 `method=clipboard_final`，收件效果需在终端独立检查。[当前选路条件](INPUT_DELIVERY.md#输入路径)
+- `route.target` 是捕获时的分类。`route.basis` 是实际命中的分支。`app_rule` 表示应用兼容规则，`web_ancestor` 表示网页控件检查。`method=terminal` 包含已识别终端和只投递最终稿的同名空框。后者的真实用途未知，预览和停录时都不向它追加本地草稿。[当前选路条件](INPUT_DELIVERY.md#输入路径)
 - `progress.expected_utf16` 是经自动输入规整的最终载荷长度。`submitted_utf16` 累加成功提交段的长度，终端已提交的稳定预览只计一次。没有可用最终稿时总量未知。`confirmed_utf16` 只累计整段文字及选区都读回匹配的长度。终端没有内容确认，始终为 `null`。计数不含原字段或被替换的选区，`🙂` 占两个单元，`e` 加组合重音占两个，CRLF 规整为空格后占一个。普通 AX 替换、兼容粘贴和未进入分段会话的路径不提供该进度。边界报错可能已有副作用，即使提交计数为零也应检查原目标。
 - `progress.comparison` 只描述当前步骤取得的快照。`matched` 表示匹配预期，`unchanged` 表示仍与写前相同。`text_matched_selection_differs` 表示文字匹配预期而选区不符。`selection_changed`、`text_changed`、`text_and_selection_changed` 分别表示相对原快照只有选区、只有文字或两者变化。文字发生部分变化也不能推断某个前缀已被接收。失焦或读不到快照时不沿用上次比较。
 - 同名空框的追加保护只比较已有回显。`shorter_prefix` 表示可见文字恰好是已提交文字的非空严格前缀，只有此时 `progress.observed_prefix_utf16` 才给出可见长度。`prefix_mismatch` 表示其他文字不符，`echo_lost` 表示先前出现过回显、当前为空。文字完整而选区不符仍记 `text_matched_selection_differs`。这些观察均不增加确认量。`comparison=null` 本身也无法证明从未出现过回显。

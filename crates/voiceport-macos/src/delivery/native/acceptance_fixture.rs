@@ -15,12 +15,6 @@ const OTHER_COMPOSER: i64 = 101;
 const PARAGRAPH: i64 = 102;
 const INLINE: i64 = 103;
 
-#[derive(Debug, PartialEq, Eq)]
-enum ClipboardRace {
-    BeforeClear,
-    AfterClear,
-}
-
 struct State {
     prefs: &'static Preferences,
     bundle: &'static str,
@@ -38,13 +32,8 @@ struct State {
     read_only: bool,
     field_bounds: Option<core_graphics::geometry::CGRect>,
     paste_counts: Option<Rc<Cell<(usize, usize)>>>,
-    after_copy: Option<fn(&mut State)>,
-    clipboard_race: Option<ClipboardRace>,
+    clipboard_checks: Cell<usize>,
     descendant_focus: bool,
-    menu_focus: Option<(bool, Option<isize>)>,
-    terminal_focus: Option<std::rc::Weak<terminal_focus::State>>,
-    terminal_draft: Option<(String, usize)>,
-    clipboard_count: isize,
     owner: i64,
     launch: f64,
     text: String,
@@ -100,13 +89,8 @@ impl Fixture {
                 read_only: false,
                 field_bounds: None,
                 paste_counts: None,
-                after_copy: None,
-                clipboard_race: None,
+                clipboard_checks: Cell::new(0),
                 descendant_focus: false,
-                menu_focus: None,
-                terminal_focus: None,
-                terminal_draft: None,
-                clipboard_count: 0,
                 owner: WINDOW,
                 launch: 1.0,
                 text: String::new(),
@@ -196,10 +180,6 @@ impl Fixture {
         STATE.with_borrow_mut(|slot| slot.as_mut().unwrap().focus = OTHER_COMPOSER);
     }
 
-    pub(crate) fn terminal_draft(&self) -> (String, usize) {
-        STATE.with_borrow(|slot| slot.as_ref().unwrap().terminal_draft.clone().unwrap())
-    }
-
     pub(crate) fn after_first_post(&self, action: fn()) {
         STATE.with_borrow_mut(|slot| {
             let state = slot.as_mut().unwrap();
@@ -261,35 +241,16 @@ pub(super) fn web_content(element: CFTypeRef) -> Option<bool> {
 }
 
 pub(super) fn clipboard_count() -> isize {
-    STATE.with_borrow(|s| s.as_ref().unwrap().clipboard_count)
-}
-
-pub(super) fn clear_clipboard() -> isize {
-    STATE.with_borrow_mut(|slot| {
-        let state = slot.as_mut().unwrap();
-        let race = state.clipboard_race.take();
-        if race == Some(ClipboardRace::BeforeClear) {
-            state.clipboard_count += 1;
-            state.clipboard = "external clipboard".into();
-        }
-        state.clipboard_count += 1;
-        state.clipboard.clear();
-        let count = state.clipboard_count;
-        if race == Some(ClipboardRace::AfterClear) {
-            state.clipboard_count += 1;
-            state.clipboard = "external clipboard".into();
-        }
-        count
+    STATE.with_borrow(|slot| {
+        let state = slot.as_ref().unwrap();
+        state.clipboard_checks.set(state.clipboard_checks.get() + 1);
+        0
     })
 }
 
-pub(super) fn menu_focus() -> Option<(bool, Option<isize>)> {
-    STATE.with_borrow(|slot| slot.as_ref().and_then(|state| state.menu_focus))
-}
-
 pub(super) fn record_copy(text: &str) {
-    STATE.with_borrow_mut(|s| {
-        let state = s.as_mut().unwrap();
+    STATE.with_borrow_mut(|slot| {
+        let state = slot.as_mut().unwrap();
         let counts = state
             .paste_counts
             .as_ref()
@@ -297,9 +258,6 @@ pub(super) fn record_copy(text: &str) {
         let (copies, posts) = counts.get();
         counts.set((copies + 1, posts));
         state.clipboard = text.to_owned();
-        if let Some(mutate) = state.after_copy.take() {
-            mutate(state);
-        }
     });
 }
 
@@ -312,32 +270,16 @@ pub(super) fn before_paste() {
 }
 
 pub(super) fn record_paste() {
-    STATE.with_borrow_mut(|s| {
-        let state = s.as_mut().unwrap();
-        let counts = state
+    STATE.with_borrow(|s| {
+        let counts = s
+            .as_ref()
+            .unwrap()
             .paste_counts
             .as_ref()
             .expect("unexpected synthetic paste request");
         let (copies, posts) = counts.get();
         counts.set((copies, posts + 1));
-        if let Some((draft, caret)) = &mut state.terminal_draft
-            && state.drop_post != Some(posts + 1)
-        {
-            draft.insert_str(*caret, &state.clipboard);
-            *caret += state.clipboard.len();
-        }
     });
-}
-
-pub(super) fn install_terminal_focus(watch: std::rc::Weak<terminal_focus::State>) -> bool {
-    STATE.with_borrow_mut(|slot| {
-        if let Some(state) = slot.as_mut() {
-            state.terminal_focus = Some(watch);
-            true
-        } else {
-            false
-        }
-    })
 }
 
 pub(super) fn active() -> bool {
@@ -565,9 +507,7 @@ pub(super) fn attribute(element: CFTypeRef, name: &str) -> Option<Result<OwnedCf
                     string(&state.text)
                 }
             }
-            (COMPOSER | OTHER_COMPOSER, "AXSelectedTextRange")
-                if !state.echo && state.terminal_draft.is_none() =>
-            {
+            (COMPOSER | OTHER_COMPOSER, "AXSelectedTextRange") if !state.echo => {
                 NativeTarget::selection_value(TextRange {
                     location: 0,
                     length: 0,
