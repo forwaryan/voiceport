@@ -399,9 +399,77 @@ impl Fixture {
         );
     }
 
+    fn verify_xterm_without_clipboard() {
+        let text = format!("{}🙂", "界".repeat(45));
+        let first = model::unicode_chunks(&text)[0];
+        for label in ["Terminal input", "终端输入", "終端機輸入"] {
+            for (shortcut, early_return) in [(false, false), (true, false), (true, true)] {
+                let fixture = Self::field(label, "AXTextField", true, false);
+                let paste_calls = Rc::new(Cell::new((0, 0)));
+                STATE.with_borrow_mut(|slot| {
+                    let state = slot.as_mut().unwrap();
+                    state.dom_class = Some("xterm-helper-textarea");
+                    state.descendant_focus = shortcut;
+                    state.paste_counts = Some(paste_calls.clone());
+                });
+                let mut delivery = Delivery::new();
+                if shortcut {
+                    fixture
+                        .begin_shortcut(&mut delivery, &mut Default::default(), paste_calls.clone())
+                        .unwrap();
+                } else {
+                    delivery
+                        .begin_with_capture(|| {
+                            let monitor = UserMonitor::start(None, Some(Rc::default()))?;
+                            capture_focus(
+                                pid().unwrap(),
+                                bundle().into(),
+                                monitor,
+                                None,
+                                None,
+                                None,
+                            )
+                        })
+                        .unwrap();
+                }
+                // A different application copies while dictation is waiting for its final text.
+                STATE.with_borrow_mut(|slot| {
+                    slot.as_mut().unwrap().clipboard = "new external clipboard".into();
+                });
+                if early_return {
+                    // Call the original monitor with an untagged AppKit Return.
+                    // The event is synthetic and is never posted to the desktop.
+                    let source = OwnedCf::new(unsafe { CGEventSourceCreate(-1) }).unwrap();
+                    let event =
+                        OwnedCf::new(unsafe { CGEventCreateKeyboardEvent(source.0, 36, true) })
+                            .unwrap();
+                    input_activity()
+                        .unwrap()
+                        .observe(&appkit_event(&event), MonitorScope::Global);
+                }
+                delivery.deliver(&text, true);
+                delivery.poll();
+                assert_eq!(paste_calls.get(), (0, 0), "{label} shortcut={shortcut}");
+                assert_eq!(delivery.method(), Some("terminal"));
+                let (received, posts, clipboard) = fixture.readback();
+                assert_eq!(clipboard, "new external clipboard");
+                STATE.with_borrow(|slot| {
+                    assert_eq!(slot.as_ref().unwrap().clipboard_checks.get(), 0);
+                });
+                if early_return {
+                    assert_eq!(delivery.failure_stage(), Some("userInput"));
+                    assert_eq!((received.as_str(), posts), ("", 0));
+                    assert!(!delivery.has_pending());
+                } else {
+                    assert_eq!((received.as_str(), posts), (first, 1));
+                }
+                assert_eq!(delivery.receipt().confirmed_operations, 0);
+            }
+        }
+    }
+
     pub(crate) fn verify_orca_routes() {
-        Self::verify_xterm_final_paste();
-        Self::verify_xterm_menu_focus();
+        Self::verify_xterm_without_clipboard();
         Self::verify_window_rechecks();
         for display in [false, true] {
             Self::verify_shortcut_windows(display);
@@ -859,16 +927,40 @@ impl Fixture {
             assert_eq!(fixture.readback().1, 0);
         }
         for label in ["终端输入", "終端機輸入"] {
-            observations::verify_unmarked_terminal(label, &long);
+            observations::verify_localized_terminal(label, &long);
+            let fixture = Self::field(label, "AXTextField", true, false);
+            STATE
+                .with_borrow_mut(|s| s.as_mut().unwrap().dom_class = Some("xterm-helper-textarea"));
+            let mut delivery = fixture.begin();
+            delivery.preview("共同前缀甲");
+            delivery.preview("共同前缀乙");
+            delivery.poll();
+            assert_eq!(fixture.readback().0, "共同前缀");
+            delivery.clear();
+            assert_eq!(fixture.readback().1, 1);
+            let cancelled = delivery.trace_observation();
+            assert_eq!(cancelled.route, Some(observations::MARKED));
+            assert!(cancelled.receipt.stopped && cancelled.guard.is_none());
+            assert_eq!(
+                cancelled.progress,
+                Some(DeliveryProgress {
+                    submitted_utf16: 4,
+                    ..Default::default()
+                })
+            );
         }
-        for stop in [
-            "focus",
-            "userInput",
-            "cancel",
-            "class",
-            "selection",
-            "text",
-            "lostEcho",
+        for (marked, stop) in [
+            (true, "focus"),
+            (true, "userInput"),
+            (true, "cancel"),
+            (true, "class"),
+            (false, "focus"),
+            (false, "userInput"),
+            (false, "cancel"),
+            (false, "class"),
+            (false, "selection"),
+            (false, "text"),
+            (false, "lostEcho"),
         ] {
             let fixture = Self::field(
                 "终端输入",
@@ -876,6 +968,11 @@ impl Fixture {
                 true,
                 matches!(stop, "selection" | "text" | "lostEcho"),
             );
+            if marked {
+                STATE.with_borrow_mut(|s| {
+                    s.as_mut().unwrap().dom_class = Some("xterm-helper-textarea")
+                });
+            }
             let mut delivery = fixture.begin();
             assert_eq!(delivery.method(), Some("terminal"));
             delivery.deliver(&long, true);
@@ -909,7 +1006,7 @@ impl Fixture {
                 }
             );
             assert!(delivery.receipt().stopped && !delivery.has_pending());
-            observations::check_stop(&delivery, stop);
+            observations::check_stop(&delivery, marked, stop);
             delivery.deliver(&long, true);
             delivery.poll();
             assert_eq!(fixture.readback(), before_stop);
@@ -917,299 +1014,6 @@ impl Fixture {
         Self::verify_mf_empty_paragraph();
         Self::verify_web_editor_label_not_placeholder();
         Self::verify_keyboard_torn_readback();
-    }
-
-    fn verify_xterm_final_paste() {
-        let text = format!("{}🙂", "甲".repeat(45));
-        let large = format!("{}🙂", "界".repeat(1449));
-        assert_eq!(text.encode_utf16().count(), 47);
-        assert_eq!(large.len(), 4351);
-        for (label, text, expected) in [
-            ("终端输入", text.as_str(), text.as_str()),
-            ("Terminal input", large.as_str(), large.as_str()),
-            ("終端機輸入", "短句🙂", "短句🙂"),
-            (
-                "终端输入",
-                "甲\r\n乙\n丙\r丁\t戊\u{1b}己\u{1}庚\u{2028}辛\u{2029}壬",
-                "甲 乙 丙 丁 戊 己 庚 辛 壬",
-            ),
-        ] {
-            let (fixture, counts) = Self::xterm_paste_fixture(label);
-            let mut delivery = fixture.begin();
-            delivery.preview("共同前缀甲");
-            delivery.preview("共同前缀乙");
-            delivery.finish_preview();
-            delivery.poll();
-            assert_eq!((fixture.readback().1, counts.get()), (0, (0, 0)));
-            delivery.deliver(text, true);
-            assert_eq!(counts.get(), (0, 0));
-            delivery.poll();
-            delivery.deliver(text, true);
-            delivery.poll();
-            assert_eq!((fixture.readback().1, counts.get()), (0, (1, 1)));
-            assert_eq!(fixture.readback().0, "");
-            let draft = STATE.with_borrow(|slot| slot.as_ref().unwrap().terminal_draft.clone());
-            assert_eq!(
-                draft,
-                Some((format!("HEAD{expected}TAIL"), 4 + expected.len()))
-            );
-            let observation = delivery.trace_observation();
-            assert_eq!(observation.route, Some(observations::MARKED));
-            assert_eq!(observation.receipt.state, DeliveryState::Submitted);
-            assert_eq!(
-                (
-                    observation.receipt.submitted_operations,
-                    observation.receipt.confirmed_operations
-                ),
-                (1, 0)
-            );
-        }
-        for (case, guard) in [
-            ("return", Some("userInput")),
-            ("move", Some("userInput")),
-            ("app back", Some("focus")),
-            ("pane back", Some("focus")),
-            ("other pane", Some("focus")),
-            ("monitor lost", Some("monitor")),
-            ("clipboard", Some("clipboardChanged")),
-            ("oversized", Some("content")),
-            ("cancel", None),
-            ("uncertain receipt", None),
-        ] {
-            let (fixture, counts) = Self::xterm_paste_fixture("终端输入");
-            let mut delivery = fixture.begin();
-            let original_clipboard = fixture.readback().2;
-            match case {
-                "return" | "move" => {
-                    let source = OwnedCf::new(unsafe { CGEventSourceCreate(-1) }).unwrap();
-                    let key = if case == "return" { 36 } else { 123 };
-                    let down =
-                        OwnedCf::new(unsafe { CGEventCreateKeyboardEvent(source.0, key, true) })
-                            .unwrap();
-                    input_activity()
-                        .unwrap()
-                        .observe(&appkit_event(&down), MonitorScope::Global);
-                }
-                "app back" => {
-                    let watch = Self::terminal_watch();
-                    let target = pid().unwrap();
-                    let own = unsafe { libc::getpid() };
-                    watch.activated(Some(0), target, own, || false);
-                    watch.activated(Some(target), target, own, || false);
-                }
-                "pane back" => {
-                    let watch = Self::terminal_watch();
-                    watch.observe_fixture_focus(&number(OTHER_COMPOSER), false);
-                    watch.observe_fixture_focus(&number(COMPOSER), false);
-                }
-                "monitor lost" => Self::terminal_watch().invalidate(Failure::Monitor),
-                "other pane" => fixture.change_focus(),
-                "uncertain receipt" => fixture.drop_post(1),
-                _ => {}
-            }
-            let text = if case == "oversized" {
-                "界".repeat(22000)
-            } else {
-                text.clone()
-            };
-            delivery.deliver(&text, true);
-            if case == "clipboard" {
-                STATE.with_borrow_mut(|slot| {
-                    let state = slot.as_mut().unwrap();
-                    state.clipboard_count += 1;
-                    state.clipboard = "external clipboard".into();
-                });
-            }
-            if case == "cancel" {
-                delivery.clear();
-            }
-            delivery.poll();
-            delivery.deliver(&text, true);
-            delivery.poll();
-            assert_eq!(delivery.failure_stage(), guard, "{case}");
-            assert_eq!(
-                counts.get(),
-                if case == "uncertain receipt" {
-                    (1, 1)
-                } else {
-                    (0, 0)
-                },
-                "{case}"
-            );
-            assert_eq!(delivery.receipt().confirmed_operations, 0);
-            let draft = STATE.with_borrow(|slot| slot.as_ref().unwrap().terminal_draft.clone());
-            assert_eq!(draft, Some(("HEADTAIL".into(), 4)), "{case}");
-            assert_eq!(
-                fixture.readback().2,
-                match case {
-                    "clipboard" => "external clipboard",
-                    "uncertain receipt" => &text,
-                    _ => &original_clipboard,
-                }
-            );
-        }
-        for (guard, mutate) in [
-            (
-                "selection",
-                (|state: &mut State| state.selection.location = 5) as fn(&mut State),
-            ),
-            ("disabled", |state: &mut State| state.read_only = true),
-            ("focus", |state: &mut State| {
-                state.dom_class = Some("other-class")
-            }),
-            ("focus", |state: &mut State| state.focus = OTHER_COMPOSER),
-            ("focus", |state: &mut State| state.owner = OTHER_WINDOW),
-        ] {
-            let (fixture, counts) = Self::xterm_paste_fixture("终端输入");
-            STATE.with_borrow_mut(|slot| {
-                let state = slot.as_mut().unwrap();
-                state.selection.location = 4;
-                state.after_copy = Some(mutate);
-            });
-            let mut delivery = fixture.begin();
-            delivery.deliver(&text, true);
-            delivery.poll();
-            assert_eq!(counts.get(), (1, 0), "write-after guard {guard}");
-            assert_eq!(delivery.failure_stage(), Some(guard));
-            assert_eq!(delivery.receipt().state, DeliveryState::Uncertain);
-            delivery.deliver(&text, true);
-            delivery.poll();
-            assert_eq!(counts.get(), (1, 0));
-        }
-        for (race, remaining) in [
-            (ClipboardRace::BeforeClear, ""),
-            (ClipboardRace::AfterClear, "external clipboard"),
-        ] {
-            let (fixture, counts) = Self::xterm_paste_fixture("终端输入");
-            STATE.with_borrow_mut(|slot| slot.as_mut().unwrap().clipboard_race = Some(race));
-            let mut delivery = fixture.begin();
-            delivery.deliver(&text, true);
-            delivery.poll();
-            assert_eq!(delivery.failure_stage(), Some("clipboardChanged"));
-            assert_eq!(delivery.receipt().state, DeliveryState::Uncertain);
-            assert_eq!(counts.get(), (0, 0));
-            assert_eq!(fixture.readback().2, remaining);
-        }
-        {
-            let (fixture, counts) = Self::xterm_paste_fixture("终端输入");
-            STATE.with_borrow_mut(|slot| slot.as_mut().unwrap().descendant_focus = true);
-            let mut delivery = fixture.begin();
-            delivery.deliver(&text, true);
-            delivery.poll();
-            assert_eq!(
-                counts.get(),
-                (1, 1),
-                "bounded descendant focus remains valid"
-            );
-            assert_eq!(delivery.receipt().state, DeliveryState::Submitted);
-        }
-        let (fixture, counts) = Self::xterm_paste_fixture("Terminal input");
-        let mut first = fixture.begin();
-        let mut second = fixture.begin();
-        first.deliver("第一轮", true);
-        second.deliver("第二轮", true);
-        first.poll();
-        second.poll();
-        assert_eq!(counts.get(), (1, 1));
-        assert_eq!(second.failure_stage(), Some("clipboardChanged"));
-        assert_eq!(fixture.readback().2, "第一轮");
-    }
-
-    fn terminal_watch() -> Rc<terminal_focus::State> {
-        STATE.with_borrow(|slot| {
-            slot.as_ref()
-                .unwrap()
-                .terminal_focus
-                .as_ref()
-                .unwrap()
-                .upgrade()
-                .unwrap()
-        })
-    }
-
-    fn verify_xterm_menu_focus() {
-        const PANEL: isize = 77;
-        for change in [
-            None,
-            Some("other window"),
-            Some("foreign app"),
-            Some("other pane"),
-        ] {
-            let (fixture, counts) = Self::xterm_paste_fixture("终端输入");
-            let controls = Rc::new(crate::delivery::MenuControls::default());
-            let target = pid().unwrap();
-            let own = unsafe { libc::getpid() };
-            let mut delivery = Delivery::new();
-            delivery
-                .begin_with_capture(|| {
-                    let monitor = UserMonitor::start(None, Some(controls.clone()))?;
-                    capture_focus(target, bundle().into(), monitor, None, None, None)
-                })
-                .unwrap();
-            let watch = Self::terminal_watch();
-            let activate = |pid| {
-                watch.activated(Some(pid), target, own, || {
-                    terminal_focus::menu_holds_focus(Some(&controls))
-                });
-            };
-            let focus =
-                |value| STATE.with_borrow_mut(|slot| slot.as_mut().unwrap().menu_focus = value);
-
-            // App activation can be observed before AppKit makes the panel key.
-            controls.presenting_panel.set(true);
-            focus(Some((true, None)));
-            activate(own);
-            assert!(delivery.poll().is_none());
-            controls.panel_window.set(PANEL);
-            focus(Some((true, Some(PANEL))));
-            controls.presenting_panel.set(false);
-            assert!(delivery.poll().is_none());
-
-            match change {
-                Some("other window") => {
-                    focus(Some((true, Some(PANEL + 1))));
-                    activate(own);
-                }
-                Some("foreign app") => activate(0),
-                Some("other pane") => {
-                    watch.observe_fixture_focus(&number(OTHER_WINDOW), true);
-                    watch.observe_fixture_focus(&number(WINDOW), true);
-                }
-                _ => {}
-            }
-            controls.restoring_for_stop.set(true);
-            controls.panel_window.set(0);
-            focus(Some((true, None)));
-            delivery.finish_preview();
-            delivery.poll();
-            assert_eq!(counts.get(), (0, 0));
-            assert_eq!(fixture.readback().2, "untouched fixture clipboard");
-            focus(None);
-            activate(target);
-            controls.restoring_for_stop.set(false);
-            delivery.deliver("菜单停录", true);
-            delivery.poll();
-            if change.is_none() {
-                assert_eq!(delivery.receipt().state, DeliveryState::Submitted);
-                assert_eq!(counts.get(), (1, 1));
-            } else {
-                assert_eq!(delivery.failure_stage(), Some("focus"), "{change:?}");
-                assert_eq!(delivery.receipt().state, DeliveryState::NotSent);
-                assert_eq!(counts.get(), (0, 0));
-            }
-        }
-    }
-
-    pub(crate) fn xterm_paste_fixture(label: &str) -> (Self, Rc<Cell<(usize, usize)>>) {
-        let fixture = Self::field(label, "AXTextField", true, false);
-        let counts = Rc::new(Cell::new((0, 0)));
-        STATE.with_borrow_mut(|slot| {
-            let state = slot.as_mut().unwrap();
-            state.dom_class = Some("xterm-helper-textarea");
-            state.paste_counts = Some(counts.clone());
-            state.terminal_draft = Some(("HEADTAIL".into(), 4));
-        });
-        (fixture, counts)
     }
 
     fn verify_mf_empty_paragraph() {
@@ -1715,7 +1519,11 @@ impl Fixture {
     }
 
     pub(crate) fn orca_terminal_without_echo() -> Self {
-        Self::field("Terminal input", "AXTextField", true, false)
+        let fixture = Self::field("终端输入", "AXTextField", true, false);
+        STATE.with_borrow_mut(|slot| {
+            slot.as_mut().unwrap().dom_class = Some("xterm-helper-textarea");
+        });
+        fixture
     }
 
     pub(crate) fn compatible_receiver() -> Self {
