@@ -597,8 +597,6 @@ impl Delegate {
         if !panel.popover.isShown() {
             self.prepare_quick_panel();
             panel.scroll_to_top();
-            // App activation can be observed before the popover has a window.
-            let _presenting = panel.dictation.begin_panel_presentation();
             #[allow(deprecated)]
             NSApplication::sharedApplication(self.mtm()).activateIgnoringOtherApps(true);
             panel.popover.showRelativeToRect_ofView_preferredEdge(

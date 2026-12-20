@@ -169,14 +169,6 @@ struct Handoff {
     settings: Option<StartSettings>,
 }
 
-pub(super) struct PanelPresentation(MenuInput);
-
-impl Drop for PanelPresentation {
-    fn drop(&mut self) {
-        self.0.presenting_panel.set(false);
-    }
-}
-
 #[derive(Default)]
 pub(super) struct Dictation {
     origin: RefCell<Option<Rc<Origin>>>,
@@ -197,14 +189,6 @@ impl Dictation {
         self.origin.take();
         self.shown_settings.take();
         self.panel_window(0);
-    }
-
-    pub(super) fn begin_panel_presentation(&self) -> Option<PanelPresentation> {
-        let controls = self.recording.borrow().as_ref()?.controls.clone();
-        if controls.presenting_panel.replace(true) {
-            return None;
-        }
-        Some(PanelPresentation(controls))
     }
 
     pub(super) fn panel_window(&self, window: isize) {
