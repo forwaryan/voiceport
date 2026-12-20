@@ -31,6 +31,8 @@ Connect a speech-to-text app or service through an adapter, then use it to dicta
 
 <img src="docs/images/voiceport-voice-to-cursor.webp" alt="A speech bubble points to lines of text with an insertion cursor at the end." width="680">
 
+<sub>Dictation illustration generated with Magpie.</sub>
+
 With automatic insertion on, VoicePort attempts to write into the field where you started the recording. Switching targets, moving the cursor, or editing can stop further insertion. If the status says the input was submitted, check the original field before pasting manually. The dictation result remains available to copy. You decide when to run a command or send a message.
 
 ## Transcription sources
@@ -39,7 +41,7 @@ Each recording uses one selected source. That choice determines whether transcri
 
 - **On-device models.** Download or import SenseVoice, Whisper, or another supported model. Recognition runs on the Mac. Filter models by language or preview mode. Some models offer a streaming text preview.
 - **ChatGPT.** The default source uses your Codex ChatGPT sign-in and sends audio to the ChatGPT transcription endpoint after recording. The optional on-device text preview uses macOS Speech Recognition permission.
-- **Compatible HTTP API.** In the add-source menu, choose the option to connect a transcription API. Select GPT Transcribe or enter a compatible service’s transcription address, model, and required key. VoicePort sends audio to the configured service’s endpoint.
+- **Compatible HTTP API.** In the add-source menu, choose the option to connect a transcription API. Select GPT Transcribe or enter a compatible service’s transcription address, model, and required key. VoicePort sends audio to that endpoint. The service decides how it processes, retains, or forwards the audio.
 - **App or service plugin.** VoicePort hands the recording to a local adapter. That program may forward audio to the app or service it calls.
 
 ## Connect an app with a plugin

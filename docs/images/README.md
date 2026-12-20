@@ -62,9 +62,9 @@ README 页首的两张实机截图由用户提供，版本未注明。在窄屏�
 - 在下载入口附近说明平台和包类型，把细节交给相应文档。[LosslessCut](https://github.com/mifi/lossless-cut/blob/14b89b425213b447396e3c3cddc2ef2a7d45d61f/README.md)
 - 用一句话和真实界面介绍产品，让安装紧跟在截图之后，把开发入口放到后面。[Zed](https://github.com/zed-industries/zed/blob/7d0c075aec33f8adcf0dd800eaf02e3ab7d1a586/README.md)
 
-## 2026-12-07 版结构参考
+## 本次结构参考
 
-2026-12-07 查阅了三个项目的 GitHub README，采用各自的信息组织方法。
+2026-12-07 版 README 查阅了三个项目的 GitHub README，采用各自的信息组织方法。
 
 - 首段直接说明产品解决的问题，并配一张能指认功能的界面截图。[Joplin](https://github.com/laurent22/joplin/blob/04f53e0c698dfc7de9c88dce701ccdb46d324f78/README.md)
 - 把下载、权限准备和第一次听写写成连续操作。[Handy](https://github.com/cjpais/Handy/blob/c271a64a5df1ce2c41264fc44258ff2918c8fbc8/README.md)
