@@ -88,7 +88,7 @@ voiceport --json sources probe-cancel OPERATION
 
 ## 听写 Trace ID
 
-在工作台展开「投递详情」，或从 `status.data.input.trace.trace_id` 取得最近一次 GUI Trace ID。执行 `voiceport --json --socket ABSOLUTE_SOCKET dictation trace TRACE_ID` 导出本机保留的结构化事件，App 可以处于退出状态。`not_found` 表示这个实例的留存范围内无匹配记录。`dictation result` 仍用于显式取回 CLI 听写正文。按同一 `generation` 找最后一条已结算的 `delivery`，从 `route` 看选路依据，从 `progress` 看分段投递的 UTF-16 单元数。缺项保留未知，终端提交后仍须核对接收效果。[留存、阶段解释和复现流程](OPERATION_TRACE.md)
+在工作台展开「投递详情」，或从 `status.data.input.trace.trace_id` 取得最近一次 GUI Trace ID。对 CLI 发起的听写，从该轮录音的 `status.data.audio_capture.attempt` 取得采集 Trace ID。执行 `voiceport --json --socket ABSOLUTE_SOCKET dictation trace TRACE_ID` 导出本机保留的结构化事件，App 可以处于退出状态。`not_found` 表示这个实例的留存范围内无匹配记录。`dictation result` 仍用于显式取回 CLI 听写正文。按同一 `generation` 找最后一条已结算的 `delivery`，从 `route` 看选路依据，从 `progress` 看分段投递的 UTF-16 单元数。缺项保留未知，终端提交后仍须核对接收效果。[留存、阶段解释和复现流程](OPERATION_TRACE.md)
 
 文件转写、来源测试、麦克风电平测试、手工选择复制和 Windows 听写/托盘写入同一诊断目录的 `operations.jsonl`；`file status` 的 `data.trace_id`、`sources probe-result` 的 `data.trace_id`、`microphone status` 的 `data.test.trace_id` / `observed_trace_id` 给出对应 ID。不区分类型时执行 `voiceport --json trace TRACE_ID`：macOS 依次查找操作、听写和更新日记，返回 `data.kind`、`data.start_retained`（听写保留 `trigger_retained`）与 `data.events`；Windows 桌面读取默认实例操作日记。只保留固定枚举、计数和关联 ID，不记录正文、剪贴板、文件名或设备信息。
 

@@ -238,6 +238,22 @@ fn millis(duration: Option<Duration>) -> Option<u64> {
     duration.and_then(|duration| u64::try_from(duration.as_millis()).ok())
 }
 
+fn capture_summary(generation: u64, capture: CaptureDiagnostics) -> CaptureSummary {
+    CaptureSummary {
+        generation,
+        signal: match capture.signal {
+            InputSignal::NoCallbacks => CaptureSignal::NoCallbacks,
+            InputSignal::NoFrames => CaptureSignal::NoFrames,
+            InputSignal::DigitalSilence => CaptureSignal::DigitalSilence,
+            InputSignal::LowEnergy => CaptureSignal::LowEnergy,
+            InputSignal::Signal => CaptureSignal::Signal,
+            InputSignal::Unknown => CaptureSignal::Unknown,
+        },
+        callbacks: capture.callbacks,
+        observed_frames: capture.observed_frames,
+    }
+}
+
 #[derive(Default)]
 struct GuiDiagnostics {
     capture_pending: Option<u64>,
@@ -375,6 +391,12 @@ pub(crate) enum KeyboardDeliveryPoll {
     ConfirmSingleChunk,
 }
 
+struct CaptureStop {
+    deadline: Instant,
+    // A CLI stop can own a capture without owning a GUI attempt.
+    control_trace: Option<Trace>,
+}
+
 pub struct Controller {
     pub(crate) acceptance: Option<&'static crate::acceptance::Preferences>,
     pub state: Lifecycle,
@@ -417,7 +439,7 @@ pub struct Controller {
     capture_route: Option<String>,
     capture_recovered: bool,
     capture_preview_status: Option<String>,
-    capture_stop: Option<Instant>,
+    capture_stop: Option<CaptureStop>,
     input_check: Option<(u64, Instant)>,
     deferred_completion: Option<Completion>,
     pub(crate) microphone_uid: Option<String>,
@@ -1029,19 +1051,7 @@ impl Controller {
         let Some(generation) = self.gui_diagnostics.capture_pending.take() else {
             return;
         };
-        let summary = capture.map(|capture| CaptureSummary {
-            generation,
-            signal: match capture.signal {
-                InputSignal::NoCallbacks => CaptureSignal::NoCallbacks,
-                InputSignal::NoFrames => CaptureSignal::NoFrames,
-                InputSignal::DigitalSilence => CaptureSignal::DigitalSilence,
-                InputSignal::LowEnergy => CaptureSignal::LowEnergy,
-                InputSignal::Signal => CaptureSignal::Signal,
-                InputSignal::Unknown => CaptureSignal::Unknown,
-            },
-            callbacks: capture.callbacks,
-            observed_frames: capture.observed_frames,
-        });
+        let summary = capture.map(|capture| capture_summary(generation, capture));
         self.gui_diagnostics.timings.capture_first_frame =
             capture.and_then(|capture| capture.timings.capture_first_frame);
         self.gui_diagnostics.capture = summary;
@@ -2065,10 +2075,16 @@ impl Controller {
         if !opening && (self.state.phase != Phase::Recording || self.capture_stop.is_some()) {
             return;
         }
-        self.gui_traces.record(
-            self.state.generation(),
-            TraceEvent::StopRequested { source },
-        );
+        let gui_trace = self.gui_traces.get(self.state.generation());
+        let control_trace = if source == StopSource::Control && !opening && gui_trace.is_none() {
+            self.current_capture_trace()
+                .map(|trace| trace.operation().clone())
+        } else {
+            None
+        };
+        if let Some(trace) = gui_trace.or(control_trace.as_ref()) {
+            trace.record(TraceEvent::StopRequested { source });
+        }
         if opening {
             self.cancel();
             return;
@@ -2077,7 +2093,10 @@ impl Controller {
         if let Some(capture) = &self.capture {
             match capture.stop() {
                 Ok(()) => {
-                    self.capture_stop = Some(Instant::now() + audio::WAIT);
+                    self.capture_stop = Some(CaptureStop {
+                        deadline: Instant::now() + audio::WAIT,
+                        control_trace,
+                    });
                     self.state.transcribe();
                     self.message = "正在停止麦克风并完成录音…".into();
                 }
@@ -2903,8 +2922,8 @@ impl Controller {
                 );
                 return;
             }
-        } else if let Some(deadline) = self.capture_stop {
-            if now >= deadline {
+        } else if let Some(stop) = &self.capture_stop {
+            if now >= stop.deadline {
                 let fault = self.note_audio_fault(None, AudioOutcome::Timeout);
                 self.fail_capture(
                     fault
@@ -2977,7 +2996,8 @@ impl Controller {
             CaptureReply::Stopped {
                 result,
                 diagnostics,
-            } if self.capture_stop.take().is_some() => {
+            } if self.capture_stop.is_some() => {
+                let stop = self.capture_stop.take().unwrap();
                 let recording = result
                     .and_then(|()| capture.take_finalized())
                     .map_err(|message| {
@@ -2990,14 +3010,21 @@ impl Controller {
                         };
                         self.describe_audio_failure(message, Some(stage), AudioOutcome::Failed)
                     });
-                self.seal_gui_capture(
-                    diagnostics,
-                    if recording.is_ok() {
-                        TraceOutcome::Completed
-                    } else {
-                        TraceOutcome::Failed
-                    },
-                );
+                let outcome = if recording.is_ok() {
+                    TraceOutcome::Completed
+                } else {
+                    TraceOutcome::Failed
+                };
+                self.seal_gui_capture(diagnostics, outcome);
+                if let Some(trace) = stop.control_trace {
+                    trace.record(TraceEvent::CaptureSealed {
+                        outcome,
+                        summary: diagnostics.map(|capture| capture_summary(generation, capture)),
+                        first_frame_ms: millis(
+                            diagnostics.and_then(|d| d.timings.capture_first_frame),
+                        ),
+                    });
+                }
                 if recording.is_ok() {
                     self.capture = None;
                     self.input_check = None;

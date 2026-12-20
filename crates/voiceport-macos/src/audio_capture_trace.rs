@@ -203,6 +203,10 @@ impl Trace {
         }))
     }
 
+    pub(crate) fn operation(&self) -> &OperationTrace {
+        &self.0.operation
+    }
+
     pub(crate) fn generation(&self) -> u64 {
         self.0.operation.generation()
     }

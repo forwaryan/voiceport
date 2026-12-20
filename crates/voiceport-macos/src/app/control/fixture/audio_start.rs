@@ -707,7 +707,13 @@ fn quit_during_release(cli: &Path) {
     assert!(output.status.success(), "{output:?}");
     let response: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(response["data"]["trigger_retained"], false);
-    assert_eq!(response["data"]["events"].as_array().unwrap(), &records);
+    let events = response["data"]["events"].as_array().unwrap();
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0]["event"], "stop_requested");
+    assert_eq!(events[0]["source"], "control");
+    assert_eq!(events[0]["attempt"], record["attempt"]);
+    assert_eq!(events[0]["generation"], record["generation"]);
+    assert_eq!(&events[1..], &records);
     let restarted_socket = Server::bind(&socket).unwrap();
     assert_eq!(journal(&socket), records);
     drop(restarted_socket);
@@ -834,6 +840,11 @@ pub fn isolated_audio_start_regression(
     assert_eq!(stopped["data"]["audio_input_busy"], false);
     assert_eq!(stopped["data"]["opening_microphone"], false);
     assert_eq!(stopped["data"]["state"], "idle");
+    let cancelled_attempt = status["data"]["audio_capture"]["attempt"].as_str().unwrap();
+    assert_eq!(
+        fixture.call(&["dictation", "trace", cancelled_attempt], 6)["error"]["code"],
+        "not_found"
+    );
     assert!(
         fixture.call(&["microphone", "list"], 0)["data"]["devices"].is_array(),
         "cancelling the CLI opening releases the slot while the native open stays blocked"
@@ -901,6 +912,17 @@ pub fn isolated_audio_start_regression(
             assert_eq!(capture["lane_held"], false);
             assert_eq!(capture["fault"]["stage"], "starting");
             assert_eq!(capture["fault"]["outcome"], "timeout");
+            let attempt = capture["attempt"].as_str().unwrap();
+            let trace = fixture.call(&["dictation", "trace", attempt], 0);
+            assert!(
+                trace["data"]["events"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .all(|row| {
+                        row["event"] != "stop_requested" && row["event"] != "capture_sealed"
+                    })
+            );
             (Phase::Failed, "timeout")
         };
         if cancel {
@@ -1555,10 +1577,22 @@ pub fn isolated_audio_start_regression(
             .as_str()
             .is_some_and(|route| route.contains("Synthetic input 2"))
     );
-    fixture.call(&["dictation", "stop", &operation], 0);
+    let gui_trace = fixture.call(&["dictation", "trace", &raced_attempt], 0);
+    let recording = fixture.call(&["status"], 0);
+    assert_eq!(recording["data"]["state"], "recording");
+    assert_eq!(recording["data"]["operation"], operation);
+    let capture = &recording["data"]["audio_capture"];
+    let attempt = capture["attempt"].as_str().unwrap();
+    let generation = capture["generation"].as_u64().unwrap();
+    assert_eq!(
+        fixture.call(&["dictation", "stop", &operation], 0)["data"]["state"],
+        "transcribing"
+    );
+    assert_eq!(
+        fixture.call(&["dictation", "stop", &operation], 1)["error"]["code"],
+        "invalid_state"
+    );
     released(&fixture);
-    let mut generation = 0;
-    owner.with_controller(|c| generation = c.state.generation());
     until(|| {
         owner.with_controller(|c| assert_ne!(c.state.phase, Phase::Failed, "{}", c.message));
         asr.complete(generation)
@@ -1569,6 +1603,25 @@ pub fn isolated_audio_start_regression(
         "Synthetic capture result"
     );
     asr.assert_no_job();
+    let trace = fixture.call(&["dictation", "trace", attempt], 0);
+    assert_eq!(trace["data"]["trace_id"], attempt);
+    let rows = trace["data"]["events"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    for row in rows {
+        assert_eq!(row["attempt"], attempt);
+        assert_eq!(row["generation"], generation);
+    }
+    assert_eq!(rows[0]["event"], "stop_requested");
+    assert_eq!(rows[0]["source"], "control");
+    assert_eq!(rows[1]["event"], "capture_sealed");
+    assert_eq!(rows[1]["outcome"], "completed");
+    assert!(rows[1]["first_frame_ms"].is_u64());
+    assert!(rows[1]["summary"]["observed_frames"].as_u64().unwrap() > 0);
+    assert_eq!(
+        fixture.call(&["dictation", "trace", &raced_attempt], 0),
+        gui_trace
+    );
+    println!("capture-stop trace: CLI stop source and nonzero sealed capture share one attempt");
     println!(
         "audio-start success: preferred input, different-rate fallback/recovery and one finalized AAC ASR submission checked"
     );
