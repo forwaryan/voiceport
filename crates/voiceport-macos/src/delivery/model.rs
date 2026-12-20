@@ -855,6 +855,9 @@ impl<T: Target> ChunkedInput<T> {
 /// Window-bound final paste. It never claims field-text acknowledgement.
 pub trait PasteTarget {
     fn check(&mut self) -> Result<(), Failure>;
+    fn check_idle(&mut self) -> Result<(), Failure> {
+        self.check()
+    }
     fn prepare(&mut self, text: &str) -> Result<(), Failure>;
     fn ready(&mut self) -> Result<bool, Failure>;
     fn paste(&mut self) -> Result<(), Failure>;
@@ -864,6 +867,9 @@ pub trait PasteTarget {
 impl<T: PasteTarget + ?Sized> PasteTarget for Box<T> {
     fn check(&mut self) -> Result<(), Failure> {
         (**self).check()
+    }
+    fn check_idle(&mut self) -> Result<(), Failure> {
+        (**self).check_idle()
     }
     fn prepare(&mut self, text: &str) -> Result<(), Failure> {
         (**self).prepare(text)
@@ -920,7 +926,10 @@ impl<T: PasteTarget> MenuPaste<T> {
     }
 
     pub fn verify(&mut self) -> Result<(), Failure> {
-        let result = self.check();
+        if self.ended {
+            return Err(self.failure.unwrap_or(Failure::Ended));
+        }
+        let result = self.target.check_idle();
         if let Err(failure) = result {
             self.fail(failure);
         }

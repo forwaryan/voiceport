@@ -26,6 +26,7 @@ pub(crate) type MenuInput = std::rc::Rc<MenuControls>;
 pub(crate) struct MenuControls {
     pub status_window: isize,
     pub panel_window: std::cell::Cell<isize>,
+    pub presenting_panel: std::cell::Cell<bool>,
     pub restoring_for_stop: std::cell::Cell<bool>,
 }
 
@@ -284,6 +285,14 @@ impl Delivery {
             }
             native::Captured::ClipboardPaste(target) => {
                 self.method = Some("clipboard_final");
+                Session::MenuPaste(MenuPaste::capture(target)?)
+            }
+            native::Captured::OrcaXtermPaste(target) => {
+                self.method = Some("clipboard_final");
+                self.route = Some(DeliveryRoute {
+                    target: DeliveryTarget::Terminal,
+                    basis: voiceport_control::trace::RouteBasis::TerminalLabelWebFieldClass,
+                });
                 Session::MenuPaste(MenuPaste::capture(target)?)
             }
             native::Captured::Preparing(preparation) => {
@@ -624,9 +633,16 @@ impl Delivery {
             Session::MenuPaste(paste) => {
                 let result = paste.submit(text);
                 self.receipt = paste.receipt();
+                if self.route.is_some() {
+                    self.failure_check = result.is_err().then_some(DeliveryCheck::PreWrite);
+                }
                 if result.is_ok() && paste.has_pending() {
                     self.session = Some(session);
-                    "最终文字已复制，正在请求原输入位置粘贴。".into()
+                    if self.route.is_some() {
+                        "正在准备将最终文字一次粘贴到原 Orca 终端。".into()
+                    } else {
+                        "最终文字已复制，正在请求原输入位置粘贴。".into()
+                    }
                 } else {
                     self.result_message(result, "没有可粘贴的文字。")
                 }
@@ -735,7 +751,9 @@ impl Delivery {
             None => return None,
             Some(Session::Ordinary(span)) if !span.has_pending() => return None,
             Some(Session::Keyboard(input)) if !input.has_pending() => return None,
-            Some(Session::MenuPaste(paste)) if !paste.has_pending() => return None,
+            Some(Session::MenuPaste(paste)) if !paste.has_pending() && self.route.is_none() => {
+                return None;
+            }
             _ => {}
         }
         if let Err(failure) = self.on_main() {
@@ -790,6 +808,14 @@ impl Delivery {
             };
         }
         if let Some(Session::MenuPaste(paste)) = self.session.as_mut() {
+            let xterm = self.route.is_some();
+            if xterm && !paste.has_pending() {
+                let result = paste.verify();
+                return result.err().map(|failure| {
+                    self.failure_check = Some(DeliveryCheck::PreWrite);
+                    self.result_message(Err(failure), "")
+                });
+            }
             let result = paste.poll();
             self.receipt = paste.receipt();
             return match result {
@@ -802,10 +828,15 @@ impl Delivery {
                         "没有请求原输入位置粘贴。".into()
                     })
                 }
-                Ok(false) => {
-                    Some("最终文字已复制，正在准备粘贴；请松开快捷键并保持原输入位置。".into())
-                }
+                Ok(false) => Some(if xterm {
+                    "正在准备将最终文字一次粘贴到原 Orca 终端。".into()
+                } else {
+                    "最终文字已复制，正在准备粘贴；请松开快捷键并保持原输入位置。".into()
+                }),
                 Err(failure) => {
+                    if xterm {
+                        self.failure_check = Some(DeliveryCheck::PreWrite);
+                    }
                     self.failure = Some(failure);
                     self.session = None;
                     Some(failure.message())
