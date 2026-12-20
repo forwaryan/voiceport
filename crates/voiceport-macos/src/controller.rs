@@ -51,7 +51,8 @@ use voiceport_control::{
     CaptureSignal, CaptureSummary, DictationBlockReason as BlockReason, DictationTimings,
     GuiDictationDiagnostics, GuiDictationReceipt, TranscriptionState,
     trace::{
-        Event as TraceEvent, Outcome as TraceOutcome, ResultKind, Trace, TraceId,
+        Event as TraceEvent, Outcome as TraceOutcome, OverlayHideReason, ResultKind, StopSource,
+        Trace, TraceId,
         operations::{
             self, CopyRoute, Operation as OperationKind, Outcome as OperationOutcome,
             Reason as OperationReason, Stage as OperationStage,
@@ -864,6 +865,16 @@ impl Controller {
         snapshot
     }
 
+    pub(crate) fn trace_overlay_hidden(&self, reason: OverlayHideReason) {
+        self.gui_traces.record(
+            self.state.generation(),
+            TraceEvent::OverlayHidden {
+                reason,
+                recording: self.state.phase == Phase::Recording,
+            },
+        );
+    }
+
     pub(crate) fn capture_stage(&self) -> Option<crate::status_overlay::CaptureStage> {
         use crate::status_overlay::CaptureStage;
         let capture = self.capture.as_ref()?;
@@ -1366,7 +1377,7 @@ impl Controller {
     }
     pub fn toggle(&mut self) {
         if self.state.phase == Phase::Recording || self.opening_microphone() {
-            self.stop();
+            self.stop_with_source(StopSource::UiToggle);
         } else if self.state.can_start() {
             self.start();
         }
@@ -2041,22 +2052,27 @@ impl Controller {
             self.gui_diagnostics.abandon_stages();
         }
         if self.state.phase == Phase::Recording {
-            self.stop();
+            self.stop_with_source(StopSource::Menu);
         }
     }
 
     pub fn stop(&mut self) {
-        if self.opening_microphone() {
-            self.gui_traces
-                .record(self.state.generation(), TraceEvent::StopRequested);
+        self.stop_with_source(StopSource::Unknown);
+    }
+
+    pub(crate) fn stop_with_source(&mut self, source: StopSource) {
+        let opening = self.opening_microphone();
+        if !opening && (self.state.phase != Phase::Recording || self.capture_stop.is_some()) {
+            return;
+        }
+        self.gui_traces.record(
+            self.state.generation(),
+            TraceEvent::StopRequested { source },
+        );
+        if opening {
             self.cancel();
             return;
         }
-        if self.state.phase != Phase::Recording || self.capture_stop.is_some() {
-            return;
-        }
-        self.gui_traces
-            .record(self.state.generation(), TraceEvent::StopRequested);
         self.started = None;
         if let Some(capture) = &self.capture {
             match capture.stop() {
@@ -3056,7 +3072,7 @@ impl Controller {
             Some(Ok(completion)) => Some(completion),
             Some(Err(TryRecvError::Disconnected)) => {
                 if self.state.phase == Phase::Recording {
-                    self.stop();
+                    self.stop_with_source(StopSource::TranscriptionWorker);
                     if self.capture_stop.is_some() {
                         return None;
                     }
@@ -3228,7 +3244,7 @@ impl Controller {
                     if self.first_run_trial().is_some() {
                         self.fail_capture(message);
                     } else {
-                        self.stop();
+                        self.stop_with_source(StopSource::CaptureError);
                         self.message = message;
                     }
                 }
@@ -3249,12 +3265,14 @@ impl Controller {
                     self.delivery.retain_preview();
                     self.wait_for_delivery();
                 }
-                AudioEvent::LimitReached if self.state.phase == Phase::Recording => self.stop(),
+                AudioEvent::LimitReached if self.state.phase == Phase::Recording => {
+                    self.stop_with_source(StopSource::Limit);
+                }
                 _ => {}
             }
         }
         if self.state.phase == Phase::Recording && self.seconds() >= 180 {
-            self.stop();
+            self.stop_with_source(StopSource::Limit);
         }
         // A limit or shortcut can stop capture before the menu restores focus.
         // Keep the result queued until that generation's Stop handoff settles.
@@ -3283,7 +3301,7 @@ impl Controller {
             if self.state.phase == Phase::Recording {
                 // A local worker can fail while loading or consuming live audio.
                 // Finalize the valid AAC lease before offering the same-source retry.
-                self.stop();
+                self.stop_with_source(StopSource::TranscriptionWorker);
                 if self.capture_stop.is_some() {
                     self.deferred_completion = Some(completion);
                     return;

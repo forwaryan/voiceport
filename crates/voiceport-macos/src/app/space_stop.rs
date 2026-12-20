@@ -6,6 +6,7 @@ use crate::{
     shortcut::{SPACE_KEY, ShortcutMode},
 };
 use std::rc::Rc;
+use voiceport_control::trace::StopSource;
 
 #[derive(Default)]
 struct Edges {
@@ -154,7 +155,7 @@ impl Delegate {
             .as_ref()
             .is_some_and(|binding| binding.take_press(generation));
         if stop {
-            c.stop();
+            c.stop_with_source(StopSource::Space);
         }
         stop
     }

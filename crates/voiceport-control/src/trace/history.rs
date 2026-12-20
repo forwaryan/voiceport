@@ -50,6 +50,12 @@ pub fn dictation(records: &[Record]) -> Vec<Entry> {
     let mut entries: Vec<(usize, Entry)> = Vec::new();
     let mut index: HashMap<TraceId, usize> = HashMap::new();
     for (position, record) in records.iter().enumerate() {
+        if matches!(
+            record.evidence,
+            Evidence::Operation(Event::OverlayHidden { .. })
+        ) {
+            continue; // A presentation edge is not an operation stage or outcome.
+        }
         let slot = *index.entry(record.attempt).or_insert_with(|| {
             entries.push((
                 position,
@@ -100,7 +106,8 @@ fn apply_dictation_event(entry: &mut Entry, event: Event) {
                 entry.started_unix_ms = unix_ms;
             }
         }
-        Event::StopRequested => {
+        Event::OverlayHidden { .. } => {} // Presentation does not change the operation outcome.
+        Event::StopRequested { .. } => {
             entry.stage = "stop_requested";
             entry.outcome = "stopping";
             entry.failed = false;

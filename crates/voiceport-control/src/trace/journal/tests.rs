@@ -1,5 +1,5 @@
 use super::*;
-use crate::trace::{CaptureEvent, CaptureFailure, CaptureStage, Origin};
+use crate::trace::{CaptureEvent, CaptureFailure, CaptureStage, Origin, StopSource};
 use std::os::unix::fs::{PermissionsExt, symlink};
 
 fn scope() -> (tempfile::TempDir, PathBuf) {
@@ -178,6 +178,57 @@ fn updates_keep_their_ids_under_contention_and_rotate_separately() {
 }
 
 #[test]
+fn stop_and_overlay_diagnostics_preserve_schema_one_and_operation_history() {
+    use crate::trace::{Outcome, OverlayHideReason};
+    let (dir, socket) = scope();
+    let journal = Journal::for_socket_in(&socket, &diagnostics(&dir));
+    let attempt = Trace::new(1, Some(journal.clone()));
+    trigger(&attempt);
+    let row = |source| {
+        let mut value = serde_json::json!({
+            "schema": 1, "attempt": attempt.id(), "generation": 1,
+            "event": "stop_requested", "elapsed_ms": 1
+        });
+        if let Some(source) = source {
+            value["source"] = serde_json::json!(source);
+        }
+        value
+    };
+    journal.append(row(None)).unwrap();
+    journal.append(row(Some("future_source"))).unwrap();
+    attempt.record(Event::StopRequested {
+        source: StopSource::Menu,
+    });
+    attempt.record(Event::CaptureSealed {
+        outcome: Outcome::Completed,
+        summary: None,
+        first_frame_ms: None,
+    });
+    attempt.record(Event::OverlayHidden {
+        reason: OverlayHideReason::FocusGuard,
+        recording: false,
+    });
+    let rows = journal.query(attempt.id()).unwrap().events;
+    assert_eq!(rows.len(), 6);
+    for (row, source) in
+        rows[1..4]
+            .iter()
+            .zip([StopSource::Unknown, StopSource::Unknown, StopSource::Menu])
+    {
+        assert_eq!(row.schema, 1);
+        assert_eq!(
+            row.evidence,
+            Evidence::Operation(Event::StopRequested { source })
+        );
+    }
+    assert_eq!(serde_json::json!(rows[5])["reason"], "focus_guard");
+    assert_eq!(
+        crate::trace::history::dictation(&rows)[0].stage,
+        "capture_sealed"
+    );
+}
+
+#[test]
 fn rotates_with_a_fixed_byte_bound_and_preserves_the_previous_batch() {
     let (dir, socket) = scope();
     let journal = Journal::for_socket_in(&socket, &diagnostics(&dir));
@@ -185,12 +236,16 @@ fn rotates_with_a_fixed_byte_bound_and_preserves_the_previous_batch() {
     trigger(&first);
     let traffic = Trace::new(2, Some(journal.clone()));
     while !journal.previous.exists() {
-        traffic.record(Event::StopRequested);
+        traffic.record(Event::StopRequested {
+            source: StopSource::Unknown,
+        });
         assert!(!traffic.write_failed());
     }
     assert!(journal.query(first.id()).unwrap().trigger_retained);
     for _ in 0..1000 {
-        traffic.record(Event::StopRequested);
+        traffic.record(Event::StopRequested {
+            source: StopSource::Unknown,
+        });
     }
     assert!(fs::metadata(journal.current_path()).unwrap().len() <= BATCH_LIMIT);
     assert!(fs::metadata(&journal.previous).unwrap().len() <= BATCH_LIMIT);
@@ -208,9 +263,13 @@ fn lock_contention_and_unsafe_files_fail_without_destroying_evidence() {
     let lock = open_private(&journal.lock, true).unwrap();
     lock.try_lock().unwrap();
     let other = first.clone();
-    std::thread::spawn(move || other.record(Event::StopRequested))
-        .join()
-        .unwrap();
+    std::thread::spawn(move || {
+        other.record(Event::StopRequested {
+            source: StopSource::Unknown,
+        })
+    })
+    .join()
+    .unwrap();
     assert!(first.write_failed());
     assert_eq!(journal.query(first.id()).unwrap_err().exit_code(), 4);
     drop(lock);

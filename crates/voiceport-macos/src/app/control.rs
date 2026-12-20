@@ -924,7 +924,7 @@ impl Delegate {
                 )
             } else {
                 if stop && !c.opening_microphone() {
-                    c.stop();
+                    c.stop_with_source(voiceport_control::trace::StopSource::Control);
                 } else {
                     op.cancelled = true;
                     op.result = None;

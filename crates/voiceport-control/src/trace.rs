@@ -230,6 +230,33 @@ pub struct DeliveryObservation {
     pub progress: Option<DeliveryProgress>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StopSource {
+    ShortcutRelease,
+    ShortcutToggle,
+    Space,
+    Menu,
+    UiToggle,
+    Control,
+    Limit,
+    CaptureError,
+    TranscriptionWorker,
+    #[default]
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OverlayHideReason {
+    Disabled,
+    NoStage,
+    FocusUnavailable,
+    FocusGuard,
+    NoPlacement,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum Event {
@@ -238,7 +265,14 @@ pub enum Event {
         automatic: bool,
         unix_ms: Option<u64>,
     },
-    StopRequested,
+    StopRequested {
+        #[serde(default)]
+        source: StopSource,
+    },
+    OverlayHidden {
+        reason: OverlayHideReason,
+        recording: bool,
+    },
     CancelRequested,
     CaptureStarted,
     CaptureSealed {
