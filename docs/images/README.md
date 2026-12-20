@@ -1,17 +1,24 @@
 # README 素材
 
-README 用 macOS 原生界面展示日常操作，用插件流程图说明音频和文字的传递路径。
+中英文 README 用 macOS 实机截图展示快捷面板和语音模型，用插图说明听写与插件接入。
 
 ## 当前素材
 
 ### 页首截图
 
-README 页首的两张实机截图由用户提供，版本未注明。点击可查看公开大图。
+README 页首的两张实机截图由用户提供，版本未注明。在窄屏仍并排显示，点击查看大图。
 
-| 场景 | 公开图 | 展示与处理 | 像素尺寸 |
+| 场景 | 展示图 | 展示与处理 | 像素尺寸 |
 | --- | --- | --- | ---: |
-| 快捷面板 | [快捷面板](voiceport-quick-panel-configured-macos.png) | 保留完整圆角面板、应用名称和自动输入状态，画面外缘透明，已去除麦克风设备编号及其分隔符。 | 640 × 366 |
+| 快捷面板 | [快捷面板局部](voiceport-quick-panel-preview-macos.webp) | 从[上版公开截图](voiceport-quick-panel-configured-macos.png)裁取顶部，保留标题、自动输入、当前来源和快捷键，裁去下方麦克风设备行。无损 WebP，15,336 字节。 | 640 × 223 |
 | 语音模型 | [语音模型窗口](voiceport-speech-models-macos.png) | 完整展示本机模型列表、筛选、导入与下载，保留原图尺寸与像素。 | 1240 × 1196 |
+
+### 听写插图
+
+[从语音到光标](voiceport-voice-to-cursor.webp) 用语音气泡、箭头和文字光标表现听写。图中只使用抽象符号。
+
+- 通过本机 Magpie 0.1.6945 的 `generate_image` 工具显式请求 `codex/gpt-image-2.5`，回执显示 `Generated with codex/gpt-image-2`。这是 Magpie 的请求别名与回执名称，底层版本由服务端决定。一次请求生成一张图，只提交匿名的文字提示。[Magpie 图像工具说明](https://github.com/yetone/magpie/blob/9c33839deedf131e96ec810f637cb3cfd61b1e6d/site/public/docs/zh/images.html#L196)
+- 原始 PNG 为 2172 × 724、843,309 字节。发布图保持同一画幅，缩至 960 × 320，转为 WebP（quality 87，5,800 字节）。中英文 README 都有对应的替代文本。
 
 ### 发行版演示及相关素材
 
@@ -47,9 +54,17 @@ README 页首的两张实机截图由用户提供，版本未注明。点击可�
 - 自检使用合成权限及登录状态。来源页通过原生选单预览合成目录中的 Whisper Tiny，截图呈现本机模型已配置后的状态。结果页保留夹具的合成投递确认，示例文字为「请把周五的演示安排写进项目笔记，留十分钟做现场答疑。」
 - 浮层用生产控件渲染，分别输入合成静音和 RMS 0.045 的双声道 PCM，用生产计算验证从零格到三格。截图展示录音状态和输入强弱。实际捕获范围为合成数据和离屏视图，现场麦克风、系统授权、外部服务和跨 App 投递另见验证记录。[离屏夹具](../NATIVE_UI_SCENARIOS.md) · [听写状态提示](../DICTATION_STATUS_OVERLAY.md) · [系统验证](../VALIDATION.md)
 
+## 中英文 README 结构参考
+
+2026-12-21 读取了以下 GitHub README，并在中英文说明采用其中的信息组织方法。
+
+- 将快捷键、录音和结果串成一次能照做的操作，权限紧邻首次使用步骤。[Handy](https://github.com/cjpais/Handy/blob/da0efb5e43273ce8bd5901362079726b9843d62d/README.md)
+- 在下载入口附近说明平台和包类型，把细节交给相应文档。[LosslessCut](https://github.com/mifi/lossless-cut/blob/14b89b425213b447396e3c3cddc2ef2a7d45d61f/README.md)
+- 用一句话和真实界面介绍产品，让安装紧跟在截图之后，把开发入口放到后面。[Zed](https://github.com/zed-industries/zed/blob/7d0c075aec33f8adcf0dd800eaf02e3ab7d1a586/README.md)
+
 ## 本次结构参考
 
-2026-12-07 查阅了三个项目的 GitHub README，采用各自的信息组织方法。
+2026-12-07 版 README 查阅了三个项目的 GitHub README，采用各自的信息组织方法。
 
 - 首段直接说明产品解决的问题，并配一张能指认功能的界面截图。[Joplin](https://github.com/laurent22/joplin/blob/04f53e0c698dfc7de9c88dce701ccdb46d324f78/README.md)
 - 把下载、权限准备和第一次听写写成连续操作。[Handy](https://github.com/cjpais/Handy/blob/c271a64a5df1ce2c41264fc44258ff2918c8fbc8/README.md)
