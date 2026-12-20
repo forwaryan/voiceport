@@ -153,7 +153,14 @@ impl Tree for NativeTree {
         (0..count)
             .map(|index| {
                 let value = unsafe { CFArrayGetValueAtIndex(children.0.cast(), index) };
-                if value.is_null() || unsafe { CFGetTypeID(value) != AXUIElementGetTypeID() } {
+                if value.is_null() {
+                    return Err(Failure::Focus);
+                }
+                let valid = unsafe { CFGetTypeID(value) == AXUIElementGetTypeID() };
+                #[cfg(test)]
+                let valid = valid
+                    || (acceptance_fixture::active() && acceptance_fixture::owned_handle(value));
+                if !valid {
                     return Err(Failure::Focus);
                 }
                 // Array entries are borrowed. Retain before the array drops.

@@ -5,6 +5,8 @@ use super::*;
 
 const PASTE_TURN: Duration = Duration::from_millis(30);
 const PASTE_DEADLINE: Duration = Duration::from_secs(1);
+// Orca's regular terminal paste switches to deferred chunks above this size.
+const XTERM_DIRECT_PASTE_BYTES: usize = 64 * 1024;
 const COMMAND: u64 = 1 << 20;
 fn paste_ready(elapsed: Duration, flags: u64) -> Result<bool, Failure> {
     let held = modifiers::held(flags);
@@ -187,7 +189,7 @@ impl ClipboardFocus {
         bundle: &str,
         shortcut: Option<&overlay_focus::ShortcutFocus>,
         current: impl FnOnce() -> Result<OwnedCf, Failure>,
-    ) -> Result<(), Failure> {
+    ) -> Result<Option<OwnedCf>, Failure> {
         let window = application_window(pid)?;
         if unsafe { CFEqual(window.0, self.window.0) } == 0 {
             return Err(Failure::FocusElementChanged);
@@ -210,14 +212,14 @@ impl ClipboardFocus {
                         return Err(Failure::Selection);
                     }
                 }
-                Ok(())
+                Ok(Some(current))
             }
             (None, Err(failure))
                 if self.selection.is_none()
                     && !shortcut.is_some_and(|pin| pin.pinned())
                     && missing_focus(failure) =>
             {
-                Ok(())
+                Ok(None)
             }
             (_, Err(failure)) => Err(failure),
             (None, Ok(current)) => {
@@ -242,12 +244,14 @@ pub(super) struct ClipboardTarget {
     owned_clipboard: Option<isize>,
     prepared_at: Option<Instant>,
     attempted: bool,
+    xterm: Option<terminal_focus::Watch>,
+    pending_xterm: Option<(String, [u32; 4])>,
 }
 
 fn clipboard_count() -> isize {
     #[cfg(test)]
     if acceptance_fixture::active() {
-        return 0;
+        return acceptance_fixture::clipboard_count();
     }
     NSPasteboard::generalPasteboard().changeCount()
 }
@@ -263,6 +267,27 @@ impl ClipboardTarget {
         if !generic_clipboard_fallback(&bundle) {
             return Err(Failure::Role);
         }
+        Self::capture_bound(pid, bundle, element, monitor, menu_focus, false)
+    }
+
+    pub(super) fn capture_xterm(
+        pid: libc::pid_t,
+        bundle: String,
+        element: OwnedCf,
+        monitor: UserMonitor,
+        menu_focus: Option<&overlay_focus::MenuFocus>,
+    ) -> Result<Self, Failure> {
+        Self::capture_bound(pid, bundle, Some(element), monitor, menu_focus, true)
+    }
+
+    fn capture_bound(
+        pid: libc::pid_t,
+        bundle: String,
+        element: Option<OwnedCf>,
+        monitor: UserMonitor,
+        menu_focus: Option<&overlay_focus::MenuFocus>,
+        xterm: bool,
+    ) -> Result<Self, Failure> {
         let window = application_window(pid)?;
         if let Some(pin) = &monitor.shortcut {
             pin.bind_window(&window)?;
@@ -271,6 +296,23 @@ impl ClipboardTarget {
             Some(menu.selection_in(&window)?)
         } else if let (Some(pin), Some(field)) = (&monitor.shortcut, &element) {
             shortcut_selection(pin, attribute(field.0, "AXSelectedTextRange"))?
+        } else if xterm {
+            let field = element.as_ref().ok_or(Failure::Focus)?;
+            match attribute(field.0, "AXSelectedTextRange") {
+                Ok(value) => Some(selection_range(&value)?),
+                Err(status) if missing(status) => None,
+                Err(status) => return Err(Failure::FocusRead(status)),
+            }
+        } else {
+            None
+        };
+        let xterm = if xterm {
+            Some(terminal_focus::Watch::start(
+                pid,
+                &window,
+                element.as_ref().ok_or(Failure::Focus)?,
+                monitor.activity.menu.as_ref(),
+            )?)
         } else {
             None
         };
@@ -287,6 +329,8 @@ impl ClipboardTarget {
             owned_clipboard: None,
             prepared_at: None,
             attempted: false,
+            xterm,
+            pending_xterm: None,
         };
         target.validate()?;
         if target.focus.element.is_none()
@@ -298,20 +342,39 @@ impl ClipboardTarget {
     }
 
     fn validate(&self) -> Result<(), Failure> {
+        self.validate_target()?;
+        self.check_clipboard()
+    }
+
+    fn validate_target(&self) -> Result<(), Failure> {
         check_input_access()?;
         self.monitor.check("clipboard")?;
+        if let Some(watch) = &self.xterm {
+            watch.check()?;
+        }
         let (pid, bundle) = frontmost()?;
         if pid != self.pid || bundle != self.bundle {
             return Err(Failure::FocusApplicationChanged);
         }
-        self.focus
-            .validate(pid, &bundle, self.monitor.shortcut.as_deref(), || {
-                focused(
-                    pid,
-                    self.monitor.shortcut.as_deref(),
-                    Some(&self.focus.window),
-                )
-            })?;
+        let shortcut = self.monitor.shortcut.as_deref();
+        let element = self.focus.validate(pid, &bundle, shortcut, || {
+            focused(pid, shortcut, Some(&self.focus.window))
+        })?;
+        if self.xterm.is_some() {
+            let element = element.ok_or(Failure::Focus)?;
+            let window = attribute(element.0, "AXWindow").map_err(|_| Failure::Focus)?;
+            if unsafe { CFEqual(window.0, self.focus.window.0) } == 0 {
+                return Err(Failure::FocusElementChanged);
+            }
+            let label = optional_text(&element, "AXDescription")?.ok_or(Failure::Role)?;
+            if orca_field(&element, &label)? != OrcaField::Xterm {
+                return Err(Failure::FocusElementChanged);
+            }
+        }
+        Ok(())
+    }
+
+    fn check_clipboard(&self) -> Result<(), Failure> {
         let expected = self.owned_clipboard.unwrap_or(self.initial_clipboard);
         if expected < 0 || clipboard_count() != expected {
             return Err(Failure::ClipboardChanged);
@@ -325,28 +388,35 @@ impl PasteTarget for ClipboardTarget {
         self.validate()
     }
 
+    fn check_idle(&mut self) -> Result<(), Failure> {
+        if let Some(watch) = &self.xterm
+            && terminal_focus::menu_holds_focus(self.monitor.activity.menu.as_ref())
+        {
+            check_input_access()?;
+            self.monitor.check("clipboard")?;
+            watch.check()?;
+            return self.check_clipboard();
+        }
+        self.validate()
+    }
+
     fn prepare(&mut self, text: &str) -> Result<(), Failure> {
-        if self.owned_clipboard.is_some() || self.attempted {
+        if self.prepared_at.is_some() || self.attempted {
             return Err(Failure::Ended);
         }
+        let hid = self.xterm.as_ref().map(|_| terminal_focus::hid_input());
         self.validate()?;
-        #[cfg(test)]
-        if acceptance_fixture::active() {
-            acceptance_fixture::record_copy();
-            self.owned_clipboard = Some(clipboard_count());
-            self.prepared_at = Some(Instant::now());
-            return self.validate();
+        if let Some(hid) = hid {
+            if text.len() > XTERM_DIRECT_PASTE_BYTES || text.trim().is_empty() {
+                return Err(Failure::Content);
+            }
+            // Leave the clipboard alone while waiting for the user's shortcut
+            // modifiers to be released. Commit it only on the posting turn.
+            self.pending_xterm = Some((text.to_owned(), hid));
+        } else {
+            self.claim_clipboard(text)?;
+            self.validate()?;
         }
-        let board = NSPasteboard::generalPasteboard();
-        let count = board.clearContents();
-        self.owned_clipboard = Some(count);
-        if count < 0 || board.changeCount() != count {
-            return Err(Failure::ClipboardChanged);
-        }
-        if !unsafe { board.setString_forType(&NSString::from_str(text), NSPasteboardTypeString) } {
-            return Err(Failure::Clipboard);
-        }
-        self.validate()?;
         self.prepared_at = Some(Instant::now());
         Ok(())
     }
@@ -382,12 +452,60 @@ impl PasteTarget for ClipboardTarget {
 
     fn abandon(&mut self) {
         self.prepared_at = None;
-        // Leave the final text for manual recovery. Never read the previous
-        // clipboard, restore a stale value or overwrite a newer clipboard owner.
+        self.pending_xterm = None;
+        // If the text reached the pasteboard, leave it available for recovery.
+        // An attempted restore could replace a newer clipboard owner's data.
     }
 }
 
 impl ClipboardTarget {
+    fn claim_clipboard(&mut self, text: &str) -> Result<(), Failure> {
+        #[cfg(test)]
+        if acceptance_fixture::active() {
+            return self.replace_contents(
+                clipboard_count,
+                acceptance_fixture::clear_clipboard,
+                || {
+                    acceptance_fixture::record_copy(text);
+                    true
+                },
+            );
+        }
+        // Convert the payload before acquiring the shared pasteboard.
+        let text = NSString::from_str(text);
+        let board = NSPasteboard::generalPasteboard();
+        self.replace_contents(
+            || board.changeCount(),
+            || board.clearContents(),
+            || unsafe { board.setString_forType(&text, NSPasteboardTypeString) },
+        )
+    }
+
+    fn replace_contents(
+        &mut self,
+        change_count: impl Fn() -> isize,
+        clear: impl FnOnce() -> isize,
+        write: impl FnOnce() -> bool,
+    ) -> Result<(), Failure> {
+        if self.initial_clipboard < 0 || change_count() != self.initial_clipboard {
+            return Err(Failure::ClipboardChanged);
+        }
+        let count = clear();
+        self.owned_clipboard = Some(count);
+        // Clearing is unconditional. A generation jump can reveal an
+        // intervening owner after its contents have already been cleared.
+        if count < 0
+            || (self.xterm.is_some() && self.initial_clipboard.checked_add(1) != Some(count))
+            || change_count() != count
+        {
+            return Err(Failure::ClipboardChanged);
+        }
+        if !write() {
+            return Err(Failure::Clipboard);
+        }
+        Ok(())
+    }
+
     fn finish_paste(&mut self, post: impl FnOnce(libc::pid_t)) -> Result<(), Failure> {
         // Recheck after constructing both events, immediately before posting.
         if !self.ready()? {
@@ -395,6 +513,27 @@ impl ClipboardTarget {
         }
         self.attempted = true;
         self.prepared_at = None;
+        if let Some((text, hid)) = self.pending_xterm.take() {
+            if terminal_focus::hid_input() != hid {
+                return Err(Failure::UserInput);
+            }
+            self.claim_clipboard(&text)?;
+            self.validate_target()?;
+            if frontmost()?.0 != self.pid {
+                return Err(Failure::FocusApplicationChanged);
+            }
+            self.check_clipboard()?;
+            if terminal_focus::hid_input() != hid {
+                return Err(Failure::UserInput);
+            }
+            #[cfg(test)]
+            let fixture = acceptance_fixture::active();
+            #[cfg(not(test))]
+            let fixture = false;
+            if !fixture && modifiers::held(modifiers::physical()) {
+                return Err(Failure::ModifiersHeld);
+            }
+        }
         post(self.pid);
         Ok(())
     }
@@ -465,6 +604,7 @@ mod tests {
                     .validate(self.pid, "com.example.Editor", self.pin.as_ref(), || {
                         application_element(self.pid, "AXFocusedUIElement")
                     })
+                    .map(|_| ())
             }
             fn prepare(&mut self, _: &str) -> Result<(), Failure> {
                 self.copies.set(self.copies.get() + 1);

@@ -4370,7 +4370,12 @@ pub(crate) mod stop_failure_regression {
             c.poll_delivery();
             let receipt = c.delivery.receipt();
             let (text, posts, clipboard_text) = fixture.readback();
-            assert_eq!(clipboard_text, before.2);
+            let uses_clipboard =
+                matches!(case, "clipboard" | "clipboard-late" | "clipboard-window");
+            assert_eq!(
+                clipboard_text,
+                if uses_clipboard { "测" } else { &before.2 }
+            );
             match case {
                 "terminal" | "terminal-late" => {
                     assert_eq!(receipt.state, DeliveryState::Submitted);
