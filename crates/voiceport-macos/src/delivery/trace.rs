@@ -48,7 +48,11 @@ fn guard(failure: Failure) -> DeliveryGuard {
         Failure::Selection => DeliveryGuard::Selection,
         Failure::Ownership => DeliveryGuard::Ownership,
         Failure::ReadbackTimeout => DeliveryGuard::Readback,
-        Failure::Write => DeliveryGuard::Write,
+        Failure::Write
+        | Failure::DraftUnavailable
+        | Failure::DraftExpired
+        | Failure::DraftRefused
+        | Failure::DraftUnknown => DeliveryGuard::Write,
         Failure::Monitor => DeliveryGuard::Monitor,
         Failure::UserInput => DeliveryGuard::UserInput,
         Failure::Revision => DeliveryGuard::Revision,

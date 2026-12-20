@@ -45,7 +45,7 @@ impl TerminalTarget for Receiver {
     fn current(&mut self) -> Result<(), Failure> {
         Ok(())
     }
-    fn post(&mut self, _: &str) -> Result<(), Failure> {
+    fn post(&mut self, _: &str) -> Result<(), model::ReplacementFailure> {
         self.0.set(self.0.get() + 1);
         Ok(())
     }

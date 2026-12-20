@@ -5834,7 +5834,7 @@ pub(crate) mod stop_failure_regression {
         use crate::{
             delivery::{
                 MenuControls, MenuInput,
-                model::{Failure, TerminalTarget},
+                model::{Failure, ReplacementFailure, TerminalTarget},
             },
             input_target::{self, ApplicationTarget},
         };
@@ -5876,8 +5876,8 @@ pub(crate) mod stop_failure_regression {
                 drop(focus);
                 self.current()
             }
-            fn post(&mut self, text: &str) -> Result<(), Failure> {
-                self.current()?;
+            fn post(&mut self, text: &str) -> Result<(), ReplacementFailure> {
+                self.current().map_err(ReplacementFailure::BeforeWrite)?;
                 self.1.borrow_mut().writes.push(text.into());
                 Ok(())
             }
@@ -6068,7 +6068,10 @@ pub(crate) mod stop_failure_regression {
             "cancel" => cancellation_waits_for_recording_release(),
             "local-stop-failure" => local_stop_failure_waits_for_worker(),
             "cli-session" => cli_start_stop_uses_pinned_policy_without_devices(),
+            "orca-xterm-shortcut" => crate::delivery::AcceptanceFixture::compare_xterm_shortcut(),
             "orca-input-routes" => crate::delivery::AcceptanceFixture::verify_orca_routes(),
+            "orca-guarded-draft" => crate::delivery::AcceptanceFixture::verify_guarded_draft(),
+            "orca-guarded-draft-pty" => crate::delivery::AcceptanceFixture::guarded_draft_pty(),
             "orca-long-dictation" => long_dictation(),
             "shortcut-terminal-hint" => shortcut_terminal_hint(),
             "acceptance-start-stop" => {

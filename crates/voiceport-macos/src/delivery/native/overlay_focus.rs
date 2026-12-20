@@ -32,6 +32,7 @@ pub struct ShortcutFocus {
     window_only_paste: Cell<bool>,
     failure: Cell<Option<Failure>>,
     activity: OnceCell<Rc<InputActivity>>,
+    pub(super) capture_input: Option<terminal_focus::HidInput>,
     geometry: Cell<Geometry>,
     positioned: Cell<Option<Instant>>,
 }
@@ -41,6 +42,7 @@ impl ShortcutFocus {
         if !trusted() || secure_input() || pid <= 0 || pid == unsafe { libc::getpid() } {
             return None;
         }
+        let capture_input = Some(terminal_focus::HidInput::sample());
         let app = OwnedCf::new(unsafe { AXUIElementCreateApplication(pid) })?;
         // No tree walk, permissions prompt, field text or geometry in Carbon.
         let deadline = Instant::now() + Duration::from_millis(12);
@@ -52,6 +54,7 @@ impl ShortcutFocus {
         });
         let focus = Self {
             selection: Cell::new(selection),
+            capture_input,
             ..Self::default()
         };
         if let Some(window) = window {
@@ -505,6 +508,10 @@ fn bounded_attribute(
 }
 
 fn element(owner: &OwnedCf, key: &str, deadline: Instant) -> Option<OwnedCf> {
+    #[cfg(test)]
+    if let Some(pid) = acceptance_fixture::pid() {
+        return acceptance_fixture::application_element(pid, key)?.ok();
+    }
     let value = read(owner, key, deadline)?;
     (unsafe { CFGetTypeID(value.0) == AXUIElementGetTypeID() }).then_some(value)
 }
@@ -517,10 +524,12 @@ fn read_deadline() -> Instant {
 pub(crate) struct MenuFocus {
     focus: OverlayFocus,
     selection: TextRange,
+    pub(super) input_during_capture: bool,
 }
 
 impl MenuFocus {
     pub(crate) fn capture(pid: i32) -> Option<Self> {
+        let input = terminal_focus::HidInput::sample();
         let focus = OverlayFocus::capture(pid)?;
         focus.window.as_ref()?;
         let field = focus.field.as_ref()?;
@@ -533,7 +542,11 @@ impl MenuFocus {
             return None;
         }
         let selection = selection_range(&read(field, "AXSelectedTextRange", deadline)?).ok()?;
-        Some(Self { focus, selection })
+        Some(Self {
+            focus,
+            selection,
+            input_during_capture: input.check().is_err(),
+        })
     }
 
     pub(super) fn selection_in(&self, window: &OwnedCf) -> Result<TextRange, Failure> {

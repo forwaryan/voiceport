@@ -129,8 +129,8 @@ impl TerminalTarget for Receiver {
     fn current(&mut self) -> Result<(), Failure> {
         self.focused()
     }
-    fn post(&mut self, text: &str) -> Result<(), Failure> {
-        Receiver::post(self, text)
+    fn post(&mut self, text: &str) -> Result<(), model::ReplacementFailure> {
+        Receiver::post(self, text).map_err(model::ReplacementFailure::Uncertain)
     }
     fn end(&mut self) {}
 }
