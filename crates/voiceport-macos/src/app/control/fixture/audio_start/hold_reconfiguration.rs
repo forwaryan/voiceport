@@ -41,12 +41,29 @@ pub(super) fn regression(fixture: &Fixture<'_>, backend: &Backend, asr: &AudioFi
         phase(fixture, Phase::Ready);
         asr.assert_no_job();
     };
+    let verify_stop = |source| {
+        let status = fixture.call(&["status"], 0);
+        let id = status["data"]["input"]["trace"]["trace_id"]
+            .as_str()
+            .unwrap();
+        let trace = fixture.call(&["dictation", "trace", id], 0);
+        let rows = trace["data"]["events"].as_array().unwrap();
+        let position = |event| rows.iter().position(|row| row["event"] == event).unwrap();
+        let stop = position("stop_requested");
+        let sealed = position("capture_sealed");
+        assert!(position("capture_started") < stop && stop < sealed);
+        assert_eq!(rows[stop]["source"], source);
+        assert_eq!(rows[sealed]["outcome"], "completed");
+        assert!(rows[sealed]["summary"]["observed_frames"].as_u64().unwrap() > 0);
+        assert!(rows.iter().all(|row| row["event"] != "overlay_hidden"));
+    };
 
     let stroke = press(10);
     sampled(fixture);
     continues_recording();
     release(stroke);
     finish();
+    verify_stop("shortcut_release");
 
     let stroke = press(11);
     owner.cancel_action(sel!(cancel:), None);
@@ -62,7 +79,10 @@ pub(super) fn regression(fixture: &Fixture<'_>, backend: &Backend, asr: &AudioFi
     continues_recording();
     owner.toggle_action(sel!(toggle:), None);
     finish();
-    println!("audio-start Hold: matched release, explicit cancel and panel control checked");
+    verify_stop("ui_toggle");
+    println!(
+        "capture-stop trace: Hold release and UI toggle completed capture without a hide event"
+    );
 
     for (sequence, replacement_change, expected_opens) in [
         (12, "none", 1),

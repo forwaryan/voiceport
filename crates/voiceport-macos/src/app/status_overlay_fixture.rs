@@ -1037,3 +1037,7 @@ impl Inspection {
         false
     }
 }
+
+#[cfg(debug_assertions)]
+#[path = "status_overlay_hosted_capture.rs"]
+pub(crate) mod hosted_capture;

@@ -212,7 +212,45 @@ fn binding_retry(
     owner.with_controller(|c| {
         generation = c.state.generation();
         assert_ne!(generation, cancelled_generation);
-        assert!(c.capture_level().is_some_and(|level| level > 0));
+        assert!(
+            c.capture_level()
+                .is_some_and(|level| (1..4).contains(&level))
+        );
+        owner
+            .ivars()
+            .overlay
+            .borrow_mut()
+            .fixture_assume_presented(c.overlay_snapshot());
+    });
+    // Debug fixture refresh disables the HUD, without changing preferences or
+    // displaying a real panel. Repeating the refresh must not log a second edge.
+    owner.refresh();
+    owner.refresh();
+    let recording = fixture.call(&["status"], 0);
+    let id = recording["data"]["input"]["trace"]["trace_id"]
+        .as_str()
+        .unwrap();
+    let before_stop = fixture.call(&["dictation", "trace", id], 0);
+    let rows = before_stop["data"]["events"].as_array().unwrap();
+    let hidden: Vec<_> = rows
+        .iter()
+        .filter(|row| row["event"] == "overlay_hidden")
+        .collect();
+    assert_eq!(hidden.len(), 1);
+    assert_eq!(hidden[0]["attempt"], id);
+    assert_eq!(hidden[0]["generation"], generation);
+    assert_eq!(hidden[0]["reason"], "disabled");
+    assert_eq!(hidden[0]["recording"], true);
+    assert!(rows.iter().all(|row| row["event"] != "stop_requested"));
+    // The fixture freezes its periodic PCM at open; inject fresh PCM into
+    // the live tap at the rate of fixture device 2 instead of changing it.
+    for _ in 0..4 {
+        backend.deliver_pcm(16_000.0, 960, 0.8);
+    }
+    owner.with_controller(|c| {
+        assert_eq!(c.state.generation(), generation);
+        assert_eq!(c.state.phase, Phase::Recording);
+        assert_eq!(c.capture_level(), Some(4));
     });
     asr.stale_reply(cancelled_generation);
     press();
@@ -228,6 +266,20 @@ fn binding_retry(
         assert_eq!(c.transcript, "Synthetic capture result");
         c.microphone_uid = None;
     });
+    let finished = fixture.call(&["dictation", "trace", id], 0);
+    let rows = finished["data"]["events"].as_array().unwrap();
+    let position = |event| rows.iter().position(|row| row["event"] == event).unwrap();
+    let stop = position("stop_requested");
+    let sealed = position("capture_sealed");
+    assert!(position("capture_started") < position("overlay_hidden"));
+    assert!(position("overlay_hidden") < stop && stop < sealed);
+    assert_eq!(rows[stop]["source"], "shortcut_toggle");
+    assert_eq!(rows[sealed]["outcome"], "completed");
+    assert!(rows[sealed]["summary"]["observed_frames"].as_u64().unwrap() > 0);
+    assert_eq!(rows[position("transcription")]["state"], "completed");
+    println!(
+        "capture-stop trace: one offscreen hide, fresh PCM afterward, explicit stop and completed audio"
+    );
     asr.assert_no_job();
     assert_eq!(
         backend.counts(),
@@ -1015,7 +1067,11 @@ pub fn isolated_audio_start_regression(
     let trace = fixture.call(&["dictation", "trace", &trace_id], 0);
     let rows = trace["data"]["events"].as_array().unwrap();
     assert!(rows.iter().any(|row| row["event"] == "triggered"));
-    assert!(rows.iter().any(|row| row["event"] == "stop_requested"));
+    let stopped = rows
+        .iter()
+        .find(|row| row["event"] == "stop_requested")
+        .expect("the second shortcut must request stop while opening");
+    assert_eq!(stopped["source"], "shortcut_toggle");
     assert!(rows.iter().any(|row| row["event"] == "cancel_requested"));
     let sealed = rows
         .iter()
@@ -1143,6 +1199,24 @@ pub fn isolated_audio_start_regression(
     assert_eq!(finished[1]["stage"], "released");
     assert_eq!(finished[1]["lane_held"], false);
     assert!(finished[1]["elapsed_ms"].as_u64() >= finished[0]["elapsed_ms"].as_u64());
+    let exported = fixture.call(&["dictation", "trace", attempt], 0);
+    let rows = exported["data"]["events"].as_array().unwrap();
+    assert!(rows.iter().all(|row| !matches!(
+        row["event"].as_str(),
+        Some("capture_started" | "stop_requested" | "transcription_started")
+    )));
+    let sealed = rows
+        .iter()
+        .find(|row| row["event"] == "capture_sealed")
+        .unwrap();
+    assert_eq!(sealed["outcome"], "failed");
+    assert_eq!(sealed["first_frame_ms"], Value::Null);
+    assert_eq!(sealed["summary"]["observed_frames"], Value::Null);
+    assert!(rows.iter().any(|row| row["event"] == "transcription"
+        && row["state"] == "not_started"
+        && row["reason"] == "capture_failed"));
+    assert_eq!(backend.counts(), (first.0 + 1, first.1, first.2, first.3));
+    println!("capture-stop trace: startup timeout without attachment, frames, stop or ASR");
     let total_records = journal(&fixture.socket).len();
     owner.with_controller(|c| {
         assert_eq!(

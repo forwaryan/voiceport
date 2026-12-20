@@ -115,6 +115,27 @@ fn main() {
         .expect("stop_failure must execute on the actual OS main thread");
     println!("stop_failure: os_main_thread=true");
     let args: Vec<_> = std::env::args().skip(1).collect();
+    #[cfg(debug_assertions)]
+    if std::env::current_exe().ok().is_some_and(|path| {
+        path.file_name()
+            .is_some_and(|name| name == "status-overlay-capture-fixture")
+    }) {
+        if let [flag, consent, boot_id, session_id, launch @ ..] = args.as_slice()
+            && flag == "--status-overlay-capture"
+            && consent == "--authorized-isolated-vm"
+        {
+            objc2::rc::autoreleasepool(|_| {
+                status_overlay_panel::fixture::hosted_capture::run(
+                    main_thread,
+                    boot_id,
+                    session_id,
+                    launch,
+                )
+            });
+        }
+        eprintln!("status-overlay-capture: refused before AppKit");
+        std::process::exit(78);
+    }
     if args
         .first()
         .is_some_and(|flag| flag == "--status-overlay-focus")

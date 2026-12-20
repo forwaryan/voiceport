@@ -6,6 +6,7 @@ use crate::{
     shortcut::ShortcutMode,
 };
 use serde_json::json;
+use voiceport_control::trace::StopSource;
 
 fn foreground() -> Option<ApplicationTarget> {
     NSWorkspace::sharedWorkspace()
@@ -269,7 +270,7 @@ impl Delegate {
                     if c.state.phase == Phase::Permissions && !c.opening_microphone() {
                         c.cancel();
                     } else {
-                        c.stop();
+                        c.stop_with_source(StopSource::ShortcutToggle);
                     }
                     self.sync_space_stop(c);
                 }
@@ -344,7 +345,7 @@ impl Delegate {
             self.with_controller(|c| {
                 match session.release(stroke, c.state.generation(), c.state.phase) {
                     ReleaseAction::CancelPreparation => c.cancel_released_shortcut(),
-                    ReleaseAction::StopRecording => c.stop(),
+                    ReleaseAction::StopRecording => c.stop_with_source(StopSource::ShortcutRelease),
                     ReleaseAction::Ignore => {}
                 }
             });

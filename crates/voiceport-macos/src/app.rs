@@ -1305,10 +1305,12 @@ impl Delegate {
         if let Ok(mut overlay) = self.ivars().overlay.try_borrow_mut() {
             if self.ivars().quitting.get() {
                 overlay.close();
-            } else {
+            } else if let Some(reason) =
                 overlay.update(self.mtm(), c.overlay_snapshot(), overlay_enabled, || {
                     c.capture_level()
-                });
+                })
+            {
+                c.trace_overlay_hidden(reason);
             }
         }
         if self.ivars().context_menu_visible.get() {
