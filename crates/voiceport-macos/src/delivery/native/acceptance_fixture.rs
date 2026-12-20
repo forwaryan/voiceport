@@ -21,6 +21,8 @@ struct State {
     range_error: Option<i32>,
     move_after_range: Option<TextRange>,
     input: Option<Rc<InputActivity>>,
+    terminal_focus: Option<std::rc::Weak<terminal_focus::State>>,
+    terminal_menu_focus: Option<(bool, Option<isize>)>,
     window: i64,
     focus: i64,
     missing_focus: i32,
@@ -43,6 +45,10 @@ struct State {
     role: &'static str,
     web: bool,
     dom_class: Option<&'static str>,
+    class_error: Option<i32>,
+    hid_input: [u32; 4],
+    return_on_read: Option<(&'static str, usize)>,
+    terminal_round: usize,
     empty_paragraph_echo: bool,
     move_focus_on_paragraph_read: Option<usize>,
     unreadable: Option<&'static str>,
@@ -78,6 +84,8 @@ impl Fixture {
                 range_error: None,
                 move_after_range: None,
                 input: None,
+                terminal_focus: None,
+                terminal_menu_focus: None,
                 window: WINDOW,
                 focus: COMPOSER,
                 missing_focus: AX_NO_VALUE,
@@ -103,6 +111,10 @@ impl Fixture {
                 role: "AXTextArea",
                 web: true,
                 dom_class: None,
+                class_error: None,
+                hid_input: [0; 4],
+                return_on_read: None,
+                terminal_round: 1,
                 empty_paragraph_echo: false,
                 move_focus_on_paragraph_read: None,
                 unreadable: None,
@@ -125,6 +137,14 @@ impl Fixture {
         let event = stop_key(Self::STOP.modifiers);
         input.observe(&event, MonitorScope::Global);
         assert!(input.first.get().is_none());
+    }
+
+    pub(crate) fn observe_return(&self) {
+        let source = OwnedCf::new(unsafe { CGEventSourceCreate(-1) }).unwrap();
+        let down = OwnedCf::new(unsafe { CGEventCreateKeyboardEvent(source.0, 36, true) }).unwrap();
+        input_activity()
+            .unwrap()
+            .observe(&appkit_event(&down), MonitorScope::Global);
     }
 
     pub(crate) fn observe_delivery_feedback() {
@@ -296,6 +316,20 @@ pub(super) fn install_input_activity(activity: Rc<InputActivity>) -> bool {
     })
 }
 
+pub(super) fn install_terminal_focus(watch: std::rc::Weak<terminal_focus::State>) -> bool {
+    STATE.with_borrow_mut(|slot| {
+        let Some(state) = slot.as_mut() else {
+            return false;
+        };
+        state.terminal_focus = Some(watch);
+        true
+    })
+}
+
+pub(super) fn terminal_menu_focus() -> Option<(bool, Option<isize>)> {
+    STATE.with_borrow(|slot| slot.as_ref().and_then(|state| state.terminal_menu_focus))
+}
+
 fn input_activity() -> Option<Rc<InputActivity>> {
     STATE.with_borrow(|slot| slot.as_ref().and_then(|state| state.input.clone()))
 }
@@ -402,9 +436,30 @@ pub(super) fn application_element(pid: i32, key: &str) -> Option<Result<OwnedCf,
     })
 }
 
+pub(super) fn hid_input() -> Option<[u32; 4]> {
+    STATE.with_borrow(|slot| slot.as_ref().map(|state| state.hid_input))
+}
+
+impl State {
+    fn consume_terminal_return(&mut self) {
+        // A receiver can advance its draft before the main-thread monitor runs.
+        self.hid_input[2] += 1;
+        self.terminal_round += 1;
+    }
+}
+
 pub(super) fn attribute(element: CFTypeRef, name: &str) -> Option<Result<OwnedCf, i32>> {
     STATE.with_borrow_mut(|slot| {
         let state = slot.as_mut()?;
+        if let Some((key, remaining)) = &mut state.return_on_read
+            && name == *key
+        {
+            *remaining -= 1;
+            if *remaining == 0 {
+                state.return_on_read = None;
+                state.consume_terminal_return();
+            }
+        }
         if let Some(reads) = &mut state.focus_reads {
             reads.push(name.into());
         }
@@ -482,6 +537,9 @@ pub(super) fn attribute(element: CFTypeRef, name: &str) -> Option<Result<OwnedCf
                 ]))
             }
             (COMPOSER, "AXDOMClassList") => {
+                if let Some(error) = state.class_error {
+                    return Some(Err(error));
+                }
                 let Some(class) = state.dom_class else {
                     return Some(Err(AX_UNSUPPORTED));
                 };

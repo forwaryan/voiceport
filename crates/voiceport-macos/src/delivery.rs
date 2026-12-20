@@ -26,6 +26,7 @@ pub(crate) type MenuInput = std::rc::Rc<MenuControls>;
 pub(crate) struct MenuControls {
     pub status_window: isize,
     pub panel_window: std::cell::Cell<isize>,
+    pub presenting_panel: std::cell::Cell<bool>,
     pub restoring_for_stop: std::cell::Cell<bool>,
 }
 
@@ -640,7 +641,7 @@ impl Delivery {
                     Ok(()) => {
                         if terminal.has_pending() {
                             self.session = Some(session);
-                            "正在分段向原 Orca 终端输入文字，请等待完成后检查并自行发送。"
+                            "正在准备向原 Orca 终端投递文字，请等待完成后检查并自行发送。"
                                 .to_owned()
                         } else {
                             "已向原 Orca 终端输入文字，请检查后自行发送。".to_owned()
@@ -825,11 +826,9 @@ impl Delivery {
         match result {
             Ok(true) => {
                 self.session = None;
-                Some("已向原 Orca 终端提交输入事件，请检查文字后自行发送。".to_owned())
+                Some("已提交原 Orca 终端的输入请求，请检查文字后自行发送。".to_owned())
             }
-            Ok(false) if pending => {
-                Some("正在向原 Orca 终端分段提交输入事件；用户输入会停止后续追加。".to_owned())
-            }
+            Ok(false) if pending => Some("正在处理原 Orca 终端的输入请求。".to_owned()),
             Ok(false) => None,
             Err(failure) => {
                 self.failure = Some(failure);

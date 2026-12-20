@@ -6,6 +6,7 @@ use voiceport_control::trace::{
     DeliveryCheck, DeliveryGuard, DeliveryProgress, SnapshotComparison,
 };
 
+mod guarded_draft;
 mod observations;
 
 impl Fixture {
@@ -399,9 +400,89 @@ impl Fixture {
         );
     }
 
+    pub(crate) fn compare_xterm_shortcut() {
+        let baseline = false;
+        let sample = "中 English🙂";
+        for (units, text) in [
+            (4, "中A🙂".to_owned()),
+            (55, sample.repeat(5)),
+            (66, sample.repeat(6)),
+            (110, sample.repeat(10)),
+            (
+                1451,
+                format!("{}中A🙂", sample.repeat(131)) + &"尾".repeat(6),
+            ),
+        ] {
+            assert_eq!(text.encode_utf16().count(), units);
+            let fixture = Self::orca_terminal_without_echo();
+            let selection = TextRange {
+                location: 3,
+                length: 2,
+            };
+            fixture.edit("左🙂旧稿右", selection);
+            let mut delivery = Delivery::new();
+            let mut original = crate::delivery::OriginalApplication::default();
+            let pin = Rc::new(overlay_focus::ShortcutFocus::default());
+            pin.bind_window(&number(WINDOW)).unwrap();
+            original.shortcut = Some(pin);
+            delivery
+                .begin_in_application_reporting(None, Some(&mut original), None)
+                .unwrap();
+            delivery.deliver(&text, true);
+            delivery.poll();
+            let expected = if baseline {
+                model::unicode_chunks(&text)[0]
+            } else {
+                &text
+            };
+            let (received, posts, _) = fixture.readback();
+            assert_eq!(received, format!("左🙂{expected}右"));
+            assert_eq!(
+                fixture.selection(),
+                TextRange {
+                    location: selection.location + expected.encode_utf16().count(),
+                    length: 0,
+                }
+            );
+            assert_eq!(posts, 1);
+            if baseline && expected != text {
+                std::thread::sleep(READBACK_TIMEOUT);
+            }
+            delivery.poll();
+            let observation = delivery.trace_observation();
+            let receipt = observation.receipt;
+            assert_eq!(
+                observation.guard,
+                (baseline && expected != text).then_some(DeliveryGuard::Readback)
+            );
+            assert_eq!(
+                receipt.state,
+                if baseline && expected != text {
+                    DeliveryState::PartiallySent
+                } else {
+                    DeliveryState::Submitted
+                }
+            );
+            assert_eq!(receipt.confirmed_operations, 0);
+            assert!(!delivery.has_pending());
+            delivery.deliver(&text, true);
+            delivery.poll();
+            assert_eq!(fixture.readback().0, received);
+            assert_eq!(fixture.readback().1, 1);
+            assert_eq!(
+                STATE.with_borrow(|slot| slot.as_ref().unwrap().clipboard_checks.get()),
+                0
+            );
+            println!(
+                "shortcut xterm baseline={baseline} final_utf16={units} received_utf16={} posts={posts} confirmed=0 guard={:?}",
+                expected.encode_utf16().count(),
+                observation.guard
+            );
+        }
+    }
+
     fn verify_xterm_without_clipboard() {
-        let text = format!("{}🙂", "界".repeat(45));
-        let first = model::unicode_chunks(&text)[0];
+        let text = "中 English🙂".repeat(6);
         for label in ["Terminal input", "终端输入", "終端機輸入"] {
             for (shortcut, early_return) in [(false, false), (true, false), (true, true)] {
                 let fixture = Self::field(label, "AXTextField", true, false);
@@ -418,34 +499,63 @@ impl Fixture {
                         .begin_shortcut(&mut delivery, &mut Default::default(), paste_calls.clone())
                         .unwrap();
                 } else {
+                    let pid = pid().unwrap();
+                    let app = model::ApplicationTarget {
+                        pid,
+                        bundle: ORCA.into(),
+                    };
+                    let focus = overlay_focus::MenuFocus::capture(pid).unwrap();
+                    let controls = Rc::new(crate::delivery::MenuControls::default());
                     delivery
-                        .begin_with_capture(|| {
-                            let monitor = UserMonitor::start(None, Some(Rc::default()))?;
-                            capture_focus(
-                                pid().unwrap(),
-                                bundle().into(),
-                                monitor,
-                                None,
-                                None,
-                                None,
-                            )
-                        })
+                        .begin_from_menu(
+                            Some(&app),
+                            &mut Default::default(),
+                            Some(&focus),
+                            controls.clone(),
+                        )
                         .unwrap();
+                    let watch = STATE.with_borrow(|slot| {
+                        slot.as_ref()
+                            .unwrap()
+                            .terminal_focus
+                            .as_ref()
+                            .unwrap()
+                            .upgrade()
+                            .unwrap()
+                    });
+                    let own = unsafe { libc::getpid() };
+                    controls.presenting_panel.set(true);
+                    STATE.with_borrow_mut(|slot| {
+                        slot.as_mut().unwrap().terminal_menu_focus = Some((true, None))
+                    });
+                    watch.activated(
+                        Some(own),
+                        pid,
+                        own,
+                        terminal_focus::menu_holds_focus(Some(&controls)),
+                    );
+                    delivery.poll();
+                    controls.panel_window.set(17);
+                    controls.presenting_panel.set(false);
+                    STATE.with_borrow_mut(|slot| {
+                        slot.as_mut().unwrap().terminal_menu_focus = Some((true, Some(17)))
+                    });
+                    delivery.preview("等待终稿");
+                    delivery.preview("等待终稿改写");
+                    delivery.poll();
+                    delivery.finish_preview();
+                    assert_eq!(fixture.readback().1, 0);
+                    STATE.with_borrow_mut(|slot| {
+                        slot.as_mut().unwrap().terminal_menu_focus = Some((false, None))
+                    });
+                    watch.activated(Some(pid), pid, own, false);
                 }
                 // A different application copies while dictation is waiting for its final text.
                 STATE.with_borrow_mut(|slot| {
                     slot.as_mut().unwrap().clipboard = "new external clipboard".into();
                 });
                 if early_return {
-                    // Call the original monitor with an untagged AppKit Return.
-                    // The event is synthetic and is never posted to the desktop.
-                    let source = OwnedCf::new(unsafe { CGEventSourceCreate(-1) }).unwrap();
-                    let event =
-                        OwnedCf::new(unsafe { CGEventCreateKeyboardEvent(source.0, 36, true) })
-                            .unwrap();
-                    input_activity()
-                        .unwrap()
-                        .observe(&appkit_event(&event), MonitorScope::Global);
+                    fixture.observe_return();
                 }
                 delivery.deliver(&text, true);
                 delivery.poll();
@@ -461,15 +571,434 @@ impl Fixture {
                     assert_eq!((received.as_str(), posts), ("", 0));
                     assert!(!delivery.has_pending());
                 } else {
-                    assert_eq!((received.as_str(), posts), (first, 1));
+                    assert_eq!((received.as_str(), posts), (text.as_str(), 1));
+                    observations::check_final(&delivery, observations::MARKED, &text, false);
                 }
                 assert_eq!(delivery.receipt().confirmed_operations, 0);
             }
         }
     }
 
+    pub(crate) fn verify_xterm_guards() {
+        use DeliveryGuard::*;
+        let text = "中 English🙂".repeat(6);
+        for (change, guard) in [
+            ("return", UserInput),
+            ("input", UserInput),
+            ("pane", FocusElementChanged),
+            ("pane-away-back", FocusElementChanged),
+            ("window-away-back", FocusElementChanged),
+            ("app-away-back", FocusApplicationChanged),
+            ("application-launch", FocusApplicationChanged),
+            ("field-owner", FocusElementChanged),
+            ("field-identifier", FocusElementChanged),
+            ("caret", Selection),
+            ("draft", Ownership),
+            ("limit", Content),
+        ] {
+            let fixture = Self::field("终端输入", "AXTextField", true, true);
+            STATE.with_borrow_mut(|slot| {
+                slot.as_mut().unwrap().dom_class = Some("xterm-helper-textarea")
+            });
+            fixture.edit(
+                "左🙂右",
+                TextRange {
+                    location: 3,
+                    length: 0,
+                },
+            );
+            let mut delivery = Delivery::new();
+            fixture
+                .begin_shortcut(&mut delivery, &mut Default::default(), Default::default())
+                .unwrap();
+            delivery.preview("先显示预览");
+            delivery.preview("先显示预览再改");
+            delivery.finish_preview();
+            assert_eq!(fixture.readback().1, 0);
+            let final_text = if change == "limit" {
+                format!("{}🙂", "中".repeat(1450))
+            } else {
+                text.clone()
+            };
+            if change != "return" {
+                delivery.deliver(&final_text, true);
+            }
+            match change {
+                "return" => {
+                    fixture.observe_return();
+                    delivery.deliver(&final_text, true);
+                }
+                "input" => Self::observe_unmatched_key(),
+                "pane" => fixture.change_focus(),
+                "pane-away-back" | "window-away-back" | "app-away-back" => {
+                    let watch = STATE.with_borrow(|slot| {
+                        slot.as_ref()
+                            .unwrap()
+                            .terminal_focus
+                            .as_ref()
+                            .unwrap()
+                            .upgrade()
+                            .unwrap()
+                    });
+                    if change == "app-away-back" {
+                        let pid = pid().unwrap();
+                        let own = unsafe { libc::getpid() };
+                        watch.activated(Some(own), pid, own, false);
+                        watch.activated(Some(pid), pid, own, false);
+                    } else {
+                        let window = change == "window-away-back";
+                        let (other, original) = if window {
+                            (OTHER_WINDOW, WINDOW)
+                        } else {
+                            (OTHER_COMPOSER, COMPOSER)
+                        };
+                        watch.observe_focus(number(other).0, window);
+                        watch.observe_focus(number(original).0, window);
+                    }
+                }
+                "application-launch" => {
+                    STATE.with_borrow_mut(|slot| slot.as_mut().unwrap().launch += 1.)
+                }
+                "field-owner" => {
+                    STATE.with_borrow_mut(|slot| slot.as_mut().unwrap().owner = OTHER_WINDOW)
+                }
+                "field-identifier" => STATE.with_borrow_mut(|slot| {
+                    slot.as_mut().unwrap().unreadable = Some("AXIdentifier")
+                }),
+                "caret" => fixture.edit(
+                    "左🙂右",
+                    TextRange {
+                        location: 1,
+                        length: 0,
+                    },
+                ),
+                "draft" => fixture.edit(
+                    "左🙂新右",
+                    TextRange {
+                        location: 3,
+                        length: 0,
+                    },
+                ),
+                "limit" => {}
+                _ => unreachable!(),
+            }
+            let before = (fixture.readback(), fixture.selection());
+            delivery.poll();
+            let observation = delivery.trace_observation();
+            assert_eq!(observation.guard, Some(guard), "{change}");
+            assert_eq!(
+                observation.receipt.state,
+                DeliveryState::NotSent,
+                "{change}"
+            );
+            assert_eq!(observation.receipt.submitted_operations, 0);
+            assert_eq!(observation.receipt.confirmed_operations, 0);
+            assert!(!delivery.has_pending());
+            delivery.deliver(&final_text, true);
+            delivery.poll();
+            assert_eq!((fixture.readback(), fixture.selection()), before);
+            assert_eq!(fixture.readback().1, 0);
+            println!("xterm guard {change}: {guard:?}, submitted=0, confirmed=0");
+        }
+        let fixture = Self::orca_terminal_without_echo();
+        let mut delivery = fixture.begin();
+        delivery.deliver("中\r\nEnglish\r🙂\n👩‍💻\t甲\u{2028}乙\u{2029}尾\u{1b}!", true);
+        delivery.poll();
+        let expected = "中 English 🙂 👩‍💻 甲 乙 尾 !";
+        assert_eq!(fixture.readback().0, expected);
+        assert_eq!(fixture.readback().1, 1);
+        observations::check_final(&delivery, observations::MARKED, expected, false);
+    }
+
+    fn verify_terminal_input_order() {
+        let text = "中 English🙂".repeat(6);
+        for (menu, phase) in [
+            (false, "pinned capture"),
+            (false, "capture"),
+            (false, "final"),
+            (false, "queued"),
+            (false, "first AX read"),
+            (false, "second AX read"),
+            (true, "pinned capture"),
+            (true, "first AX read"),
+        ] {
+            let fixture = Self::orca_terminal_without_echo();
+            let mut delivery = Delivery::new();
+            let mut original = crate::delivery::OriginalApplication::default();
+            let on_read = |attribute, read| {
+                STATE.with_borrow_mut(|slot| {
+                    slot.as_mut().unwrap().return_on_read = Some((attribute, read));
+                });
+            };
+            let on_identifier = |read| on_read("AXIdentifier", read);
+            let pinned_capture = phase == "pinned capture";
+            let capture = if menu {
+                if pinned_capture {
+                    on_read("AXSelectedTextRange", 1);
+                }
+                let app = model::ApplicationTarget {
+                    pid: pid().unwrap(),
+                    bundle: ORCA.into(),
+                };
+                let focus = overlay_focus::MenuFocus::capture(app.pid).unwrap();
+                delivery.begin_from_menu(
+                    Some(&app),
+                    &mut original,
+                    Some(&focus),
+                    Default::default(),
+                )
+            } else {
+                let mut focus = overlay_focus::ShortcutFocus::default();
+                focus.capture_input = Some(terminal_focus::HidInput::sample());
+                let focus = Rc::new(focus);
+                focus.bind_window(&number(WINDOW)).unwrap();
+                original.shortcut = Some(focus);
+                if pinned_capture {
+                    STATE.with_borrow_mut(|slot| slot.as_mut().unwrap().consume_terminal_return());
+                } else if phase == "capture" {
+                    on_identifier(1);
+                }
+                delivery.begin_in_application_reporting(None, Some(&mut original), None)
+            };
+            assert_eq!(
+                capture.is_err(),
+                pinned_capture || phase == "capture",
+                "menu={menu} {phase}"
+            );
+            if phase == "final" {
+                on_identifier(1);
+            }
+            delivery.deliver(&text, true);
+            match phase {
+                "queued" => STATE.with_borrow_mut(|slot| {
+                    slot.as_mut().unwrap().consume_terminal_return();
+                }),
+                "first AX read" => on_identifier(1),
+                "second AX read" => on_identifier(2),
+                _ => {}
+            }
+            delivery.poll();
+            STATE.with_borrow(|slot| {
+                let state = slot.as_ref().unwrap();
+                assert_eq!(state.terminal_round, 2, "{phase}");
+                assert!(state.return_on_read.is_none(), "{phase}");
+                assert!(
+                    state.input.as_ref().unwrap().first.get().is_none(),
+                    "{phase}"
+                );
+                assert_eq!((state.text.as_str(), state.posts), ("", 0), "{phase}");
+            });
+            assert_eq!(delivery.receipt().state, DeliveryState::NotSent, "{phase}");
+            assert_eq!(delivery.receipt().submitted_operations, 0, "{phase}");
+            assert_eq!(
+                delivery.trace_observation().guard,
+                Some(DeliveryGuard::UserInput),
+                "{phase}"
+            );
+            // The ordinary Return observer arrives only after this run-loop turn.
+            fixture.observe_return();
+            delivery.deliver(&text, true);
+            delivery.poll();
+            assert_eq!(fixture.readback().1, 0);
+            assert!(!delivery.has_pending());
+            println!(
+                "Return during {phase} menu={menu}: receiver_round=2 received=0 posts=0 guard=UserInput"
+            );
+        }
+    }
+
+    fn verify_english_terminal_class_error() {
+        for (class_error, recovered, echo, text) in [
+            (None, false, true, "终稿".to_owned()),
+            (Some(-25204), false, true, "终稿".to_owned()),
+            (Some(-25204), false, false, "中 English🙂".repeat(6)),
+            (Some(-25204), true, false, "中 English🙂".repeat(5)),
+        ] {
+            let fixture = Self::field("Terminal input", "AXTextField", true, echo);
+            if echo {
+                fixture.edit(
+                    "左旧右",
+                    TextRange {
+                        location: 1,
+                        length: 1,
+                    },
+                );
+            }
+            STATE.with_borrow_mut(|slot| slot.as_mut().unwrap().class_error = class_error);
+            let mut delivery = Delivery::new();
+            delivery
+                .begin_in_application_reporting(None, None, None)
+                .unwrap();
+            let basis = delivery.trace_observation().route.unwrap().basis;
+            assert_eq!(basis, RouteBasis::TerminalLabel);
+            if recovered {
+                STATE.with_borrow_mut(|slot| slot.as_mut().unwrap().class_error = None);
+            }
+            if class_error.is_some() {
+                for candidate in ["预览", "预览更改"] {
+                    delivery.preview(candidate);
+                    delivery.poll();
+                }
+                delivery.finish_preview();
+                assert_eq!(fixture.readback().1, 0);
+            }
+            delivery.deliver(&text, true);
+            delivery.poll();
+            if class_error.is_none() {
+                delivery.poll();
+            }
+            let expected = if echo {
+                format!("左{text}右")
+            } else {
+                text.clone()
+            };
+            assert_eq!(fixture.readback().0, expected);
+            assert_eq!(
+                fixture.selection(),
+                TextRange {
+                    location: usize::from(echo) + text.encode_utf16().count(),
+                    length: 0,
+                }
+            );
+            assert_eq!(fixture.readback().1, 1);
+            assert_eq!(delivery.receipt().state, DeliveryState::Submitted);
+            assert_eq!(delivery.receipt().confirmed_operations, 0);
+            assert!(!delivery.has_pending());
+            assert_eq!(
+                STATE.with_borrow(|slot| slot.as_ref().unwrap().clipboard_checks.get()),
+                0
+            );
+            println!(
+                "legacy English class_error={class_error:?} recovered={recovered} echo={echo} received_utf16={} posts=1",
+                text.encode_utf16().count()
+            );
+        }
+        for fail_after_queue in [false, true] {
+            let fixture = Self::field("Terminal input", "AXTextField", true, true);
+            fixture.edit(
+                "左旧右",
+                TextRange {
+                    location: 1,
+                    length: 1,
+                },
+            );
+            let mut delivery = fixture.begin();
+            if fail_after_queue {
+                delivery.deliver("终稿", true);
+                assert!(delivery.has_pending());
+            }
+            STATE.with_borrow_mut(|slot| slot.as_mut().unwrap().class_error = Some(-25204));
+            if !fail_after_queue {
+                delivery.deliver("终稿", true);
+            }
+            delivery.poll();
+            delivery.poll();
+            let (text, posts, _) = fixture.readback();
+            assert_eq!(
+                (text.as_str(), posts),
+                ("左终稿右", 1),
+                "after queue: {fail_after_queue}"
+            );
+            assert_eq!(
+                fixture.selection(),
+                TextRange {
+                    location: 3,
+                    length: 0
+                }
+            );
+            assert_eq!(delivery.receipt().state, DeliveryState::Submitted);
+            assert!(!delivery.has_pending());
+        }
+        for move_window in [false, true] {
+            let fixture = Self::field("Terminal input", "AXTextField", true, true);
+            fixture.edit(
+                "左旧右",
+                TextRange {
+                    location: 1,
+                    length: 1,
+                },
+            );
+            let mut delivery = fixture.begin();
+            delivery.deliver("终稿", true);
+            STATE.with_borrow_mut(|slot| slot.as_mut().unwrap().class_error = Some(-25204));
+            if move_window {
+                fixture.other_window(true);
+            } else {
+                fixture.edit(
+                    "左旧右",
+                    TextRange {
+                        location: 0,
+                        length: 0,
+                    },
+                );
+            }
+            delivery.poll();
+            assert_eq!(fixture.readback().1, 0);
+            assert_eq!(delivery.receipt().state, DeliveryState::NotSent);
+        }
+        let fixture = Self::orca_terminal_without_echo();
+        let mut delivery = fixture.begin();
+        STATE.with_borrow_mut(|slot| slot.as_mut().unwrap().class_error = Some(-25204));
+        delivery.deliver("中 English🙂", true);
+        delivery.poll();
+        assert_eq!(fixture.readback().1, 0);
+        assert_eq!(delivery.receipt().state, DeliveryState::NotSent);
+    }
+
+    fn verify_xterm_dropped_submission() {
+        let fixture = Self::orca_terminal_without_echo();
+        fixture.drop_post(1);
+        let mut delivery = fixture.begin();
+        for _ in 0..2 {
+            delivery.deliver("中A🙂", true);
+            delivery.poll();
+        }
+        assert_eq!(
+            (fixture.readback().0.as_str(), fixture.readback().1),
+            ("", 1)
+        );
+        assert_eq!(delivery.receipt().state, DeliveryState::Submitted);
+        assert_eq!(delivery.receipt().submitted_operations, 1);
+        assert_eq!(delivery.receipt().confirmed_operations, 0);
+        assert!(!delivery.has_pending());
+        println!("xterm dropped short: received=0 posts=1 confirmed=0 replay=0");
+    }
+
+    fn verify_system_terminal_compatibility() {
+        let fixture = Self::field("Terminal", "AXTextArea", false, true);
+        let paste_calls = Rc::new(Cell::new((0, 0)));
+        STATE.with_borrow_mut(|slot| {
+            let state = slot.as_mut().unwrap();
+            state.bundle = "com.apple.Terminal";
+            state.unreadable = Some("AXSelectedTextRange");
+            state.paste_counts = Some(paste_calls.clone());
+        });
+        let text = "中 English🙂".repeat(6);
+        let mut delivery = fixture.begin();
+        assert_eq!(delivery.method(), Some("clipboard_final"));
+        delivery.preview("预览留在面板");
+        delivery.poll();
+        assert_eq!(paste_calls.get(), (0, 0));
+        for _ in 0..2 {
+            delivery.deliver(&text, true);
+            delivery.poll();
+        }
+        assert_eq!(paste_calls.get(), (1, 1));
+        let (_, keyboard_posts, clipboard) = fixture.readback();
+        assert_eq!(clipboard, text);
+        assert_eq!(keyboard_posts, 0);
+        assert_eq!(delivery.receipt().state, DeliveryState::Submitted);
+        assert_eq!(delivery.receipt().confirmed_operations, 0);
+        println!("system Terminal fixture: one copy, one paste request, zero keyboard text events");
+    }
+
     pub(crate) fn verify_orca_routes() {
+        Self::verify_terminal_input_order();
+        Self::verify_english_terminal_class_error();
+        Self::verify_xterm_dropped_submission();
         Self::verify_xterm_without_clipboard();
+        Self::verify_xterm_guards();
+        Self::verify_system_terminal_compatibility();
         Self::verify_window_rechecks();
         for display in [false, true] {
             Self::verify_shortcut_windows(display);
@@ -491,6 +1020,7 @@ impl Fixture {
                     bundle: ORCA.into(),
                     element: number(COMPOSER),
                     field: OrcaField::Editor,
+                    terminal_window: None,
                     monitor: Some(monitor),
                     acceptance: None,
                     pending: None,
@@ -935,32 +1465,22 @@ impl Fixture {
             delivery.preview("共同前缀甲");
             delivery.preview("共同前缀乙");
             delivery.poll();
-            assert_eq!(fixture.readback().0, "共同前缀");
+            assert!(fixture.readback().0.is_empty());
             delivery.clear();
-            assert_eq!(fixture.readback().1, 1);
+            assert_eq!(fixture.readback().1, 0);
             let cancelled = delivery.trace_observation();
             assert_eq!(cancelled.route, Some(observations::MARKED));
             assert!(cancelled.receipt.stopped && cancelled.guard.is_none());
-            assert_eq!(
-                cancelled.progress,
-                Some(DeliveryProgress {
-                    submitted_utf16: 4,
-                    ..Default::default()
-                })
-            );
+            assert_eq!(cancelled.receipt.submitted_operations, 0);
         }
-        for (marked, stop) in [
-            (true, "focus"),
-            (true, "userInput"),
-            (true, "cancel"),
-            (true, "class"),
-            (false, "focus"),
-            (false, "userInput"),
-            (false, "cancel"),
-            (false, "class"),
-            (false, "selection"),
-            (false, "text"),
-            (false, "lostEcho"),
+        for stop in [
+            "focus",
+            "userInput",
+            "cancel",
+            "class",
+            "selection",
+            "text",
+            "lostEcho",
         ] {
             let fixture = Self::field(
                 "终端输入",
@@ -968,11 +1488,6 @@ impl Fixture {
                 true,
                 matches!(stop, "selection" | "text" | "lostEcho"),
             );
-            if marked {
-                STATE.with_borrow_mut(|s| {
-                    s.as_mut().unwrap().dom_class = Some("xterm-helper-textarea")
-                });
-            }
             let mut delivery = fixture.begin();
             assert_eq!(delivery.method(), Some("terminal"));
             delivery.deliver(&long, true);
@@ -1006,7 +1521,7 @@ impl Fixture {
                 }
             );
             assert!(delivery.receipt().stopped && !delivery.has_pending());
-            observations::check_stop(&delivery, marked, stop);
+            observations::check_stop(&delivery, stop);
             delivery.deliver(&long, true);
             delivery.poll();
             assert_eq!(fixture.readback(), before_stop);

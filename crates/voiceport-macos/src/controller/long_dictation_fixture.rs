@@ -30,7 +30,8 @@ fn long_dictation() {
     let run = |case: &str, text: &str, at: usize| {
         let terminal_case = case.strip_prefix("shortcut-terminal-");
         let terminal = case == "terminal" || terminal_case.is_some();
-        let no_echo = terminal_case == Some("no-echo");
+        let refused_xterm = matches!(terminal_case, Some("xterm-return" | "xterm-pane"));
+        let no_echo = terminal_case == Some("no-echo") || refused_xterm;
         let receiver = if no_echo {
             AcceptanceFixture::orca_terminal_without_echo()
         } else {
@@ -109,29 +110,27 @@ fn long_dictation() {
                 })
                 .unwrap();
         };
-        if terminal_case == Some("dropped") {
-            receiver.drop_post(1);
+        match terminal_case {
+            Some("dropped") => receiver.drop_post(1),
+            Some("xterm-return") => receiver.observe_return(),
+            Some("xterm-pane") => receiver.change_focus(),
+            _ => {}
         }
         complete();
         c.poll();
-        if no_echo {
-            let first = crate::delivery::model::unicode_chunks(text)[0];
-            assert_eq!(receiver.readback().0, first);
+        if refused_xterm {
+            assert_eq!(receiver.readback().1, 0);
+            assert!(receiver.readback().0.is_empty());
+            assert!(!c.delivery.has_pending());
+        } else if no_echo {
+            assert_eq!(receiver.readback().0, text);
             assert_eq!(receiver.readback().1, 1);
             assert_eq!(c.delivery.receipt().submitted_operations, 1);
-            assert_eq!(
-                receiver.selection(),
-                TextRange {
-                    location: first.encode_utf16().count(),
-                    length: 0,
-                }
-            );
-            let waiting = c.delivery.receipt();
-            let before_wait = (receiver.readback(), receiver.selection());
-            c.poll();
-            assert_eq!(c.delivery.receipt(), waiting);
-            assert_eq!((receiver.readback(), receiver.selection()), before_wait);
-            std::thread::sleep(Duration::from_millis(810));
+            assert_eq!(receiver.selection(), TextRange {
+                location: text.encode_utf16().count(),
+                length: 0,
+            });
+            assert!(!c.delivery.has_pending());
         } else if let Some(scenario) = terminal_case {
             let first = crate::delivery::model::unicode_chunks(text)[0];
             let received = format!("左🙂{first}右");
@@ -385,7 +384,8 @@ fn long_dictation() {
         assert!(receiver.readback() == after);
         let inserted = match case {
             "terminal" => Some(after.0.as_str()),
-            "shortcut-terminal-no-echo" if after.0 == unicode_chunks(text)[0] => Some(after.0.as_str()),
+            "shortcut-terminal-no-echo" if after.0 == text => Some(after.0.as_str()),
+            "shortcut-terminal-xterm-return" | "shortcut-terminal-xterm-pane" => Some(after.0.as_str()),
             "shortcut-terminal-dropped" if after.0 == draft => Some(""),
             _ => after
                 .0
@@ -412,7 +412,15 @@ fn long_dictation() {
                     after.0,
                     receiver.selection()
                 );
-                if matches!(scenario, "advance" | "lagging" | "caret-lagging") {
+                if refused_xterm {
+                    assert_eq!(receipt.state, DeliveryState::NotSent);
+                    assert_eq!(receipt.submitted_operations, 0);
+                } else if scenario == "no-echo" {
+                    assert_eq!(after.0, text);
+                    assert_eq!(receipt.state, DeliveryState::Submitted);
+                    assert_eq!(receipt.submitted_operations, 1);
+                    assert_eq!(observation.progress.unwrap().submitted_utf16, text.encode_utf16().count());
+                } else if matches!(scenario, "advance" | "lagging" | "caret-lagging") {
                     assert_eq!(after.0, format!("左🙂{text}右"));
                     assert_eq!(after.1, crate::delivery::model::unicode_chunks(text).len());
                     assert_eq!(
@@ -437,7 +445,7 @@ fn long_dictation() {
                             "moved" | "selected" =>
                                 Some(SnapshotComparison::TextMatchedSelectionDiffers),
                             "late" => Some(SnapshotComparison::Matched),
-                            "hidden" | "dropped" | "no-echo" => {
+                            "hidden" | "dropped" => {
                                 Some(SnapshotComparison::Unchanged)
                             }
                             _ => None,
@@ -505,7 +513,7 @@ fn long_dictation() {
         ("shortcut-terminal-invalid", Some(DeliveryGuard::Selection)),
         ("shortcut-terminal-late", Some(DeliveryGuard::Readback)),
         ("shortcut-terminal-hidden", Some(DeliveryGuard::Readback)),
-        ("shortcut-terminal-no-echo", Some(DeliveryGuard::Readback)),
+        ("shortcut-terminal-no-echo", None),
         ("shortcut-terminal-dropped", Some(DeliveryGuard::Readback)),
     ];
     let long_xterm_text = format!("{}🙂", "界".repeat(1449));
@@ -518,6 +526,13 @@ fn long_dictation() {
         (scenario, run(scenario, text, 0).guard)
     });
     assert_eq!(actual, cases);
+    let final_text = "中 English🙂".repeat(6);
+    for (case, guard) in [
+        ("shortcut-terminal-xterm-return", DeliveryGuard::UserInput),
+        ("shortcut-terminal-xterm-pane", DeliveryGuard::FocusElementChanged),
+    ] {
+        assert_eq!(run(case, &final_text, 0).guard, Some(guard));
+    }
     run("bot", &long, 0);
     for (case, comparison) in [
         ("draft", SnapshotComparison::TextChanged),

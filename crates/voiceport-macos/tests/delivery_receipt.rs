@@ -286,11 +286,11 @@ impl TerminalTarget for Console {
     fn current(&mut self) -> Result<(), Failure> {
         Ok(())
     }
-    fn post(&mut self, _: &str) -> Result<(), Failure> {
+    fn post(&mut self, _: &str) -> Result<(), ReplacementFailure> {
         let mut s = self.0.borrow_mut();
         s.writes += 1;
         if s.ambiguous {
-            Err(Failure::Event)
+            Err(ReplacementFailure::Uncertain(Failure::Event))
         } else {
             Ok(())
         }

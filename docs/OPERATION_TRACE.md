@@ -48,8 +48,8 @@ App 退出后可以继续查询。`not_found`（退出 6）表示这个实例的
 | 合成条件 | 原有方式、次数（提交 / 确认）与结论 | 新增分类与依据 | 新增预期 / 提交 / 确认单元 | 快照比较 |
 | --- | --- | --- | --- | --- |
 | 网页输入框持续返回旧快照 | `keyboard_final` 1 / 0，`uncertain`，`check=readback`，`guard=readback` | `web_editor` / `web_ancestor` | 100 / 20 / 0 | `unchanged` |
-| 英文标签命中终端 | `terminal` 5 / 0，`submitted` | `terminal` / `terminal_label` | 100 / 100 / `null` | `null` |
-| 简繁中文标签、网页文本框和终端类均匹配 | `terminal` 5 / 0，`submitted` | `terminal` / `terminal_label_web_field_class` | 100 / 100 / `null` | `null` |
+| 仅英文标签命中兼容终端 | `terminal` 5 / 0，`submitted` | `terminal` / `terminal_label` | 100 / 100 / `null` | `null` |
+| 英文或简繁中文标签、网页文本框和 xterm 类名均匹配 | `terminal` 1 / 0，`submitted` | `terminal` / `terminal_label_web_field_class` | 100 / 100 / `null` | `null` |
 | 同名空框不支持类查询，始终无回显 | `terminal` 5 / 0，`submitted` | `ambiguous_web_field` / `unmarked_empty_final_only` | 100 / 100 / `null` | `null` |
 | 同名空框提交两段后只回显第一段 | `terminal` 2 / 0，`partiallySent`，`check=pre_write`，`guard=ownership` | `ambiguous_web_field` / `unmarked_empty_final_only` | 100 / 40 / `null` | `shorter_prefix`，`observed_prefix_utf16=20` |
 | 同名网页框不支持类查询，已有草稿 | `keyboard_final` 5 / 5，`confirmed` | `web_editor` / `unmarked_nonempty` | 100 / 100 / 100 | `matched` |
@@ -58,11 +58,11 @@ App 退出后可以继续查询。`not_found`（退出 6）表示这个实例的
 
 首行用普通网页框固定截断时的键盘路径。合成接收器在首段后分别保留 20 或 0 个单元，返回的旧快照和整条诊断相同。Trace 可以证明后续 80 个单元未提交，无法推算目标实际收到多少。同名空框落后回显的例子中，第三段写前检查停止追加。此时只能证明已提交 40、快照显示前 20，后续 60 未提交。检查原目标后再决定是否补写。复验使用 `cargo test --offline --locked -p voiceport-macos --test stop_failure -- --case orca-input-routes`，覆盖真实选路和投递代码，焦点、AX 和接收器均为替身，不代表桌面实测。
 
-- `route.target` 是捕获时的分类。`route.basis` 是实际命中的分支。`app_rule` 表示应用兼容规则，`web_ancestor` 表示网页控件检查。`method=terminal` 包含已识别终端和只投递最终稿的同名空框。后者的真实用途未知，预览和停录时都不向它追加本地草稿。[当前选路条件](INPUT_DELIVERY.md#输入路径)
-- `progress.expected_utf16` 是经自动输入规整的最终载荷长度。`submitted_utf16` 累加成功提交段的长度，终端已提交的稳定预览只计一次。没有可用最终稿时总量未知。`confirmed_utf16` 只累计整段文字及选区都读回匹配的长度。终端没有内容确认，始终为 `null`。计数不含原字段或被替换的选区，`🙂` 占两个单元，`e` 加组合重音占两个，CRLF 规整为空格后占一个。普通 AX 替换、兼容粘贴和未进入分段会话的路径不提供该进度。边界报错可能已有副作用，即使提交计数为零也应检查原目标。
+- `route.target` 是捕获时的分类。`route.basis` 是实际命中的分支。`app_rule` 表示应用兼容规则，`web_ancestor` 表示网页控件检查。`method=terminal` 包含受保护的 Orca 草稿请求、兼容终端事件和只投递最终稿的同名空框。Orca 的 `accepted` 只计一次 `submitted`，确认数为零。`unknown` 或丢失写入回执记为 `uncertain`，最终文字仍在面板。后者的真实用途未知，预览和停录时都不向它追加本地草稿。[当前选路条件](INPUT_DELIVERY.md#输入路径)
+- `progress.expected_utf16` 是最终载荷的 UTF-16 单元数。受保护的 Orca 草稿请求按原终稿计数，Quartz 按规整后的文字计数。`submitted_utf16` 累加成功提交段的长度，终端已提交的稳定预览只计一次。没有可用最终稿时总量未知。`confirmed_utf16` 只累计整段文字及选区都读回匹配的长度。终端没有内容确认，始终为 `null`。计数不含原字段或被替换的选区，`🙂` 占两个单元，`e` 加组合重音占两个，CRLF 规整为空格后占一个。普通 AX 替换、兼容粘贴和未进入分段会话的路径不提供该进度。边界报错可能已有副作用，即使提交计数为零也应检查原目标。
 - `progress.comparison` 只描述当前步骤取得的快照。`matched` 表示匹配预期，`unchanged` 表示仍与写前相同。`text_matched_selection_differs` 表示文字匹配预期而选区不符。`selection_changed`、`text_changed`、`text_and_selection_changed` 分别表示相对原快照只有选区、只有文字或两者变化。文字发生部分变化也不能推断某个前缀已被接收。失焦或读不到快照时不沿用上次比较。
 - 同名空框的追加保护只比较已有回显。`shorter_prefix` 表示可见文字恰好是已提交文字的非空严格前缀，只有此时 `progress.observed_prefix_utf16` 才给出可见长度。`prefix_mismatch` 表示其他文字不符，`echo_lost` 表示先前出现过回显、当前为空。文字完整而选区不符仍记 `text_matched_selection_differs`。这些观察均不增加确认量。`comparison=null` 本身也无法证明从未出现过回显。
-- `check=readback` 说明检查发生在读回阶段，`guard=readback` 表示读回超时。相同超时可能看到旧快照或文字已匹配而光标未跟上。`guard=ownership` 表示与允许的快照不符，`guard=selection` 表示选区无法读取或无效。键盘读回时，两次 AX 读取之间按键被处理可能短暂得到写前文字（空 Orca 编辑区为占位文字）与写入后选区的混合快照；该快照按等待处理，持续到期限以 `guard=readback` 结算时，比较值可为 `selection_changed` 或 `text_and_selection_changed`，不按 `ownership` 停止。明确终端等待上一段 AX 正文和光标的检查属于 `pre_write`，超时记为 `guard=readback`。终端在事件提交边界的失败记为 `submission`。取消结合 `cancel_requested` 检查。短暂无变化后成功读回按最终结果解释。
+- `check=readback` 说明检查发生在读回阶段，`guard=readback` 表示读回超时。相同超时可能看到旧快照或文字已匹配而光标未跟上。`guard=ownership` 表示与允许的快照不符，`guard=selection` 表示选区无法读取或无效。键盘读回时，两次 AX 读取之间按键被处理可能短暂得到写前文字（空 Orca 编辑区为占位文字）与写入后选区的混合快照；该快照按等待处理，持续到期限以 `guard=readback` 结算时，比较值可为 `selection_changed` 或 `text_and_selection_changed`，不按 `ownership` 停止。旧英文终端路径等待上一段 AX 正文和光标的检查属于 `pre_write`，超时记为 `guard=readback`。明确识别的 xterm 与类名查询返回 `-25204` 的英文网页终端都只提交一次。后者的依据仍是 `terminal_label`。回执为 `submitted` 时仍需在接收端确认实际插入。发键前确定拒绝时，提交次数为零，`check=pre_write`。事件边界上的未知结果记为 `submission`，不会补发。取消结合 `cancel_requested` 检查。短暂无变化后成功读回按最终结果解释。
 
 ## 留存和接入
 

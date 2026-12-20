@@ -47,7 +47,7 @@ pub(super) fn check_final(delivery: &Delivery, route: DeliveryRoute, text: &str,
     }
 }
 
-pub(super) fn check_stop(delivery: &Delivery, marked: bool, stop: &str) {
+pub(super) fn check_stop(delivery: &Delivery, stop: &str) {
     let observation = delivery.trace_observation();
     let (guard, comparison) = match stop {
         "focus" => (Some(DeliveryGuard::FocusElementChanged), None),
@@ -77,10 +77,7 @@ pub(super) fn check_stop(delivery: &Delivery, marked: bool, stop: &str) {
     } else {
         1
     };
-    assert_eq!(
-        observation.route,
-        Some(if marked { MARKED } else { AMBIGUOUS })
-    );
+    assert_eq!(observation.route, Some(AMBIGUOUS));
     assert_eq!(observation.method, Some(DeliveryMethod::Terminal));
     assert_eq!(observation.guard, guard);
     assert_eq!(observation.check, guard.map(|_| DeliveryCheck::PreWrite));
@@ -217,37 +214,6 @@ pub(super) fn verify_terminal_ax_transitions() {
 }
 
 pub(super) fn verify_localized_terminal(label: &str, long: &str) {
-    for moved in [false, true] {
-        let fixture = Fixture::field(label, "AXTextField", true, true);
-        STATE.with_borrow_mut(|s| s.as_mut().unwrap().dom_class = Some("xterm-helper-textarea"));
-        let mut delivery = fixture.begin();
-        let first = model::unicode_chunks(long)[0];
-        delivery.preview(first);
-        delivery.preview(first);
-        delivery.poll();
-        assert_eq!(fixture.readback().0, first);
-        assert_eq!(fixture.readback().1, 1);
-        if moved {
-            Fixture::select_first_character();
-        }
-        delivery.deliver(long, true);
-        for _ in 0..5 {
-            delivery.poll();
-        }
-        if moved {
-            let observation = delivery.trace_observation();
-            assert_eq!(observation.route, Some(MARKED));
-            assert_eq!(observation.guard, Some(DeliveryGuard::Ownership));
-            assert!(observation.receipt.stopped && !delivery.has_pending());
-            assert_eq!(fixture.readback().0, first);
-            assert_eq!(fixture.readback().1, 1);
-        } else {
-            check_final(&delivery, MARKED, long, false);
-            assert_eq!(fixture.readback().0, long);
-            assert_eq!(fixture.readback().1, 5);
-        }
-        assert_eq!(delivery.receipt().confirmed_operations, 0);
-    }
     // Freeze only the AX view at the first chunk. The synthetic receiver
     // continues to append independently of the ownership check.
     let fixture = Fixture::field(label, "AXTextField", true, true);
@@ -266,7 +232,7 @@ pub(super) fn verify_localized_terminal(label: &str, long: &str) {
     assert_eq!(before.0, long.chars().take(40).collect::<String>());
     assert_eq!(before.1, 2);
     delivery.poll();
-    check_stop(&delivery, false, "lagging");
+    check_stop(&delivery, "lagging");
     let stopped = delivery.trace_observation();
     let exported = serde_json::to_string(&stopped).unwrap();
     for sentinel in [label, "一丁", "xterm-helper-textarea", ORCA, &before.2] {

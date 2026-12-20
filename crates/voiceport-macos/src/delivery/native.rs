@@ -9,8 +9,10 @@ mod acceptance_target;
 mod clipboard;
 mod focus;
 mod modifiers;
+mod orca_draft;
 pub(crate) mod overlay_focus;
 mod paste_key;
+mod terminal_focus;
 mod wechat;
 use block2::RcBlock;
 use core_foundation::{
@@ -64,6 +66,12 @@ unsafe extern "C" {
     fn CGEventSourceCreate(state: i32) -> CFTypeRef;
     fn CGEventCreateKeyboardEvent(source: CFTypeRef, key: u16, down: bool) -> CFTypeRef;
     fn CGEventKeyboardSetUnicodeString(event: CFTypeRef, length: usize, units: *const u16);
+    fn CGEventKeyboardGetUnicodeString(
+        event: CFTypeRef,
+        capacity: usize,
+        actual: *mut usize,
+        units: *mut u16,
+    );
     fn CGEventSetFlags(event: CFTypeRef, flags: u64);
     fn CGEventSetIntegerValueField(event: CFTypeRef, field: u32, value: i64);
     fn CGEventPostToPid(pid: libc::pid_t, event: CFTypeRef);
@@ -753,22 +761,38 @@ pub(super) fn capture(
         Some(_) => return Err(Failure::Focus),
         None => None,
     };
-    let app = frontmost_application()?;
-    let pid = app.processIdentifier();
-    let bundle = bundle_identifier(&app);
+    #[cfg(test)]
+    let fixture =
+        acceptance_fixture::pid().map(|pid| (pid, acceptance_fixture::bundle().into(), None));
+    #[cfg(not(test))]
+    let fixture: Option<(i32, String, Option<String>)> = None;
+    let (pid, bundle, name) = match fixture {
+        Some(identity) => identity,
+        None => {
+            let app = frontmost_application()?;
+            let name = app.localizedName().map(|name| name.to_string());
+            (app.processIdentifier(), bundle_identifier(&app), name)
+        }
+    };
     // The application selected by the start action must still be frontmost.
     model::verify_application(expected, pid, &bundle)?;
     // One monitor owns the session's immutable stop chord across capability
     // discovery, delayed focus and all clipboard fallback targets.
+    let capture_input = (bundle == ORCA).then(|| {
+        original_application
+            .as_ref()
+            .and_then(|application| application.shortcut.as_ref())
+            .and_then(|focus| focus.capture_input)
+            .unwrap_or_else(terminal_focus::HidInput::sample)
+    });
     let mut monitor = UserMonitor::start(stop_shortcut, menu.map(|(_, controls)| controls))?;
+    monitor.capture_input = capture_input;
     if let Some(original_application) = original_application.as_deref_mut() {
         if let Some(focus) = &original_application.shortcut {
             focus.attach(pid, monitor.activity.clone())?;
             monitor.shortcut = Some(focus.clone());
         }
-        original_application.name = app
-            .localizedName()
-            .map(|name| name.to_string())
+        original_application.name = name
             .filter(|name| !name.trim().is_empty())
             .or_else(|| (!bundle.is_empty()).then(|| bundle.clone()));
     }
@@ -853,28 +877,42 @@ pub(super) fn capture_repaste(expected: &model::ApplicationTarget) -> Result<Cap
 enum OrcaField {
     Editor,
     Terminal,
+    Xterm,
+    // The historical English label is sufficient to recognize a terminal.
+    // A stalled class query cannot distinguish xterm from the legacy transport.
+    TerminalClassUnavailable,
     // A localized name alone also matches ordinary web inputs. Bind the
     // original label but decide the route only after a guarded snapshot.
     Unmarked(String),
+}
+
+fn orca_terminal_web_field(element: &OwnedCf) -> Result<bool, Failure> {
+    let role = attribute(element.0, "AXRole")
+        .ok()
+        .and_then(|value| value.string(100))
+        .ok_or(Failure::Role)?;
+    Ok(role == "AXTextField" && focus::web_content(element)?)
 }
 
 fn orca_field(element: &OwnedCf, description: &str) -> Result<OrcaField, Failure> {
     if !crate::acceptance::orca_terminal_label(description) {
         return Ok(OrcaField::Editor);
     }
-    if description == "Terminal input" {
-        return Ok(OrcaField::Terminal);
-    }
-    let role = attribute(element.0, "AXRole")
-        .ok()
-        .and_then(|value| value.string(100))
-        .ok_or(Failure::Role)?;
-    if role != "AXTextField" || !focus::web_content(element)? {
-        return Ok(OrcaField::Editor);
+    let english = description == "Terminal input";
+    let fallback = || {
+        if english {
+            OrcaField::Terminal
+        } else {
+            OrcaField::Editor
+        }
+    };
+    if !orca_terminal_web_field(element)? {
+        return Ok(fallback());
     }
     match attribute(element.0, "AXDOMClassList") {
-        Err(AX_UNSUPPORTED) => Ok(OrcaField::Unmarked(description.to_owned())),
-        Err(AX_NO_VALUE) => Ok(OrcaField::Editor),
+        Err(AX_UNSUPPORTED) if !english => Ok(OrcaField::Unmarked(description.to_owned())),
+        Err(AX_UNSUPPORTED | AX_NO_VALUE) => Ok(fallback()),
+        Err(-25204) if english => Ok(OrcaField::TerminalClassUnavailable),
         Err(_) => Err(Failure::Role),
         Ok(classes) => {
             use core_foundation::array::{CFArrayContainsValue, CFArrayGetCount, CFArrayGetTypeID};
@@ -890,9 +928,9 @@ fn orca_field(element: &OwnedCf, description: &str) -> Result<OrcaField, Failure
                     length: CFArrayGetCount(array),
                 };
                 if CFArrayContainsValue(array, range, marker.as_CFTypeRef()) != 0 {
-                    Ok(OrcaField::Terminal)
+                    Ok(OrcaField::Xterm)
                 } else {
-                    Ok(OrcaField::Editor)
+                    Ok(fallback())
                 }
             }
         }
@@ -907,6 +945,7 @@ fn captured_target(
     repaste: bool,
     menu_focus: Option<&overlay_focus::MenuFocus>,
 ) -> Result<Captured, Failure> {
+    let captured_at = Instant::now();
     // An unreadable Orca description cannot safely distinguish an editor from
     // its hidden terminal transport, so never fall back to document writes.
     let description = if bundle == ORCA {
@@ -926,6 +965,14 @@ fn captured_target(
     if repaste && field != OrcaField::Editor {
         return Err(Failure::Selection);
     }
+    let single_event = matches!(
+        field,
+        OrcaField::Xterm | OrcaField::TerminalClassUnavailable
+    );
+    let capture_input = monitor.capture_input;
+    if single_event && menu_focus.is_some_and(|focus| focus.input_during_capture) {
+        return Err(Failure::UserInput);
+    }
     // Fix the generic route before mutation, but never replace Orca's dedicated
     // keyboard/terminal validation with a less specific clipboard target.
     if !repaste
@@ -941,11 +988,15 @@ fn captured_target(
         )
         .map(|target| Captured::ClipboardPaste(Box::new(target)));
     }
+    let terminal_window = (field == OrcaField::Terminal)
+        .then(|| application_window(pid).ok())
+        .flatten();
     let mut target = NativeTarget {
         pid,
         bundle,
         element,
         field,
+        terminal_window,
         // All targets are monitored before the first snapshot. Reuse the
         // preparation monitor without restarting it or losing invalidation.
         monitor: Some(monitor),
@@ -987,24 +1038,42 @@ fn captured_target(
         } else {
             DeliveryRoute {
                 target: DeliveryTarget::Terminal,
-                basis: if description.as_deref() == Some("Terminal input") {
-                    RouteBasis::TerminalLabel
-                } else {
+                basis: if target.field == OrcaField::Xterm {
                     RouteBasis::TerminalLabelWebFieldClass
+                } else {
+                    RouteBasis::TerminalLabel
                 },
             }
         };
-        let expected = initial.filter(|_| target.field == OrcaField::Terminal);
+        let atomic = if single_event {
+            let menu = target
+                .monitor
+                .as_ref()
+                .and_then(|m| m.activity.menu.as_ref());
+            Some(terminal_focus::Watch::start(pid, &target.element, menu)?)
+        } else {
+            None
+        };
+        let initial = initial.filter(|_| !matches!(target.field, OrcaField::Unmarked(_)));
         let mut terminal = OrcaTerminal {
             target,
             route,
             comparison: None,
-            expected,
+            atomic,
+            draft: OrcaDraft::Quartz,
+            final_input: None,
+            expected: initial,
             pending: None,
             sent: String::new(),
             echoed: false,
         };
         terminal.current()?;
+        if single_event && let Some(input) = capture_input {
+            input.check()?;
+            if let Some(cli) = orca_draft_cli(pid)? {
+                terminal.draft = OrcaDraft::Binding(cli.begin(captured_at)?, input);
+            }
+        }
         Ok(Captured::Terminal(Box::new(terminal)))
     } else {
         let role = attribute(target.element.0, "AXRole")
@@ -1363,6 +1432,7 @@ struct NativeTarget {
     bundle: String,
     element: OwnedCf,
     field: OrcaField,
+    terminal_window: Option<OwnedCf>,
     monitor: Option<UserMonitor>,
     acceptance: Option<acceptance_target::Binding>,
     pending: Option<PendingWrite>,
@@ -1438,7 +1508,29 @@ impl NativeTarget {
                 .ok()
                 .and_then(|v| v.string(1_000))
                 .ok_or(Failure::Role)?;
-            if orca_field(&self.element, &description)? != self.field {
+            let matched = if self.field == OrcaField::TerminalClassUnavailable {
+                // A later successful class read cannot change this attempt's
+                // one-event route. Recheck the evidence we actually captured.
+                description == "Terminal input" && orca_terminal_web_field(&self.element)?
+            } else {
+                let current = orca_field(&self.element, &description)?;
+                if self.field == OrcaField::Terminal
+                    && current == OrcaField::TerminalClassUnavailable
+                {
+                    // The optional class read timed out on the original English
+                    // web field. Preserve its existing, readback-guarded route.
+                    let original = self.terminal_window.as_ref().ok_or(Failure::Focus)?;
+                    let window = application_window(self.pid)?;
+                    let owner =
+                        attribute(self.element.0, "AXWindow").map_err(|_| Failure::Focus)?;
+                    unsafe {
+                        CFEqual(original.0, window.0) != 0 && CFEqual(original.0, owner.0) != 0
+                    }
+                } else {
+                    current == self.field
+                }
+            };
+            if !matched {
                 return Err(Failure::Focus);
             }
         }
@@ -1704,6 +1796,34 @@ fn unicode_events(raw: &str) -> Result<(OwnedCf, OwnedCf, OwnedCf), Failure> {
     if units.is_empty() || units.len() > 20 || model::automatic(raw) != raw {
         return Err(Failure::Event);
     }
+    build_unicode_events(&units)
+}
+
+fn xterm_unicode_events(raw: &str) -> Result<(OwnedCf, OwnedCf, OwnedCf), Failure> {
+    let units: Vec<u16> = raw.encode_utf16().collect();
+    if units.is_empty() || units.len() > model::XTERM_MAX_UTF16 || model::xterm_text(raw) != raw {
+        return Err(Failure::Event);
+    }
+    let events = build_unicode_events(&units)?;
+    let mut stored = vec![0; units.len()];
+    for event in [&events.1, &events.2] {
+        let mut actual = 0;
+        unsafe {
+            CGEventKeyboardGetUnicodeString(
+                event.0,
+                stored.len(),
+                &mut actual,
+                stored.as_mut_ptr(),
+            );
+        }
+        if actual != units.len() || stored != units {
+            return Err(Failure::Event);
+        }
+    }
+    Ok(events)
+}
+
+fn build_unicode_events(units: &[u16]) -> Result<(OwnedCf, OwnedCf, OwnedCf), Failure> {
     // kCGEventSourceStatePrivate = -1. The direct C ABI avoids the Rust
     // wrapper's optional OS-version feature gate for CGEventPostToPid.
     let source = OwnedCf::new(unsafe { CGEventSourceCreate(-1) }).ok_or(Failure::Event)?;
@@ -1721,11 +1841,76 @@ fn unicode_events(raw: &str) -> Result<(OwnedCf, OwnedCf, OwnedCf), Failure> {
     Ok((source, down, up))
 }
 
+fn orca_draft_cli(pid: i32) -> Result<Option<orca_draft::Cli>, Failure> {
+    #[cfg(test)]
+    if acceptance_fixture::active() {
+        return Ok(orca_draft::FIXTURE_CLI.take());
+    }
+    let app = NSRunningApplication::runningApplicationWithProcessIdentifier(pid)
+        .filter(|app| bundle_identifier(app) == ORCA)
+        .ok_or(Failure::DraftUnavailable)?;
+    let bundle = app
+        .bundleURL()
+        .and_then(|url| url.path())
+        .ok_or(Failure::DraftUnavailable)?;
+    let home = objc2_foundation::NSHomeDirectory().to_string().into();
+    let mut cli = orca_draft::Cli::packaged(std::path::Path::new(&bundle.to_string()), home, pid);
+    if voiceport_core::test_build::active()
+        && let Some(profile) = std::env::var_os("VOICEPORT_TEST_ORCA_PROFILE")
+    {
+        let profile = std::path::PathBuf::from(profile);
+        if !profile.is_absolute() {
+            return Err(Failure::DraftUnavailable);
+        }
+        cli.home = profile.clone();
+        cli.profile = profile;
+    }
+    Ok(Some(cli))
+}
+
+enum OrcaDraft {
+    Quartz,
+    Binding(
+        orca_draft::Operation<Result<orca_draft::Discovery, Failure>>,
+        terminal_focus::HidInput,
+    ),
+    Bound(Box<orca_draft::Bound>),
+    Sending(orca_draft::Operation<Result<(), ReplacementFailure>>),
+    Ended,
+}
+
+impl OrcaDraft {
+    fn ready(&mut self) -> Result<bool, Failure> {
+        match self {
+            Self::Quartz => Ok(true),
+            Self::Bound(binding) => binding.check_expiry().map(|()| true),
+            Self::Binding(operation, starting_input) => {
+                starting_input.check()?;
+                let Some(result) = operation.poll(Err(Failure::DraftUnavailable)) else {
+                    return Ok(false);
+                };
+                *self = match result? {
+                    orca_draft::Discovery::Unsupported => Self::Quartz,
+                    orca_draft::Discovery::Bound(binding) => {
+                        binding.check_expiry()?;
+                        Self::Bound(binding)
+                    }
+                };
+                Ok(true)
+            }
+            Self::Sending(_) | Self::Ended => Err(Failure::Ended),
+        }
+    }
+}
+
 struct OrcaTerminal {
     target: NativeTarget,
     route: DeliveryRoute,
     comparison: Option<(SnapshotComparison, Option<usize>)>,
-    // Explicit terminals pin the last matching snapshot and one outstanding edit.
+    atomic: Option<terminal_focus::Watch>,
+    draft: OrcaDraft,
+    final_input: Option<terminal_focus::HidInput>,
+    // Legacy terminals also pin a snapshot for continuation after each event.
     expected: Option<Snapshot>,
     pending: Option<(Snapshot, Instant)>,
     sent: String,
@@ -1733,6 +1918,10 @@ struct OrcaTerminal {
 }
 
 impl TerminalTarget for OrcaTerminal {
+    fn single_event(&self) -> bool {
+        self.atomic.is_some()
+    }
+
     fn route(&self) -> Option<DeliveryRoute> {
         Some(self.route)
     }
@@ -1749,12 +1938,135 @@ impl TerminalTarget for OrcaTerminal {
         self.ready().map(|_| ())
     }
 
+    fn prepare_final(&mut self) -> Result<(), Failure> {
+        if self.single_event() {
+            // Stop and menu controls have settled. Keep the first sample until
+            // dispatch, including the queue turn and every synchronous AX read.
+            self.final_input = Some(terminal_focus::HidInput::sample());
+        }
+        self.current()
+    }
+
     fn ready(&mut self) -> Result<bool, Failure> {
+        let input = self
+            .final_input
+            .or_else(|| self.single_event().then(terminal_focus::HidInput::sample));
+        let result = self.readiness();
+        if let Some(input) = input {
+            input.check()?;
+        }
+        Ok(result? && self.draft.ready()?)
+    }
+
+    fn idle(&mut self) -> Result<(), Failure> {
+        let monitor = self.target.monitor.as_ref().ok_or(Failure::Monitor)?;
+        if terminal_focus::menu_holds_focus(monitor.activity.menu.as_ref()) {
+            check_input_access()?;
+            if let Some(watch) = &self.atomic {
+                watch.check()?;
+            }
+            monitor.check("terminal")?;
+            return self.draft.ready().map(|_| ());
+        }
+        self.current()
+    }
+
+    fn final_event_text(&self, raw: &str) -> Result<String, Failure> {
+        if matches!(self.draft, OrcaDraft::Bound(_)) {
+            if raw.len() > orca_draft::MAX_TEXT_BYTES {
+                return Err(Failure::Content);
+            }
+            return Ok(raw.to_owned());
+        }
+        model::quartz_final_text(raw)
+    }
+
+    fn start_submission(&mut self, raw: &str) -> Result<bool, ReplacementFailure> {
+        use ReplacementFailure::BeforeWrite;
+        if matches!(self.draft, OrcaDraft::Quartz) {
+            return self.post(raw).map(|()| true);
+        }
+        self.check_before_post().map_err(BeforeWrite)?;
+        self.check_final_input().map_err(BeforeWrite)?;
+        // Consume the binding before crossing the write boundary.
+        let OrcaDraft::Bound(binding) = std::mem::replace(&mut self.draft, OrcaDraft::Ended) else {
+            return Err(BeforeWrite(Failure::DraftUnavailable));
+        };
+        self.draft = OrcaDraft::Sending(binding.submit(raw.to_owned())?);
+        Ok(false)
+    }
+
+    fn poll_submission(&mut self) -> Result<bool, ReplacementFailure> {
+        let unknown = ReplacementFailure::Uncertain(Failure::DraftUnknown);
+        let OrcaDraft::Sending(operation) = &self.draft else {
+            return Err(unknown);
+        };
+        let Some(result) = operation.poll(Err(unknown)) else {
+            return Ok(false);
+        };
+        self.draft = OrcaDraft::Ended;
+        result?;
+        if let Some(pin) = self.target.shortcut() {
+            pin.submitted();
+        }
+        Ok(true)
+    }
+
+    fn post(&mut self, raw: &str) -> Result<(), ReplacementFailure> {
+        use ReplacementFailure::BeforeWrite;
+        if !matches!(self.draft, OrcaDraft::Quartz) {
+            return Err(BeforeWrite(Failure::DraftUnavailable));
+        }
+        if self.single_event() {
+            self.post_events(raw)?;
+            if let Some(pin) = self.target.shortcut() {
+                pin.submitted();
+            }
+            return Ok(());
+        }
+        if !self.ready().map_err(BeforeWrite)? {
+            return Err(BeforeWrite(Failure::ReadbackTimeout));
+        }
+        let mut next = self.expected.clone();
+        if let Some(next) = &mut next {
+            let bytes = model::byte_range(&next.text, next.selection)
+                .ok_or(BeforeWrite(Failure::Selection))?;
+            next.text.replace_range(bytes, raw);
+            next.selection.location += raw.encode_utf16().count();
+            next.selection.length = 0;
+        }
+        self.post_events(raw)?;
+        if let Some(pin) = self.target.shortcut() {
+            pin.submitted();
+        }
+        // This snapshot only guards continuation. Posting does not establish
+        // that the terminal or its program received the event.
+        if let Some(next) = next {
+            self.pending = Some((next, Instant::now() + READBACK_TIMEOUT));
+        } else {
+            self.sent.push_str(raw);
+        }
+        Ok(())
+    }
+
+    fn end(&mut self) {
+        self.draft = OrcaDraft::Ended;
+        self.atomic = None;
+        self.final_input = None;
+        self.target.monitor = None;
+    }
+}
+
+impl OrcaTerminal {
+    fn readiness(&mut self) -> Result<bool, Failure> {
         self.target
             .monitor
             .as_ref()
             .ok_or(Failure::Monitor)?
             .check("terminal")?;
+        if let Some(watch) = &self.atomic {
+            watch.check_target(self.target.pid)?;
+        }
         let snapshot = if self.pending.is_some() {
             self.target.raw_snapshot()?
         } else {
@@ -1839,62 +2151,6 @@ impl TerminalTarget for OrcaTerminal {
         Ok(true)
     }
 
-    fn idle(&mut self) -> Result<(), Failure> {
-        let monitor = self.target.monitor.as_ref().ok_or(Failure::Monitor)?;
-        if let Some(controls) = &monitor.activity.menu
-            && let Some(mtm) = MainThreadMarker::new()
-            && (controls.panel_window.get() > 0 || controls.restoring_for_stop.get())
-        {
-            let own_app_frontmost = NSWorkspace::sharedWorkspace()
-                .frontmostApplication()
-                .is_some_and(|app| app.processIdentifier() == unsafe { libc::getpid() });
-            let key_window = NSApplication::sharedApplication(mtm)
-                .keyWindow()
-                .map(|window| window.windowNumber());
-            if controls.holds_idle_focus(own_app_frontmost, key_window) {
-                if !trusted() {
-                    return Err(Failure::Accessibility);
-                }
-                if secure_input() {
-                    return Err(Failure::SecureInput);
-                }
-                return monitor.check("terminal");
-            }
-        }
-        self.current()
-    }
-
-    fn post(&mut self, raw: &str) -> Result<(), Failure> {
-        if !self.ready()? {
-            return Err(Failure::ReadbackTimeout);
-        }
-        let mut next = self.expected.clone();
-        if let Some(next) = &mut next {
-            let bytes = model::byte_range(&next.text, next.selection).ok_or(Failure::Selection)?;
-            next.text.replace_range(bytes, raw);
-            next.selection.location += raw.encode_utf16().count();
-            next.selection.length = 0;
-        }
-        self.post_events(raw)?;
-        if let Some(pin) = self.target.shortcut() {
-            pin.submitted();
-        }
-        // This snapshot only guards continuation. Posting does not establish
-        // that the terminal or its program received the event.
-        if let Some(next) = next {
-            self.pending = Some((next, Instant::now() + READBACK_TIMEOUT));
-        } else {
-            self.sent.push_str(raw);
-        }
-        Ok(())
-    }
-
-    fn end(&mut self) {
-        self.target.monitor = None;
-    }
-}
-
-impl OrcaTerminal {
     fn check_before_post(&mut self) -> Result<(), Failure> {
         self.current()?;
         if !self.allows_preview() && modifiers::held(KeyboardTarget::physical_modifiers()) {
@@ -1903,17 +2159,34 @@ impl OrcaTerminal {
         Ok(())
     }
 
-    fn post_events(&mut self, raw: &str) -> Result<(), Failure> {
+    fn check_final_input(&self) -> Result<(), Failure> {
+        let (pid, bundle) = frontmost()?;
+        if pid != self.target.pid || bundle != self.target.bundle {
+            return Err(Failure::FocusApplicationChanged);
+        }
+        self.final_input.ok_or(Failure::Monitor)?.check()
+    }
+
+    fn post_events(&mut self, raw: &str) -> Result<(), ReplacementFailure> {
+        use ReplacementFailure::BeforeWrite;
+        let single_event = self.single_event();
+        let (_source, down, up) = if single_event {
+            xterm_unicode_events(raw)
+        } else {
+            unicode_events(raw)
+        }
+        .map_err(BeforeWrite)?;
+        // Clear or cancel before the first event. After that boundary, the
+        // paired key-up always follows, with no focus retry or segment replay.
+        self.check_before_post().map_err(BeforeWrite)?;
+        if single_event {
+            self.check_final_input().map_err(BeforeWrite)?;
+        }
         #[cfg(test)]
         if acceptance_fixture::active() {
-            self.check_before_post()?;
-            return acceptance_fixture::post(self.target.pid, raw);
+            return acceptance_fixture::post(self.target.pid, raw)
+                .map_err(ReplacementFailure::Uncertain);
         }
-        let (_source, down, up) = unicode_events(raw)?;
-        // Construct both events before posting either; key-up must pair a
-        // posted key-down even if a later validation would fail. The next
-        // chunk waits for another main run-loop turn and monitor callbacks.
-        self.check_before_post()?;
         unsafe {
             CGEventPostToPid(self.target.pid, down.0);
             CGEventPostToPid(self.target.pid, up.0);
@@ -2048,6 +2321,7 @@ impl InputActivity {
 /// this process; the local pass-through monitor covers events in VoicePort.
 struct UserMonitor {
     shortcut: Option<Rc<overlay_focus::ShortcutFocus>>,
+    capture_input: Option<terminal_focus::HidInput>,
     handles: Option<(Retained<AnyObject>, Retained<AnyObject>)>,
     activity: Rc<InputActivity>,
 }
@@ -2080,6 +2354,7 @@ impl UserMonitor {
         if acceptance_fixture::install_input_activity(activity.clone()) {
             return Ok(Self {
                 shortcut: None,
+                capture_input: None,
                 handles: None,
                 activity,
             });
@@ -2106,6 +2381,7 @@ impl UserMonitor {
         };
         Ok(Self {
             shortcut: None,
+            capture_input: None,
             handles: Some((global, local)),
             activity,
         })

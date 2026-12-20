@@ -10,7 +10,7 @@ pub(super) struct Binding {
     pub(super) needs_empty: bool,
 }
 
-fn launch_time(pid: i32) -> Result<f64, Failure> {
+pub(super) fn launch_time(pid: i32) -> Result<f64, Failure> {
     #[cfg(test)]
     if let Some(result) = super::acceptance_fixture::launch_time(pid) {
         return result;
@@ -98,6 +98,7 @@ pub(super) fn capture(
         bundle: ORCA.into(),
         element,
         field: OrcaField::Editor,
+        terminal_window: None,
         monitor: Some(monitor),
         acceptance: Some(Binding {
             launch,

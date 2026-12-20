@@ -766,13 +766,13 @@ impl TerminalTarget for FakeTerminal {
         }
         Ok(())
     }
-    fn post(&mut self, text: &str) -> Result<(), Failure> {
-        self.current()?;
+    fn post(&mut self, text: &str) -> Result<(), ReplacementFailure> {
+        self.current().map_err(ReplacementFailure::BeforeWrite)?;
         assert!(text.encode_utf16().count() <= 20);
         let mut data = self.0.borrow_mut();
         if data.fail_post {
             data.sent.push('!');
-            return Err(Failure::Event);
+            return Err(ReplacementFailure::Uncertain(Failure::Event));
         }
         data.sent.push_str(text);
         data.posts += 1;

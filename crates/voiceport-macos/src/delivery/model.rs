@@ -34,6 +34,10 @@ pub enum Failure {
     Ownership,
     ReadbackTimeout,
     Write,
+    DraftUnavailable,
+    DraftExpired,
+    DraftRefused,
+    DraftUnknown,
     Monitor,
     UserInput,
     Revision,
@@ -70,6 +74,10 @@ impl Failure {
             Self::Ownership => "ownership",
             Self::ReadbackTimeout => "readback",
             Self::Write => "write",
+            Self::DraftUnavailable
+            | Self::DraftExpired
+            | Self::DraftRefused
+            | Self::DraftUnknown => "orcaDraft",
             Self::Monitor => "monitor",
             Self::UserInput => "userInput",
             Self::Revision => "revision",
@@ -132,6 +140,10 @@ impl Failure {
                 "无法安全读取原输入框的文字或光标位置；结果保留在面板。"
             }
             Self::Monitor => "无法监测用户输入，已停止自动输入；结果保留在面板。",
+            Self::DraftUnavailable => "无法确认当前 Orca 的受保护输入连接，完整结果保留在面板。",
+            Self::DraftExpired => "原 Orca 终端的五分钟绑定已到期，完整结果保留在面板。",
+            Self::DraftRefused => "Orca 拒绝了对原终端的输入，完整结果保留在面板。",
+            Self::DraftUnknown => "Orca 输入结果未知，请检查原终端。完整结果保留在面板。",
             Self::ReadbackTimeout => {
                 "目标输入框未及时确认本次文字更新，已停止后续输入；请检查输入框和结果面板。"
             }
@@ -244,6 +256,26 @@ pub fn automatic(text: &str) -> String {
                 " "
             } else {
                 g
+            }
+        })
+        .collect()
+}
+
+/// Maximum tested end-to-end size of a single Quartz write into Orca xterm.
+pub(super) const XTERM_MAX_UTF16: usize = 1_451;
+
+/// Terminal input must never turn a line break or control into a key action.
+/// Keep the joiners used by emoji and shaping within otherwise printable text.
+pub(super) fn xterm_text(text: &str) -> String {
+    text.graphemes(true)
+        .map(|grapheme| {
+            if grapheme.chars().any(|ch| {
+                (control(ch) && !matches!(ch, '\u{200c}' | '\u{200d}'))
+                    || matches!(ch, '\u{2028}' | '\u{2029}')
+            }) {
+                " "
+            } else {
+                grapheme
             }
         })
         .collect()
@@ -1003,6 +1035,10 @@ impl<T: PasteTarget> MenuPaste<T> {
 }
 
 pub trait TerminalTarget {
+    /// A terminal on this route receives only the final text in one input event.
+    fn single_event(&self) -> bool {
+        false
+    }
     /// Ambiguous inputs may receive the final result only, never a preview.
     fn allows_preview(&self) -> bool {
         true
@@ -1016,6 +1052,10 @@ pub trait TerminalTarget {
     }
     /// Includes exact app/element, permissions, monitor and user input checks.
     fn current(&mut self) -> Result<(), Failure>;
+    /// Validate a final result before it enters the dispatch queue.
+    fn prepare_final(&mut self) -> Result<(), Failure> {
+        self.current()
+    }
     /// Check an idle recording with no text queued for the terminal.
     fn idle(&mut self) -> Result<(), Failure> {
         self.current()
@@ -1025,12 +1065,34 @@ pub trait TerminalTarget {
         self.current()?;
         Ok(true)
     }
-    /// Revalidates for each Unicode event chunk. No Delete or Return events.
-    fn post(&mut self, text: &str) -> Result<(), Failure>;
+    /// Called after readiness resolves the transport for a single final event.
+    fn final_event_text(&self, raw: &str) -> Result<String, Failure> {
+        quartz_final_text(raw)
+    }
+    /// Revalidates before dispatch. No Delete or Return events.
+    fn post(&mut self, text: &str) -> Result<(), ReplacementFailure>;
+    /// Returns false if the one submission is in flight and has no receipt yet.
+    fn start_submission(&mut self, text: &str) -> Result<bool, ReplacementFailure> {
+        self.post(text).map(|()| true)
+    }
+    fn poll_submission(&mut self) -> Result<bool, ReplacementFailure> {
+        Err(ReplacementFailure::Uncertain(Failure::Write))
+    }
     fn end(&mut self);
 }
 
+pub(super) fn quartz_final_text(raw: &str) -> Result<String, Failure> {
+    let text = xterm_text(raw);
+    if text.encode_utf16().count() > XTERM_MAX_UTF16 {
+        return Err(Failure::Content);
+    }
+    Ok(text)
+}
+
 impl<T: TerminalTarget + ?Sized> TerminalTarget for Box<T> {
+    fn single_event(&self) -> bool {
+        (**self).single_event()
+    }
     fn allows_preview(&self) -> bool {
         (**self).allows_preview()
     }
@@ -1043,14 +1105,26 @@ impl<T: TerminalTarget + ?Sized> TerminalTarget for Box<T> {
     fn current(&mut self) -> Result<(), Failure> {
         (**self).current()
     }
+    fn prepare_final(&mut self) -> Result<(), Failure> {
+        (**self).prepare_final()
+    }
     fn idle(&mut self) -> Result<(), Failure> {
         (**self).idle()
     }
     fn ready(&mut self) -> Result<bool, Failure> {
         (**self).ready()
     }
-    fn post(&mut self, text: &str) -> Result<(), Failure> {
+    fn final_event_text(&self, raw: &str) -> Result<String, Failure> {
+        (**self).final_event_text(raw)
+    }
+    fn post(&mut self, text: &str) -> Result<(), ReplacementFailure> {
         (**self).post(text)
+    }
+    fn start_submission(&mut self, text: &str) -> Result<bool, ReplacementFailure> {
+        (**self).start_submission(text)
+    }
+    fn poll_submission(&mut self) -> Result<bool, ReplacementFailure> {
+        (**self).poll_submission()
     }
     fn end(&mut self) {
         (**self).end();
@@ -1062,6 +1136,7 @@ pub struct Terminal<T: TerminalTarget> {
     previous: String,
     committed: String,
     pending: std::collections::VecDeque<String>,
+    in_flight_utf16: Option<usize>,
     finalizing: bool,
     ended: bool,
     failure: Option<Failure>,
@@ -1078,6 +1153,7 @@ impl<T: TerminalTarget> Terminal<T> {
             previous: String::new(),
             committed: String::new(),
             pending: std::collections::VecDeque::new(),
+            in_flight_utf16: None,
             finalizing: false,
             ended: false,
             failure: None,
@@ -1098,7 +1174,7 @@ impl<T: TerminalTarget> Terminal<T> {
     }
 
     pub(super) fn allows_preview(&self) -> bool {
-        self.target.allows_preview()
+        !self.target.single_event() && self.target.allows_preview()
     }
 
     fn append(&mut self, candidate: &str) -> Result<(), Failure> {
@@ -1119,12 +1195,27 @@ impl<T: TerminalTarget> Terminal<T> {
             return Err(self.failure.unwrap_or(Failure::Ended));
         }
         let result = (|| {
-            self.check()?;
+            if !final_text && self.target.single_event() {
+                // The menu panel may temporarily own focus during recording.
+                return self.target.idle();
+            }
+            if final_text {
+                self.target.prepare_final()?;
+            } else {
+                self.check()?;
+            }
             if raw.encode_utf16().count() > MAX_TEXT {
                 return Err(Failure::Content);
             }
             if !final_text && !self.allows_preview() {
                 // Do not retain a local candidate for flush() at Stop either.
+                return Ok(());
+            }
+            if self.target.single_event() {
+                self.committed = raw.to_owned();
+                if !raw.is_empty() {
+                    self.pending.push_back(raw.to_owned());
+                }
                 return Ok(());
             }
             let text = automatic(raw);
@@ -1169,13 +1260,13 @@ impl<T: TerminalTarget> Terminal<T> {
     }
 
     pub fn has_pending(&self) -> bool {
-        !self.pending.is_empty()
+        !self.pending.is_empty() || self.in_flight_utf16.is_some()
     }
 
     /// Stop accepting new candidates but finish already accepted local text.
     pub fn seal(&mut self) {
         self.finalizing = true;
-        if self.pending.is_empty() {
+        if !self.has_pending() {
             self.end();
             self.receipt.stopped = false;
         }
@@ -1196,20 +1287,29 @@ impl<T: TerminalTarget> Terminal<T> {
                 self.target.idle()?;
                 return Ok(false);
             }
-            if !self.target.ready()? {
-                return Ok(false);
-            }
-            if let Some(chunk) = self.pending.pop_front() {
+            if let Some(units) = self.in_flight_utf16 {
                 self.last_check = DeliveryCheck::Submission;
-                self.receipt.attempting();
-                self.target.post(&chunk)?;
-                self.receipt.submitted(false);
-                self.progress.submitted_utf16 += chunk.encode_utf16().count();
-                if !self.pending.is_empty() {
-                    self.receipt.state = DeliveryState::PartiallySent;
+                let result = self.target.poll_submission();
+                self.observe_submission(result, units)?;
+            } else {
+                if !self.target.ready()? {
+                    return Ok(false);
+                }
+                if let Some(chunk) = self.pending.pop_front() {
+                    let chunk = if self.target.single_event() {
+                        let text = self.target.final_event_text(&chunk)?;
+                        self.progress.expected_utf16 = Some(text.encode_utf16().count());
+                        text
+                    } else {
+                        chunk
+                    };
+                    if !chunk.is_empty() {
+                        let result = self.target.start_submission(&chunk);
+                        self.observe_submission(result, chunk.encode_utf16().count())?;
+                    }
                 }
             }
-            if self.finalizing && self.pending.is_empty() {
+            if self.finalizing && !self.has_pending() {
                 self.end();
                 self.receipt.stopped = false;
                 return Ok(true);
@@ -1223,6 +1323,41 @@ impl<T: TerminalTarget> Terminal<T> {
         result
     }
 
+    fn observe_submission(
+        &mut self,
+        result: Result<bool, ReplacementFailure>,
+        units: usize,
+    ) -> Result<(), Failure> {
+        match result {
+            Ok(true) => {
+                self.last_check = DeliveryCheck::Submission;
+                self.in_flight_utf16 = None;
+                self.receipt.submitted(false);
+                self.progress.submitted_utf16 += units;
+                if !self.pending.is_empty() {
+                    self.receipt.state = DeliveryState::PartiallySent;
+                }
+            }
+            Ok(false) => {
+                self.last_check = DeliveryCheck::Submission;
+                self.in_flight_utf16 = Some(units);
+                self.receipt.attempting();
+            }
+            Err(ReplacementFailure::BeforeWrite(failure)) => {
+                if self.in_flight_utf16.take().is_some() {
+                    self.receipt.waiting();
+                }
+                return Err(failure);
+            }
+            Err(ReplacementFailure::Uncertain(failure)) => {
+                self.last_check = DeliveryCheck::Submission;
+                self.receipt.attempting();
+                return Err(failure);
+            }
+        }
+        Ok(())
+    }
+
     /// Cancellation discards unsent text; already posted terminal input stays.
     pub fn end(&mut self) {
         self.receipt.stop();
@@ -1233,6 +1368,7 @@ impl<T: TerminalTarget> Terminal<T> {
             self.progress.observed_prefix_utf16 = prefix;
         }
         self.pending.clear();
+        self.in_flight_utf16 = None;
         self.ended = true;
         self.target.end();
     }
