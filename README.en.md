@@ -25,7 +25,7 @@ macOS 13+ · Apple silicon<br>
 1. **Install.** Download the ZIP ending in `macos-arm64.zip`, `INSTALL.zh-CN.md`, and `SHA256SUMS.txt` from the same release. Follow the [release installation steps (Chinese)](docs/MACOS_UPDATES.md#安装-github-下载版) to verify the archive and signature. After installing, open `~/Applications/VoicePort.app`.
 2. **Choose a source.** The first-run check shows your transcription source. The default ChatGPT source uses `codex login`. For on-device recognition, install a speech model and select it in Transcription Sources.
 3. **Grant permissions.** Dictation needs microphone access. Automatic insertion also needs Accessibility access. Choose transcription-only mode if you want to review or copy the text manually.
-4. **Dictate one sentence.** Put the cursor in the target app’s text field. Press **Control + Option + Space** to start recording and press it again when you finish speaking. The menu bar panel shows the active source. The workbench lets you review or copy the result.
+4. **Dictate one sentence.** Put the cursor in the target app’s text field. Press **Control + Option + Space** and wait for the recording indicator (“正在录音”) before speaking. Press the shortcut again when you finish. The menu bar panel shows the active source. The workbench lets you review or copy the result.
 
 ### Platform support
 
