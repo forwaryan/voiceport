@@ -3,7 +3,7 @@
 **把一个 App 的语音转文字能力，带到另一个 App 的输入框。** 通过适配插件在文档、终端和聊天框里听写，文字可写回原光标。也可以选用本机模型或兼容 API。
 
 **[下载 macOS 开发预览](https://github.com/forwaryan/voiceport/releases/latest)**<br>
-适用于搭载 Apple 芯片、运行 macOS 13+ 的 Mac。<br>
+macOS 13+ · Apple 芯片<br>
 [快速开始](#快速开始) · [English](README.en.md)
 
 <sub>macOS 实机截图，点击查看大图。<a href="docs/images/README.md">截图来源与历史素材</a></sub>
