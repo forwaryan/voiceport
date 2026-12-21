@@ -15,10 +15,7 @@ README 页首的两张实机截图由用户提供，版本未注明。在窄屏�
 
 ### 听写插图
 
-[从语音到光标](voiceport-voice-to-cursor.webp) 用概念输入框展示录音与文字插入前后的变化。图中上下两行表示同一个输入框，示例时间出现在原光标处。
-
-- 通过本机 Magpie 0.1.6997 的 `generate_image` 工具显式请求 `codex/gpt-image-2.5`，回执显示 `Generated with codex/gpt-image-2`。前者是请求标识，后者是工具回报的名称。底层版本由服务端决定。只提交匿名文字提示。[Magpie 图像工具说明](https://github.com/yetone/magpie/blob/9c33839deedf131e96ec810f637cb3cfd61b1e6d/site/public/docs/zh/images.html#L196)
-- 原始 PNG 为 1672 × 941、376,018 字节。本地裁去透明留边、调整输入框色调并排入示例文字和光标，导出 840 × 170 的透明 WebP（quality 90，25,168 字节）。中英文 README 分别提供对应的替代文本。
+[从语音到光标](voiceport-voice-to-cursor.webp) 是听写回填示意图。上下两行表示同一个概念输入框，示例时间出现在原光标处。图为 840 × 170 的透明 WebP，示例文字和光标由本地排版。
 
 ### 发行版演示及相关素材
 
