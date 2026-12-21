@@ -2,11 +2,7 @@
 
 **Use one app’s speech-to-text in another app’s text field.** Dictate into a document, terminal, or chat through an adapter, and have VoicePort try to insert the text at the original cursor. You can also use an on-device model or a compatible API.
 
-**[Download the macOS preview](https://github.com/forwaryan/voiceport/releases/latest)**<br>
-macOS 13+ · Apple silicon<br>
 [Quick start](#quick-start) · [简体中文](README.md)
-
-<sub>macOS screenshots. Click either image to view it at full size. <a href="docs/images/README.md">Screenshot sources and archive</a></sub>
 
 <table>
   <thead>
