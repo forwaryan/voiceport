@@ -29,9 +29,9 @@
 
 ## 听写如何工作
 
-<img src="docs/images/voiceport-voice-to-cursor.webp" alt="语音气泡通过箭头指向一段文字和它末尾的插入光标。" width="680">
+<img src="docs/images/voiceport-voice-to-cursor.webp" alt="上方输入框显示录音提示和原光标。下方是同一个输入框，听写出的 10:30 已插入原光标位置。" width="420">
 
-<sub>听写流程示意，Magpie 绘制。</sub>
+<sub>Magpie 绘制的概念界面示意。</sub>
 
 自动输入开启时，VoicePort 会尝试把文字写回本轮开始时的输入位置。切换目标、移动光标或编辑文字可能停止后续写入。看到「已提交」时，先查看原输入框是否收到文字，再决定要不要手动粘贴。「听写结果」保留可复制的正文。输入到终端或聊天框后，由你检查并执行或发送。
 

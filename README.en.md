@@ -29,9 +29,9 @@ Connect a speech-to-text app or service through an adapter, then use it to dicta
 
 ## How dictation works
 
-<img src="docs/images/voiceport-voice-to-cursor.webp" alt="A speech bubble points to lines of text with an insertion cursor at the end." width="680">
+<img src="docs/images/voiceport-voice-to-cursor.webp" alt="The upper field shows a recording indicator and the original cursor. The lower field shows the same field with the dictated time, 10:30, inserted at that cursor." width="420">
 
-<sub>Dictation illustration generated with Magpie.</sub>
+<sub>Conceptual interface illustration made with Magpie.</sub>
 
 With automatic insertion on, VoicePort attempts to write into the field where you started the recording. Switching targets, moving the cursor, or editing can stop further insertion. If the status says the input was submitted, check the original field before pasting manually. The dictation result remains available to copy. You decide when to run a command or send a message.
 
