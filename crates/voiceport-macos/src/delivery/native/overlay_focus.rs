@@ -179,7 +179,8 @@ impl ShortcutFocus {
         }
         self.geometry.set(Geometry::default());
         let deadline = read_deadline();
-        match current_focus(self.watch.pid.get(), deadline) {
+        let bound_window = self.watch.window.get().filter(|_| self.pinned());
+        match current_focus(self.watch.pid.get(), deadline, bound_window) {
             Ok((field, window)) => self.compare(field, window, deadline, display, mark),
             Err(failure) => self.lose_focus(failure),
         }
@@ -327,7 +328,7 @@ impl DismissalWatch {
             return;
         }
         let deadline = read_deadline();
-        let Ok((field, window)) = current_focus(self.pid.get(), deadline) else {
+        let Ok((field, window)) = current_focus(self.pid.get(), deadline, None) else {
             self.lost.set(true);
             return;
         };
@@ -361,13 +362,11 @@ impl DismissalWatch {
 fn current_focus(
     pid: i32,
     deadline: Instant,
+    bound_window: Option<&OwnedCf>,
 ) -> Result<(Option<OwnedCf>, Option<OwnedCf>), Failure> {
     #[cfg(test)]
     if acceptance_fixture::active() {
-        return Ok((
-            application_element(pid, "AXFocusedUIElement").ok(),
-            application_window(pid).ok(),
-        ));
+        return sample_focus(deadline, bound_window, |key| application_element(pid, key));
     }
     let Some(front) = NSWorkspace::sharedWorkspace().frontmostApplication() else {
         return Ok((None, None));
@@ -384,9 +383,39 @@ fn current_focus(
     let Some(app) = OwnedCf::new(unsafe { AXUIElementCreateApplication(pid) }) else {
         return Ok((None, None));
     };
-    let field = element(&app, "AXFocusedUIElement", deadline);
-    let window = element(&app, "AXFocusedWindow", deadline);
-    Ok((field, window))
+    sample_focus(deadline, bound_window, |key| {
+        let value = bounded_attribute(&app, key, deadline)
+            .ok_or(Failure::Focus)?
+            .map_err(|status| application_attribute_error(key, status))?;
+        if unsafe { CFGetTypeID(value.0) != AXUIElementGetTypeID() } {
+            return Err(Failure::Focus);
+        }
+        Ok(value)
+    })
+}
+
+fn sample_focus(
+    deadline: Instant,
+    bound_window: Option<&OwnedCf>,
+    read: impl Fn(&str) -> Result<OwnedCf, Failure>,
+) -> Result<(Option<OwnedCf>, Option<OwnedCf>), Failure> {
+    let direct = read("AXFocusedUIElement");
+    let window = read("AXFocusedWindow").ok();
+    // Capture can identify a unique focused descendant when the application
+    // omits its focused element. Recheck that representation only for an
+    // already-bound field in its original window, within the HUD budget.
+    if let Err(failure) = direct
+        && clipboard::missing_focus(failure)
+        && let (Some(original), Some(current)) = (bound_window, window.as_ref())
+        && unsafe { CFEqual(original.0, current.0) != 0 }
+    {
+        let descendant = focus::observe_descendant(current, deadline, || read("AXFocusedWindow"));
+        if matches!(descendant, Err(Failure::FocusElementChanged)) {
+            return Err(Failure::FocusElementChanged);
+        }
+        return Ok((descendant.ok().flatten(), window));
+    }
+    Ok((direct.ok(), window))
 }
 
 #[test]

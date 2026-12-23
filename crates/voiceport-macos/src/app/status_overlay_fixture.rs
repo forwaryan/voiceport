@@ -916,6 +916,7 @@ impl Inspection {
                     _ => None,
                 },
                 focus: None,
+                focus_guard: false,
             },
             true,
             || {

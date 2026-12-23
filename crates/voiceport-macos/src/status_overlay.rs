@@ -104,6 +104,7 @@ impl TargetHint {
 pub(crate) struct Snapshot {
     pub hint: Option<TargetHint>,
     pub focus: Option<crate::delivery::Geometry>,
+    pub focus_guard: bool,
     pub generation: u64,
     pub stage: Option<Stage>,
     pub origin_pid: Option<i32>,
@@ -141,6 +142,7 @@ impl Snapshot {
             origin_pid,
             hint: None,
             focus: None,
+            focus_guard: false,
         }
     }
 }

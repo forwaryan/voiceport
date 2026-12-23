@@ -90,10 +90,12 @@ impl Overlay {
             self.notice_pointer = None;
         }
         let Some(stage) = self.visibility.observe(snapshot, enabled) else {
-            return self.hide_for(if enabled {
-                OverlayHideReason::NoStage
-            } else {
+            return self.hide_for(if !enabled {
                 OverlayHideReason::Disabled
+            } else if snapshot.focus_guard {
+                OverlayHideReason::FocusGuard
+            } else {
+                OverlayHideReason::NoStage
             });
         };
         if snapshot.stage != Some(stage) {

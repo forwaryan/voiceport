@@ -242,6 +242,24 @@ fn binding_retry(
     assert_eq!(hidden[0]["reason"], "disabled");
     assert_eq!(hidden[0]["recording"], true);
     assert!(rows.iter().all(|row| row["event"] != "stop_requested"));
+    owner.with_controller(|c| {
+        use crate::app::status_overlay::Overlay;
+        use voiceport_control::trace::OverlayHideReason;
+
+        let mut overlay = Overlay::default();
+        let mut snapshot = c.overlay_snapshot();
+        overlay.fixture_assume_presented(snapshot);
+        snapshot.stage = None;
+        snapshot.focus_guard = true;
+        let mtm = MainThreadMarker::new().unwrap();
+        let hide = |overlay: &mut Overlay| {
+            overlay.update(mtm, snapshot, true, || {
+                panic!("hidden overlay sampled audio")
+            })
+        };
+        assert_eq!(hide(&mut overlay), Some(OverlayHideReason::FocusGuard));
+        assert_eq!(hide(&mut overlay), None);
+    });
     // The fixture freezes its periodic PCM at open; inject fresh PCM into
     // the live tap at the rate of fixture device 2 instead of changing it.
     for _ in 0..4 {
