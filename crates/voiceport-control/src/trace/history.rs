@@ -52,9 +52,11 @@ pub fn dictation(records: &[Record]) -> Vec<Entry> {
     for (position, record) in records.iter().enumerate() {
         if matches!(
             record.evidence,
-            Evidence::Operation(Event::OverlayHidden { .. })
+            Evidence::Operation(
+                Event::OverlayHidden { .. } | Event::ClipboardTargetCaptured { .. }
+            )
         ) {
-            continue; // A presentation edge is not an operation stage or outcome.
+            continue; // Supplementary evidence does not change the operation stage or outcome.
         }
         let slot = *index.entry(record.attempt).or_insert_with(|| {
             entries.push((
@@ -106,7 +108,7 @@ fn apply_dictation_event(entry: &mut Entry, event: Event) {
                 entry.started_unix_ms = unix_ms;
             }
         }
-        Event::OverlayHidden { .. } => {} // Presentation does not change the operation outcome.
+        Event::OverlayHidden { .. } | Event::ClipboardTargetCaptured { .. } => {}
         Event::StopRequested { .. } => {
             entry.stage = "stop_requested";
             entry.outcome = "stopping";

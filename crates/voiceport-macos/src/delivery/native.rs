@@ -670,7 +670,7 @@ impl Preparation for FocusPreparation {
                 return clipboard::ClipboardTarget::capture(
                     self.pid,
                     self.bundle.clone(),
-                    None,
+                    Err(failure),
                     self.monitor.take().ok_or(Failure::Monitor)?,
                     None,
                 )
@@ -827,7 +827,7 @@ fn capture_focus(
             return Err(failure);
         }
         Err(failure) if wechat_window_fallback(&bundle, failure) => {
-            return clipboard::ClipboardTarget::capture(pid, bundle, None, monitor, None)
+            return clipboard::ClipboardTarget::capture(pid, bundle, Err(failure), monitor, None)
                 .map(|target| Captured::ClipboardPaste(Box::new(target)));
         }
         Err(Failure::FocusRead(AX_NO_VALUE)) => {
@@ -837,7 +837,7 @@ fn capture_focus(
         Err(failure)
             if generic_clipboard_fallback(&bundle) && clipboard::missing_focus(failure) =>
         {
-            return clipboard::ClipboardTarget::capture(pid, bundle, None, monitor, None)
+            return clipboard::ClipboardTarget::capture(pid, bundle, Err(failure), monitor, None)
                 .map(|target| Captured::ClipboardPaste(Box::new(target)));
         }
         Err(failure) => return Err(failure),
@@ -979,14 +979,8 @@ fn captured_target(
         && generic_clipboard_fallback(&bundle)
         && clipboard::needs_compatibility(&element, monitor.shortcut.as_deref())?
     {
-        return clipboard::ClipboardTarget::capture(
-            pid,
-            bundle,
-            Some(element),
-            monitor,
-            menu_focus,
-        )
-        .map(|target| Captured::ClipboardPaste(Box::new(target)));
+        return clipboard::ClipboardTarget::capture(pid, bundle, Ok(element), monitor, menu_focus)
+            .map(|target| Captured::ClipboardPaste(Box::new(target)));
     }
     let terminal_window = (field == OrcaField::Terminal)
         .then(|| application_window(pid).ok())

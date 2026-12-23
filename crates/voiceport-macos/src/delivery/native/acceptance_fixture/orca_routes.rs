@@ -73,6 +73,10 @@ impl Fixture {
         STATE.with_borrow_mut(|s| s.as_mut().unwrap().focus = if visible { COMPOSER } else { 0 });
     }
 
+    pub(crate) fn expose_focus_as_descendant(&self) {
+        STATE.with_borrow_mut(|s| s.as_mut().unwrap().descendant_focus = true);
+    }
+
     pub(crate) fn begin_shortcut(
         &self,
         delivery: &mut Delivery,
@@ -258,7 +262,7 @@ impl Fixture {
                             let target = clipboard::ClipboardTarget::capture(
                                 pid,
                                 bundle().into(),
-                                None,
+                                Err(Failure::FocusRead(AX_UNSUPPORTED)),
                                 monitor,
                                 None,
                             )?;
@@ -2044,6 +2048,21 @@ impl Fixture {
     pub(crate) fn compatible_receiver() -> Self {
         let fixture = Self::field("兼容框", "AXGroup", false, true);
         STATE.with_borrow_mut(|s| s.as_mut().unwrap().bundle = "com.example.Editor");
+        fixture
+    }
+
+    pub(crate) fn wechat_receiver() -> Self {
+        let fixture = Self::field("兼容框", "AXGroup", false, true);
+        STATE.with_borrow_mut(|slot| {
+            let state = slot.as_mut().unwrap();
+            state.bundle = WECHAT;
+            state.missing_focus = AX_NO_VALUE;
+            state.text = "A|B".into();
+            state.selection = TextRange {
+                location: 1,
+                length: 1,
+            };
+        });
         fixture
     }
 
