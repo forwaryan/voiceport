@@ -1,6 +1,6 @@
 # VoicePort
 
-**Use one app’s speech-to-text in another app’s text field.** Dictate into a document, terminal, or chat through an adapter, and have VoicePort try to insert the text at the original cursor. You can also use an on-device model or a compatible API.
+**Use one app’s speech-to-text in another app’s text field.** Press a shortcut to dictate into a document, terminal, or chat. VoicePort tries to insert the text at the original cursor.
 
 [Quick start](#quick-start) · [简体中文](README.md)
 
@@ -10,90 +10,65 @@
   </thead>
   <tbody>
     <tr>
-      <td align="center" valign="top"><a href="docs/images/voiceport-quick-panel-preview-macos.webp"><img src="docs/images/voiceport-quick-panel-preview-macos.webp" alt="The VoicePort quick panel in Chinese shows automatic insertion enabled, ChatGPT as the selected source, and the shortcut to start or stop dictation." width="340"></a></td>
-      <td align="center" valign="top"><a href="docs/images/voiceport-speech-models-macos.png"><img src="docs/images/voiceport-speech-models-macos.png" alt="The speech models window in Chinese shows on-device models, a language filter, and controls to import or download models such as Whisper and SenseVoice." width="340"></a></td>
+      <td align="center" valign="top"><a href="docs/images/voiceport-v0.3.50-quick-panel-macos.webp"><img src="docs/images/voiceport-v0.3.50-quick-panel-macos.webp" alt="macOS Quick Panel in Chinese: start dictation, switch sources, or open the full app." width="340"></a></td>
+      <td align="center" valign="top"><a href="docs/images/voiceport-v0.3.50-speech-models-macos.webp"><img src="docs/images/voiceport-v0.3.50-speech-models-macos.webp" alt="macOS Speech Models window in Chinese: filter by language or preview mode, see the Whisper Tiny recommendation, and import or download a model." width="340"></a></td>
     </tr>
   </tbody>
 </table>
 
 ## Quick start
 
-1. **Install.** Download the ZIP ending in `macos-arm64.zip`, `INSTALL.zh-CN.md`, and `SHA256SUMS.txt` from the same release. Follow the [release installation steps (Chinese)](docs/MACOS_UPDATES.md#安装-github-下载版) to verify the archive and signature. After installing, open `~/Applications/VoicePort.app`.
-2. **Choose a source.** See the current source in the [first-run check (“首次使用与自检”)](docs/USAGE.md#首次使用与自检).
+**Apple silicon Macs · macOS 13+** (self-signed development preview; not notarized by Apple).
 
-   <p><a href="docs/images/voiceport-dictation-source-choice-en.webp"><img src="docs/images/voiceport-dictation-source-choice-en.webp" alt="A person says ‘Meeting at 3 pm,’ and the same words appear in the text field. Top: audio uploads to ChatGPT after recording. Bottom: audio stays on the Mac and is transcribed there." width="460"></a><br><sub>One phrase, two dictation routes (illustration)</sub></p>
+1. **Install.** Get the macOS arm64 ZIP and matching files from [Releases](https://github.com/forwaryan/voiceport/releases/latest). [Verify and install the bundle](docs/MACOS_UPDATES.md#安装-github-下载版), then open `~/Applications/VoicePort.app`.
+2. **Choose a source.** ChatGPT uploads audio after recording. [On-device transcription](#transcription-sources) keeps audio on your Mac. [Check your source](docs/USAGE.md#首次使用与自检).
 
-   - **ChatGPT (default):** Reuse your ChatGPT sign-in from Codex, or run `codex login`. VoicePort uploads the audio to ChatGPT after you stop recording.
-   - **On-device model:** On Apple silicon, download a model and its engine in Speech Models (“语音模型…”), then select it in Transcription Sources (“转写来源”). Downloads need internet access. Transcription runs offline on your Mac, with no account required.
-3. **Grant permissions.** Dictation needs microphone access. Automatic insertion also needs Accessibility access. Choose transcription-only mode if you want to review or copy the text manually.
-4. **Dictate one sentence.** Put the cursor in the target app’s text field. Press **Control + Option + Space** and wait for the recording indicator (“正在录音”) before speaking. Press the shortcut again when you finish. The menu bar panel shows the active source. The workbench lets you review or copy the result.
+   <table>
+     <thead><tr><th scope="col">ChatGPT cloud</th><th scope="col">On-device Mac</th></tr></thead>
+     <tbody><tr>
+       <td align="center"><a href="docs/images/voiceport-dictation-source-chatgpt-en.webp"><img src="docs/images/voiceport-dictation-source-chatgpt-en.webp" alt="Cloud transcription illustration: say ‘Meeting at 3 pm,’ upload the audio after recording, and get the words back in the text field." width="220"></a></td>
+       <td align="center"><a href="docs/images/voiceport-dictation-source-on-device-en.webp"><img src="docs/images/voiceport-dictation-source-on-device-en.webp" alt="On-device transcription illustration: the Mac turns ‘Meeting at 3 pm’ into text without sending the audio away." width="220"></a></td>
+     </tr></tbody>
+   </table>
 
-### Platform support
+3. **Grant permissions.** Allow microphone access. Automatic insertion also needs Accessibility access; transcription-only mode skips it.
+4. **Try a sentence.** Focus a text field and press **Control + Option + Space**. Wait for “正在录音” (recording) before speaking. Press again to stop. Review or copy the text in Dictation Results.
 
-- **Apple silicon Mac.** The development preview supports macOS 13+ and is self-signed with VoicePort Local Signing. It has no Apple notarization.
-- **Intel Mac.** Builds and runtime behavior still need verification.
-- **Windows x64.** The source includes a tray UI and a global dictation shortcut. CI covers compilation, linking, and offline tests. Desktop operation, microphone capture, and cross-app insertion still need verification. A Windows download is unavailable.
-
-## How dictation works
-
-With automatic insertion on, VoicePort attempts to place the transcript where you started recording.
-
-<p><img src="docs/images/voiceport-voice-to-cursor.webp" alt="Illustration of dictation insertion. The upper field shows the recording indicator and original cursor. In the same field below, the dictated time, 10:30, has been added at that cursor." width="420"><br><sub>Dictation insertion illustration</sub></p>
-
-- **If the input position changes.** Switching targets, moving the cursor, or editing can stop further insertion.
-- **After recording.** If the status says the input was submitted, check the original field before pasting manually. The result remains available to copy. Review the inserted text before running a command or sending a message.
+**Other platforms:** Intel Mac builds and runtime are unverified. [Windows x64](docs/WINDOWS.md) has a tray and global shortcut in source, with CI for compilation, linking, and offline tests. Desktop use, microphone capture, and cross-app insertion are unverified; no download is available.
 
 ## Transcription sources
 
-Each recording uses one selected source. That choice determines whether transcription runs offline and where the audio goes. Check availability and the audio destination in Transcription Sources before switching.
+- **ChatGPT (default):** Reuse your ChatGPT sign-in from Codex or run `codex login`.
+- **On-device model:** On Apple silicon, go online to download a model and its engine in Speech Models (“语音模型…”), then select it in Transcription Sources (“转写来源”). Transcription runs offline, with no account needed.
 
-- **On-device models.** Download or import SenseVoice, Whisper, or another supported model. Recognition runs on the Mac. Filter models by language or preview mode. Some models offer a streaming text preview.
-- **ChatGPT.** The default source uses your Codex ChatGPT sign-in and sends audio to the ChatGPT transcription endpoint after recording. The optional on-device text preview uses macOS Speech Recognition permission.
-- **Compatible HTTP API.** In the add-source menu, choose the option to connect a transcription API. Select GPT Transcribe or enter a compatible service’s transcription address, model, and required key. VoicePort sends audio to that endpoint. The service decides how it processes, retains, or forwards the audio.
-- **App or service plugin.** VoicePort hands the recording to a local adapter. That program may forward audio to the app or service it calls.
+You can also [connect a compatible HTTP API](docs/USAGE.md#来源管理与测试). Audio goes to the endpoint you configure.
 
-### Connect an app with a plugin
+## Connect an app with a plugin
 
-A plugin calls an app or service’s existing speech-to-text capability. Each source saves a plugin and the settings it needs. You can use the same source to dictate into different apps.
+Reuse the speech-to-text capability of an app or service you already use. A local adapter receives the recording and may forward it to that app or service.
 
-<a href="docs/images/voiceport-app-bridge.svg"><img src="docs/images/voiceport-app-bridge.svg" alt="VoicePort passes recorded audio through an adapter plugin to the selected source app or service. Text returns through the adapter and can be inserted into the original text field." width="580"></a>
+<a href="docs/images/voiceport-app-bridge.svg"><img src="docs/images/voiceport-app-bridge.svg" alt="VoicePort sends audio through an adapter plugin to the source app or service. The transcript returns and can be inserted into the original field." width="580"></a>
 
-- **Install an adapter.** Install the adapter program and import its local JSON manifest from the add-source menu. Review the program and arguments, then configure, enable, and select the source. The program runs with your user permissions when transcribing.
-- **Try QQ SmartPtt.** The experimental adapter was tested with a separate QQ instance and synthetic speech. It requires the bridge, a QQ sign-in, and network access. WeChat can be a target for text input. Its speech recognition is currently unavailable as a source. [QQ bridge setup (Chinese)](scripts/qq_bridge/README.md)
-- **Write an adapter.** External v1 plugins exchange JSONL over a local program’s stdin and stdout. After recording, VoicePort hands the program WAV audio, the language, and the source settings, then reads the returned text. [Plugin protocol](docs/TRANSCRIPTION_PLUGINS.md)
+After installing an adapter, [import its manifest and select it as a source](docs/TRANSCRIPTION_PLUGINS.md#使用). The [experimental QQ SmartPtt bridge](scripts/qq_bridge/README.md) needs bridge setup, QQ sign-in, and internet access. WeChat is a text target, not a speech source.
 
-## Workbench and settings
+## How dictation works
 
-- **Audio files.** Transcribe WAV, M4A, and MP3 files and export TXT or Markdown. With an on-device model, you can select up to 16 files at once and retry individual failures.
-- **Dictation settings.** Choose a microphone, customize your shortcut, or use hold-to-talk. The dictionary can replace terms, and app-specific output rules can apply a saved dictation profile.
-- **Dictation history.** Eligible final transcripts stay on the Mac. Search by app, text, or delivery status, and clear the history when needed.
+With automatic insertion on, VoicePort tries to put the text where your cursor was when dictation started, as illustrated below.
 
-## CLI and integration
+<a href="docs/images/voiceport-voice-to-middle-cursor-en.webp"><img src="docs/images/voiceport-voice-to-middle-cursor-en.webp" alt="Mid-sentence insertion illustration: place the cursor after ‘Meet at’, then say ‘3 pm’. The result is ‘Meet at 3 pm in Room 4.’ with the original words still in place." width="520"></a>
 
-The macOS bundle includes the matching CLI. `status` queries the running app. `skills get` reads the bundled guides offline.
+Switching apps, moving the cursor, or editing can stop insertion. If VoicePort says the text was submitted, check the original field before pasting manually. [Automatic insertion and recovery](docs/USAGE.md#自动输入与恢复)
 
-```bash
-voiceport="$HOME/Applications/VoicePort.app/Contents/MacOS/voiceport"
-"$voiceport" --json status
-"$voiceport" skills get plugins
-```
+## Find and copy a transcript
 
-On an Apple silicon Mac with Whisper Tiny and its recognition engine installed, transcribe an existing recording offline. The app can be closed.
+Search local dictation history by app, text, or delivery status, then select a result to copy it. [Dictation history guide](docs/USAGE.md#最近听写)
 
-```bash
-"$voiceport" transcribe-local ./sample.wav --model orca:whisper-tiny --language en
-```
+<a href="docs/images/voiceport-v0.3.50-recent-dictation-en-macos.webp"><img src="docs/images/voiceport-v0.3.50-recent-dictation-en-macos.webp" alt="Recent Dictation window in Chinese, filtered to TextEdit, with an English sample transcript and a Copy button." width="560"></a>
 
-The `file` command group uses the running app to process audio files. `transcribe` uses ChatGPT. A dictation started from the CLI returns its result through the CLI. Automatic insertion is a GUI dictation feature.
+## More ways to use it
 
-[CLI command reference](docs/CLI.md)
+- **Transcribe a file:** Import WAV, M4A, or MP3 and export TXT or Markdown. [File transcription](docs/USAGE.md#转写音频文件)
+- **Customize dictation:** Change your shortcut, enable the dictionary, or set output rules by app. [Shortcuts](docs/USAGE.md#自定义快捷键) · [Dictionary and output](docs/DICTATION_WORKFLOWS.md)
+- **Transcribe from the terminal:** Use the CLI in the macOS bundle to check status or transcribe an existing recording. [CLI guide](docs/CLI.md)
 
-## Build from source
-
-On an Apple silicon Mac, install Rust 1.95, macOS Command Line Tools, and Python 3.11 or later. Follow the [packaging steps](docs/PACKAGING.md#packaging-and-product-correspondence) to build the app bundle, then install it with `scripts/install_app.py` from this repository. Before updating an existing install, finish any active task, quit the app from the menu bar, and verify the installation path and signing identity.
-
-## Contributing
-
-Contributions are welcome, including app adapters and input compatibility fixes. For an adapter, include how to invoke it, its runtime dependencies, and what you tested. For an input issue, include your OS version, target app, transcription source, and steps to reproduce. [Report an issue](https://github.com/forwaryan/voiceport/issues)
-
-VoicePort is available under the [MIT License](LICENSE).
+[Build from source](docs/PACKAGING.md#packaging-and-product-correspondence) · [Report an issue](https://github.com/forwaryan/voiceport/issues) · [MIT License](LICENSE)
