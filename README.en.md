@@ -19,7 +19,12 @@
 ## Quick start
 
 1. **Install.** Download the ZIP ending in `macos-arm64.zip`, `INSTALL.zh-CN.md`, and `SHA256SUMS.txt` from the same release. Follow the [release installation steps (Chinese)](docs/MACOS_UPDATES.md#安装-github-下载版) to verify the archive and signature. After installing, open `~/Applications/VoicePort.app`.
-2. **Choose a source.** The first-run check shows your transcription source. The default ChatGPT source uses `codex login`. For on-device recognition, install a speech model and select it in Transcription Sources.
+2. **Choose a source.** See the current source in the [first-run check (“首次使用与自检”)](docs/USAGE.md#首次使用与自检).
+
+   <p><a href="docs/images/voiceport-dictation-source-choice-en.webp"><img src="docs/images/voiceport-dictation-source-choice-en.webp" alt="A person says ‘Meeting at 3 pm,’ and the same words appear in the text field. Top: audio uploads to ChatGPT after recording. Bottom: audio stays on the Mac and is transcribed there." width="460"></a><br><sub>One phrase, two dictation routes (illustration)</sub></p>
+
+   - **ChatGPT (default):** Reuse your ChatGPT sign-in from Codex, or run `codex login`. VoicePort uploads the audio to ChatGPT after you stop recording.
+   - **On-device model:** On Apple silicon, download a model and its engine in Speech Models (“语音模型…”), then select it in Transcription Sources (“转写来源”). Downloads need internet access. Transcription runs offline on your Mac, with no account required.
 3. **Grant permissions.** Dictation needs microphone access. Automatic insertion also needs Accessibility access. Choose transcription-only mode if you want to review or copy the text manually.
 4. **Dictate one sentence.** Put the cursor in the target app’s text field. Press **Control + Option + Space** and wait for the recording indicator (“正在录音”) before speaking. Press the shortcut again when you finish. The menu bar panel shows the active source. The workbench lets you review or copy the result.
 

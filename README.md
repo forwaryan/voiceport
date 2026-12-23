@@ -19,7 +19,12 @@
 ## 快速开始
 
 1. **安装。** 从同一个发行标签下载文件名以 `macos-arm64.zip` 结尾的安装包、`INSTALL.zh-CN.md` 和 `SHA256SUMS.txt`。按[下载版安装步骤](docs/MACOS_UPDATES.md#安装-github-下载版)校验并验签，安装后打开 `~/Applications/VoicePort.app`。
-2. **选择来源。** 从「首次使用与自检」查看转写来源。默认 ChatGPT 来源沿用 `codex login`。要在设备上识别，先在「语音模型…」安装模型，再到「转写来源」选择它。
+2. **选择来源。** 在[「首次使用与自检」](docs/USAGE.md#首次使用与自检)查看当前来源。
+
+   <p><a href="docs/images/voiceport-dictation-source-choice.webp"><img src="docs/images/voiceport-dictation-source-choice.webp" alt="对着 Mac 说「下午三点开会」，输入框出现同一句话。上图是停录后上传音频到 ChatGPT 转写；下图是音频留在这台 Mac，由本机模型转写。" width="460"></a><br><sub>同一句话的两种听写路线（示意）</sub></p>
+
+   - **ChatGPT（默认）：** 沿用 Codex 里已有的 ChatGPT 登录，或运行 `codex login`。停录后，VoicePort 会上传音频到 ChatGPT 转写。
+   - **本机模型：** 在 Apple 芯片 Mac 上，从「语音模型…」下载模型和所需引擎，再到「转写来源」选用。下载需联网；转写在本机离线完成，无需账号。
 3. **授予权限。** 听写需要麦克风权限，自动输入还需要辅助功能权限。只想查看或复制结果时，可选「改为仅转写」。
 4. **试说一句。** 把光标放进目标 App 的输入框，按 **Control + Option + Space**，等看到「正在录音」再开口，说完再按一次。快捷面板显示当前来源，工作台的「听写结果」可核对和复制文字。
 
