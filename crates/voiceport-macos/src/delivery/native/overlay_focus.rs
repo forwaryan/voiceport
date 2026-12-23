@@ -179,8 +179,7 @@ impl ShortcutFocus {
         }
         self.geometry.set(Geometry::default());
         let deadline = read_deadline();
-        let bound_window = self.watch.window.get().filter(|_| self.pinned());
-        match current_focus(self.watch.pid.get(), deadline, bound_window) {
+        match self.watch.sample(deadline) {
             Ok((field, window)) => self.compare(field, window, deadline, display, mark),
             Err(failure) => self.lose_focus(failure),
         }
@@ -323,12 +322,17 @@ impl DismissalWatch {
         }
     }
 
+    fn sample(&self, deadline: Instant) -> Result<(Option<OwnedCf>, Option<OwnedCf>), Failure> {
+        let bound_window = self.window.get().filter(|_| self.field.get().is_some());
+        current_focus(self.pid.get(), deadline, bound_window)
+    }
+
     pub(crate) fn observe(&self, now: Instant, display: bool) {
         if !self.due(now) {
             return;
         }
         let deadline = read_deadline();
-        let Ok((field, window)) = current_focus(self.pid.get(), deadline, None) else {
+        let Ok((field, window)) = self.sample(deadline) else {
             self.lost.set(true);
             return;
         };

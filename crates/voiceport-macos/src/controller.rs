@@ -4297,14 +4297,17 @@ pub(crate) mod stop_failure_regression {
         }
     }
 
-    fn shortcut_terminal_hint() {
+    fn shortcut_terminal_hint(
+        refresh_dismissal: impl Fn(&Controller, crate::status_overlay::Snapshot),
+    ) {
         use crate::delivery::AcceptanceFixture;
         use crate::status_overlay::{CaptureStage, Stage, TargetHint, Visibility};
         use std::{cell::Cell, os::unix::fs::PermissionsExt, rc::Rc};
         use voiceport_control::{
             DeliveryState,
             trace::{
-                ClipboardBinding, ClipboardCapture, DeliveryCheck, DeliveryGuard, Evidence, Journal,
+                ClipboardBinding, ClipboardCapture, DeliveryCheck, DeliveryGuard, Evidence,
+                Journal, OverlayHideReason,
             },
         };
 
@@ -4335,6 +4338,7 @@ pub(crate) mod stop_failure_regression {
         ] {
             let clipboard = case.starts_with("clipboard");
             let descendant = case.starts_with("clipboard-descendant");
+            let selection_refused = case == "clipboard-descendant-selection";
             let wechat_window = case == "clipboard-wechat-window-late-field";
             let editor = case == "editor";
             let app = ApplicationTarget {
@@ -4416,13 +4420,14 @@ pub(crate) mod stop_failure_regression {
                 assert!(c.overlay_snapshot().focus_guard);
                 assert!(c.overlay_snapshot().stage.is_none());
             }
-            if case == "clipboard-descendant-selection" || wechat_window {
+            if selection_refused || wechat_window {
                 if wechat_window {
                     fixture.show_field(true);
                 } else {
                     AcceptanceFixture::select_first_character();
                 }
-                c.observe_shortcut_at(now + interval, || true);
+                now += interval;
+                c.observe_shortcut_at(now, || true);
                 assert_eq!(c.overlay_snapshot().hint, Some(TargetHint::Unavailable));
             }
             if matches!(case, "terminal" | "clipboard") {
@@ -4455,6 +4460,51 @@ pub(crate) mod stop_failure_regression {
             if descendant || wechat_window {
                 c.delivery.finish_preview();
                 c.observe_gui_delivery(false);
+            }
+            if selection_refused {
+                assert!(c.shortcut_focus.upgrade().is_none());
+                assert!(c.shortcut_watch.is_some());
+                let recording = Some(Stage::Capture(CaptureStage::Recording));
+                for (label, field_present) in [("same descendant", true), ("unknown focus", false)]
+                {
+                    fixture.show_field(field_present);
+                    now += interval;
+                    c.observe_shortcut_at(now, || true);
+                    let snapshot = c.overlay_snapshot();
+                    assert_eq!(snapshot.stage, recording, "{label}");
+                    assert!(!snapshot.focus_guard, "{label}");
+                }
+                let presented = c.overlay_snapshot();
+                fixture.change_focus();
+                now += interval;
+                c.observe_shortcut_at(now, || true);
+                let switched = c.overlay_snapshot();
+                assert!(
+                    switched.focus_guard,
+                    "passive watch: replacement descendant"
+                );
+                assert!(switched.stage.is_none());
+                refresh_dismissal(&c, presented);
+                let trace = journal
+                    .query(c.gui_traces.get(generation).unwrap().id())
+                    .unwrap();
+                let hides: Vec<_> = trace
+                    .events
+                    .iter()
+                    .filter_map(|record| match record.evidence {
+                        Evidence::Operation(TraceEvent::OverlayHidden { reason, recording }) => {
+                            Some((record.generation, reason, recording))
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(hides, [(generation, OverlayHideReason::FocusGuard, true)]);
+                println!(
+                    "shortcut-terminal-hint: passive watch logged one focus_guard while recording"
+                );
+                fixture.show_field(true);
+                c.observe_shortcut_at(now + interval, || true);
+                assert!(c.overlay_snapshot().stage.is_none());
             }
             assert!(c.state.transcribe());
             c.active = Some(ActiveJob {
@@ -6168,7 +6218,11 @@ pub(crate) mod stop_failure_regression {
         }
     }
 
-    pub(crate) fn run(case: &str, main_thread: MainThreadMarker) {
+    pub(crate) fn run(
+        case: &str,
+        main_thread: MainThreadMarker,
+        refresh_dismissal: impl Fn(&Controller, crate::status_overlay::Snapshot),
+    ) {
         assert!(MainThreadMarker::new().is_some());
         match case {
             "zero" | "stop-first" | "poll-first" => local_failure(case),
@@ -6181,7 +6235,7 @@ pub(crate) mod stop_failure_regression {
             "orca-guarded-draft" => crate::delivery::AcceptanceFixture::verify_guarded_draft(),
             "orca-guarded-draft-pty" => crate::delivery::AcceptanceFixture::guarded_draft_pty(),
             "orca-long-dictation" => long_dictation(),
-            "shortcut-terminal-hint" => shortcut_terminal_hint(),
+            "shortcut-terminal-hint" => shortcut_terminal_hint(refresh_dismissal),
             "acceptance-start-stop" => {
                 for case in [
                     "stop-and-feedback",

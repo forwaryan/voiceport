@@ -1,5 +1,6 @@
 //! Non-interactive AppKit HUD; no text, app name or device metadata crosses into it.
 use crate::{
+    controller::Controller,
     delivery::OverlayFocus,
     status_overlay::{CaptureStage, Snapshot, Stage, TargetHint, Visibility},
 };
@@ -56,16 +57,16 @@ pub(super) struct Overlay {
 }
 
 impl Overlay {
-    pub(super) fn update(
-        &mut self,
-        mtm: MainThreadMarker,
-        snapshot: Snapshot,
-        enabled: bool,
-        capture_level: impl FnOnce() -> Option<u8>,
-    ) -> Option<OverlayHideReason> {
-        self.update_with_motion(mtm, snapshot, enabled, capture_level, || {
-            NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion()
-        })
+    pub(super) fn refresh(&mut self, mtm: MainThreadMarker, c: &Controller, enabled: bool) {
+        if let Some(reason) = self.update_with_motion(
+            mtm,
+            c.overlay_snapshot(),
+            enabled,
+            || c.capture_level(),
+            || NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion(),
+        ) {
+            c.trace_overlay_hidden(reason);
+        }
     }
 
     fn update_with_motion(
@@ -230,7 +231,7 @@ impl Overlay {
         self.hide();
     }
 
-    #[cfg(debug_assertions)]
+    #[cfg(any(test, debug_assertions))]
     pub(super) fn fixture_assume_presented(&mut self, snapshot: Snapshot) {
         // Exercise the real refresh-to-hide path without ordering a native window.
         assert!(self.panel.is_none());

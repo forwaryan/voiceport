@@ -162,7 +162,12 @@ fn main() {
     };
     for case in cases {
         objc2::rc::autoreleasepool(|_| {
-            controller::stop_failure_regression::run(case, main_thread);
+            controller::stop_failure_regression::run(case, main_thread, |c, presented| {
+                let mut overlay = status_overlay_panel::Overlay::default();
+                overlay.fixture_assume_presented(presented);
+                overlay.refresh(main_thread, c, true);
+                overlay.refresh(main_thread, c, true);
+            });
             if case == "gui-delivery" {
                 status_overlay_panel::fixture::verify_read_only_refresh();
             }
