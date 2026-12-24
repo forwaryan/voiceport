@@ -390,7 +390,7 @@ impl Delegate {
         let (view, preview, _run_preview) = self.dictionary_editor(&preferences);
         let alert = self.workflow_alert(
             "个人词典与输出",
-            "每行用 → 分隔，例如 北经 → 北京。预览只处理样例，草稿保存后才用于听写。导出读取已保存规则。",
+            "每行用 → 分隔，例如 北经 → 北京。预览只在本机处理样例。保存后，词典和输出规则在本机处理最终转写结果。导出读取已保存规则。",
             &["保存并应用", "导入到草稿…", "导出已保存…", "取消"],
         );
         alert.setAccessoryView(Some(&view));
