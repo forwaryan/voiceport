@@ -53,6 +53,7 @@ use model::{
 const RETAINED: &str = "无法确认原输入框支持安全写入，文字保留在面板。";
 const PASTE_REQUESTED: &str = "已请求原输入位置粘贴，请检查输入框；最终文字已复制。";
 pub(crate) const PASTE_RECORDING: &str = "兼容听写中，请保持原输入位置。";
+
 const PREPARING: &str = "正在准备原输入框，请保持当前输入位置。";
 
 pub(crate) const KEYBOARD_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(15);
@@ -220,7 +221,7 @@ impl Delivery {
         self.begin_with_capture(|| Ok(native::Captured::Ordinary(target)))
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, debug_assertions))]
     pub(crate) fn begin_fixture_terminal(
         &mut self,
         target: Box<dyn TerminalTarget>,
@@ -664,15 +665,12 @@ impl Delivery {
                             "正在准备向原 Orca 终端投递文字，请等待完成后检查并自行发送。"
                                 .to_owned()
                         } else {
-                            "已向原 Orca 终端输入文字，请检查后自行发送。".to_owned()
+                            self.final_status()
                         }
                     }
                     Err(failure) => {
                         self.failure = Some(failure);
-                        format!(
-                            "{} 终端保留已输入文字；无法安全改写的最终校正结果留在面板。",
-                            failure.message()
-                        )
+                        failure.message()
                     }
                 }
             }
@@ -853,10 +851,7 @@ impl Delivery {
             Err(failure) => {
                 self.failure = Some(failure);
                 self.session = None;
-                Some(format!(
-                    "{} 终端保留已输入文字；未输入的结果留在面板。",
-                    failure.message()
-                ))
+                Some(failure.message())
             }
         }
     }
@@ -1218,7 +1213,7 @@ mod preparation_tests {
             fn ready(&mut self) -> Result<bool, Failure> {
                 Ok(self.0.borrow().ready)
             }
-            fn paste(&mut self) -> Result<(), Failure> {
+            fn paste(&mut self) -> Result<(), model::ReplacementFailure> {
                 self.0.borrow_mut().pastes += 1;
                 Ok(())
             }

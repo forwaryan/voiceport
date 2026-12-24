@@ -1,5 +1,5 @@
 //! Content-free presentation and action policy for the current GUI result.
-use crate::lifecycle::Phase;
+use crate::{lifecycle::Phase, writeback::WritebackOutcome};
 use std::cell::Cell;
 use voiceport_control::{
     DeliveryState, DictationBlockReason, GuiDictationReceipt, TranscriptionState,
@@ -10,7 +10,6 @@ pub(super) enum Outcome {
     NotSent,
     WaitingForInput,
     WaitingForReadback,
-    Submitted,
     Partial,
     Uncertain,
     Confirmed,
@@ -23,6 +22,8 @@ pub(super) struct Presentation {
     pub(super) status: &'static str,
     pub(super) next: &'static str,
     pub(super) reason: Option<&'static str>,
+    pub(super) writeback_recovery: bool,
+    pub(super) history_status: Option<&'static str>,
     settled: bool,
 }
 
@@ -48,6 +49,8 @@ impl Presentation {
                 status: "不完整 · 仅供查看或复制",
                 next: "原输入框可能已有实时文字，请先检查。",
                 reason: None,
+                writeback_recovery: false,
+                history_status: None,
                 settled: phase == Phase::Ready,
             });
         }
@@ -56,63 +59,51 @@ impl Presentation {
         let retried = receipt.session != generation
             || receipt.block_reason == Some(DictationBlockReason::RetryPanelOnly);
         let delivery = receipt.delivery;
+        let writeback = WritebackOutcome::settled(delivery, receipt.failure_stage.is_some());
         let outcome = if retried {
             Outcome::NotSent
-        } else {
+        } else if phase == Phase::Delivering && !delivery.stopped {
             match delivery.state {
-                DeliveryState::NotSent | DeliveryState::Waiting
-                    if delivery.submitted_operations > 0 =>
-                {
+                DeliveryState::AwaitingConfirmation => Outcome::WaitingForReadback,
+                DeliveryState::PartiallySent if writeback == WritebackOutcome::Partial => {
                     Outcome::Partial
                 }
-                DeliveryState::NotSent => Outcome::NotSent,
-                DeliveryState::Waiting if delivery.stopped => Outcome::NotSent,
-                DeliveryState::Waiting => Outcome::WaitingForInput,
-                DeliveryState::AwaitingConfirmation
-                    if phase == Phase::Delivering && !delivery.stopped =>
-                {
-                    Outcome::WaitingForReadback
-                }
-                DeliveryState::Submitted => Outcome::Submitted,
-                DeliveryState::PartiallySent => Outcome::Partial,
-                DeliveryState::AwaitingConfirmation | DeliveryState::Uncertain => {
-                    Outcome::Uncertain
-                }
-                DeliveryState::Confirmed
-                    if delivery.submitted_operations == 0
-                        || delivery.confirmed_operations != delivery.submitted_operations =>
-                {
-                    Outcome::Uncertain
-                }
-                DeliveryState::Confirmed
-                    if !delivery.stopped && receipt.failure_stage.is_none() =>
-                {
-                    Outcome::Confirmed
-                }
-                DeliveryState::Confirmed => Outcome::Partial,
+                _ => Outcome::WaitingForInput,
+            }
+        } else {
+            match writeback {
+                WritebackOutcome::NotWritten => Outcome::NotSent,
+                WritebackOutcome::Partial => Outcome::Partial,
+                WritebackOutcome::Uncertain => Outcome::Uncertain,
+                WritebackOutcome::Written => Outcome::Confirmed,
             }
         };
+        let writeback_recovery = phase == Phase::Ready
+            && WritebackOutcome::for_gui(receipt)
+                .is_some_and(|outcome| outcome != WritebackOutcome::Written);
         let (status, next) = match outcome {
             Outcome::NotSent if retried => (
                 "本次重试未输入",
                 "先检查原输入框是否有上次的文字，再决定是否复制和粘贴。",
             ),
-            Outcome::NotSent => ("未输入", "可查看并复制文字，再到可编辑处手动粘贴。"),
+            Outcome::NotSent => (
+                if receipt.automatic {
+                    writeback.title()
+                } else {
+                    "未输入"
+                },
+                "可查看并复制文字，再到可编辑处手动粘贴。",
+            ),
             Outcome::WaitingForInput => ("等待输入", "请等待本次输入完成，暂勿手动粘贴。"),
             Outcome::WaitingForReadback => ("等待确认", "正在核对原输入框，暂勿手动粘贴。"),
-            Outcome::Submitted => (
-                "已提交输入请求",
-                "尚未确认收到。请先检查原输入框，再决定是否粘贴。",
+            Outcome::Partial if phase == Phase::Delivering => (
+                writeback.title(),
+                "本次输入尚未结束，请先等待，暂勿手动粘贴。",
             ),
-            Outcome::Partial if phase == Phase::Delivering => {
-                ("已部分投递", "本次输入尚未结束，请先等待，暂勿手动粘贴。")
+            Outcome::Partial | Outcome::Uncertain => {
+                (writeback.title(), "请先检查原输入框，避免重复粘贴。")
             }
-            Outcome::Partial => ("已部分投递", "原框内可能已有文字，请先检查，避免重复粘贴。"),
-            Outcome::Uncertain => (
-                "输入结果不明",
-                "文字可能已输入。请先检查原输入框，避免重复粘贴。",
-            ),
-            Outcome::Confirmed => ("已确认输入", "已在原输入框核对文字，无需再次粘贴。"),
+            Outcome::Confirmed => (writeback.title(), "已在原输入框核对文字，无需再次粘贴。"),
         };
         let reason = if retried {
             None
@@ -131,6 +122,8 @@ impl Presentation {
             status,
             next,
             reason,
+            writeback_recovery,
+            history_status: None,
             settled: phase == Phase::Ready,
         })
     }

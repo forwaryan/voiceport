@@ -580,6 +580,18 @@ impl Controller {
             .find(|entry| entry.metadata.id == id)
     }
 
+    /// The history queue releases the body only after the store commits it.
+    pub(crate) fn dictation_saved(&self, generation: u64) -> bool {
+        self.recent_dictations.entries.iter().any(|entry| {
+            entry.generation == Some(generation)
+                && entry.metadata.text_available
+                && entry.clear_id.is_some()
+                && !entry.awaiting_delivery
+                && entry.pending_save.is_none()
+                && entry.text.is_none()
+        })
+    }
+
     pub(super) fn confirmed_dictation_saved(&self, generation: u64) -> bool {
         let history = &self.recent_dictations;
         let Some(store) = &history.store else {
@@ -805,25 +817,12 @@ fn sensitive(failure_stage: Option<&str>) -> bool {
 }
 
 fn original_may_be_partial(gui: &super::GuiDictationReceipt) -> bool {
-    let receipt = gui.delivery;
-    match receipt.state {
-        // A failed transcription can seal confirmed preview writes. A retry
-        // carries those counts, while its own final text was panel-only.
-        DeliveryState::Confirmed => {
-            gui.block_reason == Some(BlockReason::RetryPanelOnly)
-                && receipt.submitted_operations > 0
-        }
-        DeliveryState::NotSent => false,
-        _ => {
-            receipt.submitted_operations > 0
-                || matches!(
-                    receipt.state,
-                    DeliveryState::AwaitingConfirmation
-                        | DeliveryState::Uncertain
-                        | DeliveryState::PartiallySent
-                        | DeliveryState::Submitted
-                )
-        }
+    use crate::writeback::WritebackOutcome;
+    match WritebackOutcome::settled(gui.delivery, gui.failure_stage.is_some()) {
+        // A retry can carry the original attempt's confirmed preview writes.
+        WritebackOutcome::Written => gui.block_reason == Some(BlockReason::RetryPanelOnly),
+        WritebackOutcome::NotWritten => false,
+        WritebackOutcome::Partial | WritebackOutcome::Uncertain => true,
     }
 }
 

@@ -1,12 +1,29 @@
 //! In-memory status for both menu-bar surfaces. Device discovery has its own
 //! read-only worker so an idle menu query does not reserve the recording lane.
 use super::*;
-use crate::controller::FailedAppRule;
+use crate::{
+    controller::{FailedAppRule, VisibleTranscript},
+    writeback::WritebackOutcome,
+};
 use std::{
     sync::mpsc::{self, Receiver, TryRecvError},
     time::{Duration, Instant},
 };
-use voiceport_control::{DeliveryState, TranscriptionState};
+
+fn writeback_issue(c: &Controller) -> Option<WritebackOutcome> {
+    let generation = c.state.generation();
+    if c.state.phase != Phase::Ready
+        || c.busy()
+        || !matches!(c.visible_transcript, Some(VisibleTranscript::Final(id)) if id == generation)
+        || c.transcript.trim().is_empty()
+    {
+        return None;
+    }
+    let receipt = c
+        .gui_dictation_receipt()
+        .filter(|r| r.generation == generation)?;
+    WritebackOutcome::for_gui(&receipt).filter(|outcome| *outcome != WritebackOutcome::Written)
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum RecoveryKind {
@@ -44,18 +61,7 @@ impl Recovery {
                 .or_else(|| {
                     interrupted_dictation::FragmentPlan::read_gui(c).map(|_| RecoveryKind::Fragment)
                 })?,
-            Phase::Ready
-                if !c.transcript.trim().is_empty()
-                    && matches!(c.visible_transcript, Some(crate::controller::VisibleTranscript::Final(id)) if id == generation)
-                    && c.gui_dictation_receipt().is_some_and(|receipt| {
-                        receipt.session == generation
-                            && receipt.generation == generation
-                            && receipt.transcription == TranscriptionState::Completed
-                            && receipt.delivery.state == DeliveryState::Uncertain
-                    }) =>
-            {
-                RecoveryKind::Delivery
-            }
+            Phase::Ready if writeback_issue(c).is_some() => RecoveryKind::Delivery,
             _ => return None,
         };
         Some(Self { generation, kind })
@@ -127,6 +133,8 @@ impl Snapshot {
             && let Some((title, _)) = c.app_source_issue()
         {
             (Attention, title)
+        } else if let Some(issue) = writeback_issue(c) {
+            (Attention, issue.title())
         } else {
             match c.state.phase {
                 Phase::Recording => (Recording, "正在听写"),
@@ -140,16 +148,6 @@ impl Snapshot {
                 _ if c.source_tests.busy() => (Working, "正在测试来源"),
                 _ if preparing => (Working, "正在准备权限"),
                 _ if returning => (Working, "正在返回输入位置"),
-                Phase::Ready
-                    if completed_delivery_failure(
-                        c.state.phase,
-                        !c.transcript.is_empty(),
-                        c.delivery_failure_stage(),
-                    )
-                    .is_some() =>
-                {
-                    (Attention, "转写完成 · 自动输入未完成")
-                }
                 _ if hotkey_failed => (Attention, "快捷键需要设置"),
                 _ if c.automatic && !trusted => (Attention, "需要辅助功能授权"),
                 Phase::Failed => (Attention, "需要处理 · 打开查看"),
@@ -451,6 +449,70 @@ pub(super) fn isolated_recovery_regression(mtm: MainThreadMarker) {
     assert_eq!(menu.numberOfItems(), baseline_items);
     assert_eq!(menu.indexOfItem(&receipt), -1);
     assert_eq!(target.borrow().writes, 1);
+
+    for (automatic, failure, text, writes) in [
+        (true, Some(Failure::Focus), "No target", 0),
+        (
+            true,
+            Some(Failure::FocusApplicationChanged),
+            "Window changed",
+            0,
+        ),
+        (
+            true,
+            Some(Failure::FocusElementChanged),
+            "Control changed",
+            0,
+        ),
+        (true, None, "Confirmed full text", 1),
+        (true, None, " \n", 0),
+        (false, None, "Panel only", 0),
+    ] {
+        rig.controller = d.ivars().controller.take().unwrap();
+        let (generation, receiver) = rig.begin(true, automatic);
+        receiver.borrow_mut().failure = failure;
+        rig.finish(generation, text);
+        assert_eq!(receiver.borrow().writes, writes);
+        if writes == 0 {
+            assert_eq!(receiver.borrow().snapshot.text, "A|B");
+        }
+        let original = rig.controller.transcript.clone();
+        d.ivars().controller.replace(Some(rig.controller));
+        refresh_tracking();
+        d.with_controller(|c| {
+            let snapshot = Snapshot::read(&d, c, true);
+            assert_eq!(c.transcript, original);
+            if failure.is_some() {
+                assert_eq!(c.transcript, text);
+                assert_eq!(snapshot.state, "未写入");
+            } else {
+                assert!(snapshot.appearance == StatusAppearance::Ready);
+            }
+        });
+        if failure.is_some() {
+            check_item("查看投递回执…");
+        } else {
+            assert!(d.ivars().menu_recovery.borrow().is_none());
+        }
+    }
+
+    rig.controller = d.ivars().controller.take().unwrap();
+    let (generation, receiver) = rig.begin(true, true);
+    rig.delivery().preview("confirmed prefix");
+    assert_eq!(receiver.borrow().snapshot.text, "Aconfirmed prefixB");
+    receiver.borrow_mut().failure = Some(Failure::FocusElementChanged);
+    rig.finish(generation, "confirmed prefix and the full draft");
+    assert_eq!(receiver.borrow().writes, 1);
+    assert_eq!(
+        rig.controller.transcript,
+        "confirmed prefix and the full draft"
+    );
+    assert_eq!(
+        Snapshot::read(&d, &rig.controller, true).state,
+        "已部分写入"
+    );
+    d.ivars().controller.replace(Some(rig.controller));
+    open("查看投递回执…");
 
     d.with_controller(|c| SyntheticDictations::reject_missing_scene_model(c, true));
     let rule = open("检查此规则…");

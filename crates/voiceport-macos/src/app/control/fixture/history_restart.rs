@@ -11,6 +11,31 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
 const BUNDLE: &str = "com.example.VoicePortFixture";
 const CONFIRMED: &str = "Restart fixture confirmed 聽寫 🙂";
+const WRITEBACK_PREFIX: &str = "已提交的前缀🙂";
+const WRITEBACK_FULL: &str = "已提交的前缀🙂\n完整合成原稿，包括未投递的后半段。";
+
+#[derive(Default)]
+struct WritebackTerminal {
+    moved: bool,
+    posts: Vec<String>,
+}
+
+impl crate::delivery::model::TerminalTarget for std::rc::Rc<std::cell::RefCell<WritebackTerminal>> {
+    fn current(&mut self) -> Result<(), Failure> {
+        if self.borrow().moved {
+            Err(Failure::FocusElementChanged)
+        } else {
+            Ok(())
+        }
+    }
+
+    fn post(&mut self, text: &str) -> Result<(), crate::delivery::model::ReplacementFailure> {
+        self.borrow_mut().posts.push(text.to_owned());
+        Ok(())
+    }
+
+    fn end(&mut self) {}
+}
 const OLD_APP: &str = "com.example.Old";
 fn long_body() -> String {
     "长篇听写，逐字核对🙂\n".repeat(10_000) + "末尾检索标记"
@@ -48,6 +73,8 @@ fn profile_dir(phase: &str) -> &str {
         "fresh-profile"
     } else if phase.starts_with("downgrade-") {
         "rollback-profile"
+    } else if phase.starts_with("writeback-") {
+        "writeback-profile"
     } else {
         "profile"
     }
@@ -55,6 +82,8 @@ fn profile_dir(phase: &str) -> &str {
 
 pub fn isolated_history_restart_regression(mtm: MainThreadMarker, cli: &Path, phase: Option<&str>) {
     const PHASES: &[&str] = &[
+        "writeback-save",
+        "writeback-restart",
         "write",
         "restore-and-clear",
         "empty",
@@ -88,7 +117,12 @@ pub fn isolated_history_restart_regression(mtm: MainThreadMarker, cli: &Path, ph
             .tempdir_in("/tmp")
             .unwrap();
         let suite = suite.path().canonicalize().unwrap();
-        for name in ["profile", "fresh-profile", "rollback-profile"] {
+        for name in [
+            "profile",
+            "fresh-profile",
+            "rollback-profile",
+            "writeback-profile",
+        ] {
             let path = suite.join(name);
             fs::create_dir(&path).unwrap();
             fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
@@ -303,6 +337,76 @@ pub fn isolated_history_restart_regression(mtm: MainThreadMarker, cli: &Path, ph
                 serde_json::to_vec(&seed).unwrap(),
             )
             .unwrap();
+        }
+        "writeback-save" => {
+            assert_eq!(list(), json!([]));
+            with_rig(&fixture, &mut rig, |rig| {
+                let (generation, _) = rig.begin_in_application(BUNDLE, true);
+                let terminal =
+                    std::rc::Rc::new(std::cell::RefCell::new(WritebackTerminal::default()));
+                rig.delivery()
+                    .begin_fixture_terminal(Box::new(terminal.clone()))
+                    .unwrap();
+                rig.delivery().preview(WRITEBACK_PREFIX);
+                rig.delivery().preview(WRITEBACK_PREFIX);
+                rig.poll();
+                assert_eq!(terminal.borrow().posts, [WRITEBACK_PREFIX]);
+                assert_eq!(rig.delivery().receipt().confirmed_operations, 0);
+                assert!(!rig.controller.dictation_saved(generation));
+                assert!(rig.controller.list_recent_dictations(10).is_empty());
+
+                terminal.borrow_mut().moved = true;
+                rig.finish(generation, WRITEBACK_FULL);
+                // Restoring focus and receiving the same callback cannot replay anything.
+                terminal.borrow_mut().moved = false;
+                rig.finish(generation, WRITEBACK_FULL);
+                rig.poll();
+                assert_eq!(terminal.borrow().posts, [WRITEBACK_PREFIX]);
+                let receipt = rig.controller.gui_dictation_receipt().unwrap();
+                assert_eq!(receipt.delivery.submitted_operations, 1);
+                assert_eq!(receipt.delivery.confirmed_operations, 0);
+                assert_eq!(receipt.failure_stage.as_deref(), Some("focus"));
+                assert_eq!(
+                    crate::writeback::WritebackOutcome::for_gui(&receipt),
+                    Some(crate::writeback::WritebackOutcome::Uncertain)
+                );
+                assert!(rig.controller.dictation_saved(generation));
+                assert_eq!(rig.controller.transcript, WRITEBACK_FULL);
+            });
+            let entries = list();
+            assert_eq!(entries.as_array().unwrap().len(), 1);
+            fs::write(snapshot, serde_json::to_vec(&entries).unwrap()).unwrap();
+        }
+        "writeback-restart" => {
+            let entries = list();
+            assert_eq!(
+                entries,
+                serde_json::from_slice::<Value>(&fs::read(snapshot).unwrap()).unwrap()
+            );
+            let id = entries[0]["id"].as_str().unwrap();
+            assert_eq!(
+                fixture.call(&["history", "show", id], 0)["data"]["text"],
+                WRITEBACK_FULL
+            );
+
+            let durable = root.join("writeback-saved.sqlite3");
+            fs::rename(&history_file, &durable).unwrap();
+            fs::create_dir(&history_file).unwrap();
+            with_rig(&fixture, &mut rig, |rig| {
+                let (generation, receiver) = rig.begin_in_application(BUNDLE, true);
+                receiver.borrow_mut().failure = Some(Failure::FocusElementChanged);
+                let text = "Full draft when history is unavailable\nSecond line 🙂";
+                rig.finish(generation, text);
+                assert_eq!(receiver.borrow().writes, 0);
+                assert!(!rig.controller.dictation_saved(generation));
+                let copied = rig.controller.copy_latest_with(|body| {
+                    assert_eq!(body, text);
+                    true
+                });
+                assert_eq!(copied.data["copied"], true);
+            });
+            fs::remove_dir(&history_file).unwrap();
+            fs::rename(durable, &history_file).unwrap();
         }
         "saved-conflict" => {
             use crate::controller::recent_dictations::fixture::set_saved_availability;

@@ -106,6 +106,8 @@ pub(in crate::app::quick_panel) fn copy_current_result(mtm: MainThreadMarker) {
     render();
     assert!(!copy.isHidden() && copy.isEnabled());
     assert!(!show.isHidden() && show.isEnabled());
+    assert_eq!(copy.title().to_string(), "复制全文");
+    assert_eq!(board.changeCount(), initial);
     // An ordinary AppKit button click runs copyQuickText: with the body collapsed.
     unsafe { copy.performClick(None) };
     assert_eq!(read().unwrap().to_string(), FIRST);
@@ -113,6 +115,12 @@ pub(in crate::app::quick_panel) fn copy_current_result(mtm: MainThreadMarker) {
         let visible = panel.recovery.visible.borrow();
         let card = visible.as_ref().unwrap();
         assert!(card.scroll.isHidden() && card.text.string().is_empty());
+        assert!(
+            card.detail
+                .stringValue()
+                .to_string()
+                .contains("尚未保存到最近听写")
+        );
         assert_eq!(card.feedback.stringValue().to_string(), "文字已复制");
     }
     assert!(!copy.isEnabled());

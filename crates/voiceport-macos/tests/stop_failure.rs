@@ -57,6 +57,10 @@ mod local_audio;
 #[path = "../src/local_models.rs"]
 mod local_models;
 #[cfg(target_os = "macos")]
+#[allow(dead_code)]
+#[path = "../src/writeback.rs"]
+mod writeback;
+#[cfg(target_os = "macos")]
 use file_transcript::FileTranscript;
 #[cfg(target_os = "macos")]
 #[allow(dead_code, unused_imports)]

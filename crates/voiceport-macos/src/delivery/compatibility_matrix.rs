@@ -118,9 +118,9 @@ impl PasteTarget for Receiver {
     fn ready(&mut self) -> Result<bool, Failure> {
         Ok(true)
     }
-    fn paste(&mut self) -> Result<(), Failure> {
+    fn paste(&mut self) -> Result<(), model::ReplacementFailure> {
         let text = self.0.borrow().clipboard.clone().unwrap();
-        self.post(&text).map_err(|_| Failure::PasteRequest)
+        Receiver::post(self, &text).map_err(model::ReplacementFailure::Uncertain)
     }
     fn abandon(&mut self) {}
 }

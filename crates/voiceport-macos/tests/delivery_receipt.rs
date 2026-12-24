@@ -242,11 +242,11 @@ impl PasteTarget for Paste {
     fn ready(&mut self) -> Result<bool, Failure> {
         Ok(self.0.borrow().ready)
     }
-    fn paste(&mut self) -> Result<(), Failure> {
+    fn paste(&mut self) -> Result<(), ReplacementFailure> {
         let mut s = self.0.borrow_mut();
         s.writes += 1;
         if s.ambiguous {
-            Err(Failure::PasteRequest)
+            Err(ReplacementFailure::Uncertain(Failure::PasteRequest))
         } else {
             Ok(())
         }

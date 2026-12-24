@@ -228,6 +228,10 @@ impl SyntheticDictations {
         (generation, receiver)
     }
 
+    pub(crate) fn delivery(&mut self) -> &mut crate::delivery::Delivery {
+        &mut self.controller.delivery
+    }
+
     pub(crate) fn finish(&mut self, generation: u64, text: &str) {
         self.completions
             .send(Completion {

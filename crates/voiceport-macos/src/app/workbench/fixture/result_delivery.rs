@@ -128,10 +128,10 @@ pub(super) fn run(mtm: MainThreadMarker) {
         let (delivery, guidance) = match name {
             "panel" => ("仅在工作台显示", "可复制正文"),
             "awaiting" => ("等待原输入框读回", "等待本轮投递结算"),
-            "confirmed" => ("原输入框已确认", "编辑临时副本"),
-            "partial" => ("已执行部分写入", "先检查原输入框"),
-            "uncertain" => ("投递结果不明", "先检查原输入框"),
-            "submitted" => ("已提交，接收未验证", "先检查原输入框"),
+            "confirmed" => ("已写入", "编辑临时副本"),
+            "partial" => ("无法确认是否完整写入", "先检查原输入框"),
+            "uncertain" => ("无法确认是否完整写入", "先检查原输入框"),
+            "submitted" => ("无法确认是否完整写入", "先检查原输入框"),
             "retained" => ("未提交写入", "可用本轮保留的录音"),
             _ => unreachable!(),
         };
@@ -187,7 +187,7 @@ pub(super) fn run(mtm: MainThreadMarker) {
             assert_eq!(page.retry.title().to_string(), "重试本轮转写");
             assert_eq!(
                 page.result_label.stringValue().to_string(),
-                "上一轮正文 · 原输入框已确认"
+                "上一轮正文 · 已写入"
             );
             assert!(
                 page.previous_source
@@ -211,9 +211,7 @@ pub(super) fn run(mtm: MainThreadMarker) {
         )));
         if retained.is_some() {
             let (older, newer) = detail.split_once("最近一次尝试").unwrap();
-            assert!(
-                older.contains("投递回执：原输入框已确认") && older.contains("会话 10 · 尝试 10")
-            );
+            assert!(older.contains("投递回执：已写入") && older.contains("会话 10 · 尝试 10"));
             assert!(newer.contains("本轮转写失败") && newer.contains("会话 11 · 尝试 11"));
         }
         if let Some(output) = output.as_deref() {
@@ -414,10 +412,7 @@ fn check_activity_with_result(window: &NSWindow, page: &dictation_page::Page, re
             page.source.stringValue().to_string(),
             format!("最近一次听写 · {source}")
         );
-        assert_eq!(
-            page.delivery.stringValue().to_string(),
-            "投递 · 原输入框已确认"
-        );
+        assert_eq!(page.delivery.stringValue().to_string(), "投递 · 已写入");
         assert_eq!(page.diagnostic.string().to_string(), receipt);
         assert!(page.edit.isEnabled() && page.copy.isEnabled() && page.retry.isHidden());
         assert_eq!(*page.result.string(), *draft);

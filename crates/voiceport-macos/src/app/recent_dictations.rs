@@ -16,15 +16,12 @@ pub(super) fn row_presentation(
         NSDateFormatterStyle::ShortStyle,
     );
     let receipt = summary.delivery;
-    let status = match (receipt.state, receipt.stopped) {
-        (DeliveryState::NotSent, true) => "投递已停止",
+    let failed = summary.failure_stage.is_some();
+    let status = match (receipt.state, receipt.stopped || failed) {
         (DeliveryState::NotSent, false) => "未投递",
-        (DeliveryState::Waiting, _) => "等待投递",
-        (DeliveryState::AwaitingConfirmation, _) => "等待确认",
-        (DeliveryState::PartiallySent, _) => "部分投递",
-        (DeliveryState::Confirmed, _) => "已确认",
-        (DeliveryState::Submitted, _) => "已提交，未验证",
-        (DeliveryState::Uncertain, _) => "结果不明",
+        (DeliveryState::Waiting, false) => "等待投递",
+        (DeliveryState::AwaitingConfirmation, false) => "等待确认",
+        _ => crate::writeback::WritebackOutcome::settled(receipt, failed).title(),
     };
     (date, status)
 }

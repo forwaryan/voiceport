@@ -380,23 +380,28 @@ impl PasteTarget for ClipboardTarget {
         paste_ready(elapsed, modifiers::physical())
     }
 
-    fn paste(&mut self) -> Result<(), Failure> {
-        if self.attempted || !self.ready()? {
-            return Err(Failure::PasteRequest);
-        }
-        #[cfg(test)]
-        if acceptance_fixture::active() {
-            acceptance_fixture::before_paste();
-            return self.finish_paste(|_| acceptance_fixture::record_paste());
-        }
-        // Allocate both events before either is sent. No Return, Delete or
-        // synthetic mouse event; plain text was sanitized by the shared policy.
-        let key = paste_key::current().ok_or(Failure::Event)?;
-        let (_source, down, up) = paste_events(key)?;
-        self.finish_paste(|pid| unsafe {
-            CGEventPostToPid(pid, down.0);
-            CGEventPostToPid(pid, up.0);
-        })
+    fn paste(&mut self) -> Result<(), ReplacementFailure> {
+        // Both Quartz post calls return void. All fallible operations here
+        // occur before either event is dispatched.
+        let result = (|| {
+            if self.attempted || !self.ready()? {
+                return Err(Failure::PasteRequest);
+            }
+            #[cfg(test)]
+            if acceptance_fixture::active() {
+                acceptance_fixture::before_paste();
+                return self.finish_paste(|_| acceptance_fixture::record_paste());
+            }
+            // Allocate both events before either is sent. No Return, Delete or
+            // synthetic mouse event; plain text was sanitized by the shared policy.
+            let key = paste_key::current().ok_or(Failure::Event)?;
+            let (_source, down, up) = paste_events(key)?;
+            self.finish_paste(|pid| unsafe {
+                CGEventPostToPid(pid, down.0);
+                CGEventPostToPid(pid, up.0);
+            })
+        })();
+        result.map_err(ReplacementFailure::BeforeWrite)
     }
 
     fn abandon(&mut self) {
@@ -492,7 +497,7 @@ mod tests {
             fn ready(&mut self) -> Result<bool, Failure> {
                 Ok(true)
             }
-            fn paste(&mut self) -> Result<(), Failure> {
+            fn paste(&mut self) -> Result<(), ReplacementFailure> {
                 self.posts.set(self.posts.get() + 1);
                 Ok(())
             }

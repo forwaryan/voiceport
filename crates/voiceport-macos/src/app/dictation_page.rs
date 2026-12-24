@@ -132,6 +132,12 @@ fn transcription_text(receipt: &GuiDictationReceipt) -> &'static str {
 }
 
 fn delivery_text(receipt: &GuiDictationReceipt) -> &'static str {
+    use crate::writeback::WritebackOutcome;
+    if !waiting_for_delivery(receipt)
+        && let Some(outcome) = WritebackOutcome::for_gui(receipt)
+    {
+        return outcome.title();
+    }
     match receipt.delivery.state {
         DeliveryState::NotSent if receipt.block_reason == Some(Reason::PanelOnly) => {
             "仅在工作台显示"
@@ -139,6 +145,7 @@ fn delivery_text(receipt: &GuiDictationReceipt) -> &'static str {
         DeliveryState::NotSent => "未提交写入",
         DeliveryState::Waiting => "等待写入",
         DeliveryState::AwaitingConfirmation => "等待原输入框读回",
+        DeliveryState::PartiallySent if waiting_for_delivery(receipt) => "等待其余写入",
         DeliveryState::PartiallySent => "已执行部分写入",
         DeliveryState::Confirmed if confirmed_in_place(receipt) => "原输入框已确认",
         DeliveryState::Confirmed => "保留原输入框的读回记录",
@@ -164,10 +171,14 @@ fn confirmed_in_place(receipt: &GuiDictationReceipt) -> bool {
 }
 
 fn waiting_for_delivery(receipt: &GuiDictationReceipt) -> bool {
-    matches!(
-        receipt.delivery.state,
-        DeliveryState::Waiting | DeliveryState::AwaitingConfirmation
-    )
+    !receipt.delivery.stopped
+        && receipt.failure_stage.is_none()
+        && matches!(
+            receipt.delivery.state,
+            DeliveryState::Waiting
+                | DeliveryState::AwaitingConfirmation
+                | DeliveryState::PartiallySent
+        )
 }
 
 fn needs_inspection(receipt: &GuiDictationReceipt) -> bool {
@@ -209,16 +220,8 @@ fn next_step(receipt: Option<&GuiDictationReceipt>) -> &'static str {
     let Some(receipt) = receipt else {
         return "用快捷键或本页按钮开始听写。";
     };
-    if !receipt.delivery.stopped && receipt.failure_stage.is_none() {
-        match receipt.delivery.state {
-            DeliveryState::Waiting | DeliveryState::AwaitingConfirmation => {
-                return "请等待本轮投递结算后再检查原输入框。";
-            }
-            DeliveryState::PartiallySent => {
-                return "已有部分写入，请等待本轮投递结算后再检查原输入框。";
-            }
-            _ => {}
-        }
+    if waiting_for_delivery(receipt) {
+        return "请等待本轮投递结算后再检查原输入框。";
     }
     if needs_inspection(receipt) {
         return "先检查原输入框已有的内容，再决定是否复制正文并手动补写。";
@@ -946,12 +949,21 @@ impl Page {
                 r.block_reason == Some(Reason::PanelOnly)
                     && r.delivery.state == DeliveryState::NotSent
             });
+        let recovering_writeback = current_round
+            && is_final
+            && text_receipt.is_some_and(|r| {
+                !waiting_for_delivery(r)
+                    && crate::writeback::WritebackOutcome::for_gui(r).is_some_and(|outcome| {
+                        outcome != crate::writeback::WritebackOutcome::Written
+                    })
+            });
         set_title(
             &self.copy,
             match (self.editing.get(), previous.is_some()) {
                 (true, true) => "复制上一轮副本",
                 (true, false) => "复制编辑副本",
                 (false, true) => "复制上一轮正文",
+                (false, false) if recovering_writeback => "复制全文",
                 (false, false) => "复制当前正文",
             },
         );
