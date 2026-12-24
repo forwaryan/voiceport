@@ -2,6 +2,7 @@
 //! Bind metadata, never read field contents or the previous clipboard. Post one
 //! ordinary Cmd+V to the original process; posting is not text acknowledgement.
 use super::*;
+use voiceport_control::trace::{ClipboardBinding, ClipboardCapture};
 
 const PASTE_TURN: Duration = Duration::from_millis(30);
 const PASTE_DEADLINE: Duration = Duration::from_secs(1);
@@ -242,6 +243,7 @@ pub(super) struct ClipboardTarget {
     owned_clipboard: Option<isize>,
     prepared_at: Option<Instant>,
     attempted: bool,
+    capture: ClipboardCapture,
 }
 
 fn clipboard_count() -> isize {
@@ -256,13 +258,25 @@ impl ClipboardTarget {
     pub(super) fn capture(
         pid: libc::pid_t,
         bundle: String,
-        element: Option<OwnedCf>,
+        focus: Result<OwnedCf, Failure>,
         monitor: UserMonitor,
         menu_focus: Option<&overlay_focus::MenuFocus>,
     ) -> Result<Self, Failure> {
         if !generic_clipboard_fallback(&bundle) {
             return Err(Failure::Role);
         }
+        let (element, binding, missing_focus_ax_status) = match focus {
+            Ok(element) => (Some(element), ClipboardBinding::Field, None),
+            Err(Failure::FocusRead(status)) if missing(status) => {
+                (None, ClipboardBinding::WindowOnly, Some(status))
+            }
+            Err(failure) => return Err(failure),
+        };
+        let capture = ClipboardCapture {
+            binding,
+            wechat: bundle == WECHAT,
+            missing_focus_ax_status,
+        };
         let window = application_window(pid)?;
         if let Some(pin) = &monitor.shortcut {
             pin.bind_window(&window)?;
@@ -287,6 +301,7 @@ impl ClipboardTarget {
             owned_clipboard: None,
             prepared_at: None,
             attempted: false,
+            capture,
         };
         target.validate()?;
         if target.focus.element.is_none()
@@ -321,6 +336,10 @@ impl ClipboardTarget {
 }
 
 impl PasteTarget for ClipboardTarget {
+    fn capture_evidence(&self) -> Option<ClipboardCapture> {
+        Some(self.capture)
+    }
+
     fn check(&mut self) -> Result<(), Failure> {
         self.validate()
     }

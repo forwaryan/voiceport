@@ -290,15 +290,21 @@ pub(super) fn before_paste() {
 }
 
 pub(super) fn record_paste() {
-    STATE.with_borrow(|s| {
-        let counts = s
-            .as_ref()
-            .unwrap()
+    STATE.with_borrow_mut(|slot| {
+        let state = slot.as_mut().unwrap();
+        let counts = state
             .paste_counts
             .as_ref()
             .expect("unexpected synthetic paste request");
         let (copies, posts) = counts.get();
         counts.set((copies, posts + 1));
+        if state.bundle == WECHAT && state.focus == COMPOSER {
+            let range = model::byte_range(&state.text, state.selection).unwrap();
+            state.text.replace_range(range, &state.clipboard);
+            state.selection.location += state.clipboard.encode_utf16().count();
+            state.selection.length = 0;
+            state.posts += 1;
+        }
     });
 }
 
@@ -491,6 +497,8 @@ pub(super) fn attribute(element: CFTypeRef, name: &str) -> Option<Result<OwnedCf
                 state.empty_scans += 1;
                 return Some(Err(AX_UNSUPPORTED));
             }
+            (WINDOW | OTHER_WINDOW, "AXRole") if state.bundle == WECHAT => string("AXWindow"),
+            (WINDOW | OTHER_WINDOW, "AXTitle") if state.bundle == WECHAT => string("WeChat"),
             (WINDOW | OTHER_WINDOW, "AXTitle") => string(&state.prefs.orca_window_title),
             (WINDOW, "AXIdentifier") => string(&format!(
                 "voiceport-acceptance-{}-window",

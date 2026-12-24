@@ -17,7 +17,10 @@ mod trace;
 #[doc(hidden)]
 pub use native::overlay_focus::ShortcutFocus;
 pub(crate) use native::overlay_focus::{DismissalWatch, Geometry, MenuFocus, OverlayFocus};
-use voiceport_control::trace::{DeliveryCheck, DeliveryProgress, DeliveryRoute, DeliveryTarget};
+use voiceport_control::trace::{
+    ClipboardBinding, ClipboardCapture, DeliveryCheck, DeliveryProgress, DeliveryRoute,
+    DeliveryTarget,
+};
 
 /// The controls for one menu recording, shared with the input monitor.
 pub(crate) type MenuInput = std::rc::Rc<MenuControls>;
@@ -109,6 +112,7 @@ pub struct Delivery {
     prepared_text: Option<(String, bool)>,
     method: Option<&'static str>,
     route: Option<DeliveryRoute>,
+    clipboard_capture: Option<ClipboardCapture>,
     progress: Option<DeliveryProgress>,
     receipt: model::DeliveryReceipt,
     final_accepted: bool,
@@ -132,6 +136,7 @@ impl Delivery {
             prepared_text: None,
             method: None,
             route: None,
+            clipboard_capture: None,
             progress: None,
             receipt: model::DeliveryReceipt::default(),
             final_accepted: false,
@@ -249,6 +254,7 @@ impl Delivery {
         self.failure_check = None;
         self.method = None;
         self.route = None;
+        self.clipboard_capture = None;
         self.progress = None;
         self.receipt = model::DeliveryReceipt::default();
         self.final_accepted = false;
@@ -285,7 +291,9 @@ impl Delivery {
             }
             native::Captured::ClipboardPaste(target) => {
                 self.method = Some("clipboard_final");
-                Session::MenuPaste(MenuPaste::capture(target)?)
+                let paste = MenuPaste::capture(target)?;
+                self.clipboard_capture = paste.capture_evidence();
+                Session::MenuPaste(paste)
             }
             native::Captured::Preparing(preparation) => {
                 self.preparing = Some(preparation);
@@ -366,6 +374,13 @@ impl Delivery {
             (_, Some(Failure::Sensitive | Failure::SecureInput)) => Protected,
             (_, Some(_)) => Unavailable,
             (Some(Session::Ordinary(_) | Session::Keyboard(_)), None) => Field,
+            (Some(Session::MenuPaste(paste)), None)
+                if paste.capture_evidence().is_some_and(|capture| {
+                    capture.wechat && capture.binding == ClipboardBinding::WindowOnly
+                }) =>
+            {
+                WeChatWindow
+            }
             (Some(Session::MenuPaste(_)), None) if same_field => Located,
             (Some(Session::Terminal(_)), None)
                 if same_field
@@ -377,6 +392,10 @@ impl Delivery {
             }
             _ => Unconfirmed,
         }
+    }
+
+    pub(crate) fn take_clipboard_capture(&mut self) -> Option<ClipboardCapture> {
+        self.clipboard_capture.take()
     }
 
     pub(crate) fn capture_failed(&self) -> bool {
@@ -535,6 +554,7 @@ impl Delivery {
             Session::Keyboard(_) => "正在等待最终转写，完成后输入原光标。".into(),
             Session::MenuPaste(paste) => {
                 let result = paste.verify();
+                self.failure_check = result.is_err().then_some(DeliveryCheck::PreWrite);
                 self.result_message(result, "正在等待最终文字，粘贴前还需复核原输入位置。")
             }
             Session::Terminal(terminal) if !terminal.allows_preview() => {

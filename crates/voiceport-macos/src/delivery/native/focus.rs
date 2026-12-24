@@ -62,7 +62,7 @@ fn search<T: Tree>(tree: &T, root: T::Node) -> Result<Option<T::Node>, Failure> 
 }
 
 struct NativeTree {
-    started: Instant,
+    deadline: Instant,
 }
 impl NativeTree {
     fn attribute(&self, element: CFTypeRef, name: &str) -> Result<OwnedCf, i32> {
@@ -82,7 +82,7 @@ impl NativeTree {
         read: impl FnOnce() -> Result<T, i32>,
     ) -> Result<T, i32> {
         const CANNOT_COMPLETE: i32 = -25204;
-        let remaining = SEARCH_BUDGET.saturating_sub(self.started.elapsed());
+        let remaining = self.deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             return Err(CANNOT_COMPLETE);
         }
@@ -170,14 +170,14 @@ impl Tree for NativeTree {
             .collect()
     }
     fn within_budget(&self) -> bool {
-        self.started.elapsed() < SEARCH_BUDGET
+        Instant::now() < self.deadline
     }
 }
 
 /// Match the Lexical empty-paragraph structure, not an arbitrary newline.
 pub(super) fn empty_mf_paragraph(field: &OwnedCf) -> bool {
     let tree = NativeTree {
-        started: Instant::now(),
+        deadline: Instant::now() + SEARCH_BUDGET,
     };
     // Require positive evidence on the same bound field. An unavailable
     // attribute is not evidence of an empty accessibility node.
@@ -241,7 +241,7 @@ pub(super) fn resolve(
     expected_window: Option<&OwnedCf>,
 ) -> Result<Resolved, Failure> {
     let tree = NativeTree {
-        started: Instant::now(),
+        deadline: Instant::now() + SEARCH_BUDGET,
     };
     #[cfg(test)]
     if let Some(direct) = acceptance_fixture::application_element(pid, "AXFocusedUIElement") {
@@ -305,18 +305,34 @@ fn resolve_window(
     if let Some(pin) = shortcut {
         pin.bind_window(&original)?;
     }
-    unsafe { core_foundation::base::CFRetain(original.0) };
-    let window = OwnedCf::new(original.0).ok_or(Failure::Focus)?;
-    let found = search(tree, window)?;
-    let current = read_window()?;
-    if unsafe { CFEqual(original.0, current.0) == 0 } {
-        return Err(Failure::FocusElementChanged);
-    }
-    let element = found.ok_or(Failure::FocusRead(missing))?;
+    let element =
+        search_window(tree, &original, read_window)?.ok_or(Failure::FocusRead(missing))?;
     Ok(Resolved {
         element,
         source: "window_focused_descendant",
     })
+}
+
+pub(super) fn observe_descendant(
+    window: &OwnedCf,
+    deadline: Instant,
+    read_window: impl FnOnce() -> Result<OwnedCf, Failure>,
+) -> Result<Option<OwnedCf>, Failure> {
+    search_window(&NativeTree { deadline }, window, read_window)
+}
+
+fn search_window(
+    tree: &NativeTree,
+    window: &OwnedCf,
+    read_window: impl FnOnce() -> Result<OwnedCf, Failure>,
+) -> Result<Option<OwnedCf>, Failure> {
+    let retained = OwnedCf(unsafe { core_foundation::base::CFRetain(window.0) });
+    let found = search(tree, retained)?;
+    let current = read_window()?;
+    if !tree.same(window, &current) {
+        return Err(Failure::FocusElementChanged);
+    }
+    Ok(found)
 }
 
 // Web-backed inputs can advertise AX setters that acknowledge a write without
@@ -327,7 +343,7 @@ pub(super) fn web_content(element: &OwnedCf) -> Result<bool, Failure> {
         return Ok(web);
     }
     let tree = NativeTree {
-        started: Instant::now(),
+        deadline: Instant::now() + SEARCH_BUDGET,
     };
     web_ancestor(
         element,
@@ -368,7 +384,7 @@ fn web_ancestor<Node>(
 /// diagnostic null, never a reason to guess a field or reject valid delivery.
 pub(super) fn bounds(element: &OwnedCf) -> serde_json::Value {
     let tree = NativeTree {
-        started: Instant::now(),
+        deadline: Instant::now() + SEARCH_BUDGET,
     };
     bounds_rect(|key| tree.attribute(element.0, key).ok()).map_or(serde_json::Value::Null, |rect| {
         geometry(
@@ -556,7 +572,7 @@ mod tests {
     fn bounded_reads_restore_the_default_timeout_after_success_or_failure() {
         for response in [Ok(()), Err(AX_NO_VALUE), Err(-25204)] {
             let tree = NativeTree {
-                started: Instant::now(),
+                deadline: Instant::now() + SEARCH_BUDGET,
             };
             let timeout = Cell::new(0.0);
             let result = tree.bounded_read(
@@ -578,7 +594,7 @@ mod tests {
     #[test]
     fn a_failed_timeout_reset_rejects_the_bounded_read() {
         let tree = NativeTree {
-            started: Instant::now(),
+            deadline: Instant::now() + SEARCH_BUDGET,
         };
         let result =
             tree.bounded_read(|seconds| if seconds == 0.0 { -25202 } else { 0 }, || Ok(()));
@@ -602,7 +618,7 @@ mod tests {
     #[test]
     fn expired_native_budget_returns_before_sending_an_ax_message() {
         let tree = NativeTree {
-            started: Instant::now() - SEARCH_BUDGET,
+            deadline: Instant::now(),
         };
         assert!(matches!(
             tree.attribute(ptr::null(), "AXFocusedUIElement"),
@@ -612,7 +628,7 @@ mod tests {
     #[test]
     fn only_a_direct_focused_element_reply_identifies_a_transient_read() {
         let tree = NativeTree {
-            started: Instant::now(),
+            deadline: Instant::now() + SEARCH_BUDGET,
         };
         let element = "AXFocusedUIElement";
         let reply = |_: &str| Err::<(), _>(-25204);
@@ -634,7 +650,7 @@ mod tests {
             other
         );
         let expired = NativeTree {
-            started: Instant::now() - SEARCH_BUDGET,
+            deadline: Instant::now(),
         };
         assert_eq!(
             expired.application_attribute(element, |_| 0, |_| panic!("expired")),

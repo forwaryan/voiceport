@@ -37,7 +37,8 @@ App 退出后可以继续查询。`not_found`（退出 6）表示这个实例的
 - 同一代次的 `failure` 指向 `input_node/timeout`，`capture_sealed` 的首帧与帧数字段为空，且没有 `capture_started`，可定位到开麦准备超时，本轮未接纳首帧。随后的 `released` 记录共享录音槽何时让出。系统调用是否返回、为何超时仍待现场证据。
 - `stop_requested.source` 记录控制器接受停止请求的入口：`shortcut_release`（按住模式，系统松键事件和按键状态补偿共用此值）、`shortcut_toggle`、`space`、`menu`、`ui_toggle`（普通窗口或菜单的共用切换动作）、`control`、`limit`、`capture_error` 或 `transcription_worker`。`unknown` 表示入口未细分，旧 schema 1 无 `source` 的记录也按 `unknown` 读回。`triggered.origin` 只说明开始入口。开麦时收到停止可能走取消，尚未发出的请求不会记录；有停止请求不代表用户原本就想在此刻停止。
 - 对 `dictation start` 发起的听写，在录音中从同一实例的 `status.data.audio_capture.attempt` 保存采集 ID。正常的 `dictation stop` 在该 ID 下记录 `stop_requested.source=control`，封存时用同一代次写入 `capture_sealed`；CLI 的操作 ID 用于 `stop` 和 `result`，不是 Trace ID。开麦准备中执行 `stop` 仍走取消，不记作正常停录。
-- `overlay_hidden` 只在本轮已呈现的浮层被程序撤下时记录一次，随后若重新呈现，再隐藏时才产生新事件。`reason` 是 `disabled`、`no_stage`（状态投影不再提供浮层，可能包括投影侧焦点保护）、`focus_unavailable`、`focus_guard` 或 `no_placement`。`recording` 表示撤下时控制器是否仍在录音阶段，不能证明此刻已收到音频；结合后续停止和封存证据判读。系统遮盖、会话换轮和退出清理不在此事件的覆盖范围。此事件不改变采集、转写或诊断历史的状态。
+- `overlay_hidden` 只在本轮已呈现的浮层被程序撤下时记录一次，随后若重新呈现，再隐藏时才产生新事件。`reason` 是 `disabled`、`no_stage`（状态投影不再提供浮层）、`focus_unavailable`、`focus_guard`（包括因原焦点失配而撤下状态投影）或 `no_placement`。旧版也可能把投影侧焦点保护记为 `no_stage`。`recording` 表示撤下时控制器是否仍在录音阶段，不能证明此刻已收到音频。结合后续停止和封存证据判读。系统遮盖、会话换轮和退出清理不在此事件的覆盖范围。此事件不改变采集、转写或诊断历史的状态。
+- `clipboard_target_captured` 记录本轮通过兼容粘贴目标捕获时的绑定。`binding=field` 表示已绑定具体控件，兼容粘贴仍以提交次数为回执。`binding=window_only` 表示只绑定原窗口，此时 `missing_focus_ax_status` 保留无值、不支持属性或未实现的 AX 状态码。`wechat` 只记录应用是否命中内置微信规则。此事件不包含应用或窗口标识、读到的选区、正文或剪贴板，也不改变诊断历史的终态。停录时复核已绑定的兼容目标失败会在 `delivery` 中记录 `check=pre_write` 及实际守卫。
 
 ## 分段写入停在哪里
 

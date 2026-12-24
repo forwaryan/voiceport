@@ -2,7 +2,7 @@
 use std::ops::Range;
 use unicode_segmentation::UnicodeSegmentation;
 use voiceport_control::trace::{
-    DeliveryCheck, DeliveryProgress, DeliveryRoute, SnapshotComparison,
+    ClipboardCapture, DeliveryCheck, DeliveryProgress, DeliveryRoute, SnapshotComparison,
 };
 pub use voiceport_control::{DeliveryReceipt, DeliveryState};
 
@@ -886,6 +886,9 @@ impl<T: Target> ChunkedInput<T> {
 
 /// Window-bound final paste. It never claims field-text acknowledgement.
 pub trait PasteTarget {
+    fn capture_evidence(&self) -> Option<ClipboardCapture> {
+        None
+    }
     fn check(&mut self) -> Result<(), Failure>;
     fn prepare(&mut self, text: &str) -> Result<(), Failure>;
     fn ready(&mut self) -> Result<bool, Failure>;
@@ -894,6 +897,10 @@ pub trait PasteTarget {
 }
 
 impl<T: PasteTarget + ?Sized> PasteTarget for Box<T> {
+    fn capture_evidence(&self) -> Option<ClipboardCapture> {
+        (**self).capture_evidence()
+    }
+
     fn check(&mut self) -> Result<(), Failure> {
         (**self).check()
     }
@@ -933,6 +940,10 @@ impl<T: PasteTarget> MenuPaste<T> {
             failure: None,
             receipt: DeliveryReceipt::default(),
         })
+    }
+
+    pub(crate) fn capture_evidence(&self) -> Option<ClipboardCapture> {
+        self.target.capture_evidence()
     }
 
     fn check(&mut self) -> Result<(), Failure> {
