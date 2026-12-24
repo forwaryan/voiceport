@@ -80,9 +80,9 @@ fn open_application_panel(page: &HistoryPage) {
     assert!(!controls.panel.isHidden());
 }
 
-fn choose_application(page: &HistoryPage, matches: impl Fn(&ApplicationOption) -> bool) {
+fn choose_application(page: &HistoryPage, matches: impl Fn(&ApplicationOption) -> bool) -> String {
     open_application_panel(page);
-    let (button, choice) = {
+    let (button, choice, title) = {
         let rows = page.ivars().application_rows.borrow();
         let options = page.ivars().application_options.borrow();
         let (row, option) = rows
@@ -90,7 +90,11 @@ fn choose_application(page: &HistoryPage, matches: impl Fn(&ApplicationOption) -
             .zip(options.iter())
             .find(|(_, option)| matches(option))
             .expect("matching application option");
-        (row.button.clone(), option.choice.clone())
+        (
+            row.button.clone(),
+            option.choice.clone(),
+            row.title.stringValue().to_string(),
+        )
     };
     let button: &NSButton = &button;
     click(button);
@@ -102,13 +106,14 @@ fn choose_application(page: &HistoryPage, matches: impl Fn(&ApplicationOption) -
         choice,
         "clicking an application row must select its choice"
     );
+    title
 }
 
-fn choose_application_title(page: &HistoryPage, title: &str) {
-    choose_application(page, |option| option.title == title);
+fn choose_application_title(page: &HistoryPage, title: &str) -> String {
+    choose_application(page, |option| option.title == title)
 }
 
-fn choose_application_bundle(page: &HistoryPage, bundle: Option<&str>) {
+fn choose_application_bundle(page: &HistoryPage, bundle: Option<&str>) -> String {
     match bundle {
         Some(bundle) => {
             choose_application(page, |option| option.subtitle.as_deref() == Some(bundle))
@@ -377,7 +382,9 @@ pub(in crate::app) fn verify_search_recovery(
         match attempt {
             0 => apply_filter(&controls.search),
             1 => choose_delivery(page, 1),
-            2 => choose_application_bundle(page, Some("com.example.VoicePortFixture")),
+            2 => {
+                choose_application_bundle(page, Some("com.example.VoicePortFixture"));
+            }
             _ => unreachable!(),
         }
         wait(false);
@@ -446,11 +453,26 @@ pub(in crate::app) fn verify_restored_history(
     }
     click(&controls.rows[12]);
     assert_eq!(controls.text.string().to_string(), "Restart fixture 0");
-    choose_application_bundle(page, Some("com.example.Old"));
+    assert!(controls.application_chip.isHidden() && controls.delivery_chip.isHidden());
+    let application_title = choose_application_bundle(page, Some("com.example.Old"));
     assert_eq!(page.ivars().page.get(), 0);
+    assert!(!controls.application_chip.isHidden() && controls.delivery_chip.isHidden());
     choose_delivery(page, 1);
-    assert!(controls.application_chip.isHidden());
-    assert!(controls.delivery_chip.isHidden());
+    assert!(!controls.application_chip.isHidden() && !controls.delivery_chip.isHidden());
+    let (expected_chip, _) = chip_layout(
+        &format!("应用：{application_title}"),
+        CHIP_MAX_APPLICATION_WIDTH,
+        &NSFont::systemFontOfSize(12.),
+    );
+    assert_eq!(
+        controls.application_chip_label.stringValue().to_string(),
+        expected_chip
+    );
+    assert_chip_label_fits(&controls.application_chip_label, "application");
+    assert_eq!(
+        controls.delivery_chip_label.stringValue().to_string(),
+        "投递：已确认  ×"
+    );
     controls
         .search
         .setStringValue(ns_string!("  RESTART fixture  "));
@@ -464,6 +486,11 @@ pub(in crate::app) fn verify_restored_history(
         std::thread::sleep(std::time::Duration::from_millis(2));
         page.refresh_from_owner();
     }
+    assert!(!controls.application_chip.isHidden() && !controls.delivery_chip.isHidden());
+    assert_eq!(
+        serde_json::to_value(&*page.ivars().entries.borrow()).unwrap(),
+        serde_json::json!(&all[7..])
+    );
     assert!(!controls.previous.isEnabled() && !controls.next.isEnabled());
     assert_eq!(
         controls.position.stringValue().to_string(),
