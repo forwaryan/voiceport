@@ -18,7 +18,8 @@ mod trace;
 pub use native::overlay_focus::ShortcutFocus;
 pub(crate) use native::overlay_focus::{DismissalWatch, Geometry, MenuFocus, OverlayFocus};
 use voiceport_control::trace::{
-    ClipboardCapture, DeliveryCheck, DeliveryProgress, DeliveryRoute, DeliveryTarget,
+    ClipboardBinding, ClipboardCapture, DeliveryCheck, DeliveryProgress, DeliveryRoute,
+    DeliveryTarget,
 };
 
 /// The controls for one menu recording, shared with the input monitor.
@@ -290,9 +291,8 @@ impl Delivery {
             }
             native::Captured::ClipboardPaste(target) => {
                 self.method = Some("clipboard_final");
-                let evidence = target.capture_evidence();
                 let paste = MenuPaste::capture(target)?;
-                self.clipboard_capture = evidence;
+                self.clipboard_capture = paste.capture_evidence();
                 Session::MenuPaste(paste)
             }
             native::Captured::Preparing(preparation) => {
@@ -374,6 +374,13 @@ impl Delivery {
             (_, Some(Failure::Sensitive | Failure::SecureInput)) => Protected,
             (_, Some(_)) => Unavailable,
             (Some(Session::Ordinary(_) | Session::Keyboard(_)), None) => Field,
+            (Some(Session::MenuPaste(paste)), None)
+                if paste.capture_evidence().is_some_and(|capture| {
+                    capture.wechat && capture.binding == ClipboardBinding::WindowOnly
+                }) =>
+            {
+                WeChatWindow
+            }
             (Some(Session::MenuPaste(_)), None) if same_field => Located,
             (Some(Session::Terminal(_)), None)
                 if same_field

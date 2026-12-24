@@ -4333,13 +4333,23 @@ pub(crate) mod stop_failure_regression {
             "clipboard-descendant-switched",
             "clipboard-descendant-window-changed",
             "clipboard-descendant-selection",
+            "clipboard-wechat-window-seeded",
+            "clipboard-wechat-window-empty",
             "clipboard-wechat-window-late-field",
+            "clipboard-wechat-window-changed",
             "missing",
         ] {
             let clipboard = case.starts_with("clipboard");
             let descendant = case.starts_with("clipboard-descendant");
             let selection_refused = case == "clipboard-descendant-selection";
-            let wechat_window = case == "clipboard-wechat-window-late-field";
+            let wechat_window = case.starts_with("clipboard-wechat-window-");
+            let empty_draft = case == "clipboard-wechat-window-empty";
+            let late_wechat_field = case == "clipboard-wechat-window-late-field";
+            let window_changed = matches!(
+                case,
+                "clipboard-descendant-window-changed" | "clipboard-wechat-window-changed"
+            );
+            let stable_wechat_window = wechat_window && !late_wechat_field && !window_changed;
             let editor = case == "editor";
             let app = ApplicationTarget {
                 pid: crate::acceptance::tests::preferences().orca_pid,
@@ -4353,7 +4363,7 @@ pub(crate) mod stop_failure_regression {
                 .into(),
             };
             let fixture = match case {
-                _ if descendant || wechat_window => AcceptanceFixture::wechat_receiver(),
+                _ if descendant || wechat_window => AcceptanceFixture::wechat_receiver(empty_draft),
                 "clipboard-window" => AcceptanceFixture::missing_field(false, false),
                 _ if clipboard => AcceptanceFixture::compatible_receiver(),
                 _ => AcceptanceFixture::orca_receiver(!editor),
@@ -4396,14 +4406,20 @@ pub(crate) mod stop_failure_regression {
                     assert!(!c.delivery.preparing_input());
                 }
             }
-            let hint = match case {
-                "editor" => TargetHint::Field,
-                "missing" | "clipboard-window" | "clipboard-wechat-window-late-field" => {
-                    TargetHint::Unconfirmed
-                }
-                _ => TargetHint::Located,
-            };
-            assert_eq!(snapshot.hint, Some(hint), "{case}");
+            if wechat_window {
+                assert_eq!(before.0, if empty_draft { "" } else { "A|B" });
+                let hint = snapshot.hint.unwrap();
+                assert_eq!(hint.text(), "已识别微信窗口，尚未确认具体输入框", "{case}");
+                assert_eq!(hint.compact(), "微信已识别，输入框未确认", "{case}");
+                assert!(hint.pins_top_center());
+            } else {
+                let hint = match case {
+                    "editor" => TargetHint::Field,
+                    "missing" | "clipboard-window" => TargetHint::Unconfirmed,
+                    _ => TargetHint::Located,
+                };
+                assert_eq!(snapshot.hint, Some(hint), "{case}");
+            }
             let focus = snapshot.focus.unwrap();
             assert_eq!(focus.same_field, has_field || late);
             assert_eq!(focus.field.is_some(), editor);
@@ -4414,14 +4430,15 @@ pub(crate) mod stop_failure_regression {
                 c.observe_shortcut_at(now, || true);
                 assert_eq!(c.overlay_snapshot().hint, Some(TargetHint::Located));
             }
-            if case == "clipboard-descendant-window-changed" {
+            if window_changed {
                 fixture.other_window(true);
                 c.observe_shortcut_at(now + interval, || true);
                 assert!(c.overlay_snapshot().focus_guard);
                 assert!(c.overlay_snapshot().stage.is_none());
+                assert!(c.overlay_snapshot().hint.is_none());
             }
-            if selection_refused || wechat_window {
-                if wechat_window {
+            if selection_refused || late_wechat_field {
+                if late_wechat_field {
                     fixture.show_field(true);
                 } else {
                     AcceptanceFixture::select_first_character();
@@ -4457,7 +4474,7 @@ pub(crate) mod stop_failure_regression {
                 assert!(visibility.observe(snapshot, true).is_none());
             }
             assert_eq!(fixture.readback(), before);
-            if descendant || wechat_window {
+            if descendant || (wechat_window && !stable_wechat_window) {
                 c.delivery.finish_preview();
                 c.observe_gui_delivery(false);
             }
@@ -4527,10 +4544,11 @@ pub(crate) mod stop_failure_regression {
             c.poll_delivery();
             let receipt = c.delivery.receipt();
             let (text, posts, clipboard_text) = fixture.readback();
-            let uses_clipboard = matches!(
-                case,
-                "clipboard" | "clipboard-late" | "clipboard-window" | "clipboard-descendant"
-            );
+            let uses_clipboard = stable_wechat_window
+                || matches!(
+                    case,
+                    "clipboard" | "clipboard-late" | "clipboard-window" | "clipboard-descendant"
+                );
             assert_eq!(
                 clipboard_text,
                 if uses_clipboard { "测" } else { &before.2 }
@@ -4543,7 +4561,7 @@ pub(crate) mod stop_failure_regression {
                     assert_eq!((text, posts), (format!("{}测", before.0), 1));
                     assert_eq!(paste.get(), (0, 0));
                 }
-                "clipboard" | "clipboard-late" | "clipboard-window" | "clipboard-descendant" => {
+                _ if uses_clipboard => {
                     assert_eq!(receipt.state, DeliveryState::Submitted);
                     assert_eq!(receipt.submitted_operations, 1);
                     assert_eq!(receipt.confirmed_operations, 0);
@@ -4596,9 +4614,8 @@ pub(crate) mod stop_failure_regression {
                     }]
                 );
                 let expected_guard = match case {
-                    "clipboard-descendant-switched" | "clipboard-descendant-window-changed" => {
-                        Some(DeliveryGuard::FocusElementChanged)
-                    }
+                    "clipboard-descendant-switched" => Some(DeliveryGuard::FocusElementChanged),
+                    _ if window_changed => Some(DeliveryGuard::FocusElementChanged),
                     "clipboard-descendant-selection" => Some(DeliveryGuard::Selection),
                     "clipboard-wechat-window-late-field" => Some(DeliveryGuard::FocusUnknown),
                     _ => None,
