@@ -942,6 +942,10 @@ impl<T: PasteTarget> MenuPaste<T> {
         })
     }
 
+    pub(crate) fn capture_evidence(&self) -> Option<ClipboardCapture> {
+        self.target.capture_evidence()
+    }
+
     fn check(&mut self) -> Result<(), Failure> {
         if let Some(failure) = self.failure {
             return Err(failure);

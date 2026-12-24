@@ -2051,16 +2051,16 @@ impl Fixture {
         fixture
     }
 
-    pub(crate) fn wechat_receiver() -> Self {
+    pub(crate) fn wechat_receiver(empty: bool) -> Self {
         let fixture = Self::field("兼容框", "AXGroup", false, true);
         STATE.with_borrow_mut(|slot| {
             let state = slot.as_mut().unwrap();
             state.bundle = WECHAT;
             state.missing_focus = AX_NO_VALUE;
-            state.text = "A|B".into();
+            state.text = if empty { "" } else { "A|B" }.into();
             state.selection = TextRange {
-                location: 1,
-                length: 1,
+                location: usize::from(!empty),
+                length: usize::from(!empty),
             };
         });
         fixture
