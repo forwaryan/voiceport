@@ -30,12 +30,20 @@ fn current_presentation(c: &Controller) -> Option<Presentation> {
         Some(VisibleTranscript::Final(origin) | VisibleTranscript::Incomplete(origin))
             if origin == generation
     ) && !c.transcript.trim().is_empty();
-    Presentation::from_receipt(
+    let mut result = Presentation::from_receipt(
         c.state.phase,
         generation,
         has_text,
         &c.gui_dictation_receipt()?,
-    )
+    )?;
+    if result.writeback_recovery {
+        result.history_status = Some(if c.dictation_saved(generation) {
+            "已保存到最近听写"
+        } else {
+            "尚未保存到最近听写"
+        });
+    }
+    Some(result)
 }
 
 /// Closing the popover clears its AppKit view and text and preserves copy history.
@@ -196,12 +204,29 @@ impl Card {
     fn update(&self, result: Presentation, unlocked: bool, attempted: bool) {
         let status_changed = set_label_text(&self.delivery, result.status);
         let next_changed = set_label_text(&self.next, result.next);
-        let detail_changed = set_label_text(&self.detail, result.reason.unwrap_or_default());
+        let detail = match (result.reason, result.history_status) {
+            (Some(reason), Some(history)) => {
+                std::borrow::Cow::Owned(format!("{reason}\n{history}"))
+            }
+            (reason, history) => std::borrow::Cow::Borrowed(reason.or(history).unwrap_or_default()),
+        };
+        let detail_changed = set_label_text(&self.detail, &detail);
         if detail_changed {
-            self.detail.setHidden(result.reason.is_none());
-            self.detail.setAccessibilityElement(result.reason.is_some());
-            self.detail
-                .setToolTip(result.reason.map(NSString::from_str).as_deref());
+            self.detail.setHidden(detail.is_empty());
+            self.detail.setAccessibilityElement(!detail.is_empty());
+            self.detail.setToolTip(
+                (!detail.is_empty())
+                    .then(|| NSString::from_str(&detail))
+                    .as_deref(),
+            );
+        }
+        let title = if result.writeback_recovery {
+            "复制全文"
+        } else {
+            "复制本次文字"
+        };
+        if self.copy.title().to_string() != title {
+            self.copy.setTitle(&NSString::from_str(title));
         }
         if status_changed || next_changed || detail_changed {
             self.layout();

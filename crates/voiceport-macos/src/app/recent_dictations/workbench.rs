@@ -3197,16 +3197,6 @@ impl HistoryPage {
                 if summary != entries.get(index) {
                     if let Some(summary) = summary {
                         let (date, status) = row_presentation(summary);
-                        let status = match (summary.delivery_filter(), summary.delivery.state) {
-                            (HistoryDelivery::Failed, _) => "明确失败",
-                            (HistoryDelivery::NotSent, DeliveryState::Waiting) => "投递已停止",
-                            (
-                                HistoryDelivery::Uncertain,
-                                DeliveryState::Submitted | DeliveryState::PartiallySent,
-                            ) => status,
-                            (HistoryDelivery::Uncertain, _) => "结果不明",
-                            _ => status,
-                        };
                         let summary_text = preview_text(
                             summary,
                             previews.get(index).and_then(|preview| preview.as_deref()),

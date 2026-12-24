@@ -59,7 +59,7 @@ fn live_and_settled_delivery_have_distinct_status_and_next_step() {
     let uncertain = for_receipt(Phase::Ready, &receipt);
 
     for (model, outcome, status, next, recoverable) in [
-        (not_sent, Outcome::NotSent, "未输入", "手动粘贴", true),
+        (not_sent, Outcome::NotSent, "未写入", "手动粘贴", true),
         (
             waiting,
             Outcome::WaitingForInput,
@@ -77,28 +77,28 @@ fn live_and_settled_delivery_have_distinct_status_and_next_step() {
         (
             partial,
             Outcome::Partial,
-            "已部分投递",
+            "已部分写入",
             "本次输入尚未结束",
             false,
         ),
         (
             submitted,
-            Outcome::Submitted,
-            "已提交输入请求",
-            "尚未确认收到",
+            Outcome::Uncertain,
+            "无法确认是否完整写入",
+            "先检查",
             true,
         ),
         (
             uncertain,
             Outcome::Uncertain,
-            "输入结果不明",
-            "可能已输入",
+            "无法确认是否完整写入",
+            "先检查",
             true,
         ),
         (
             confirmed,
             Outcome::Confirmed,
-            "已确认输入",
+            "已写入",
             "无需再次粘贴",
             true,
         ),
@@ -148,6 +148,24 @@ fn focus_loss_after_a_write_differs_from_a_prewrite_stop() {
 }
 
 #[test]
+fn stopped_segments_only_claim_partial_write_when_read_back() {
+    for (confirmed, status) in [(0, "无法确认是否完整写入"), (1, "已部分写入")] {
+        let mut delivery = DeliveryReceipt::default();
+        delivery.submitted(confirmed != 0);
+        if confirmed != 0 {
+            delivery.confirmed();
+        }
+        delivery.waiting();
+        delivery.stop();
+        let mut receipt = receipt(7, delivery);
+        receipt.failure_stage = Some("focus".into());
+        let model = for_receipt(Phase::Ready, &receipt);
+        assert_eq!(model.status, status);
+        assert!(model.allows_actions(7));
+    }
+}
+
+#[test]
 fn ambiguous_write_with_zero_submissions_is_not_not_sent() {
     let mut delivery = DeliveryReceipt::default();
     delivery.attempting();
@@ -185,8 +203,8 @@ fn confirmation_requires_readback_evidence_and_submission_survives_stop() {
     receipt.delivery.submitted(false);
     receipt.delivery.stop();
     let model = for_receipt(Phase::Ready, &receipt);
-    assert_eq!(model.outcome, Outcome::Submitted);
-    assert!(model.next.contains("尚未确认收到"));
+    assert_eq!(model.outcome, Outcome::Uncertain);
+    assert!(model.next.contains("先检查"));
 }
 
 #[test]
@@ -200,7 +218,7 @@ fn stale_earlier_writes_remain_context_not_current_success() {
     receipt.delivery.stop();
     assert_eq!(
         for_receipt(Phase::Ready, &receipt).outcome,
-        Outcome::Partial
+        Outcome::Uncertain
     );
     receipt.session = 7;
     let retry = for_receipt(Phase::Ready, &receipt);

@@ -35,7 +35,7 @@ impl PasteTarget for Receiver {
     fn ready(&mut self) -> Result<bool, Failure> {
         Ok(true)
     }
-    fn paste(&mut self) -> Result<(), Failure> {
+    fn paste(&mut self) -> Result<(), model::ReplacementFailure> {
         self.0.set(self.0.get() + 1);
         Ok(())
     }

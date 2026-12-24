@@ -359,6 +359,9 @@ impl Fixture {
                     delivery.receipt().submitted_operations,
                     usize::from(!changed)
                 );
+                if changed {
+                    assert_eq!(delivery.receipt().state, model::DeliveryState::NotSent);
+                }
                 assert_eq!(fixture.readback().1, usize::from(delayed && !changed));
                 assert!(!delivery.has_pending());
             }

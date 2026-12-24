@@ -892,7 +892,8 @@ pub trait PasteTarget {
     fn check(&mut self) -> Result<(), Failure>;
     fn prepare(&mut self, text: &str) -> Result<(), Failure>;
     fn ready(&mut self) -> Result<bool, Failure>;
-    fn paste(&mut self) -> Result<(), Failure>;
+    /// Distinguish final guard refusal from a possibly dispatched paste.
+    fn paste(&mut self) -> Result<(), ReplacementFailure>;
     fn abandon(&mut self);
 }
 
@@ -910,7 +911,7 @@ impl<T: PasteTarget + ?Sized> PasteTarget for Box<T> {
     fn ready(&mut self) -> Result<bool, Failure> {
         (**self).ready()
     }
-    fn paste(&mut self) -> Result<(), Failure> {
+    fn paste(&mut self) -> Result<(), ReplacementFailure> {
         (**self).paste()
     }
     fn abandon(&mut self) {
@@ -1013,9 +1014,14 @@ impl<T: PasteTarget> MenuPaste<T> {
             if !self.target.ready()? {
                 return Ok(false);
             }
-            self.receipt.attempting();
-            self.target.paste()?;
-            self.receipt.submitted(false);
+            match self.target.paste() {
+                Ok(()) => self.receipt.submitted(false),
+                Err(ReplacementFailure::BeforeWrite(failure)) => return Err(failure),
+                Err(ReplacementFailure::Uncertain(failure)) => {
+                    self.receipt.attempting();
+                    return Err(failure);
+                }
+            }
             self.requested = true;
             self.ended = true;
             self.pending = false;

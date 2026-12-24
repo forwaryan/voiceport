@@ -4,6 +4,7 @@ use super::{BlockReason, Controller, TranscriptionState, VisibleTranscript};
 use objc2_foundation::{NSString, NSStringCompareOptions};
 use serde::{Deserialize, Serialize};
 use std::{
+    cell::Cell,
     collections::{HashSet, VecDeque},
     io,
     time::{Duration, Instant, SystemTime},
@@ -161,7 +162,7 @@ pub(super) struct RecentDictations {
     load_failed: bool,
     index_error: Option<io::ErrorKind>,
     legacy_pending: bool,
-    receipt_lookup: Option<(u64, u64, Option<usize>)>,
+    receipt_lookup: Cell<Option<(u64, u64, Option<usize>)>>,
     dirty: bool,
     removed: Vec<String>,
     revision: u64,
@@ -181,6 +182,23 @@ impl RecentDictations {
         };
         history.reload();
         history
+    }
+
+    fn index_for_generation(&self, generation: u64) -> Option<usize> {
+        // Polling or rendering the same receipt must not walk the entire history.
+        if let Some((g, revision, index)) = self.receipt_lookup.get()
+            && g == generation
+            && revision == self.revision
+        {
+            return index;
+        }
+        let index = self
+            .entries
+            .iter()
+            .position(|e| e.generation == Some(generation));
+        self.receipt_lookup
+            .set(Some((generation, self.revision, index)));
+        index
     }
 
     fn reload(&mut self) {
@@ -580,6 +598,27 @@ impl Controller {
             .find(|entry| entry.metadata.id == id)
     }
 
+    pub(crate) fn dictation_saved(&self, generation: u64) -> bool {
+        let history = &self.recent_dictations;
+        let Some(store) = &history.store else {
+            return false;
+        };
+        let Some(index) = history.index_for_generation(generation) else {
+            return false;
+        };
+        let entry = &history.entries[index];
+        // A flush releases the in-memory body, but a peer can clear that row.
+        entry.metadata.text_available
+            && !entry.awaiting_delivery
+            && entry.pending_save.is_none()
+            && entry.text.is_none()
+            && entry.clear_id.as_ref().is_some_and(|clear_id| {
+                store
+                    .has_saved_body(&entry.metadata.id, clear_id)
+                    .unwrap_or(false)
+            })
+    }
+
     pub(super) fn confirmed_dictation_saved(&self, generation: u64) -> bool {
         let history = &self.recent_dictations;
         let Some(store) = &history.store else {
@@ -698,20 +737,7 @@ impl Controller {
         }
         let candidate = self.recent_dictations.latest_candidate == Some(generation)
             && self.state.accepts(generation);
-        // Polling the same receipt (including an excluded generation) must not
-        // walk the entire history every 100 ms. Mutations advance revision.
-        let history = &mut self.recent_dictations;
-        let existing = match history.receipt_lookup {
-            Some((g, rev, index)) if g == generation && rev == history.revision => index,
-            _ => {
-                let index = history
-                    .entries
-                    .iter()
-                    .position(|e| e.generation == Some(generation));
-                history.receipt_lookup = Some((generation, history.revision, index));
-                index
-            }
-        };
+        let existing = self.recent_dictations.index_for_generation(generation);
         if !candidate && existing.is_none() {
             return;
         }

@@ -518,8 +518,8 @@ fn automatic_input(
     assert_eq!(window.firstResponder().as_deref(), Some(&****panel.open));
 
     for (confirm, state, result_status) in [
-        (true, DeliveryState::Confirmed, "已确认输入"),
-        (false, DeliveryState::Uncertain, "输入结果不明"),
+        (true, DeliveryState::Confirmed, "已写入"),
+        (false, DeliveryState::Uncertain, "无法确认是否完整写入"),
     ] {
         let (generation, receiver) = rig.begin_in_application(&editor.bundle, true);
         receiver.borrow_mut().confirm = confirm;

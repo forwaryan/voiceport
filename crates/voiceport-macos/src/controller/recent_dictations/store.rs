@@ -369,6 +369,21 @@ impl Store {
         Ok(matches == Some(true))
     }
 
+    pub(super) fn has_saved_body(&self, id: &str, clear_id: &ClearId) -> io::Result<bool> {
+        let mut present = false;
+        // Check the epoch and indexed row in one snapshot without selecting the body.
+        self.database(false)?.query(
+            c"SELECT entries.id, 1 FROM entries JOIN bodies USING(id)
+              WHERE entries.id=? AND (SELECT clear_id FROM state)=?",
+            &[id, clear_id],
+            |_, _| {
+                present = true;
+                Ok(())
+            },
+        )?;
+        Ok(present)
+    }
+
     pub(super) fn text(&self, id: &str) -> io::Result<String> {
         let mut text = None;
         self.database(false)?.query(

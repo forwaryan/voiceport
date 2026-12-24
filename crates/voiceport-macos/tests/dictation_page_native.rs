@@ -3,6 +3,9 @@
 #[cfg(target_os = "macos")]
 #[path = "../src/app/dictation_page.rs"]
 mod dictation_page;
+#[cfg(target_os = "macos")]
+#[path = "../src/writeback.rs"]
+mod writeback;
 
 #[cfg(target_os = "macos")]
 use objc2::{DefinedClass, MainThreadOnly};
@@ -366,15 +369,16 @@ fn main() {
         assert!(focus_is(&page.disclosure), "hidden details release focus");
         page.toggle_details();
 
-        for (state, confirmed, detail) in [
-            (DeliveryState::Submitted, 0, "已提交，接收未验证"),
-            (DeliveryState::Uncertain, 0, "投递结果不明"),
-            (DeliveryState::PartiallySent, 1, "已执行部分写入"),
+        for (state, submitted, confirmed, detail) in [
+            (DeliveryState::Submitted, 2, 0, "无法确认是否完整写入"),
+            (DeliveryState::Uncertain, 2, 0, "无法确认是否完整写入"),
+            (DeliveryState::PartiallySent, 2, 1, "无法确认是否完整写入"),
+            (DeliveryState::PartiallySent, 1, 1, "已部分写入"),
         ] {
             let indeterminate = GuiDictationReceipt {
                 delivery: DeliveryReceipt {
                     state,
-                    submitted_operations: 2,
+                    submitted_operations: submitted,
                     confirmed_operations: confirmed,
                     stopped: state != DeliveryState::Submitted,
                 },
@@ -388,7 +392,11 @@ fn main() {
             show(Some(shown), None, Some(18), &original);
             assert!(!page.edit.isEnabled() && page.copy.isEnabled());
             let details = page.diagnostic.string().to_string();
-            assert!(details.contains(detail));
+            assert!(
+                details.contains(detail),
+                "{state:?} {confirmed}/{submitted}: {details}"
+            );
+            assert_eq!(page.copy.title().to_string(), "复制全文");
             assert!(details.contains("原目标应用：原目标夹具"));
             assert!(!details.contains("确认全部写入"));
             if confirmed > 0 {

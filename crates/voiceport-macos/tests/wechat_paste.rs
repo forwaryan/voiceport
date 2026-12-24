@@ -31,10 +31,12 @@ impl PasteTarget for Fake {
         let s = self.0.borrow();
         s.menu_error.map_or(Ok(s.ready), Err)
     }
-    fn paste(&mut self) -> Result<(), Failure> {
+    fn paste(&mut self) -> Result<(), voiceport_macos::delivery::model::ReplacementFailure> {
         let mut s = self.0.borrow_mut();
         s.pastes += 1;
-        s.paste_error.map_or(Ok(()), Err)
+        s.paste_error.map_or(Ok(()), |error| {
+            Err(voiceport_macos::delivery::model::ReplacementFailure::Uncertain(error))
+        })
     }
     fn abandon(&mut self) {}
 }

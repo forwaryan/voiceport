@@ -416,7 +416,7 @@ pub(in crate::app) fn verify_restored_history(
     let confirmed_title = row_title(controls, 0);
     assert!(
         confirmed_title.starts_with("Restart fixture confirmed 聽寫 🙂")
-            && confirmed_title.contains("已确认"),
+            && confirmed_title.contains("已写入"),
         "{confirmed_title:?}"
     );
     let long_title = row_title(controls, 1);
@@ -426,7 +426,7 @@ pub(in crate::app) fn verify_restored_history(
     );
     let oldest_title = row_title(controls, 12);
     assert!(
-        oldest_title.starts_with("Restart fixture 0") && oldest_title.contains("已确认"),
+        oldest_title.starts_with("Restart fixture 0") && oldest_title.contains("已写入"),
         "{oldest_title:?}"
     );
     assert!(!controls.previous.isEnabled() && !controls.next.isEnabled());
@@ -1492,7 +1492,7 @@ pub(in crate::app) fn run(mtm: MainThreadMarker, output: &Path) {
     assert_eq!(page.ivars().entries.borrow()[0].id, first_id);
     let title = row_title(controls, 0);
     assert!(
-        title.starts_with("第一条🙂") && title.contains("已确认"),
+        title.starts_with("第一条🙂") && title.contains("已写入"),
         "{title:?}"
     );
     assert_eq!(controls.text.string().to_string(), "第一条🙂");
@@ -1546,7 +1546,7 @@ pub(in crate::app) fn run(mtm: MainThreadMarker, output: &Path) {
         assert_eq!(page.ivars().entries.borrow()[0].id, first_id);
         let title = row_title(controls, 0);
         assert!(
-            title.starts_with("第一条🙂") && title.contains("已确认"),
+            title.starts_with("第一条🙂") && title.contains("已写入"),
             "{title:?}"
         );
         assert!(controls.detail.isHidden() && controls.copy.isHidden());
@@ -2314,7 +2314,7 @@ pub(in crate::app) fn run(mtm: MainThreadMarker, output: &Path) {
     assert_eq!(target.borrow().writes, 1);
     assert!(controls.rows[0].isHidden() && controls.detail.isHidden() && controls.copy.isHidden());
     with_controller(&owner, &mut source, || {
-        for (filter, label) in [(2, "明确失败"), (3, "结果不明")] {
+        for (filter, label) in [(2, "未写入"), (3, "无法确认是否完整写入")] {
             choose_delivery(&page, filter);
             assert!(row_title(controls, 0).contains(label));
             assert!(!controls.rows[0].isHidden() && controls.rows[1].isHidden());

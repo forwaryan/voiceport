@@ -636,7 +636,7 @@ pub(super) fn verify_app_local_delivery_and_retry() {
         assert_eq!(c.active_app_rule(), Some("场景「编辑」"));
         assert_eq!(speech, !local);
         assert_eq!(c.recorded_language, if local { "zh" } else { "en" });
-        assert_eq!(c.delivery_failure_stage(), (writes == 0).then_some("focus"));
+        assert_eq!(c.delivery.failure_stage(), (writes == 0).then_some("focus"));
         c.capture_started(generation, false, None, None);
         assert!(c.state.transcribe());
         complete(c, generation, "  本机🙂  ");
