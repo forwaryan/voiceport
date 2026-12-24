@@ -53,7 +53,6 @@ use model::{
 const RETAINED: &str = "无法确认原输入框支持安全写入，文字保留在面板。";
 const PASTE_REQUESTED: &str = "已请求原输入位置粘贴，请检查输入框；最终文字已复制。";
 pub(crate) const PASTE_RECORDING: &str = "兼容听写中，请保持原输入位置。";
-
 const PREPARING: &str = "正在准备原输入框，请保持当前输入位置。";
 
 pub(crate) const KEYBOARD_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(15);

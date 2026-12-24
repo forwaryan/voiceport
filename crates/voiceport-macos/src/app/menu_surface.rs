@@ -109,6 +109,7 @@ impl Snapshot {
         let busy = c.busy();
         let release_notice = c.audio_release_notice();
         let capture_stage = c.capture_stage();
+        let writeback = writeback_issue(c);
         use StatusAppearance::{Attention, Ready, Recording, Working};
         let (appearance, state) = if let Some(notice) = release_notice {
             (
@@ -133,8 +134,6 @@ impl Snapshot {
             && let Some((title, _)) = c.app_source_issue()
         {
             (Attention, title)
-        } else if let Some(issue) = writeback_issue(c) {
-            (Attention, issue.title())
         } else {
             match c.state.phase {
                 Phase::Recording => (Recording, "正在听写"),
@@ -148,6 +147,7 @@ impl Snapshot {
                 _ if c.source_tests.busy() => (Working, "正在测试来源"),
                 _ if preparing => (Working, "正在准备权限"),
                 _ if returning => (Working, "正在返回输入位置"),
+                Phase::Ready if writeback.is_some() => (Attention, writeback.unwrap().title()),
                 _ if hotkey_failed => (Attention, "快捷键需要设置"),
                 _ if c.automatic && !trusted => (Attention, "需要辅助功能授权"),
                 Phase::Failed => (Attention, "需要处理 · 打开查看"),
@@ -513,6 +513,33 @@ pub(super) fn isolated_recovery_regression(mtm: MainThreadMarker) {
     );
     d.ivars().controller.replace(Some(rig.controller));
     open("查看投递回执…");
+
+    d.with_controller(|c| {
+        assert_eq!(c.state.phase, Phase::Ready);
+        d.ivars()
+            .pending_hotkey
+            .replace(Some(crate::hotkey::KeyPress {
+                stroke: crate::hotkey::Stroke::fixture_stroke(1),
+                at: Instant::now(),
+                application: None,
+                target: None,
+                binding: None,
+            }));
+        let returning = Snapshot::read(&d, c, true);
+        d.ivars().pending_hotkey.take();
+
+        let (_sender, receiver) = mpsc::channel();
+        d.ivars().permission_rx.replace(Some(receiver));
+        let preparing = Snapshot::read(&d, c, true);
+        d.ivars().permission_rx.take();
+        assert_eq!(
+            [returning.state, preparing.state],
+            ["正在返回输入位置", "正在准备权限"]
+        );
+        assert!(returning.appearance == StatusAppearance::Working);
+        assert!(preparing.appearance == StatusAppearance::Working);
+        assert_eq!(Snapshot::read(&d, c, true).state, "已部分写入");
+    });
 
     d.with_controller(|c| SyntheticDictations::reject_missing_scene_model(c, true));
     let rule = open("检查此规则…");

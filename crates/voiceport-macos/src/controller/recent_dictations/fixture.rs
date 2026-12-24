@@ -5,6 +5,11 @@ use crate::delivery::model::{
 };
 use std::{cell::RefCell, rc::Rc};
 
+pub(crate) fn open_private_history(controller: &mut Controller, sources: &std::path::Path) {
+    controller.recent_dictations =
+        super::RecentDictations::open(super::Store::for_sources(sources).unwrap());
+}
+
 pub(crate) struct SyntheticDictations {
     pub(crate) controller: Controller,
     completions: Sender<Completion>,

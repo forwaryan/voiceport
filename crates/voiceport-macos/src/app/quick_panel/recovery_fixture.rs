@@ -1,7 +1,8 @@
 //! Offscreen AppKit checks for current-result actions and their private clipboard.
 use super::*;
 use crate::{
-    controller::recent_dictations::fixture::SyntheticDictations, delivery::model::Failure,
+    controller::recent_dictations::fixture::{SyntheticDictations, open_private_history},
+    delivery::model::Failure,
 };
 
 pub(super) fn check_layout(card: &Card, result: Presentation) {
@@ -153,6 +154,41 @@ pub(in crate::app::quick_panel) fn copy_current_result(mtm: MainThreadMarker) {
     assert_eq!(panel.recovery_slot.frame().size.height, 0.);
     assert_eq!(board.changeCount(), copied);
 
+    let profile = tempfile::tempdir().unwrap();
+    let sources = profile.path().canonicalize().unwrap().join("sources.json");
+    rig.controller = d.ivars().controller.take().unwrap();
+    open_private_history(&mut rig.controller, &sources);
+    rig.set_focus_safe(true);
+    let (saved, receiver) = rig.begin(true, true);
+    receiver.borrow_mut().failure = Some(Failure::FocusElementChanged);
+    let full = "已留存的完整终稿🙂\n第二行";
+    rig.finish(saved, full);
+    d.ivars().controller.replace(Some(rig.controller));
+    let detail = || {
+        let visible = panel.recovery.visible.borrow();
+        visible.as_ref().unwrap().detail.stringValue().to_string()
+    };
+    render();
+    assert!(detail().contains("已保存到最近听写"));
+    let mut peer = Controller::new();
+    open_private_history(&mut peer, &sources);
+    let row = peer.list_recent_dictations(1).pop().unwrap();
+    assert_eq!(peer.read_recent_dictation(&row.id).as_deref(), Some(full));
+    assert_eq!(peer.clear_recent_dictations().unwrap(), 1);
+    render();
+    let cleared_detail = detail();
+    assert!(
+        cleared_detail.contains("尚未保存到最近听写"),
+        "after peer clear: {cleared_detail}"
+    );
+    let (_, cleared_copy) = buttons();
+    assert_eq!(board.changeCount(), copied);
+    unsafe { cleared_copy.performClick(None) };
+    assert_eq!(read().unwrap().to_string(), full);
+    let copied = board.changeCount();
+    open_private_history(&mut peer, &sources);
+    assert!(peer.list_recent_dictations(1).is_empty());
+
     rig.controller = d.ivars().controller.take().unwrap();
     let (second, _) = rig.begin(true, false);
     rig.finish(second, SECOND);
@@ -160,9 +196,17 @@ pub(in crate::app::quick_panel) fn copy_current_result(mtm: MainThreadMarker) {
     render();
     let (_, second_copy) = buttons();
     assert!(!second_copy.isHidden() && second_copy.isEnabled());
-    send(&copy);
+    send(&cleared_copy);
     assert_eq!(board.changeCount(), copied);
     unsafe { second_copy.performClick(None) };
+    open_private_history(&mut peer, &sources);
+    let entries = peer.list_recent_dictations(2);
+    assert_eq!(entries.len(), 1);
+    assert_ne!(entries[0].id, row.id);
+    assert_eq!(
+        peer.read_recent_dictation(&entries[0].id).as_deref(),
+        Some(SECOND)
+    );
     assert_eq!(read().unwrap().to_string(), SECOND);
     assert!(!second_copy.isEnabled());
     assert!(!panel.popover.isShown() && !app.isActive());
