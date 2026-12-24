@@ -88,7 +88,7 @@ impl Destination {
             Self::ChatGpt => "远端服务 · ChatGPT".into(),
             Self::LoopbackHttp(origin) => format!("本机 HTTP · {origin}（可能转发）"),
             Self::RemoteHttp(origin) => format!("远端 HTTP · {origin}"),
-            Self::ExternalProgram => "外部程序 · 本机录音路径（可能转发）".into(),
+            Self::ExternalProgram => "外部程序 · 完整音频（可能转发）".into(),
             other => other.label().into(),
         }
     }
@@ -102,7 +102,7 @@ impl Destination {
             ),
             Self::RemoteHttp(origin) => format!("音频将发往配置的转写服务 {origin}。"),
             Self::HttpNotConfigured => "音频将发往配置的 HTTP 转写地址。目前没有可确认的有效地址，请在来源设置中查看。".into(),
-            Self::ExternalProgram => "VoicePort 将本机录音路径交给配置的外部程序（JSONL）。该程序可读取录音，也可能联网或转发音频。".into(),
+            Self::ExternalProgram => "转写时，VoicePort 通过标准输入将完整音频（WAV）、识别语言和来源配置（含已配置的密钥）交给本机 JSONL 程序。该程序可能联网或转发音频。".into(),
             Self::Unknown => "插件不可用，无法确认此来源的音频去向。".into(),
         };
         format!("{destination}\n\n{RETRY}")
@@ -151,6 +151,26 @@ mod tests {
                 assert!(detail.contains("可能另行联网或转发"));
             }
         }
+    }
+
+    #[test]
+    fn jsonl_destination_discloses_audio_and_parameters_before_confirmation() {
+        let destination = Destination::ExternalProgram;
+        assert!(destination.requires_confirmation());
+        let summary = destination.summary();
+        assert!(summary.contains("完整音频"), "{summary}");
+        assert!(summary.contains("可能转发"));
+        let details = destination.details();
+        for expected in [
+            "完整音频（WAV）",
+            "识别语言",
+            "来源配置（含已配置的密钥）",
+            "本机 JSONL 程序",
+            "可能联网或转发音频",
+        ] {
+            assert!(details.contains(expected), "{details}");
+        }
+        assert!(!details.contains("录音路径"));
     }
 
     #[test]
