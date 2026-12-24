@@ -446,11 +446,20 @@ pub(in crate::app) fn verify_restored_history(
     }
     click(&controls.rows[12]);
     assert_eq!(controls.text.string().to_string(), "Restart fixture 0");
+    assert!(controls.application_chip.isHidden() && controls.delivery_chip.isHidden());
     choose_application_bundle(page, Some("com.example.Old"));
     assert_eq!(page.ivars().page.get(), 0);
+    assert!(!controls.application_chip.isHidden() && controls.delivery_chip.isHidden());
     choose_delivery(page, 1);
-    assert!(controls.application_chip.isHidden());
-    assert!(controls.delivery_chip.isHidden());
+    assert!(!controls.application_chip.isHidden() && !controls.delivery_chip.isHidden());
+    assert_eq!(
+        controls.application_chip_label.stringValue().to_string(),
+        "应用：Old  ×"
+    );
+    assert_eq!(
+        controls.delivery_chip_label.stringValue().to_string(),
+        "投递：已确认  ×"
+    );
     controls
         .search
         .setStringValue(ns_string!("  RESTART fixture  "));
@@ -464,6 +473,11 @@ pub(in crate::app) fn verify_restored_history(
         std::thread::sleep(std::time::Duration::from_millis(2));
         page.refresh_from_owner();
     }
+    assert!(!controls.application_chip.isHidden() && !controls.delivery_chip.isHidden());
+    assert_eq!(
+        serde_json::to_value(&*page.ivars().entries.borrow()).unwrap(),
+        serde_json::json!(&all[7..])
+    );
     assert!(!controls.previous.isEnabled() && !controls.next.isEnabled());
     assert_eq!(
         controls.position.stringValue().to_string(),
