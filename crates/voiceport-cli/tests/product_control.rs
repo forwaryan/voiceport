@@ -686,6 +686,11 @@ fn real_binaries_and_transport_carry_product_requests_and_mock_receipts() {
             json!({"action":"apply", "name":"lab"}),
         ),
         example(
+            &["history", "overview"],
+            "history",
+            json!({"action":"overview"}),
+        ),
+        example(
             &["history", "list"],
             "history",
             json!({"action":"list", "limit":20}),

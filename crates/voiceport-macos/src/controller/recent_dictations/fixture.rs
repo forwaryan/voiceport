@@ -238,10 +238,24 @@ impl SyntheticDictations {
     }
 
     pub(crate) fn finish(&mut self, generation: u64, text: &str) {
+        self.finish_with_timing(generation, text, None);
+    }
+
+    pub(crate) fn finish_with_timing(
+        &mut self,
+        generation: u64,
+        text: &str,
+        elapsed: Option<Duration>,
+    ) {
+        if elapsed.is_some() {
+            self.controller
+                .recent_dictations
+                .capture_sealed(generation, Some(10_000));
+        }
         self.completions
             .send(Completion {
                 generation,
-                elapsed: None,
+                elapsed,
                 result: Ok(text.to_owned()),
             })
             .unwrap();

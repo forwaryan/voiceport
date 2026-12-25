@@ -366,6 +366,15 @@ mod tests {
     }
 
     #[test]
+    fn recording_time_uses_pcm_frames_not_wall_time_or_channel_count() {
+        let mut observation = CaptureObservation::new(super::StageTimer::start(Instant::now));
+        assert_eq!(observation.snapshot().recording_ms, None);
+        observation.observe(480, 2, 48_000., |_, _| 0., Instant::now);
+        observation.observe(320, 1, 16_000., |_, _| 0.2, Instant::now);
+        assert_eq!(observation.snapshot().recording_ms, Some(30));
+    }
+
+    #[test]
     fn first_frame_is_timed_once_after_empty_and_unobservable_buffers() {
         use super::{CaptureObservation, Duration, InputSignal, Instant, StageTimer};
 

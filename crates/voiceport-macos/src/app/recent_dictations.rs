@@ -4,6 +4,7 @@ use crate::controller::recent_dictations::RecentDictationMetadata;
 use objc2_foundation::{NSDate, NSDateFormatter, NSDateFormatterStyle};
 use voiceport_control::DeliveryState;
 
+mod overview;
 pub(super) mod workbench;
 
 pub(super) fn row_presentation(

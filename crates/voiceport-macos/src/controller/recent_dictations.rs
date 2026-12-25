@@ -374,7 +374,6 @@ impl RecentDictations {
 
     fn record(
         &mut self,
-        generation: u64,
         text: &str,
         receipt: &super::GuiDictationReceipt,
         possible_duplicate: bool,
@@ -382,6 +381,7 @@ impl RecentDictations {
         source: Option<&str>,
         recognition_ms: Option<u64>,
     ) {
+        let generation = receipt.generation;
         let Some(candidate) = self
             .candidate
             .take()
@@ -826,7 +826,6 @@ impl Controller {
             history.latest_candidate = None;
             history.latest_visible = Some(generation);
             history.record(
-                generation,
                 &self.transcript,
                 &receipt,
                 possible_duplicate,
