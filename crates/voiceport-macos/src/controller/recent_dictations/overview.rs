@@ -247,18 +247,15 @@ impl Overview {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn closing_overview_cancels_background_work() {
-        let cancel = Arc::new(AtomicBool::new(false));
-        let (_, receiver) = mpsc::channel();
-        let task = OverviewTask {
-            revision: 0,
-            cancel: cancel.clone(),
-            receiver,
-        };
-        drop(task);
-        assert!(cancel.load(Ordering::Relaxed));
-    }
+#[test]
+fn closing_overview_cancels_background_work() {
+    let cancel = Arc::new(AtomicBool::new(false));
+    let (_, receiver) = mpsc::channel();
+    let task = OverviewTask {
+        revision: 0,
+        cancel: cancel.clone(),
+        receiver,
+    };
+    drop(task);
+    assert!(cancel.load(Ordering::Relaxed));
 }
