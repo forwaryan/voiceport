@@ -21,6 +21,8 @@ fn stored_entry(clear_id: ClearId, id: &str, body: &str) -> Entry {
         pending_save: Some(SaveEntry::Insert),
         metadata: metadata(id),
         completion_order: None,
+        recording_ms: None,
+        recognition_ms: None,
         text: Some(body.to_owned()),
         possible_duplicate: false,
         repasted: false,
@@ -98,6 +100,8 @@ fn history_previews_collapse_whitespace_and_trim_utf8_boundaries() {
         pending_save: None,
         metadata: metadata(&memory_id),
         completion_order: None,
+        recording_ms: None,
+        recognition_ms: None,
         text: Some(format!("{}内存正文🙂", " \n".repeat(200))),
         possible_duplicate: false,
         repasted: false,
@@ -122,6 +126,8 @@ fn history_previews_collapse_whitespace_and_trim_utf8_boundaries() {
         pending_save: None,
         metadata: metadata(&blank_memory),
         completion_order: None,
+        recording_ms: None,
+        recognition_ms: None,
         text: Some(" \n\t".repeat(200)),
         possible_duplicate: false,
         repasted: false,
@@ -174,6 +180,8 @@ fn history_previews_truncate_on_grapheme_boundaries() {
         pending_save: None,
         metadata: metadata(&memory_families_id),
         completion_order: None,
+        recording_ms: None,
+        recognition_ms: None,
         text: Some(families),
         possible_duplicate: false,
         repasted: false,
@@ -186,6 +194,8 @@ fn history_previews_truncate_on_grapheme_boundaries() {
         pending_save: None,
         metadata: metadata(&memory_combining_id),
         completion_order: None,
+        recording_ms: None,
+        recognition_ms: None,
         text: Some(combining),
         possible_duplicate: false,
         repasted: false,
@@ -238,6 +248,8 @@ fn history_previews_reject_oversized_first_grapheme() {
         pending_save: None,
         metadata: metadata(&memory_combining_id),
         completion_order: None,
+        recording_ms: None,
+        recognition_ms: None,
         text: Some(combining),
         possible_duplicate: false,
         repasted: false,
@@ -250,6 +262,8 @@ fn history_previews_reject_oversized_first_grapheme() {
         pending_save: None,
         metadata: metadata(&memory_zwj_id),
         completion_order: None,
+        recording_ms: None,
+        recognition_ms: None,
         text: Some(zwj_chain),
         possible_duplicate: false,
         repasted: false,
@@ -277,6 +291,8 @@ fn history_previews_handle_long_single_grapheme_clusters_quickly() {
             pending_save: None,
             metadata: metadata(id),
             completion_order: None,
+            recording_ms: None,
+            recognition_ms: None,
             text: Some(text),
             possible_duplicate: false,
             repasted: false,
@@ -292,4 +308,36 @@ fn history_previews_handle_long_single_grapheme_clusters_quickly() {
         "long single grapheme previews took {:?}",
         started.elapsed()
     );
+}
+
+#[test]
+fn overview_discards_results_after_clear_and_cancels_on_drop() {
+    let profile = tempfile::tempdir().unwrap();
+    let store = Store::for_sources(&profile.path().join("sources.json")).unwrap();
+    let epoch = store.begin_dictation().unwrap();
+    let row = stored_entry(
+        epoch,
+        &uuid::Uuid::new_v4().to_string(),
+        "x".repeat(1024 * 1024).as_str(),
+    );
+    store.flush(std::iter::once(&row), &[]).unwrap();
+    let mut c = Controller::new();
+    c.recent_dictations = RecentDictations::open(store);
+    let task = overview::OverviewTask::start(&c).unwrap();
+    c.clear_recent_dictations().unwrap();
+    assert_eq!(
+        task.poll(&c).unwrap().err().unwrap().kind(),
+        io::ErrorKind::Interrupted
+    );
+    drop(task);
+    let task = overview::OverviewTask::start(&c).unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        if let Some(result) = task.poll(&c) {
+            assert_eq!(result.unwrap().entries, 0);
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
 }

@@ -915,6 +915,7 @@ pub(super) fn capabilities() -> Response {
         "scenes_plan":["preview","apply-plan"],
         "app_rule_local_source":["preview","local-source"],
         "app_open_workbench":[Page::File, Page::History, Page::Updates, Page::Diagnostics],
+        "history_overview":true,
         "history_filters":["query","delivery","application"],
         "history_pagination":{"offset":true,"default_limit":20,"max_limit":100},
         "dictionary_exchange":["import","import-preview","import-apply","import-cancel","export"],

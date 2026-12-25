@@ -30,7 +30,7 @@ pub(super) fn group_fill() -> Retained<NSColor> {
     adaptive_color([43, 56, 77], [192, 207, 235], 0.08)
 }
 
-fn adaptive_color(light: [u8; 3], dark: [u8; 3], alpha: f64) -> Retained<NSColor> {
+pub(super) fn adaptive_color(light: [u8; 3], dark: [u8; 3], alpha: f64) -> Retained<NSColor> {
     let names = unsafe { [NSAppearanceNameAqua, NSAppearanceNameDarkAqua] };
     let themes = NSArray::from_slice(&names);
     let resolve = RcBlock::new(move |appearance: NonNull<NSAppearance>| {

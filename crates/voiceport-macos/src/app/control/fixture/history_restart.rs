@@ -246,6 +246,9 @@ pub fn isolated_history_restart_regression(mtm: MainThreadMarker, cli: &Path, ph
         "write" => {
             assert!(!history_file.exists());
             assert_eq!(list(), json!([]));
+            let empty = fixture.call(&["history", "overview"], 0);
+            assert_eq!(empty["data"]["characters"], 0);
+            assert_eq!(empty["data"]["recordingMs"], Value::Null);
             with_rig(&fixture, &mut rig, |rig| {
                 rig.set_completion_time(Duration::from_millis(PEER_TIME_MS))
             });
@@ -463,6 +466,12 @@ pub fn isolated_history_restart_regression(mtm: MainThreadMarker, cli: &Path, ph
                 serde_json::from_slice::<Value>(&fs::read(snapshot).unwrap()).unwrap()
             );
             let id = entries[0]["id"].as_str().unwrap();
+            let overview = fixture.call(&["history", "overview"], 0)["data"].clone();
+            assert_eq!(overview["entries"], entries.as_array().unwrap().len());
+            assert!(overview["characters"].as_u64().unwrap() > 0);
+            assert_eq!(overview["days"].as_array().unwrap().len(), 140);
+            assert!(!overview.to_string().contains(BUNDLE));
+            assert!(!overview.to_string().contains(id));
             verify_pages(&fixture, &entries);
             let shown = fixture.call(&["history", "show", id], 0);
             assert_eq!(shown["data"]["text"], CONFIRMED);
@@ -514,6 +523,10 @@ pub fn isolated_history_restart_regression(mtm: MainThreadMarker, cli: &Path, ph
             );
             assert_eq!(pending[1]["id"], id);
             let cleared = fixture.call(&["history", "clear", "--confirm"], 0);
+            assert_eq!(
+                fixture.call(&["history", "overview"], 0)["data"]["entries"],
+                0
+            );
             assert_eq!(cleared["data"]["removed"], 14);
             assert_empty_snapshot(&history_file);
             target.borrow_mut().confirm = true;

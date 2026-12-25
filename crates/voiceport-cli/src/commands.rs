@@ -72,7 +72,7 @@ dictionary show/set/preview/import/import-preview/import-apply/import-cancel/exp
 dictionary output show/set/preview
 scenes list/add/remove/apply/preview/apply-plan
 app-rules list/enable/set/remove/match/preview/local-source
-history list/show/clear/settings
+history list/show/overview/clear/settings
 file open/sources/plan/start/status/result/cancel/export
 transcribe-local AUDIO [AUDIO ...] --model ID [--language CODE|auto]
     [--output-dir ABSOLUTE_DIR [--format text|markdown|srt]] (no App or socket)
@@ -675,7 +675,7 @@ fn contextual_help(args: &[String]) -> Option<String> {
         ),
         "history" => (
             "history",
-            &["list", "show", "clear", "settings"],
+            &["list", "show", "overview", "clear", "settings"],
             "Recent dictation",
         ),
         "file" => (

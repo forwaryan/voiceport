@@ -24,6 +24,8 @@ Use `app-rules match BUNDLE_ID` to preview the saved selection for a supplied id
 
 On Apps advertising `shortcut` in `app capabilities`, use `shortcut get`, `shortcut validate BINDING`, and `shortcut set BINDING --confirm`. See [supported keys and registration behavior](USAGE.md#自定义快捷键).
 
+Use `history overview` for local aggregate counts and timing estimates when `app capabilities` reports `history_overview: true`. See the [history response fields](../skills/voiceport/references/cli.md) and [counting rules](DICTATION_WORKFLOWS.md#听写回顾).
+
 `app open files`, `app open file`, and `file open` all open the workbench’s file-transcription page. `app open history`, `app open updates`, and `app open diagnostics` open Recent Dictation, Software Updates, and the local Diagnostics trace list on supporting Apps, as reported by `data.app_open_workbench`. These commands bring the workbench forward. Use `history list` or `app update status` for read-only automation. `history list --application BUNDLE_ID` filters by the retained, case-sensitive ID when `data.history_filters` includes `application`. When `data.history_pagination.offset` is true, `history list --limit 5 --offset 5` reads the second page of metadata. `data.total` counts all matches. Use `history show ID` for one complete transcript.
 
 Source IDs identify configured instances. Multiple instances can use the same plugin. The App persists selection using its normal preferences. A disabled or removed selected ID remains unavailable until the user chooses another one.

@@ -1,6 +1,7 @@
 use super::{Controller, Pending, Response, busy, err, missing};
 use crate::controller::recent_dictations::{
     ApplicationFilter,
+    overview::OverviewTask,
     search::{HistorySearch, Matches},
 };
 use serde_json::json;
@@ -59,6 +60,27 @@ impl PendingSearch {
     }
 }
 
+pub(super) struct PendingOverview {
+    pending: Pending,
+    task: OverviewTask,
+}
+
+impl PendingOverview {
+    pub(super) fn poll(self, controller: Option<&Controller>, quitting: bool) -> Option<Self> {
+        let Some(c) = controller.filter(|_| !quitting && !self.pending.expired()) else {
+            self.pending.respond(busy());
+            return None;
+        };
+        let reply = match self.task.poll(c) {
+            None => return Some(self),
+            Some(Ok(summary)) => Response::ok(json!(summary)),
+            Some(Err(_)) => storage_error(),
+        };
+        self.pending.respond(reply);
+        None
+    }
+}
+
 fn storage_error() -> Response {
     err("storage_error", "Could not read local dictation history.")
 }
@@ -68,6 +90,7 @@ pub(super) fn dispatch(
     request: HistoryRequest,
     pending: Pending,
     search: &mut Option<PendingSearch>,
+    overview: &mut Option<PendingOverview>,
 ) {
     let response = match request {
         HistoryRequest::List {
@@ -101,6 +124,14 @@ pub(super) fn dispatch(
             "invalid_request",
             "History limit must be between 1 and 100.",
         ),
+        HistoryRequest::Overview if overview.is_some() => busy(),
+        HistoryRequest::Overview => match OverviewTask::start(c) {
+            Ok(task) => {
+                *overview = Some(PendingOverview { pending, task });
+                return;
+            }
+            Err(_) => storage_error(),
+        },
         HistoryRequest::Show { id } => show(c, id, None),
         HistoryRequest::ShowPart { id, offset } => show(c, id, Some(offset)),
         HistoryRequest::Clear { confirm: true } => match c.clear_recent_dictations() {

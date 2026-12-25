@@ -23,6 +23,8 @@ fn entry(epoch: &str, body: &str) -> Entry {
             source: None,
         },
         completion_order: None,
+        recording_ms: None,
+        recognition_ms: None,
         text: Some(body.to_owned()),
         possible_duplicate: false,
         repasted: false,
@@ -623,4 +625,88 @@ fn previews_handle_long_single_grapheme_clusters_quickly() {
         "long single grapheme previews took {:?}",
         started.elapsed()
     );
+}
+
+#[test]
+fn overview_counts_saved_ids_and_local_days_across_dst_and_clear() {
+    use super::super::overview::Overview;
+    use objc2::AnyThread;
+    use objc2_foundation::{
+        NSCalendar, NSCalendarIdentifierGregorian, NSDate, NSTimeZone, ns_string,
+    };
+    let (_dir, store) = profile();
+    let calendar = NSCalendar::initWithCalendarIdentifier(NSCalendar::alloc(), unsafe {
+        NSCalendarIdentifierGregorian
+    })
+    .unwrap();
+    calendar.setTimeZone(&NSTimeZone::timeZoneWithName(ns_string!("America/Los_Angeles")).unwrap());
+    // March 10, 2025, noon in Los Angeles, after the spring clock change.
+    let now = NSDate::dateWithTimeIntervalSince1970(1_741_633_200.);
+    let read = || {
+        let mut summary = Overview::new(&calendar, &now).unwrap();
+        store
+            .visit_saved(|entry, body| {
+                summary.include(entry, body, &std::sync::atomic::AtomicBool::new(false))
+            })
+            .unwrap();
+        summary.finish()
+    };
+    assert_eq!(read().recording_ms, None);
+    let epoch = store.begin_dictation().unwrap();
+    let mut first = entry(&epoch, "汉字 A e\u{301} 👨‍👩‍👧‍👦\n");
+    first.metadata.created_at_unix_ms = 1_741_590_000_000;
+    first.recording_ms = Some(1000);
+    first.recognition_ms = Some(200);
+    let mut second = entry(&epoch, "同");
+    second.metadata.created_at_unix_ms = first.metadata.created_at_unix_ms - 1;
+    second.recording_ms = Some(2000);
+    second.recognition_ms = Some(800);
+    let mut old = entry(&epoch, "同");
+    old.metadata.created_at_unix_ms = 1_739_088_000_000;
+    let mut outside = entry(&epoch, "外");
+    outside.metadata.created_at_unix_ms = old.metadata.created_at_unix_ms - 1;
+    let mut missing = entry(&epoch, "");
+    missing.text = None;
+    missing.metadata.text_available = false;
+    missing.metadata.created_at_unix_ms = first.metadata.created_at_unix_ms;
+    store
+        .flush([&first, &second, &old, &outside, &missing].into_iter(), &[])
+        .unwrap();
+    store.flush([&first].into_iter(), &[]).unwrap();
+    let summary = read();
+    assert_eq!(summary.entries, 5);
+    assert_eq!(summary.characters, 8);
+    assert_eq!(summary.missing_text, 1);
+    assert_eq!(summary.recording_ms, Some(3000));
+    assert_eq!(summary.speed_per_minute, Some(120.));
+    assert_eq!(summary.saved_ms, Some(6000));
+    assert_eq!(summary.mean_recognition_ms, Some(500.));
+    assert_eq!(summary.today_characters, 5);
+    assert_eq!(summary.last_30_days_characters, 7);
+    assert_eq!(summary.days.last().unwrap().date, "2025-03-10");
+    assert_eq!(summary.days.last().unwrap().missing_text, 1);
+    assert_eq!(summary.days[138].characters, 1);
+    let json = serde_json::to_string(&summary).unwrap();
+    assert!(!json.contains("汉字") && !json.contains(&first.metadata.id));
+    store.clear().unwrap();
+    assert_eq!(read().entries, 0);
+    assert_eq!(read().mean_recognition_ms, None);
+}
+
+#[test]
+fn overview_rejects_a_peer_clear_between_reads_without_holding_the_write_lock() {
+    let (profile, store) = profile();
+    let peer = Store::for_sources(&profile.path().join("sources.json")).unwrap();
+    let epoch = store.begin_dictation().unwrap();
+    let row = entry(&epoch, "private");
+    store.flush(std::iter::once(&row), &[]).unwrap();
+    let result = store.visit_saved(|_, body| {
+        assert_eq!(body, Some("private"));
+        assert_eq!(peer.clear().unwrap(), 1);
+        Ok(())
+    });
+    assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Interrupted);
+    store
+        .visit_saved(|_, _| panic!("cleared history returned a row"))
+        .unwrap();
 }

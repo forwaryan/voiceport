@@ -55,6 +55,7 @@ pub(crate) struct CaptureDiagnostics {
     pub(crate) callbacks: Option<u64>,
     /// Frames successfully inspected within the recording limit, before encoding.
     pub(crate) observed_frames: Option<u64>,
+    pub(crate) recording_ms: Option<u64>,
     pub(crate) timings: StageTimings,
 }
 
@@ -140,6 +141,7 @@ pub(super) struct CaptureObservation {
     first_frame: Option<Duration>,
     callbacks: u64,
     observed_frames: u64,
+    duration_seconds: f64,
     signal: InputSignal,
     live_level: Option<DisplayLevel>,
     published_level: Arc<PublishedLevel>,
@@ -152,6 +154,7 @@ impl CaptureObservation {
             first_frame: None,
             callbacks: 0,
             observed_frames: 0,
+            duration_seconds: 0.,
             signal: InputSignal::NoCallbacks,
             live_level: None,
             published_level: Arc::new(PublishedLevel {
@@ -220,6 +223,7 @@ impl CaptureObservation {
             self.first_frame = self.started.finish(|| observed);
         }
         self.observed_frames += frames as u64;
+        self.duration_seconds += frames as f64 / rate;
         let signal = if peak >= SIGNAL_PEAK {
             InputSignal::Signal
         } else if peak > 0.0 {
@@ -243,6 +247,8 @@ impl CaptureObservation {
             signal: self.signal,
             callbacks: Some(self.callbacks),
             observed_frames: Some(self.observed_frames),
+            recording_ms: (self.duration_seconds.is_finite() && self.duration_seconds > 0.)
+                .then(|| (self.duration_seconds * 1000.).round().max(1.) as u64),
             timings: StageTimings {
                 capture_first_frame: self.first_frame,
                 ..StageTimings::default()
@@ -357,6 +363,15 @@ mod tests {
         assert_eq!(timings.delivery, None);
         assert_eq!(timings.capture_first_frame, None);
         assert_eq!(StageTimer::start(|| at(23)).finish(|| at(22)), None);
+    }
+
+    #[test]
+    fn recording_time_uses_pcm_frames_not_wall_time_or_channel_count() {
+        let mut observation = CaptureObservation::new(super::StageTimer::start(Instant::now));
+        assert_eq!(observation.snapshot().recording_ms, None);
+        observation.observe(480, 2, 48_000., |_, _| 0., Instant::now);
+        observation.observe(320, 1, 16_000., |_, _| 0.2, Instant::now);
+        assert_eq!(observation.snapshot().recording_ms, Some(30));
     }
 
     #[test]
