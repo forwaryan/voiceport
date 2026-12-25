@@ -1051,6 +1051,8 @@ impl Controller {
         let Some(generation) = self.gui_diagnostics.capture_pending.take() else {
             return;
         };
+        self.recent_dictations
+            .capture_sealed(generation, capture.and_then(|c| c.recording_ms));
         let summary = capture.map(|capture| capture_summary(generation, capture));
         self.gui_diagnostics.timings.capture_first_frame =
             capture.and_then(|capture| capture.timings.capture_first_frame);

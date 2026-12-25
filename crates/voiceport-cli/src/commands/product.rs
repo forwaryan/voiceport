@@ -659,6 +659,7 @@ pub(super) fn history_show(path: &std::path::Path, id: String) -> Result<Respons
 fn history(words: &[&str]) -> Result<HistoryRequest, Response> {
     use HistoryRequest::*;
     Ok(match words {
+        ["overview"] => Overview,
         ["list", filters @ ..] => {
             let (mut limit, mut query, mut delivery, mut application) = (None, None, None, None);
             let mut offset = None;

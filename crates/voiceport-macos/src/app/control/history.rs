@@ -101,6 +101,10 @@ pub(super) fn dispatch(
             "invalid_request",
             "History limit must be between 1 and 100.",
         ),
+        HistoryRequest::Overview => match c.history_overview() {
+            Ok(summary) => Response::ok(json!(summary)),
+            Err(_) => storage_error(),
+        },
         HistoryRequest::Show { id } => show(c, id, None),
         HistoryRequest::ShowPart { id, offset } => show(c, id, Some(offset)),
         HistoryRequest::Clear { confirm: true } => match c.clear_recent_dictations() {

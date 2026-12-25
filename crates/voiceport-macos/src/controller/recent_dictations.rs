@@ -19,6 +19,8 @@ mod sqlite;
 #[path = "recent_dictations/store.rs"]
 mod store;
 use store::{ClearId, Store};
+#[path = "recent_dictations/overview.rs"]
+pub(crate) mod overview;
 
 #[cfg(debug_assertions)]
 #[path = "recent_dictations/fixture.rs"]
@@ -125,6 +127,10 @@ struct Entry {
     metadata: RecentDictationMetadata,
     #[serde(skip_serializing_if = "Option::is_none")]
     completion_order: Option<CompletionOrder>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    recording_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    recognition_ms: Option<u64>,
     #[serde(skip_serializing)]
     text: Option<String>,
     possible_duplicate: bool,
@@ -148,6 +154,7 @@ enum SaveEntry {
 struct Candidate {
     generation: u64,
     application_bundle_id: Option<String>,
+    recording_ms: Option<u64>,
     clear_id: Option<ClearId>,
 }
 
@@ -175,6 +182,16 @@ pub(super) struct RecentDictations {
 }
 
 impl RecentDictations {
+    pub(super) fn capture_sealed(&mut self, generation: u64, recording_ms: Option<u64>) {
+        if let Some(candidate) = self
+            .candidate
+            .as_mut()
+            .filter(|c| c.generation == generation)
+        {
+            candidate.recording_ms = recording_ms;
+        }
+    }
+
     fn open(store: Store) -> Self {
         let mut history = Self {
             store: Some(store),
@@ -363,6 +380,7 @@ impl RecentDictations {
         possible_duplicate: bool,
         awaiting_delivery: bool,
         source: Option<&str>,
+        recognition_ms: Option<u64>,
     ) {
         let Some(candidate) = self
             .candidate
@@ -399,6 +417,8 @@ impl RecentDictations {
                 source: source.map(str::to_owned),
             },
             completion_order: Some(completion_order),
+            recording_ms: candidate.recording_ms,
+            recognition_ms,
             text,
             possible_duplicate,
             repasted: false,
@@ -701,6 +721,7 @@ impl Controller {
             .map(|focus| Candidate {
                 generation,
                 application_bundle_id: focus.bundle_id(),
+                recording_ms: None,
                 clear_id: history.begin(),
             });
     }
@@ -811,6 +832,7 @@ impl Controller {
                 possible_duplicate,
                 awaiting_delivery,
                 self.gui_result_context.source.as_deref(),
+                super::millis(self.gui_diagnostics.timings.transcription),
             );
         } else {
             self.discard_recent_dictation_candidate();

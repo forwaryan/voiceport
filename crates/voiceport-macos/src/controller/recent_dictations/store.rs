@@ -1,6 +1,6 @@
 //! Private profile history. The in-memory index and the `entries` table contain
 //! metadata only. Bodies are immutable and looked up by stable ID on demand.
-use super::{Entry, SaveEntry, order, preview_from_text, sanitize, sqlite::Database};
+use super::{Entry, SaveEntry, order, preview_from_text, sanitize, sensitive, sqlite::Database};
 use crate::file_acl::has_no_extended_acl;
 use serde::Deserialize;
 use std::{
@@ -262,6 +262,48 @@ impl Store {
             }
             result => result,
         }
+    }
+
+    /// Read one committed snapshot, including peer clears, without importing or
+    /// materializing all bodies in memory. Only aggregates leave this callback.
+    pub(super) fn visit_saved(
+        &self,
+        mut visit: impl FnMut(&Entry, Option<&str>),
+    ) -> io::Result<()> {
+        let dir = match self.open_directory() {
+            Err(e) if self.directory_id.get().is_none() && e.kind() == io::ErrorKind::NotFound => {
+                return Ok(());
+            }
+            result => result?,
+        };
+        let (db, _) = match self.snapshot(&dir) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound && !self.has_legacy() => return Ok(()),
+            result => result?,
+        };
+        db.query(c"SELECT id, info FROM entries", &[], |id, info| {
+            let entry: Entry =
+                serde_json::from_str(info).map_err(|_| io::ErrorKind::InvalidData)?;
+            if entry.metadata.id != id || uuid::Uuid::parse_str(id).is_err() {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            if sensitive(entry.metadata.failure_stage.as_deref()) {
+                return Ok(());
+            }
+            let mut found = false;
+            db.query(
+                c"SELECT body, id FROM bodies WHERE id=?",
+                &[id],
+                |body, _| {
+                    visit(&entry, Some(body));
+                    found = true;
+                    Ok(())
+                },
+            )?;
+            if !found {
+                visit(&entry, None);
+            }
+            Ok(())
+        })
     }
 
     pub(super) fn load(&self) -> io::Result<Index> {

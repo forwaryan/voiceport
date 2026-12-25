@@ -337,6 +337,7 @@ pub enum HistoryDelivery {
 #[derive(Deserialize, Serialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum HistoryRequest {
+    Overview,
     List {
         limit: u16,
         #[serde(default, skip_serializing_if = "Option::is_none")]
