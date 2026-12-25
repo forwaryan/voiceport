@@ -710,3 +710,19 @@ fn overview_rejects_a_peer_clear_between_reads_without_holding_the_write_lock() 
         .visit_saved(|_, _| panic!("cleared history returned a row"))
         .unwrap();
 }
+
+#[test]
+fn overview_clear_rolls_back_if_a_reader_outlasts_the_commit_window() {
+    let (_profile, store) = profile();
+    let epoch = store.begin_dictation().unwrap();
+    let row = entry(&epoch, "retained");
+    store.flush(std::iter::once(&row), &[]).unwrap();
+    let dir = store.open_directory().unwrap();
+    let (reader, _) = store.snapshot(&dir).unwrap();
+    assert!(store.clear().is_err());
+    drop(reader);
+    assert_eq!(store.begin_dictation().unwrap(), epoch);
+    assert_eq!(store.text(&row.metadata.id).unwrap(), "retained");
+    assert_eq!(store.clear().unwrap(), 1);
+    assert!(store.load().unwrap().entries.is_empty());
+}

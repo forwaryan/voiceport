@@ -549,6 +549,10 @@ impl Store {
             Ok(_) => {}
         }
         let removed = self.write_locked(&dir, |db| {
+            // A concurrent overview may still be finishing an index or body
+            // read. Give COMMIT a short window to acquire its exclusive lock.
+            // The dedicated connection closes on return, including rollback.
+            db.run(c"PRAGMA busy_timeout=25", &[])?;
             db.run(LEGACY_SCHEMA, &[])?;
             db.run(c"DELETE FROM legacy_import", &[])?;
             db.run(c"UPDATE state SET clear_id=?", &[&new_id()])?;
