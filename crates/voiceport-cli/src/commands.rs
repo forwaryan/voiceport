@@ -675,7 +675,7 @@ fn contextual_help(args: &[String]) -> Option<String> {
         ),
         "history" => (
             "history",
-            &["list", "show", "clear", "settings"],
+            &["list", "show", "overview", "clear", "settings"],
             "Recent dictation",
         ),
         "file" => (

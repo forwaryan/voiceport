@@ -264,11 +264,11 @@ impl Store {
         }
     }
 
-    /// Read one committed snapshot, including peer clears, without importing or
-    /// materializing all bodies in memory. Only aggregates leave this callback.
+    /// Keep the read lock only for the index and individual body reads. A
+    /// concurrent commit invalidates the entire pass, never just one row.
     pub(super) fn visit_saved(
         &self,
-        mut visit: impl FnMut(&Entry, Option<&str>),
+        mut visit: impl FnMut(&Entry, Option<&str>) -> io::Result<()>,
     ) -> io::Result<()> {
         let dir = match self.open_directory() {
             Err(e) if self.directory_id.get().is_none() && e.kind() == io::ErrorKind::NotFound => {
@@ -276,34 +276,42 @@ impl Store {
             }
             result => result?,
         };
-        let (db, _) = match self.snapshot(&dir) {
+        let (db, clear_id) = match self.snapshot(&dir) {
             Err(e) if e.kind() == io::ErrorKind::NotFound && !self.has_legacy() => return Ok(()),
             result => result?,
         };
+        let version = data_version(&db)?;
+        let mut entries = Vec::new();
         db.query(c"SELECT id, info FROM entries", &[], |id, info| {
             let entry: Entry =
                 serde_json::from_str(info).map_err(|_| io::ErrorKind::InvalidData)?;
             if entry.metadata.id != id || uuid::Uuid::parse_str(id).is_err() {
                 return Err(io::ErrorKind::InvalidData.into());
             }
-            if sensitive(entry.metadata.failure_stage.as_deref()) {
-                return Ok(());
+            if !sensitive(entry.metadata.failure_stage.as_deref()) {
+                entries.push(entry);
             }
-            let mut found = false;
+            Ok(())
+        })?;
+        db.run(c"COMMIT", &[])?;
+        for entry in entries {
+            let mut text = None;
             db.query(
                 c"SELECT body, id FROM bodies WHERE id=?",
-                &[id],
+                &[&entry.metadata.id],
                 |body, _| {
-                    visit(&entry, Some(body));
-                    found = true;
+                    text = Some(body.to_owned());
                     Ok(())
                 },
             )?;
-            if !found {
-                visit(&entry, None);
-            }
-            Ok(())
-        })
+            visit(&entry, text.as_deref())?;
+        }
+        // data_version is comparable only on the same connection. Check the
+        // current path as well, since a repair can replace the database inode.
+        if data_version(&db)? != version || epoch(&self.database(false)?)? != clear_id {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        Ok(())
     }
 
     pub(super) fn load(&self) -> io::Result<Index> {
@@ -659,6 +667,19 @@ fn preview_from_store(db: &Database, id: &str, limit: usize) -> Option<String> {
 
 fn new_id() -> String {
     Uuid::new_v4().to_string()
+}
+
+fn data_version(db: &Database) -> io::Result<String> {
+    let mut version = None;
+    db.query(
+        c"SELECT data_version, 1 FROM pragma_data_version",
+        &[],
+        |value, _| {
+            version = Some(value.to_owned());
+            Ok(())
+        },
+    )?;
+    version.ok_or_else(|| io::ErrorKind::InvalidData.into())
 }
 
 fn epoch(db: &Database) -> io::Result<ClearId> {

@@ -35,6 +35,7 @@ fn offline_help_and_invalid_arguments_never_connect() {
             ("history", "--application BUNDLE_ID"),
             ("history", "--offset N"),
             ("history", "history clear"),
+            ("history", "history overview"),
             ("dictation", "dictation paste-last"),
             ("file", "file export"),
         ] {
@@ -54,6 +55,20 @@ fn offline_help_and_invalid_arguments_never_connect() {
                 reply["data"]["text"].as_str().unwrap().contains(usage),
                 "{group} help is missing {usage:?}"
             );
+        }
+        for args in [
+            ["history", "overview", "--help"],
+            ["help", "history", "overview"],
+        ] {
+            let output = Command::new(bin)
+                .args(["--json", "--socket", "intentionally-invalid"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert_eq!(output.status.code(), Some(0), "{args:?}");
+            let reply: Value = serde_json::from_slice(&output.stdout).unwrap();
+            let help = reply["data"]["text"].as_str().unwrap();
+            assert!(help.contains("history overview") && help.contains("history_overview"));
         }
         for args in [
             vec!["app", "update", "--help"],
@@ -103,6 +118,8 @@ fn offline_help_and_invalid_arguments_never_connect() {
             vec!["app", "update", "auto-check", "interval", "5"],
             vec!["app", "open", "arbitrary-url"],
             vec!["file", "plan", "relative.wav", "--source", "chatgpt"],
+            vec!["history", "overview", "--limit", "2"],
+            vec!["history", "overview", "extra"],
             vec!["history", "list", "--limit", "0"],
             vec!["history", "list", "--limit", "101"],
             vec!["history", "list", "--offset"],

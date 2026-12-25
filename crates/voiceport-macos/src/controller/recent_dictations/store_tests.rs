@@ -645,7 +645,9 @@ fn overview_counts_saved_ids_and_local_days_across_dst_and_clear() {
     let read = || {
         let mut summary = Overview::new(&calendar, &now).unwrap();
         store
-            .visit_saved(|entry, body| summary.include(entry, body))
+            .visit_saved(|entry, body| {
+                summary.include(entry, body, &std::sync::atomic::AtomicBool::new(false))
+            })
             .unwrap();
         summary.finish()
     };
@@ -689,4 +691,22 @@ fn overview_counts_saved_ids_and_local_days_across_dst_and_clear() {
     store.clear().unwrap();
     assert_eq!(read().entries, 0);
     assert_eq!(read().mean_recognition_ms, None);
+}
+
+#[test]
+fn overview_rejects_a_peer_clear_between_reads_without_holding_the_write_lock() {
+    let (profile, store) = profile();
+    let peer = Store::for_sources(&profile.path().join("sources.json")).unwrap();
+    let epoch = store.begin_dictation().unwrap();
+    let row = entry(&epoch, "private");
+    store.flush(std::iter::once(&row), &[]).unwrap();
+    let result = store.visit_saved(|_, body| {
+        assert_eq!(body, Some("private"));
+        assert_eq!(peer.clear().unwrap(), 1);
+        Ok(())
+    });
+    assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Interrupted);
+    store
+        .visit_saved(|_, _| panic!("cleared history returned a row"))
+        .unwrap();
 }

@@ -1,7 +1,7 @@
 //! The interactive view and export share a renderer that accepts aggregates only.
 use super::*;
-use crate::controller::recent_dictations::overview::Overview;
-use objc2::AnyThread;
+use crate::controller::recent_dictations::overview::{Overview, OverviewTask};
+use objc2::{AnyThread, Message};
 use objc2_foundation::{NSData, NSDictionary};
 use std::io::Write;
 
@@ -350,15 +350,59 @@ fn daily_list(owner: &Delegate, s: &Overview) {
     alert.runModal();
 }
 
+fn load(owner: &Delegate) -> Option<std::io::Result<Overview>> {
+    let task = match OverviewTask::start(owner.ivars().controller.borrow().as_ref()?) {
+        Ok(task) => task,
+        Err(error) => return Some(Err(error)),
+    };
+    let alert = owner.workflow_alert("正在统计听写", "正在读取本机历史。", &["取消"]);
+    let result = std::rc::Rc::new(RefCell::new(None));
+    let output = result.clone();
+    let owner = owner.retain();
+    let window = alert.window();
+    let tick = block2::RcBlock::new(move |_: std::ptr::NonNull<NSTimer>| {
+        let app = NSApplication::sharedApplication(owner.mtm());
+        if app.modalWindow().as_deref() != Some(&*window) {
+            return;
+        }
+        let Ok(slot) = owner.ivars().controller.try_borrow() else {
+            return;
+        };
+        let Some(c) = slot.as_ref().filter(|_| !owner.ivars().quitting.get()) else {
+            app.stopModalWithCode(NSModalResponseCancel);
+            return;
+        };
+        if let Some(value) = task.poll(c) {
+            output.replace(Some(value));
+            app.stopModalWithCode(NSModalResponseOK);
+        }
+    });
+    let timer = unsafe { NSTimer::timerWithTimeInterval_repeats_block(0.02, true, &tick) };
+    unsafe { NSRunLoop::currentRunLoop().addTimer_forMode(&timer, NSModalPanelRunLoopMode) };
+    let action = alert.runModal();
+    timer.invalidate();
+    if action == NSModalResponseOK {
+        result.take()
+    } else {
+        None
+    }
+}
+
 pub(super) fn show(owner: &Delegate) {
     let mtm = owner.mtm();
-    let summary = owner
-        .ivars()
-        .controller
-        .borrow()
+    let Some(result) = load(owner) else {
+        return;
+    };
+    if result
         .as_ref()
-        .and_then(|c| c.history_overview().ok());
-    let Some(summary) = summary else {
+        .is_err_and(|error| error.kind() == std::io::ErrorKind::Interrupted)
+    {
+        owner
+            .workflow_alert("历史已更新", "请重新打开听写回顾。", &["好"])
+            .runModal();
+        return;
+    }
+    let Ok(summary) = result else {
         owner
             .workflow_alert("无法读取听写回顾", "请检查本机历史后重试。", &["好"])
             .runModal();
@@ -442,7 +486,15 @@ pub(super) fn verify(mtm: MainThreadMarker, output: &std::path::Path) {
             Some(Duration::from_millis(800)),
         );
     }
-    let summary = rig.controller.history_overview().unwrap();
+    let task = OverviewTask::start(&rig.controller).unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let summary = loop {
+        if let Some(result) = task.poll(&rig.controller) {
+            break result.unwrap();
+        }
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(1));
+    };
     assert_eq!(summary.entries, 28);
     assert_eq!(summary.recording_ms, Some(280_000));
     assert_eq!(summary.mean_recognition_ms, Some(800.));

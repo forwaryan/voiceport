@@ -6,7 +6,14 @@ use objc2_foundation::{
     NSTimeZone,
 };
 use serde::Serialize;
-use std::io;
+use std::{
+    io,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
+};
 use unicode_segmentation::UnicodeSegmentation;
 
 const DAYS: usize = 140;
@@ -49,23 +56,64 @@ pub(crate) struct Day {
     start: f64,
 }
 
-impl Controller {
-    pub(crate) fn history_overview(&self) -> io::Result<Overview> {
-        let store = self
+pub(crate) struct OverviewTask {
+    revision: u64,
+    cancel: Arc<AtomicBool>,
+    receiver: mpsc::Receiver<io::Result<Overview>>,
+}
+
+impl Drop for OverviewTask {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+}
+
+impl OverviewTask {
+    pub(crate) fn start(c: &Controller) -> io::Result<Self> {
+        let store = c
             .recent_dictations
             .store
-            .as_ref()
+            .clone()
             .ok_or(io::ErrorKind::NotFound)?;
-        let calendar = NSCalendar::initWithCalendarIdentifier(NSCalendar::alloc(), unsafe {
-            NSCalendarIdentifierGregorian
+        let warning = c.history_storage_warning().is_some();
+        let (sender, receiver) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let worker_cancel = cancel.clone();
+        std::thread::Builder::new()
+            .name("history overview".into())
+            .spawn(move || {
+                let result = objc2::rc::autoreleasepool(|_| scan(&store, warning, &worker_cancel));
+                let _ = sender.send(result);
+            })?;
+        Ok(Self {
+            revision: c.history_revision(),
+            cancel,
+            receiver,
         })
-        .ok_or(io::ErrorKind::InvalidData)?;
-        calendar.setTimeZone(&NSTimeZone::localTimeZone());
-        let mut summary = Overview::new(&calendar, &NSDate::date())?;
-        summary.storage_warning = self.history_storage_warning().is_some() || store.has_legacy();
-        store.visit_saved(|entry, body| summary.include(entry, body))?;
-        Ok(summary.finish())
     }
+
+    pub(crate) fn poll(&self, c: &Controller) -> Option<io::Result<Overview>> {
+        if self.revision != c.history_revision() {
+            return Some(Err(io::ErrorKind::Interrupted.into()));
+        }
+        match self.receiver.try_recv() {
+            Ok(result) => Some(result),
+            Err(mpsc::TryRecvError::Empty) => None,
+            Err(mpsc::TryRecvError::Disconnected) => Some(Err(io::ErrorKind::BrokenPipe.into())),
+        }
+    }
+}
+
+fn scan(store: &super::Store, warning: bool, cancel: &AtomicBool) -> io::Result<Overview> {
+    let calendar = NSCalendar::initWithCalendarIdentifier(NSCalendar::alloc(), unsafe {
+        NSCalendarIdentifierGregorian
+    })
+    .ok_or(io::ErrorKind::InvalidData)?;
+    calendar.setTimeZone(&NSTimeZone::localTimeZone());
+    let mut summary = Overview::new(&calendar, &NSDate::date())?;
+    summary.storage_warning = warning || store.has_legacy();
+    store.visit_saved(|entry, body| summary.include(entry, body, cancel))?;
+    Ok(summary.finish())
 }
 
 impl Overview {
@@ -130,13 +178,29 @@ impl Overview {
         })
     }
 
-    pub(super) fn include(&mut self, entry: &Entry, body: Option<&str>) {
+    pub(super) fn include(
+        &mut self,
+        entry: &Entry,
+        body: Option<&str>,
+        cancel: &AtomicBool,
+    ) -> io::Result<()> {
         self.entries += 1;
-        let count = body.map(|text| {
-            text.graphemes(true)
-                .filter(|g| !g.chars().all(char::is_whitespace))
-                .count() as u64
-        });
+        if cancel.load(Ordering::Relaxed) {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        let mut count = None;
+        if let Some(text) = body {
+            let mut total = 0;
+            for (index, cluster) in text.graphemes(true).enumerate() {
+                if index % 4096 == 0 && cancel.load(Ordering::Relaxed) {
+                    return Err(io::ErrorKind::Interrupted.into());
+                }
+                if !cluster.chars().all(char::is_whitespace) {
+                    total += 1;
+                }
+            }
+            count = Some(total);
+        }
         if let Some(count) = count {
             self.characters += count;
             if let Some(ms) = entry.recording_ms.filter(|&ms| ms > 0) {
@@ -151,7 +215,7 @@ impl Overview {
         let time = entry.metadata.created_at_unix_ms as f64 / 1000.;
         let index = self.days.partition_point(|day| day.start <= time);
         if index == 0 || time >= self.end {
-            return;
+            return Ok(());
         }
         let day = &mut self.days[index - 1];
         day.characters += count.unwrap_or_default();
@@ -164,6 +228,7 @@ impl Overview {
                 self.recognition_ms += u128::from(ms);
             }
         }
+        Ok(())
     }
 
     pub(super) fn finish(mut self) -> Self {
@@ -178,5 +243,22 @@ impl Overview {
                 Some(self.recognition_ms as f64 / self.recognition_samples as f64);
         }
         self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn closing_overview_cancels_background_work() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (_, receiver) = mpsc::channel();
+        let task = OverviewTask {
+            revision: 0,
+            cancel: cancel.clone(),
+            receiver,
+        };
+        drop(task);
+        assert!(cancel.load(Ordering::Relaxed));
     }
 }

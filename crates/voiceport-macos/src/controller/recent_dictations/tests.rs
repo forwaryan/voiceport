@@ -309,3 +309,35 @@ fn history_previews_handle_long_single_grapheme_clusters_quickly() {
         started.elapsed()
     );
 }
+
+#[test]
+fn overview_discards_results_after_clear_and_cancels_on_drop() {
+    let profile = tempfile::tempdir().unwrap();
+    let store = Store::for_sources(&profile.path().join("sources.json")).unwrap();
+    let epoch = store.begin_dictation().unwrap();
+    let row = stored_entry(
+        epoch,
+        &uuid::Uuid::new_v4().to_string(),
+        "x".repeat(1024 * 1024).as_str(),
+    );
+    store.flush(std::iter::once(&row), &[]).unwrap();
+    let mut c = Controller::new();
+    c.recent_dictations = RecentDictations::open(store);
+    let task = overview::OverviewTask::start(&c).unwrap();
+    c.clear_recent_dictations().unwrap();
+    assert_eq!(
+        task.poll(&c).unwrap().err().unwrap().kind(),
+        io::ErrorKind::Interrupted
+    );
+    drop(task);
+    let task = overview::OverviewTask::start(&c).unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        if let Some(result) = task.poll(&c) {
+            assert_eq!(result.unwrap().entries, 0);
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+}

@@ -41,6 +41,7 @@ pub(super) struct Control {
     microphone_operation: Option<String>,
     microphone_inventory: Option<product::MicrophoneInventory>,
     history_search: Option<history::PendingSearch>,
+    history_overview: Option<history::PendingOverview>,
     models: models::ModelControl,
     files: files::FileControl,
     dictionary_import: Option<dictionary::ProposedImport>,
@@ -423,6 +424,10 @@ impl Delegate {
             completed.pending.respond(response);
         }
         self.poll_microphone_inventory(&mut control);
+        if let Some(task) = control.history_overview.take() {
+            let slot = self.ivars().controller.borrow();
+            control.history_overview = task.poll(slot.as_ref(), self.ivars().quitting.get());
+        }
         if let Some(search) = control.history_search.take() {
             let slot = self.ivars().controller.borrow();
             control.history_search = search.poll(slot.as_ref(), self.ivars().quitting.get());
@@ -651,7 +656,13 @@ impl Delegate {
             ),
             Action::History { .. } if self.ivars().quitting.get() => busy(),
             Action::History { request } => {
-                history::dispatch(c, request, pending, &mut control.history_search);
+                history::dispatch(
+                    c,
+                    request,
+                    pending,
+                    &mut control.history_search,
+                    &mut control.history_overview,
+                );
                 return;
             }
             Action::File { .. } if self.ivars().quitting.get() => busy(),
