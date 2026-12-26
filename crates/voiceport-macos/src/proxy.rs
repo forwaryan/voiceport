@@ -25,7 +25,7 @@ pub fn https_proxy() -> Option<String> {
     system_https_proxy()
 }
 
-fn system_https_proxy() -> Option<String> {
+pub(crate) fn system_https_proxy() -> Option<String> {
     let raw = unsafe { CFNetworkCopySystemProxySettings() };
     if raw.is_null() {
         return None;
