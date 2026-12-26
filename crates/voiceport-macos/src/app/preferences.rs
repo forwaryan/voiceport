@@ -533,7 +533,7 @@ impl Delegate {
         if let Some(button) = self.ivars().text_processing_settings.get() {
             use crate::text_processing::Policy;
             let title = match c.text_processing {
-                Policy::OpenAi { .. } => ns_string!("文字处理 · 完整原文发送至 OpenAI"),
+                Policy::OpenAi { .. } => ns_string!("文字处理 · 全部正文发送至 OpenAI"),
                 Policy::Invalid => ns_string!("文字处理 · 请重新配置"),
                 _ => ns_string!("文字处理 · 仅本机规则"),
             };

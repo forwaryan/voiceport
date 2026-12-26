@@ -437,7 +437,7 @@ impl Delegate {
             } => {
                 return err(
                     "confirmation_required",
-                    "OpenAI receives full GUI transcripts. Explicit text upload consent is required.",
+                    "OpenAI receives full GUI transcripts after removal of any configured trailing stop phrase. Explicit text upload consent is required.",
                 );
             }
             DictionaryRequest::TextProcessingLocal
@@ -842,7 +842,7 @@ fn output_preview(workflows: &Workflows, text: &str, staged: bool) -> Response {
             Err(_) => return err("invalid_config", "Invalid saved dictionary rules."),
         }
     };
-    let stages = pipeline.process(text);
+    let stages = pipeline.process_final(text);
     if stages.after_dictionary.len() > 32_000 {
         return err(
             "output_too_large",
@@ -869,6 +869,7 @@ fn dictation_output_preview_respects_toggle_and_preserves_legacy_shape() {
         output_rules: OutputRules {
             trim_edges: true,
             normalize_newlines: true,
+            ..Default::default()
         },
         ..Workflows::default()
     };
@@ -920,6 +921,37 @@ fn dictation_output_empty_result_does_not_expose_original_via_cli() {
         assert!(reply.error.is_none());
         assert_eq!(reply.data["empty"], true);
         assert_eq!(reply.data["text"], "");
+    }
+}
+
+#[cfg(all(test, debug_assertions))]
+#[test]
+fn text_processing_oversized_gui_result_preserves_failure_and_panel_guidance() {
+    use crate::controller::recent_dictations::fixture::SyntheticDictations;
+
+    for failed in [false, true] {
+        let mut rig = SyntheticDictations::new();
+        let (generation, _) = rig.begin(true, false);
+        let raw = "原".repeat(10_667);
+        if failed {
+            rig.fail_text_processing(generation, &raw);
+        } else {
+            rig.finish(generation, &raw);
+        }
+        for original in [false, true] {
+            let reply = gui_result(&rig.controller, generation, original);
+            let error = reply.error.unwrap();
+            assert_eq!(error.code, "output_too_large");
+            assert!(error.message.contains("result panel"));
+            assert_eq!(error.message.contains("文字整理失败"), failed);
+            assert!(reply.data["text"].is_null());
+            if failed {
+                assert_eq!(reply.data["text_processing_error"], rig.controller.message);
+                assert_eq!(reply.data["next"], "app open result");
+            } else {
+                assert!(reply.data.is_null());
+            }
+        }
     }
 }
 
@@ -1044,14 +1076,21 @@ pub(super) fn gui_result(c: &Controller, generation: u64, original: bool) -> Res
             );
         }
     };
+    let issue = &c.gui_result_context().text_issue;
     if text.len() > 32_000 {
-        return err(
-            "output_too_large",
-            "Use the native result panel to read this long transcript.",
-        );
+        let panel = "Use the native result panel to read this long transcript.";
+        if let Some(issue) = issue {
+            let mut response = err(
+                "output_too_large",
+                &format!("文字整理失败。{issue} {panel}"),
+            );
+            response.data = json!({"text_processing_error":issue, "next":"app open result"});
+            return response;
+        }
+        return err("output_too_large", panel);
     }
     Response::ok(
-        json!({"generation":generation,"original":original,"text":text,"empty":text.is_empty(),"receipt":receipt,"incomplete":c.fragment_generation(generation),"text_processing_error":c.gui_result_context().text_issue}),
+        json!({"generation":generation,"original":original,"text":text,"empty":text.is_empty(),"receipt":receipt,"incomplete":c.fragment_generation(generation),"text_processing_error":issue}),
     )
 }
 

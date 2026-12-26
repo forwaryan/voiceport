@@ -556,6 +556,13 @@ impl Delegate {
                 Some(op) if op.id == operation => op.result(c),
                 _ => missing(),
             },
+            Action::ResultPart { operation, offset } => match &control.operation {
+                Some(op) if op.id == operation => match &op.result {
+                    Some(result) => voiceport_control::result_parts::part(result, offset),
+                    None => err("invalid_state", "No ready dictation result."),
+                },
+                _ => missing(),
+            },
             Action::DictationFragment { operation } => match &control.operation {
                 Some(op) if op.id == operation => op.fragment(c),
                 _ => missing(),

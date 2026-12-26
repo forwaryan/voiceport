@@ -72,7 +72,7 @@ models list/details/refresh/open/download/update/import/remove/install-engine/st
 dictionary show/set/preview/import/import-preview/import-apply/import-cancel/export (post-transcription replacements)
 dictionary output show/set/preview
  dictionary output processing [local|openai --accept-text-upload]
-   OpenAI receives full GUI transcripts, including local dictation. Requires a separate key configured in Settings.
+   OpenAI receives full GUI transcripts, including local dictation, after removal of one configured trailing stop phrase. Requires a separate key configured in Settings.
 scenes list/add/remove/apply/preview/apply-plan
 app-rules list/enable/set/remove/match/preview/local-source
 history list/show/overview/clear/settings
@@ -152,29 +152,49 @@ fn invalid() -> Response {
 }
 pub fn print_result(response: Response, json_output: bool) -> u8 {
     let exit = response.exit_code();
-    if json_output {
-        println!(
-            "{}",
-            serde_json::to_string(&response).expect("response serializes")
-        );
-    } else if let Some(error) = &response.error {
-        eprintln!("VoicePort: {}: {}", error.code, error.message);
-        if !response.data.is_null() {
-            println!("{}", serde_json::to_string_pretty(&response.data).unwrap());
-        }
-    } else if let Some(text) = response.data.get("text").and_then(|v| v.as_str()) {
-        write_text_result(
-            &response,
-            text,
-            &mut std::io::stdout(),
-            &mut std::io::stderr(),
-        )
-        .expect("write CLI text result");
-    } else {
-        println!("{}", serde_json::to_string_pretty(&response.data).unwrap());
-    }
+    write_result(
+        &response,
+        json_output,
+        &mut std::io::stdout(),
+        &mut std::io::stderr(),
+    )
+    .expect("write CLI result");
     exit
 }
+
+fn write_result(
+    response: &Response,
+    json_output: bool,
+    stdout: &mut impl std::io::Write,
+    stderr: &mut impl std::io::Write,
+) -> std::io::Result<()> {
+    if json_output {
+        writeln!(
+            stdout,
+            "{}",
+            serde_json::to_string(response).expect("response serializes")
+        )
+    } else if let Some(error) = &response.error {
+        writeln!(stderr, "VoicePort: {}: {}", error.code, error.message)?;
+        if !response.data.is_null() {
+            writeln!(
+                stdout,
+                "{}",
+                serde_json::to_string_pretty(&response.data).unwrap()
+            )?;
+        }
+        Ok(())
+    } else if let Some(text) = response.data.get("text").and_then(|v| v.as_str()) {
+        write_text_result(response, text, stdout, stderr)
+    } else {
+        writeln!(
+            stdout,
+            "{}",
+            serde_json::to_string_pretty(&response.data).unwrap()
+        )
+    }
+}
+
 fn write_text_result(
     response: &Response,
     text: &str,
@@ -378,6 +398,11 @@ async fn execute(mut args: Vec<String>) -> Result<Response, Response> {
             Action::History {
                 request: voiceport_control::HistoryRequest::Show { id },
             } => product::history_show(&path, id),
+            Action::Result { operation } => {
+                voiceport_control::result_parts::read(operation, |action| {
+                    transport::call(&path, action)
+                })
+            }
             other => transport::call(&path, other),
         });
         if let Some((bundle, pid)) = expectation {
@@ -1020,17 +1045,24 @@ fn import(path: &str, accept_program: bool) -> Result<Action, Response> {
 mod text_processing_tests {
     use super::*;
 
-    #[test]
-    fn both_gui_result_commands_report_failure_on_stderr_and_keep_original_on_stdout() {
+    fn gui_result_actions() -> [Action; 2] {
         let instance = "12345678-1234-4234-8234-123456789abc";
-        for words in [
+        [
             vec!["dictation", "gui-result", "5"],
             vec!["gui-jobs", "dictation-result", instance, "5"],
-        ] {
+        ]
+        .map(|words| {
             let args: Vec<_> = words.into_iter().map(str::to_owned).collect();
+            parse(&args).unwrap()
+        })
+    }
+
+    #[test]
+    fn both_gui_result_commands_report_failure_on_stderr_and_keep_original_on_stdout() {
+        for action in gui_result_actions() {
             assert!(matches!(
-                parse(&args),
-                Ok(Action::GuiResult { .. } | Action::GuiJobs { .. })
+                action,
+                Action::GuiResult { .. } | Action::GuiJobs { .. }
             ));
             let original = "原文第一行\n第二行";
             for failure in [None, Some("OpenAI 服务不可用")] {
@@ -1038,13 +1070,7 @@ mod text_processing_tests {
                     Response::ok(json!({"text": original, "text_processing_error": failure}));
                 let mut stdout = Vec::new();
                 let mut stderr = Vec::new();
-                write_text_result(
-                    &response,
-                    response.data["text"].as_str().unwrap(),
-                    &mut stdout,
-                    &mut stderr,
-                )
-                .unwrap();
+                write_result(&response, false, &mut stdout, &mut stderr).unwrap();
                 assert_eq!(stdout, format!("{original}\n").as_bytes());
                 let warning = String::from_utf8(stderr).unwrap();
                 if let Some(message) = failure {
@@ -1052,6 +1078,47 @@ mod text_processing_tests {
                 } else {
                     assert!(warning.is_empty());
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn both_gui_result_commands_report_oversized_processing_failure_in_text_and_json() {
+        for action in gui_result_actions() {
+            let mut response = Response::error(
+                "output_too_large",
+                "文字整理失败。Use the native result panel.",
+            );
+            response.data = json!({"text_processing_error":"服务不可用", "next":"app open result"});
+            match action {
+                Action::GuiResult { generation: 5, .. } => {}
+                Action::GuiJobs {
+                    request:
+                        voiceport_control::GuiJobsRequest::DictationResult {
+                            instance,
+                            generation: 5,
+                            ..
+                        },
+                } => {
+                    response.data["instance"] = json!(instance);
+                }
+                _ => panic!("unexpected result action"),
+            }
+            for json_output in [false, true] {
+                let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+                write_result(&response, json_output, &mut stdout, &mut stderr).unwrap();
+                let mut data: serde_json::Value = serde_json::from_slice(&stdout).unwrap();
+                let warning = if json_output {
+                    assert!(stderr.is_empty());
+                    let message = data["error"]["message"].as_str().unwrap().to_owned();
+                    data = data["data"].take();
+                    message
+                } else {
+                    String::from_utf8(stderr).unwrap()
+                };
+                assert!(warning.contains("文字整理失败") && warning.contains("result panel"));
+                assert_eq!(data, response.data);
+                assert!(data["text"].is_null());
             }
         }
     }

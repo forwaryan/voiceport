@@ -217,7 +217,7 @@ fn recover_dictation(
     if plan.sends_text && !accept_text_upload {
         return job_failure(
             "confirmation_required",
-            "The original session sends the full transcript to OpenAI. Confirm with --accept-text-upload.",
+            "The original session sends the full transcript to OpenAI after removal of any configured trailing stop phrase. Confirm with --accept-text-upload.",
             data,
         );
     }

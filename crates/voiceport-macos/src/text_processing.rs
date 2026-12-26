@@ -106,12 +106,23 @@ impl Pending {
         text: &str,
         cancel: &CancellationToken,
     ) -> Result<String, String> {
+        self.process_with(generation, cancel, |snapshot| async move {
+            snapshot.send(text, cancel, &TextKeychain).await
+        })
+    }
+
+    pub(crate) fn process_with<F: std::future::Future<Output = Result<String, String>>>(
+        self,
+        generation: u64,
+        cancel: &CancellationToken,
+        transport: impl FnOnce(Snapshot) -> F,
+    ) -> Result<String, String> {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .map_err(|_| FAILED)?;
         runtime.block_on(after_capture(self.receipt, generation, cancel, || {
-            self.snapshot.send(text, cancel, &TextKeychain)
+            transport(self.snapshot)
         }))
     }
 }
@@ -211,6 +222,21 @@ fn parse(bytes: &[u8]) -> Result<String, String> {
         .filter(|text| !text.trim().is_empty())
         .map(str::to_owned)
         .ok_or_else(|| FAILED.into())
+}
+
+#[cfg(test)]
+pub(crate) fn synthetic_policy() -> (Policy, Snapshot) {
+    struct Fake;
+    impl Credentials for Fake {
+        fn get(&self, _: &str) -> Result<String, String> {
+            Ok("synthetic-key".into())
+        }
+    }
+    let policy = Policy::OpenAi {
+        reference: "synthetic".into(),
+    };
+    let snapshot = policy.pin(&Fake).unwrap().unwrap();
+    (policy, snapshot)
 }
 
 #[cfg(test)]

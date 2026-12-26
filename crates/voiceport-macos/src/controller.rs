@@ -62,6 +62,7 @@ use voiceport_control::{
 use voiceport_core::{CancellationToken, TranscriptionClient};
 
 struct Job {
+    output: Arc<OutputPipeline>,
     text_processing: Option<crate::text_processing::Pending>,
     generation: u64,
     recording: Option<Arc<Recording>>,
@@ -79,6 +80,23 @@ struct Job {
     trace: Option<Trace>,
 }
 impl Job {
+    fn prepare_text(
+        &mut self,
+        raw: &str,
+        send: impl FnOnce(
+            crate::text_processing::Pending,
+            u64,
+            &str,
+            &CancellationToken,
+        ) -> Result<String, String>,
+    ) -> Option<Result<String, String>> {
+        self.output.prepare_text(raw, |body| {
+            self.text_processing
+                .take()
+                .map(|pending| send(pending, self.generation, body, &self.cancel))
+        })
+    }
+
     fn trace_started(&self) {
         if let Some(trace) = &self.trace {
             trace.record(TraceEvent::TranscriptionStarted);
@@ -218,12 +236,9 @@ impl Worker {
                     } else {
                         result
                     };
-                    let processed = match (job.text_processing.take(), &result) {
-                        (Some(pending), Ok(text)) if !text.trim().is_empty() => {
-                            Some(pending.process(generation, text, &job.cancel))
-                        }
-                        _ => None,
-                    };
+                    let processed = result.as_ref().ok().and_then(|raw| {
+                        job.prepare_text(raw, crate::text_processing::Pending::process)
+                    });
                     let elapsed = started.finish(Instant::now);
                     drop(job);
                     if outgoing
@@ -418,7 +433,7 @@ pub struct Controller {
     pub(crate) workflows: Workflows,
     pub(crate) text_processing: crate::text_processing::Policy,
     recorded_text_processing: Option<crate::text_processing::Snapshot>,
-    recorded_output: OutputPipeline,
+    recorded_output: Arc<OutputPipeline>,
     recorded_menu: Option<crate::delivery::MenuInput>,
     pub message: String,
     pub preview_status: String,
@@ -632,7 +647,7 @@ impl Controller {
             workflows: Workflows::default(),
             text_processing: Default::default(),
             recorded_text_processing: None,
-            recorded_output: OutputPipeline::default(),
+            recorded_output: Arc::default(),
             recorded_menu: None,
             message: "聚焦输入框，按快捷键开始听写。".into(),
             preview_status: "本机预览尚未启动".into(),
@@ -2006,17 +2021,17 @@ impl Controller {
         self.discard_recent_dictation_candidate();
         self.recorded_menu = None;
         self.recorded_text_processing = text_processing;
-        self.recorded_output = if let Some((context, output)) = gui_settings {
+        self.recorded_output = Arc::new(if let Some((context, output)) = gui_settings {
             self.gui_result_context = context;
             if self.recorded_text_processing.is_some()
                 && let Some(source) = self.gui_result_context.source.as_mut()
             {
-                source.push_str(" · 原文发往 OpenAI");
+                source.push_str(" · 正文发往 OpenAI");
             }
             output
         } else {
             OutputPipeline::default()
-        };
+        });
         self.cancel_capture(TraceOutcome::Cancelled);
         self.discard_recording();
         self.interrupted_recording = None;
@@ -2072,7 +2087,7 @@ impl Controller {
         self.retained_gui_result = None;
         self.raw_transcript = None;
         self.recorded_text_processing = None;
-        self.recorded_output = OutputPipeline::default();
+        self.recorded_output = Arc::default();
         let generation = self.state.begin()?;
         self.discard_recent_dictation_candidate();
         self.state.permissions(generation, true);
@@ -2544,6 +2559,7 @@ impl Controller {
                 })
             };
             let job = Job {
+                output: self.recorded_output.clone(),
                 text_processing,
                 generation,
                 recording,
@@ -2841,10 +2857,13 @@ impl Controller {
     fn apply_dictation_final(&mut self, text: String, processed: Option<String>) {
         self.copied_final_generation = None;
         self.copied_raw_generation = None;
-        let corrected = self
-            .recorded_output
-            .process(processed.as_deref().unwrap_or(&text))
-            .into_final();
+        let body = processed.as_deref().unwrap_or(&text);
+        if body.trim().is_empty() {
+            self.transcript.clear();
+            self.raw_transcript = None;
+            return;
+        }
+        let corrected = self.recorded_output.process(body).into_final();
         if corrected == text {
             self.transcript = text;
             self.raw_transcript = None;
@@ -3491,6 +3510,7 @@ impl Controller {
                     }
                     (None, Ok(text)) => {
                         let incomplete = self.fragment_generation(completion.generation);
+                        self.gui_result_context.text_issue = None;
                         let processing_failure = match completion.processed {
                             Some(Err(message)) => {
                                 self.allow_delivery = false;
@@ -4895,7 +4915,7 @@ pub(crate) mod stop_failure_regression {
         fn finish(c: &mut Controller, outgoing: &Sender<Completion>, generation: u64, text: &str) {
             outgoing
                 .send(Completion {
-                    processed: None,
+                    processed: c.recorded_output.prepare_text(text, |_| None),
                     elapsed: None,
                     generation,
                     result: Ok(text.into()),
@@ -5701,6 +5721,24 @@ pub(crate) mod stop_failure_regression {
         );
         assert_eq!(empty_receiver.borrow().snapshot.text, "A|B");
         assert_eq!(empty_receiver.borrow().writes, 0);
+
+        c.workflows.output_rules = Default::default();
+        c.workflows.output_rules.stop_phrase = Some(crate::dictation_output::StopPhrase::Chinese);
+        let (generation, stop_receiver) = start(&mut c);
+        c.update_dictation_partial(generation, "正文。听写结束".into());
+        assert_eq!(c.transcript, "正文。听写结束");
+        assert_eq!(stop_receiver.borrow().writes, 0);
+        finish(&mut c, &outgoing, generation, "正文。听写结束。听写结束。");
+        finish(&mut c, &outgoing, generation, "重复结果");
+        assert_eq!(c.transcript, "正文。听写结束。");
+        assert_eq!(stop_receiver.borrow().writes, 1);
+        assert_eq!(stop_receiver.borrow().snapshot.text, "A正文。听写结束。B");
+        let (generation, empty_receiver) = start(&mut c);
+        finish(&mut c, &outgoing, generation, "听写结束。");
+        assert!(c.transcript.is_empty());
+        assert!(c.visible_transcript.is_none());
+        assert_eq!(empty_receiver.borrow().writes, 0);
+        c.workflows.output_rules = Default::default();
 
         // Real synthetic PCM/AAC and production Stop/Job dispatch, with an
         // isolated receiver and an ASR stand-in that returns a successful empty
@@ -6837,6 +6875,94 @@ pub(crate) mod tests {
             assert!(c.message.contains("不支持此语言"));
         }
     }
+    #[test]
+    fn text_processing_stop_phrase_precedes_upload_on_initial_job_and_retry() {
+        use crate::dictation_output::StopPhrase;
+        let temp = tempfile::tempdir().unwrap();
+        let store = crate::storage::Storage::at(
+            temp.path()
+                .canonicalize()
+                .unwrap()
+                .join(crate::storage::NAMESPACE),
+        );
+        let recording = Arc::new(store.create_recording().unwrap());
+        std::fs::write(recording.path(), b"synthetic").unwrap();
+        recording.secure_audio_file().unwrap();
+        recording.validate_finalized().unwrap();
+        let (policy, snapshot) = crate::text_processing::synthetic_policy();
+        let mut calls = Vec::new();
+        for (retry, raw, expected) in [
+            (false, "北经。听写结束。听写结束。", "北京。听写结束。"),
+            (true, "北经。听写结束。", "北京。听写结束。"),
+            (true, "听写结束！", ""),
+        ] {
+            let mut c = transcribing();
+            c.active = None;
+            c.recording = Some(recording.clone());
+            c.recorded_source = local_source();
+            c.text_processing = policy.clone();
+            c.recorded_text_processing = Some(snapshot.clone());
+            c.workflows.output_rules.stop_phrase = Some(StopPhrase::Chinese);
+            c.workflows.dictionary_enabled = true;
+            c.workflows.rules = crate::dictation_dictionary::parse_rules("北经 → 北京").unwrap();
+            c.recorded_output = Arc::new(
+                OutputPipeline::compile(&c.workflows.rules, c.workflows.output_rules).unwrap(),
+            );
+            let (jobs, incoming) = mpsc::sync_channel(1);
+            let (outgoing, results) = mpsc::channel();
+            c.worker = Some(Worker { jobs, results });
+            c.submit();
+            c.workflows.output_rules.stop_phrase = None;
+            let mut job = incoming.try_recv().unwrap();
+            if retry {
+                let first = job.generation;
+                drop(job);
+                outgoing
+                    .send(Completion {
+                        processed: None,
+                        generation: first,
+                        elapsed: None,
+                        result: Err("转写失败".into()),
+                    })
+                    .unwrap();
+                c.poll();
+                c.retry();
+                job = incoming.try_recv().unwrap();
+                assert_ne!(job.generation, first);
+            }
+            let generation = job.generation;
+
+            assert!(job.text_processing.is_some());
+            let processed = job.prepare_text(raw, |pending, generation, body, cancel| {
+                pending.process_with(generation, cancel, |_| async {
+                    calls.push(body.to_owned());
+                    Ok("北经。听写结束。".into())
+                })
+            });
+            if retry {
+                c.gui_result_context.text_issue = Some("旧错误".into());
+            }
+            drop(job);
+            outgoing
+                .send(Completion {
+                    processed,
+                    generation,
+                    elapsed: None,
+                    result: Ok(raw.into()),
+                })
+                .unwrap();
+            c.poll();
+            assert_eq!(c.transcript, expected);
+            assert_eq!(
+                c.raw_transcript.as_deref(),
+                (!expected.is_empty()).then_some(raw)
+            );
+            assert_eq!(c.visible_transcript.is_some(), !expected.is_empty());
+            assert!(c.gui_result_context.text_issue.is_none());
+        }
+        assert_eq!(calls, ["北经。听写结束。", "北经。"]);
+    }
+
     #[test]
     fn retry_snapshots_original_local_source_and_language_without_cloud_dispatch() {
         check_control_retry(|c, _| c.retry());

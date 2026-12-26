@@ -23,7 +23,7 @@ fn complete_with_processing(
     });
     outgoing
         .send(Completion {
-            processed,
+            processed: c.recorded_output.prepare_text(original, |_| processed),
             generation,
             elapsed: None,
             result: Ok(original.into()),
@@ -92,8 +92,9 @@ fn dictation_workflow_frozen_gui_profile_preserves_original_and_keeps_cli_litera
     let mut c = Controller::new();
     c.workflows.rules = parse_rules("北经 → 北京\nvp → VoicePort").unwrap();
     c.workflows.dictionary_enabled = true;
-    const ORIGINAL: &str = "  北经的vp🙂\r\n第二行 ";
+    const ORIGINAL: &str = "  北经的vp🙂\r\n第二行 \r\n听写结束。";
     for gui in [true, false] {
+        c.workflows.output_rules.stop_phrase = Some(crate::dictation_output::StopPhrase::Chinese);
         c.workflows.output_rules.trim_edges = true;
         c.workflows.output_rules.normalize_newlines = true;
         assert!(c.state.can_start());
@@ -129,6 +130,43 @@ fn dictation_workflow_frozen_gui_profile_preserves_original_and_keeps_cli_litera
             assert_eq!(c.transcript, ORIGINAL);
             assert!(c.raw_transcript.is_none());
         }
+    }
+}
+
+#[test]
+fn dictation_workflow_stop_phrase_only_has_no_retrievable_raw_text() {
+    use crate::dictation_output::StopPhrase;
+
+    let mut c = Controller::new();
+    for (phrase, raw, expected) in [
+        (StopPhrase::Chinese, "听写结束。", ""),
+        (StopPhrase::Chinese, "  听写结束！ ", ""),
+        (StopPhrase::English, "\n END DICTATION! ", ""),
+        (StopPhrase::English, "end dictation", ""),
+        (StopPhrase::Chinese, "听写结束。听写结束。", "听写结束。"),
+        (
+            StopPhrase::English,
+            "end dictation. END DICTATION!",
+            "end dictation.",
+        ),
+        (StopPhrase::Chinese, "正文。听写结束。", "正文。"),
+    ] {
+        c.workflows.output_rules.stop_phrase = Some(phrase);
+        let (generation, _) = c
+            .prepare_start_with(StartProfile::gui(None), false, |_| {
+                panic!("panel-only session cannot capture an input target")
+            })
+            .unwrap();
+        c.capture_started(generation, false, None, None);
+        assert!(c.state.transcribe());
+        complete(&mut c, generation, raw);
+        assert_eq!(c.transcript, expected);
+        assert_eq!(
+            c.raw_transcript.as_deref(),
+            (!expected.is_empty()).then_some(raw)
+        );
+        assert_eq!(c.has_unretrieved_raw_transcript(), !expected.is_empty());
+        assert_eq!(c.visible_transcript.is_some(), !expected.is_empty());
     }
 }
 

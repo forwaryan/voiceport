@@ -240,6 +240,22 @@ impl SyntheticDictations {
         self.finish_with_timing(generation, text, None);
     }
 
+    #[cfg(test)]
+    pub(crate) fn fail_text_processing(&mut self, generation: u64, text: &str) {
+        self.completions
+            .send(Completion {
+                processed: self
+                    .controller
+                    .recorded_output
+                    .prepare_text(text, |_| Some(Err("服务不可用。".into()))),
+                generation,
+                elapsed: None,
+                result: Ok(text.into()),
+            })
+            .unwrap();
+        self.poll();
+    }
+
     pub(crate) fn finish_with_timing(
         &mut self,
         generation: u64,
@@ -253,7 +269,7 @@ impl SyntheticDictations {
         }
         self.completions
             .send(Completion {
-                processed: None,
+                processed: self.controller.recorded_output.prepare_text(text, |_| None),
                 generation,
                 elapsed,
                 result: Ok(text.to_owned()),
