@@ -1,4 +1,5 @@
 //! Deterministic local substitutions for final dictation and the settings preview.
+use crate::dictation_app_rules::valid_bundle_id;
 use objc2_foundation::NSString;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -15,33 +16,63 @@ const EXPANSION_LIMIT: usize = 512;
 pub(crate) struct Rule {
     pub(crate) input: String,
     pub(crate) output: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) bundle_id: Option<String>,
 }
 
 pub(crate) fn parse_rules(text: &str) -> Result<Vec<Rule>, String> {
-    let rules = text
-        .lines()
-        .enumerate()
-        .filter(|(_, line)| !line.trim().is_empty())
-        .map(|(index, line)| {
-            let (input, output) = line
-                .split_once('→')
-                .ok_or_else(|| format!("第 {} 行需要用 → 分隔原词与新文字。", index + 1))?;
-            Ok(Rule {
-                input: input.trim().into(),
-                output: output.trim().into(),
-            })
-        })
-        .collect::<Result<Vec<_>, String>>()?;
+    let mut rules = Vec::new();
+    let mut bundle_id = None;
+    for (index, line) in text.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(id) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']'))
+            && !id.contains('→')
+        {
+            bundle_id = match id {
+                "全局" => None,
+                id if valid_bundle_id(id) => Some(id.to_owned()),
+                _ => return Err(format!("第 {} 行的应用 Bundle ID 无效。", index + 1)),
+            };
+            continue;
+        }
+        let (input, output) = line
+            .split_once('→')
+            .ok_or_else(|| format!("第 {} 行需要用 → 分隔原词与新文字。", index + 1))?;
+        rules.push(Rule {
+            input: input.trim().into(),
+            output: output.trim().into(),
+            bundle_id: bundle_id.clone(),
+        });
+    }
     Dictionary::compile(&rules)?;
     Ok(rules)
 }
 
 pub(crate) fn format_rules(rules: &[Rule]) -> String {
-    rules
-        .iter()
-        .map(|rule| format!("{} → {}", rule.input, rule.output))
-        .collect::<Vec<_>>()
-        .join("\n")
+    let mut lines = Vec::new();
+    let mut scope = None;
+    for rule in rules {
+        if scope != rule.bundle_id.as_deref() {
+            scope = rule.bundle_id.as_deref();
+            lines.push(format!("[{}]", scope.unwrap_or("全局")));
+        }
+        lines.push(format!("{} → {}", rule.input, rule.output));
+    }
+    lines.join("\n")
+}
+
+impl Rule {
+    pub(crate) fn key(&self) -> (Option<&str>, Vec<String>) {
+        let parts = self
+            .input
+            .graphemes(true)
+            .map(|part| canonical(part).into_owned())
+            .collect();
+        (self.bundle_id.as_deref(), parts)
+    }
 }
 
 #[derive(Default)]
@@ -53,7 +84,7 @@ struct Node {
     replacement: Option<String>,
 }
 
-pub(crate) fn canonical(grapheme: &str) -> Cow<'_, str> {
+fn canonical(grapheme: &str) -> Cow<'_, str> {
     if grapheme.is_ascii() {
         Cow::Borrowed(grapheme)
     } else {
@@ -67,10 +98,15 @@ pub(crate) fn canonical(grapheme: &str) -> Cow<'_, str> {
 
 impl Dictionary {
     pub(crate) fn compile(rules: &[Rule]) -> Result<Self, String> {
+        Self::compile_for_target(rules, None)
+    }
+
+    pub(crate) fn compile_for_target(rules: &[Rule], target: Option<&str>) -> Result<Self, String> {
         if rules.len() > RULE_LIMIT {
             return Err(format!("词典最多可保存 {RULE_LIMIT} 条规则。"));
         }
         let mut dictionary = Self::default();
+        let mut seen = HashSet::new();
         for (index, rule) in rules.iter().enumerate() {
             if rule.input.trim().is_empty()
                 || rule.output.trim().is_empty()
@@ -82,6 +118,16 @@ impl Dictionary {
             {
                 return Err(format!("第 {} 条规则为空、过长或包含控制字符。", index + 1));
             }
+            let (scope, parts) = rule.key();
+            if scope.is_some_and(|id| !valid_bundle_id(id)) {
+                return Err(format!("第 {} 条规则的应用 Bundle ID 无效。", index + 1));
+            }
+            if !seen.insert((scope, parts)) {
+                return Err(format!("第 {} 条规则与同组的原词重复。", index + 1));
+            }
+            if scope.is_some() && scope != target {
+                continue;
+            }
             let mut node = &mut dictionary.0;
             for grapheme in rule.input.graphemes(true) {
                 node = node
@@ -89,10 +135,10 @@ impl Dictionary {
                     .entry(canonical(grapheme).into_owned())
                     .or_default();
             }
-            if node.replacement.is_some() {
-                return Err(format!("第 {} 条规则与前面的原词重复。", index + 1));
+            // An exact local match wins regardless of the saved row order.
+            if scope.is_some() || node.replacement.is_none() {
+                node.replacement = Some(rule.output.clone());
             }
-            node.replacement = Some(rule.output.clone());
         }
         Ok(dictionary)
     }
@@ -157,6 +203,29 @@ mod tests {
 
     fn dictionary(rules: &str) -> Dictionary {
         Dictionary::compile(&parse_rules(rules).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn scoped_dictionary_preserves_longest_match_and_uses_local_ties_in_either_order() {
+        let mut rules = parse_rules("café → global\n你好呀 → longer\n[com.example.Chat]\ncafe\u{301} → local\n你好 → shorter\n[全局]\nvp → VoicePort").unwrap();
+        for _ in 0..2 {
+            let local = Dictionary::compile_for_target(&rules, Some("com.example.Chat")).unwrap();
+            assert_eq!(
+                local.apply("café 你好呀 你好 vp"),
+                "local longer shorter VoicePort"
+            );
+            let global = Dictionary::compile(&rules).unwrap();
+            assert_eq!(
+                global.apply("café 你好呀 你好 vp"),
+                "global longer 你好 VoicePort"
+            );
+            assert_eq!(parse_rules(&format_rules(&rules)).unwrap(), rules);
+            rules.reverse();
+        }
+        assert!(parse_rules("[com.example.Chat]\ncafé → a\ncafe\u{301} → b").is_err());
+        assert!(parse_rules("[bad id]\nvp → a").is_err());
+        assert!(parse_rules("[]\nvp → a").is_err());
+        assert_eq!(parse_rules("[原词 → 新词]").unwrap()[0].output, "新词]");
     }
 
     #[test]

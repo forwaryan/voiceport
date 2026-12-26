@@ -5,7 +5,8 @@ use crate::{
     dictation_workflows::{Preset, Workflows},
     dictionary_exchange as exchange,
 };
-use objc2_foundation::NSArray;
+use objc2::Message;
+use objc2_foundation::{NSArray, NSRange};
 use std::path::PathBuf;
 use voiceport_control::DictionaryImportMode;
 use voiceport_core::language;
@@ -186,6 +187,8 @@ fn gguf_scene_final_check_preserves_all_preferences_then_switches_together() {
 }
 
 struct DictionaryFields {
+    owner: Retained<Delegate>,
+    preview_id: Retained<NSTextField>,
     rules: Retained<NSTextView>,
     enable: Retained<NSButton>,
     trim: Retained<NSButton>,
@@ -213,13 +216,51 @@ define_class!(
     struct DictionaryPreview;
 
     impl DictionaryPreview {
+        #[unsafe(method(addDictionaryApplication:))]
+        fn add_application(&self, _sender: &NSButton) {
+            let fields = self.ivars();
+            let id = match fields.owner.choose_application() {
+                Some(Ok(id)) => id,
+                Some(Err(error)) => {
+                    fields.result.setString(&NSString::from_str(error));
+                    return;
+                }
+                None => return,
+            };
+            fields.preview_id.setStringValue(&NSString::from_str(&id));
+            let text = fields.rules.string();
+            let draft = text.to_string();
+            if exchange::is_csv_editor(&draft) {
+                fields.result.setString(ns_string!("CSV 草稿请在 bundle_id 列填写预览应用的 ID。两列格式需先添加第三列。"));
+                return;
+            }
+            let separator = if draft.is_empty() || draft.ends_with('\n') { "" } else { "\n" };
+            let header = NSString::from_str(&format!("{separator}[{id}]\n"));
+            let end = NSRange::new(text.length(), 0);
+            // NSTextInputClient accepts NSString for plain text.
+            unsafe { fields.rules.insertText_replacementRange(&header, end) };
+            if let Some(window) = fields.rules.window() {
+                window.makeFirstResponder(Some(&fields.rules));
+            }
+        }
+
         #[unsafe(method(previewDictionaryDraft:))]
         fn preview(&self, _sender: &NSButton) {
             let fields = self.ivars();
             let text = match fields.read(Workflows::default()) {
                 Ok(draft) => {
                     let sample = fields.sample.string().to_string();
-                    let pipeline = draft.output_for_session(draft.dictionary_enabled, draft.output_rules);
+                    let id = fields.preview_id.currentEditor()
+                        .map_or_else(|| fields.preview_id.stringValue(), |editor| editor.string())
+                        .to_string();
+                    let id = id.trim();
+                    if !id.is_empty() && !crate::dictation_app_rules::valid_bundle_id(id) {
+                        fields.result.setString(ns_string!("请输入有效的 Bundle ID，或留空预览全局词典。"));
+                        return;
+                    }
+                    let pipeline = draft.output_for_target(
+                        draft.dictionary_enabled, draft.output_rules, (!id.is_empty()).then_some(id),
+                    );
                     let stages = pipeline.process(&sample);
                     format!("词典结果\n{}\n\n最终输出\n{}", stages.after_dictionary, stages.final_text())
                 }
@@ -318,19 +359,19 @@ impl Delegate {
         Retained<DictionaryPreview>,
         Retained<NSButton>,
     ) {
-        let view = self.workflow_view(449.);
+        let view = self.workflow_view(483.);
         let enable = self.workflow_checkbox(
             &view,
             "启用转写后替换",
             preferences.dictionary_enabled,
-            422.,
+            456.,
         );
-        self.label(&view, "词典草稿", rect(0., 393., 410., 22.), 13.);
+        self.label(&view, "词典草稿", rect(0., 427., 220., 22.), 13.);
         let rules = self.workflow_text(
             &view,
             &exchange::format_editor(&preferences.rules),
             "词典草稿规则",
-            271.,
+            305.,
             116.,
             true,
         );
@@ -338,14 +379,19 @@ impl Delegate {
             &view,
             "去除首尾空白",
             preferences.output_rules.trim_edges,
-            244.,
+            278.,
         );
         let normalize = self.workflow_checkbox(
             &view,
             "统一换行为 LF",
             preferences.output_rules.normalize_newlines,
-            216.,
+            250.,
         );
+        let preview_id =
+            NSTextField::initWithFrame(NSTextField::alloc(self.mtm()), rect(0., 219., 410., 24.));
+        preview_id.setPlaceholderString(Some(ns_string!("预览应用 Bundle ID（留空仅用全局词条）")));
+        preview_id.setAccessibilityLabel(Some(ns_string!("预览应用 Bundle ID，留空仅用全局词条")));
+        view.addSubview(&preview_id);
         self.label(&view, "样例原文", rect(0., 190., 200., 22.), 13.);
         let sample = self.workflow_text(&view, "", "输出预览样例原文", 132., 54., true);
         self.label(&view, "最近一次草稿预览", rect(0., 107., 410., 22.), 13.);
@@ -358,6 +404,8 @@ impl Delegate {
             false,
         );
         let preview = DictionaryPreview::alloc(self.mtm()).set_ivars(DictionaryFields {
+            owner: self.retain(),
+            preview_id,
             rules,
             enable,
             trim,
@@ -366,6 +414,15 @@ impl Delegate {
             result,
         });
         let preview: Retained<DictionaryPreview> = unsafe { msg_send![super(preview), init] };
+        let add_app = self.button(
+            &view,
+            "添加应用组…",
+            sel!(addDictionaryApplication:),
+            278.,
+            424.,
+            132.,
+        );
+        unsafe { add_app.setTarget(Some(&*preview)) };
         let run_preview = self.button(
             &view,
             "预览草稿",
@@ -390,7 +447,7 @@ impl Delegate {
         let (view, preview, _run_preview) = self.dictionary_editor(&preferences);
         let alert = self.workflow_alert(
             "个人词典与输出",
-            "每行用 → 分隔，例如 北经 → 北京。预览只在本机处理样例。保存后，词典和输出规则在本机处理最终转写结果。导出读取已保存规则。",
+            "每行一条，例 北经 → 北京。添加应用组后，在 [Bundle ID] 下输入该应用的词条。另起一行写 [全局] 可恢复全局。相同原词优先使用应用词条。使用 CSV 时在 bundle_id 列填写应用 ID。",
             &["保存并应用", "导入到草稿…", "导出已保存…", "取消"],
         );
         alert.setAccessoryView(Some(&view));
@@ -482,7 +539,7 @@ impl Delegate {
         let incoming = exchange::read(&PathBuf::from(path.to_string()))?;
         let choice = self.workflow_alert(
             "选择导入方式",
-            "合并时保留草稿中同名原词的现有规则。替换会从草稿移除文件中没有的规则。",
+            "合并时保留草稿中同组同名原词的现有规则。替换会从草稿移除文件中没有的规则。",
             &["合并", "替换全部", "取消"],
         );
         let mode = match choice.runModal() {

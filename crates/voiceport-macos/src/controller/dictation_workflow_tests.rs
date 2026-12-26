@@ -95,11 +95,11 @@ fn app_rules_gui_start_freezes_scene_or_global_output_only() {
         (true, true, None, GLOBAL, Some("全局规则")),
         (true, true, Some(&different_case), GLOBAL, Some("全局规则")),
         (true, true, Some(&own), GLOBAL, Some("全局规则")),
-        (true, false, Some(&editor), GLOBAL, None),
+        (true, false, Some(&editor), "  EditorPort\n🙂  ", None),
         (false, true, Some(&editor), ORIGINAL, None),
     ] {
         let mut c = Controller::new();
-        c.workflows.rules = parse_rules("vp → VoicePort").unwrap();
+        c.workflows.rules = parse_rules("vp → VoicePort\n[com.example.Editor]\nvp → EditorPort").unwrap();
         c.workflows.dictionary_enabled = true;
         c.workflows.output_rules.normalize_newlines = true;
         c.workflows
@@ -196,6 +196,43 @@ fn editor() -> ApplicationTarget {
     ApplicationTarget {
         pid: 1,
         bundle: "com.example.Editor".into(),
+    }
+}
+
+#[test]
+fn scoped_dictionary_freezes_start_application_until_completion() {
+    let mut c = Controller::new();
+    c.automatic = false;
+    c.workflows.dictionary_enabled = true;
+    c.workflows.rules = crate::dictation_dictionary::parse_rules(
+        "vp → global\n[com.example.Chat]\nvp → chat\n[com.example.Editor]\nvp → editor",
+    )
+    .unwrap();
+    let mut app = ApplicationTarget {
+        pid: 1,
+        bundle: "com.example.Chat".into(),
+    };
+    for (expected, next_pid) in [
+        ("chat", 1),
+        ("editor", std::process::id() as i32),
+        ("global", 0),
+        ("global", 0),
+    ] {
+        let target = (app.pid != 0).then_some(&app);
+        let (generation, _) = c
+            .prepare_gui_start(
+                GuiStartOrigin::Shortcut(target),
+                None,
+                |_, _, _| panic!("panel-only start cannot capture a target"),
+                |_| None,
+            )
+            .unwrap();
+        c.capture_started(generation, false, None, None);
+        app.bundle = "com.example.Editor".into();
+        app.pid = next_pid;
+        assert!(c.state.transcribe());
+        complete(&mut c, generation, "vp");
+        assert_eq!(c.transcript, expected);
     }
 }
 
