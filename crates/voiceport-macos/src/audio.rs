@@ -1969,7 +1969,7 @@ mod tests {
         (format, input)
     }
 
-    fn diagnostic_sink(
+    pub(super) fn diagnostic_sink(
         recording: &Recording,
         format: &Retained<AVAudioFormat>,
         generation: u64,
