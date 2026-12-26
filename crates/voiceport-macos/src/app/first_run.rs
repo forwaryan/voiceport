@@ -103,16 +103,39 @@ fn trial_action(c: &Controller, microphone: &str, unlocked: bool) -> TrialAction
     }
 }
 
+pub(super) fn selection_source(
+    c: &Controller,
+    unlocked: bool,
+) -> Result<SessionSource, &'static str> {
+    if !selected_local(c) {
+        return Err("请先选择可用的本机语音模型。");
+    }
+    if c.first_run_trial().is_some() || c.has_retained_recording() {
+        return Err("请先结束试用或处理保留的录音。");
+    }
+    match trial_action(c, c.capture_permission_status().0, unlocked) {
+        TrialAction::Start => validated_local_source(c),
+        TrialAction::Microphone => Err("请先在自检中允许使用麦克风。"),
+        TrialAction::Wait("") => Err("请先选择可用的本机语音模型。"),
+        TrialAction::Wait(message) | TrialAction::Models(message) => Err(message),
+        TrialAction::Stop => Err("请先结束当前录音。"),
+    }
+}
+
 fn start_trial(c: &mut Controller) -> Result<(), &'static str> {
     c.close_first_run_trial();
+    c.start_first_run_trial(validated_local_source(c)?);
+    Ok(())
+}
+
+fn validated_local_source(c: &Controller) -> Result<SessionSource, &'static str> {
     let Ok(SessionSource::Local(model)) = c.catalog.snapshot(&c.source_id) else {
         return Err("当前来源不可用。");
     };
     if model.validate().is_err() {
         return Err("本机模型不可用，请检查已安装的模型与引擎。");
     }
-    c.start_first_run_trial(SessionSource::Local(model));
-    Ok(())
+    Ok(SessionSource::Local(model))
 }
 
 pub(super) struct Panel {
@@ -544,12 +567,17 @@ impl Delegate {
         self.with_controller(|c| panel.checks.cancel(c));
         self.first_run_practice_lost_focus("");
         panel.practice.notice.set(None);
-        self.with_controller(Controller::close_first_run_trial);
+        if self.ivars().selection.borrow().is_none() {
+            self.with_controller(Controller::close_first_run_trial);
+        }
         panel.set_trial_text("");
         true
     }
 
     pub(super) fn run_first_run_trial(&self, sender: &NSButton) {
+        if self.ivars().selection.borrow().is_some() {
+            return;
+        }
         let Some(panel) = self
             .ivars()
             .first_run
@@ -637,7 +665,9 @@ impl Delegate {
         use serde_json::json;
         let (microphone, speech) = c.capture_permission_status();
         let panel = self.ivars().first_run.get();
-        let trial = c.first_run_trial();
+        let trial = c
+            .first_run_trial()
+            .filter(|_| self.ivars().selection.borrow().is_none());
         let login = (c.source_id == CHATGPT)
             .then(|| LoginFile::read(voiceport_core::auth::default_path().ok().as_deref()));
         Response::ok(json!({
@@ -705,13 +735,21 @@ impl Delegate {
             self.can_prepare_permissions() && !c.busy(),
         );
         let unlocked = self.trial_unlocked();
+        if self.ivars().selection.borrow().is_some() {
+            panel.trial.setEnabled(false);
+            panel
+                .trial_text
+                .setString(ns_string!("请先结束选区语音替换。"));
+            panel.practice.button.setEnabled(false);
+            return;
+        }
         panel.render_trial(c, microphone, unlocked);
         if !panel.local_tools.isHidden() {
             panel.render_practice(self, c, microphone, unlocked);
         }
     }
 
-    fn trial_unlocked(&self) -> bool {
+    pub(super) fn trial_unlocked(&self) -> bool {
         self.can_prepare_permissions() && !self.ivars().control.borrow().preparing()
     }
 
@@ -1375,6 +1413,8 @@ fn trial_fixture(delegate: &Delegate, panel: Panel, close_phase: Phase) {
     settled(Phase::Ready, Some(""));
 
     if close_phase == Phase::Recording {
+        delegate.with_controller(Controller::close_first_run_trial);
+        selection::fixture(delegate, &asr, &until);
         let practice_delegate = Delegate::new(delegate.mtm());
         practice_delegate
             .ivars()
@@ -1393,6 +1433,20 @@ fn trial_fixture(delegate: &Delegate, panel: Panel, close_phase: Phase) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn selection_rejects_external_source_before_recording() {
+        let mut c = Controller::new();
+        c.source_id = CHATGPT.into();
+        let generation = c.state.generation();
+        assert_eq!(
+            selection_source(&c, true).err(),
+            Some("请先选择可用的本机语音模型。")
+        );
+        assert_eq!(c.state.generation(), generation);
+        assert_eq!(c.source_id, CHATGPT);
+        assert!(c.first_run_trial().is_none());
+    }
 
     #[test]
     fn first_run_distinguishes_conflict_from_other_registration_failures() {
