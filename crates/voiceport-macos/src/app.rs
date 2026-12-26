@@ -361,6 +361,37 @@ define_class!(
             if let Some(plan) = fragment { self.confirm_interrupted_dictation(plan); }
             self.refresh();
         }
+        #[unsafe(method(discardGuiRecording:))]
+        fn discard_gui_recording_action(&self, sender: &NSButton) {
+            let Some(page) = self.ivars().dictation_result.get() else { return; };
+            let Some(generation) = page.discard_generation(sender) else { return; };
+            if self.settings_locked() || self.ivars().quitting.get() { return; }
+            let mut expected = None;
+            self.with_controller(|c| {
+                if let Some((current, recording)) = c.gui_failed_recording()
+                    && current == generation
+                {
+                    expected = Some(std::sync::Arc::downgrade(recording));
+                }
+            });
+            let Some(expected) = expected else { return; };
+            let alert = self.workflow_alert(
+                "放弃本轮录音？",
+                "放弃后无法再重试这段录音。已显示的文字和投递记录会保留。原输入框可能已有实时文字，请先核对。",
+                &["取消", "放弃录音"],
+            );
+            if alert.runModal() != NSAlertSecondButtonReturn
+                || self.settings_locked() || self.ivars().quitting.get()
+            { return; }
+            let mut feedback = None;
+            self.with_controller(|c| {
+                feedback = c.discard_gui_recording(generation, &expected);
+            });
+            self.refresh();
+            if let Some(message) = feedback {
+                page.show_discard_feedback(message);
+            }
+        }
         #[unsafe(method(showContextRecovery:))]
         fn context_recovery_action(&self, sender: &NSMenuItem) {
             self.show_context_recovery(sender);
@@ -1409,6 +1440,9 @@ impl Delegate {
                             || (!self.settings_locked() && c.gui_fragment_retained()),
                         can_transcribe_fragment: !self.settings_locked()
                             && interrupted_dictation::FragmentPlan::read_gui(c).is_some(),
+                        can_discard: !self.settings_locked()
+                            && !self.ivars().quitting.get()
+                            && c.gui_failed_recording().is_some(),
                         can_retry: !self.settings_locked()
                             && c.can_retry_recording()
                             && receipt

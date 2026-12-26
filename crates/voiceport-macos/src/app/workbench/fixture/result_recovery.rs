@@ -91,6 +91,7 @@ pub(super) fn run(mtm: MainThreadMarker) {
         can_toggle: true,
         can_cancel: false,
         can_retry: false,
+        can_discard: false,
         can_transcribe_fragment: false,
     };
     let show = |receipt: &GuiDictationReceipt,
