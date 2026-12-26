@@ -8,6 +8,8 @@ mod app_update;
 #[cfg(target_os = "macos")]
 mod cloud_models;
 #[cfg(target_os = "macos")]
+mod text_processing;
+#[cfg(target_os = "macos")]
 mod controller;
 #[cfg(target_os = "macos")]
 mod dictation_app_rules;
