@@ -280,7 +280,30 @@ pub(super) fn run(mtm: MainThreadMarker) {
         ..snapshot(attempt(&confirmed), None)
     });
     assert!(page.raw_original.isEnabled() && !page.raw_original.isHidden());
+
+    let rejected = GuiDictationReceipt {
+        transcription: TranscriptionState::NotStarted,
+        block_reason: Some(DictationBlockReason::StartRejected),
+        ..failed.clone()
+    };
+    let previous = snapshot(attempt(&rejected), Some(attempt(&confirmed)));
+    page.refresh(Snapshot {
+        raw_available: true,
+        ..previous
+    });
+    assert!(!page.raw_original.isHidden() && !page.raw_original.isEnabled());
+    page.refresh(Snapshot {
+        raw_available: true,
+        can_open_raw: true,
+        ..previous
+    });
+    assert!(page.raw_original.isEnabled() && !page.raw_original.isHidden());
+    assert_eq!(
+        page.copy(|_| true),
+        Some((confirmed.generation, BODY.into()))
+    );
     page.refresh(snapshot(attempt(&retry), None));
+    assert!(page.raw_original.isHidden() && !page.raw_original.isEnabled());
     unsafe { page.disclosure.performClick(None) };
     page.refresh(snapshot(attempt(&retry), None));
     assert!(page.delivery.stringValue().to_string().contains("仅工作台"));

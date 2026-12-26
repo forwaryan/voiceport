@@ -392,7 +392,7 @@ impl Delegate {
             self.workflow_text(&view, &original, "原始转写", 0., 170., false);
             let alert = self.workflow_alert(
                 "识别原文",
-                "应用文字处理规则前的本次听写结果。",
+                "这里显示当前正文在应用文字处理规则前的识别结果。",
                 &["关闭", "复制识别原文"],
             );
             alert.setAccessoryView(Some(&view));
