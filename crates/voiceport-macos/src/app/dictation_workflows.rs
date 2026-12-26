@@ -323,7 +323,9 @@ impl Delegate {
         {
             return;
         }
-        iv.workflow_dialog.set(true);
+        if !self.try_lock_settings(&iv.workflow_dialog) {
+            return;
+        }
         if let Err(error) = action() {
             self.workflow_alert("无法完成操作", &error, &["好"])
                 .runModal();

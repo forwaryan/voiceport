@@ -9,6 +9,7 @@ use std::fs::File;
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::FileExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -106,6 +107,7 @@ impl Storage {
                 audio: Mutex::new(AudioOutput {
                     file: audio,
                     prepared: false,
+                    finalized: None,
                 }),
             }),
             Err(error) => {
@@ -284,6 +286,7 @@ pub struct Recording {
 struct AudioOutput {
     file: File,
     prepared: bool,
+    finalized: Option<libc::stat>,
 }
 
 impl Recording {
@@ -322,6 +325,7 @@ impl Recording {
         *output = AudioOutput {
             file,
             prepared: true,
+            finalized: None,
         };
         Ok(())
     }
@@ -349,7 +353,52 @@ impl Recording {
                 )
                 && matches_at(self.directory.as_raw_fd(), AUDIO, &stat),
         )?;
-        audio.sync_all()
+        audio.sync_all()?;
+        let mut output = self.audio.lock().map_err(|_| unavailable())?;
+        require(same_file(&stat, &info(output.file.as_raw_fd())?))?;
+        // Retry validation must never replace the original playback identity.
+        output.finalized.get_or_insert(stat);
+        Ok(())
+    }
+
+    /// Read only the original finalized inode, without moving the worker's offset.
+    pub(crate) fn playback_bytes(&self) -> io::Result<Vec<u8>> {
+        // The mono 64 kbps AAC encoder is limited to 180 seconds. Allow room
+        // for container overhead while bounding the allocation on the UI thread.
+        const MAX_PLAYBACK_BYTES: i64 = 4 * 1024 * 1024;
+        let output = self.audio.lock().map_err(|_| unavailable())?;
+        let sealed = output.finalized.as_ref().ok_or_else(unavailable)?;
+        require(output.prepared && (1..=MAX_PLAYBACK_BYTES).contains(&sealed.st_size))?;
+        self.check_playback_file(&output)?;
+        let mut bytes = vec![0; sealed.st_size as usize];
+        output.file.read_exact_at(&mut bytes, 0)?;
+        self.check_playback_file(&output)?;
+        Ok(bytes)
+    }
+
+    pub(crate) fn verify_playback_file(&self) -> io::Result<()> {
+        let output = self.audio.lock().map_err(|_| unavailable())?;
+        self.check_playback_file(&output)
+    }
+
+    fn check_playback_file(&self, output: &AudioOutput) -> io::Result<()> {
+        let sealed = output.finalized.as_ref().ok_or_else(unavailable)?;
+        let current = info(output.file.as_raw_fd())?;
+        let directory = self.directory.as_raw_fd();
+        let lease = info(self.lease.as_raw_fd())?;
+        require(
+            same_file(sealed, &current)
+                && sealed.st_ctime == current.st_ctime
+                && sealed.st_ctime_nsec == current.st_ctime_nsec
+                && self.root.still_linked()
+                && private_directory(&info(directory)?)
+                && matches_directory(self.root.directory.as_raw_fd(), &self.name, directory)
+                && matches_at(directory, SESSION, &self.marker)
+                && private_file(&lease)
+                && lease.st_size == 0
+                && matches_at(directory, LEASE, &lease)
+                && matches_at(directory, AUDIO, sealed),
+        )
     }
 
     /// Revoke this exact capture while the encoder may still hold the file open.

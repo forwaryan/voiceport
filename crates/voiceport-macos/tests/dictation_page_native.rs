@@ -88,13 +88,14 @@ fn main() {
             unsafe { from.setNextKeyView(Some(to)) };
         }
         assert_eq!(
-            keys[..10],
+            keys[..11],
             [
                 &***page.open_file,
                 &***page.recovery,
                 &***page.disclosure,
                 &***page.retry,
                 &***page.discard,
+                &***page.playback,
                 &***page.raw_original,
                 &***page.edit,
                 &***page.copy,
@@ -105,6 +106,10 @@ fn main() {
         assert_eq!(
             page.disclosure.action(),
             Some(sel!(toggleDictationDiagnostics:))
+        );
+        assert_eq!(
+            page.playback.action(),
+            Some(sel!(toggleFailedRecordingPlayback:))
         );
         assert_eq!(page.discard.action(), Some(sel!(discardGuiRecording:)));
         assert_eq!(page.edit.action(), Some(sel!(editDictationCopy:)));
@@ -150,6 +155,8 @@ fn main() {
             can_cancel: false,
             can_retry: false,
             can_discard: false,
+            playing: false,
+            playback_failed: false,
             can_transcribe_fragment: false,
         };
         let attempt = ResultDetails {
@@ -549,12 +556,33 @@ fn main() {
         page.refresh(failed_page);
         assert_eq!(page.discard_generation(&page.discard), Some(18));
         assert!(page.discard_generation(&page.retry).is_none());
-        assert!(page.guidance.frame().max().x <= page.discard.frame().origin.x);
+        assert_eq!(page.playback_generation(&page.playback), Some(18));
+        assert!(page.playback_generation(&page.retry).is_none());
+        assert!(page.guidance.frame().max().x <= page.playback.frame().origin.x);
+        assert!(page.playback.frame().max().x <= page.discard.frame().origin.x);
+        page.refresh(Snapshot {
+            activity: Activity {
+                playing: true,
+                ..failed_page.activity
+            },
+            ..failed_page
+        });
+        assert_eq!(page.playback.title().to_string(), "停止回听");
+        page.refresh(Snapshot {
+            activity: Activity {
+                playback_failed: true,
+                ..failed_page.activity
+            },
+            ..failed_page
+        });
+        assert_eq!(page.playback.title().to_string(), "回听录音");
+        assert!(page.guidance.stringValue().to_string().contains("无法回听"));
         page.refresh(Snapshot {
             active_generation: 19,
             ..failed_page
         });
         assert!(page.discard_generation(&page.discard).is_none());
+        assert!(page.playback_generation(&page.playback).is_none());
         page.show_discard_feedback("已取消重试，但无法确认录音已清除。");
         assert!(view.subviews().iter().any(|child| {
             child.downcast_ref::<NSTextField>().is_some_and(|label| {

@@ -31,6 +31,10 @@ mod dictation_output;
 mod dictation_workflows;
 #[cfg(target_os = "macos")]
 #[allow(dead_code)]
+#[path = "../src/failed_recording_playback.rs"]
+mod failed_recording_playback;
+#[cfg(target_os = "macos")]
+#[allow(dead_code)]
 #[path = "../src/file_acl.rs"]
 mod file_acl;
 #[cfg(target_os = "macos")]

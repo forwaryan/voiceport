@@ -560,6 +560,82 @@ fn failed_gui_recording(rig: &mut SyntheticDictations, gui: bool) -> (tempfile::
     (folder, generation)
 }
 
+#[cfg(test)]
+pub(crate) fn playing_failed_gui_recording() -> (
+    tempfile::TempDir,
+    Controller,
+    Rc<crate::failed_recording_playback::tests::Fake>,
+) {
+    use crate::failed_recording_playback::tests::{Fake, start};
+    let mut rig = SyntheticDictations::new();
+    let (folder, generation) = failed_gui_recording(&mut rig, true);
+    let c = &mut rig.controller;
+    let fake = Rc::new(Fake::default());
+    start(
+        &mut c.playback,
+        generation,
+        c.recording.as_ref().unwrap(),
+        &fake,
+    );
+    (folder, rig.controller, fake)
+}
+
+#[test]
+fn failed_recording_playback_stops_before_release_retry_and_replacement() {
+    use crate::failed_recording_playback::tests::{Fake, start};
+    for action in ["stop", "discard", "retry", "cancel", "replace", "rejected"] {
+        let mut rig = SyntheticDictations::new();
+        let (_folder, generation) = failed_gui_recording(&mut rig, true);
+        let c = &mut rig.controller;
+        let receipt = c.gui_dictation_receipt().unwrap();
+        let recording = c.recording.as_ref().unwrap();
+        let expected = Arc::downgrade(recording);
+        let fake = Rc::new(Fake::default());
+        start(&mut c.playback, generation, recording, &fake);
+        assert_eq!(c.gui_dictation_receipt().unwrap(), receipt);
+        assert!(!c.has_recent_dictations() && !c.has_latest_result());
+        match action {
+            "stop" => {
+                c.toggle_failed_recording_playback(generation);
+                assert!(c.can_retry_recording());
+            }
+            "discard" => assert_eq!(
+                c.discard_gui_recording(generation, &expected),
+                Some("已放弃本轮录音，无法再重试。")
+            ),
+            "retry" => c.retry(),
+            "cancel" => c.cancel(),
+            "replace" => {
+                rig.begin_without_history(false);
+            }
+            "rejected" => c.reject_start("synthetic rejection"),
+            _ => unreachable!(),
+        }
+        assert_eq!(fake.stops.get(), 1, "{action}");
+        assert!(!rig.controller.playback.playing(generation));
+    }
+}
+
+#[test]
+fn failed_recording_playback_rechecks_current_gui_failure_before_decoding() {
+    let mut rig = SyntheticDictations::new();
+    let (_folder, generation) = failed_gui_recording(&mut rig, true);
+    let c = &mut rig.controller;
+    c.toggle_failed_recording_playback(generation - 1);
+    assert!(!c.playback_failed());
+    c.gui_receipt.as_mut().unwrap().transcription = TranscriptionState::Pending;
+    c.toggle_failed_recording_playback(generation);
+    assert!(!c.playback_failed());
+    c.gui_receipt.as_mut().unwrap().transcription = TranscriptionState::Failed;
+    std::fs::remove_file(c.recording.as_ref().unwrap().path()).unwrap();
+    c.toggle_failed_recording_playback(generation);
+    assert!(c.playback_failed() && !c.is_playing_recording());
+    assert!(c.can_retry_recording());
+    let (_folder, cli) = failed_gui_recording(&mut rig, false);
+    rig.controller.toggle_failed_recording_playback(cli);
+    assert!(!rig.controller.playback_failed() && !rig.controller.is_playing_recording());
+}
+
 #[test]
 fn discard_gui_recording_preserves_preview_risk_and_receipts_without_history() {
     let mut rig = SyntheticDictations::new();
