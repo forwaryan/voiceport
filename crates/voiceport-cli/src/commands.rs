@@ -163,12 +163,30 @@ pub fn print_result(response: Response, json_output: bool) -> u8 {
             println!("{}", serde_json::to_string_pretty(&response.data).unwrap());
         }
     } else if let Some(text) = response.data.get("text").and_then(|v| v.as_str()) {
-        println!("{text}");
+        write_text_result(
+            &response,
+            text,
+            &mut std::io::stdout(),
+            &mut std::io::stderr(),
+        )
+        .expect("write CLI text result");
     } else {
         println!("{}", serde_json::to_string_pretty(&response.data).unwrap());
     }
     exit
 }
+fn write_text_result(
+    response: &Response,
+    text: &str,
+    stdout: &mut impl std::io::Write,
+    stderr: &mut impl std::io::Write,
+) -> std::io::Result<()> {
+    if let Some(error) = response.data["text_processing_error"].as_str() {
+        writeln!(stderr, "VoicePort: 文字整理失败，以下为转写原文。{error}")?;
+    }
+    writeln!(stdout, "{text}")
+}
+
 fn is_group(arg: &OsString) -> bool {
     GROUPS
         .iter()
@@ -186,6 +204,20 @@ pub async fn run(raw: &[OsString]) -> Option<u8> {
     if !managed {
         return None;
     }
+    let json_output = wants_json(raw);
+    let args: Result<Vec<_>, _> = raw
+        .iter()
+        .map(|a| a.to_str().map(str::to_owned).ok_or(()))
+        .collect();
+    let response = match args {
+        Ok(args) => execute(args).await,
+        Err(_) => Err(invalid()),
+    }
+    .unwrap_or_else(|e| e);
+    Some(print_result(response, json_output))
+}
+
+fn wants_json(raw: &[OsString]) -> bool {
     let mut flags = raw.iter();
     let mut json_output = false;
     while let Some(arg) = flags.next() {
@@ -198,18 +230,10 @@ pub async fn run(raw: &[OsString]) -> Option<u8> {
             flags.next();
         }
     }
-    let args: Result<Vec<_>, _> = raw
-        .iter()
-        .map(|a| a.to_str().map(str::to_owned).ok_or(()))
-        .collect();
-    let response = match args {
-        Ok(args) => execute(args).await,
-        Err(_) => Err(invalid()),
-    }
-    .unwrap_or_else(|e| e);
-    Some(print_result(response, json_output))
+    json_output
 }
-async fn execute(mut args: Vec<String>) -> Result<Response, Response> {
+
+fn take_options(args: &mut Vec<String>) -> Result<Option<PathBuf>, Response> {
     let mut socket = None;
     let mut seen_json = false;
     let mut i = 0;
@@ -231,6 +255,11 @@ async fn execute(mut args: Vec<String>) -> Result<Response, Response> {
             _ => i += 1,
         }
     }
+    Ok(socket)
+}
+
+async fn execute(mut args: Vec<String>) -> Result<Response, Response> {
+    let socket = take_options(&mut args)?;
     if args.as_slice() == ["--version"] {
         let mut version = json!({"version":env!("CARGO_PKG_VERSION"),"control_schema":1});
         if voiceport_core::test_build::active() {
@@ -496,7 +525,6 @@ fn option_takes_value(option: &str) -> bool {
             | "--model"
             | "--language"
             | "--preview"
-            | "--accept-text-upload"
             | "--dictionary"
             | "--device"
             | "--limit"
@@ -986,4 +1014,72 @@ fn import(path: &str, accept_program: bool) -> Result<Action, Response> {
         manifest,
         accept_program,
     })
+}
+
+#[cfg(test)]
+mod text_processing_tests {
+    use super::*;
+
+    #[test]
+    fn both_gui_result_commands_report_failure_on_stderr_and_keep_original_on_stdout() {
+        let instance = "12345678-1234-4234-8234-123456789abc";
+        for words in [
+            vec!["dictation", "gui-result", "5"],
+            vec!["gui-jobs", "dictation-result", instance, "5"],
+        ] {
+            let args: Vec<_> = words.into_iter().map(str::to_owned).collect();
+            assert!(matches!(
+                parse(&args),
+                Ok(Action::GuiResult { .. } | Action::GuiJobs { .. })
+            ));
+            let original = "原文第一行\n第二行";
+            for failure in [None, Some("OpenAI 服务不可用")] {
+                let response =
+                    Response::ok(json!({"text": original, "text_processing_error": failure}));
+                let mut stdout = Vec::new();
+                let mut stderr = Vec::new();
+                write_text_result(
+                    &response,
+                    response.data["text"].as_str().unwrap(),
+                    &mut stdout,
+                    &mut stderr,
+                )
+                .unwrap();
+                assert_eq!(stdout, format!("{original}\n").as_bytes());
+                let warning = String::from_utf8(stderr).unwrap();
+                if let Some(message) = failure {
+                    assert!(warning.contains("文字整理失败") && warning.contains(message));
+                } else {
+                    assert!(warning.is_empty());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn text_consent_is_a_flag_before_json() {
+        let mut args: Vec<_> = [
+            "dictionary",
+            "output",
+            "processing",
+            "openai",
+            "--accept-text-upload",
+            "--json",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        assert!(wants_json(
+            &args.iter().map(OsString::from).collect::<Vec<_>>()
+        ));
+        assert!(take_options(&mut args).unwrap().is_none());
+        assert!(matches!(
+            parse(&args),
+            Ok(Action::Dictionary {
+                request: voiceport_control::DictionaryRequest::TextProcessingOpenAi {
+                    accept_text_upload: true
+                }
+            })
+        ));
+    }
 }

@@ -62,7 +62,7 @@ use voiceport_control::{
 use voiceport_core::{CancellationToken, TranscriptionClient};
 
 struct Job {
-    text_processing: Option<crate::text_processing::Snapshot>,
+    text_processing: Option<crate::text_processing::Pending>,
     generation: u64,
     recording: Option<Arc<Recording>>,
     sample: bool,
@@ -92,6 +92,7 @@ struct Completion {
     result: Result<String, Failure>,
 }
 struct ActiveJob {
+    text_receipt: Option<tokio::sync::oneshot::Sender<u64>>,
     generation: u64,
     cancel: CancellationToken,
     custody: Custody,
@@ -217,9 +218,9 @@ impl Worker {
                     } else {
                         result
                     };
-                    let processed = match (&job.text_processing, &result) {
-                        (Some(snapshot), Ok(text)) if !text.trim().is_empty() => {
-                            Some(snapshot.process(text, &job.cancel))
+                    let processed = match (job.text_processing.take(), &result) {
+                        (Some(pending), Ok(text)) if !text.trim().is_empty() => {
+                            Some(pending.process(generation, text, &job.cancel))
                         }
                         _ => None,
                     };
@@ -2180,6 +2181,15 @@ impl Controller {
                 self.recording = Some(recording);
                 self.state.transcribe();
                 if self.recorded_source.is_local() && self.active.is_some() {
+                    let generation = self.state.generation();
+                    if let Some(active) = self.active.as_mut()
+                        && active.generation == generation
+                        && self.state.phase == Phase::Transcribing
+                        && !active.cancel.is_cancelled()
+                        && let Some(sender) = active.text_receipt.take()
+                    {
+                        let _ = sender.send(generation);
+                    }
                     self.message = "正在本地处理剩余音频并完成最终转写…".into();
                 } else {
                     self.submit();
@@ -2517,15 +2527,25 @@ impl Controller {
             // These local clones survive send and are installed synchronously in
             // Controller. No worker/channel path can become the sole custodian.
             let retained_recording = recording.clone();
+            let generation = self.state.generation();
+            let mut text_receipt = None;
+            let text_processing = if self.testing || self.fragment_generation(generation) {
+                None
+            } else {
+                self.recorded_text_processing.clone().map(|snapshot| {
+                    let (pending, sender) = crate::text_processing::Pending::new(snapshot);
+                    if incoming.is_some() {
+                        text_receipt = Some(sender);
+                    } else if self.state.phase == Phase::Transcribing && recording.is_some() {
+                        // File-based jobs start only after Stop or an explicit retry of that lease.
+                        let _ = sender.send(generation);
+                    }
+                    pending
+                })
+            };
             let job = Job {
-                text_processing: if self.testing
-                    || self.fragment_generation(self.state.generation())
-                {
-                    None
-                } else {
-                    self.recorded_text_processing.clone()
-                },
-                generation: self.state.generation(),
+                text_processing,
+                generation,
                 recording,
                 custody: custody.clone(),
                 sample: self.testing,
@@ -2544,7 +2564,8 @@ impl Controller {
                 trace: self.gui_traces.get(self.state.generation()).cloned(),
             };
             self.active = Some(ActiveJob {
-                generation: self.state.generation(),
+                text_receipt,
+                generation,
                 cancel,
                 custody,
                 _recording: retained_recording,
@@ -4622,6 +4643,7 @@ pub(crate) mod stop_failure_regression {
             }
             assert!(c.state.transcribe());
             c.active = Some(ActiveJob {
+                text_receipt: None,
                 generation,
                 cancel: CancellationToken::new(),
                 custody: Custody::default(),
@@ -4862,6 +4884,7 @@ pub(crate) mod stop_failure_regression {
             assert!(c.state.transcribe());
             assert_eq!(c.overlay_snapshot().stage, Some(Stage::Transcribing));
             c.active = Some(ActiveJob {
+                text_receipt: None,
                 generation,
                 cancel: CancellationToken::new(),
                 custody: Custody::default(),
@@ -4942,6 +4965,7 @@ pub(crate) mod stop_failure_regression {
                     assert!(visibility.observe(initial, true).is_none());
                     assert!(c.state.transcribe());
                     c.active = Some(ActiveJob {
+                        text_receipt: None,
                         generation,
                         cancel: CancellationToken::new(),
                         custody: Custody::default(),
@@ -5063,6 +5087,7 @@ pub(crate) mod stop_failure_regression {
                 assert!(fixture.take_focus_reads().is_empty());
                 assert!(c.state.transcribe());
                 c.active = Some(ActiveJob {
+                    text_receipt: None,
                     generation,
                     cancel: CancellationToken::new(),
                     custody: Custody::default(),
@@ -5240,6 +5265,7 @@ pub(crate) mod stop_failure_regression {
                     }
                     if exit != Exit::Stop {
                         c.active = Some(ActiveJob {
+                            text_receipt: None,
                             generation,
                             cancel: CancellationToken::new(),
                             custody: Custody::default(),
@@ -5339,6 +5365,7 @@ pub(crate) mod stop_failure_regression {
                     assert_eq!(fixture.readback().1, 0);
                     assert!(c.state.transcribe());
                     c.active = Some(ActiveJob {
+                        text_receipt: None,
                         generation,
                         cancel: CancellationToken::new(),
                         custody: Custody::default(),
@@ -5408,6 +5435,7 @@ pub(crate) mod stop_failure_regression {
                         assert!(c.shortcut_focus.ptr_eq(&Rc::downgrade(&pin)));
                     }
                     c.active = Some(ActiveJob {
+                        text_receipt: None,
                         generation,
                         cancel: CancellationToken::new(),
                         custody: Custody::default(),
@@ -6460,6 +6488,7 @@ pub(crate) mod tests {
         c.state.permissions(generation, true);
         c.state.transcribe();
         c.active = Some(ActiveJob {
+            text_receipt: None,
             generation,
             cancel: CancellationToken::new(),
             custody: Custody::default(),
@@ -6643,6 +6672,82 @@ pub(crate) mod tests {
         drop(incoming);
         drop(outgoing);
         Worker { jobs, results }
+    }
+
+    #[tokio::test]
+    async fn text_processing_requires_successful_current_capture_receipt() {
+        use std::{cell::Cell, future::Future, task::Poll};
+        for case in ["failed", "interrupted", "cancelled", "stale", "success"] {
+            let temp = tempfile::tempdir().unwrap();
+            let store = crate::storage::Storage::at(
+                temp.path()
+                    .canonicalize()
+                    .unwrap()
+                    .join(crate::storage::NAMESPACE),
+            );
+            let recording = Arc::new(store.create_recording().unwrap());
+            std::fs::write(recording.path(), b"synthetic").unwrap();
+            recording.secure_audio_file().unwrap();
+            recording.validate_finalized().unwrap();
+            let mut c = Controller::new();
+            let generation = c.state.begin().unwrap();
+            assert!(c.state.permissions(generation, true));
+            c.recorded_source = local_source();
+            c.recording = Some(recording.clone());
+            let (sender, receipt) = tokio::sync::oneshot::channel();
+            let cancel = CancellationToken::new();
+            let active_generation = if case == "stale" {
+                generation - 1
+            } else {
+                generation
+            };
+            c.active = Some(ActiveJob {
+                text_receipt: Some(sender),
+                generation: active_generation,
+                cancel: cancel.clone(),
+                custody: Custody::default(),
+                _recording: Some(recording.clone()),
+            });
+            let calls = Cell::new(0);
+            let work = crate::text_processing::after_capture(
+                receipt,
+                active_generation,
+                &cancel,
+                || async {
+                    calls.set(calls.get() + 1);
+                    Ok("整理结果".into())
+                },
+            );
+            tokio::pin!(work);
+            assert!(
+                std::future::poll_fn(|cx| Poll::Ready(work.as_mut().poll(cx)))
+                    .await
+                    .is_pending()
+            );
+            match case {
+                "failed" => c.finish_capture(Err("写入失败".into())),
+                "interrupted" => c.settle_capture_failure("设备断开".into(), Some(recording)),
+                "cancelled" => c.cancel(),
+                "stale" | "success" => c.finish_capture(Ok(recording)),
+                _ => unreachable!(),
+            }
+            if case == "stale" {
+                assert!(
+                    std::future::poll_fn(|cx| Poll::Ready(work.as_mut().poll(cx)))
+                        .await
+                        .is_pending()
+                );
+                c.cancel();
+            }
+            assert_eq!(
+                tokio::time::timeout(Duration::from_secs(1), work)
+                    .await
+                    .unwrap()
+                    .is_ok(),
+                case == "success"
+            );
+            assert_eq!(calls.get(), usize::from(case == "success"));
+        }
     }
 
     fn local_source() -> SessionSource {
@@ -7019,6 +7124,7 @@ pub(crate) mod tests {
         c.recorded_source = local_source();
         let cancel = CancellationToken::new();
         c.active = Some(ActiveJob {
+            text_receipt: None,
             generation,
             cancel: cancel.clone(),
             custody: Custody::default(),

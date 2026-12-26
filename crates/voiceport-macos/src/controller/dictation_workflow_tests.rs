@@ -15,6 +15,7 @@ fn complete_with_processing(
     let (outgoing, results) = mpsc::channel();
     c.worker = Some(Worker { jobs, results });
     c.active = Some(ActiveJob {
+        text_receipt: None,
         generation,
         cancel: CancellationToken::new(),
         custody: Custody::default(),

@@ -35,9 +35,9 @@ impl Policy {
             return Self::Invalid;
         };
         if let Some(reference) = policy.reference()
-            && !reference
+            && reference
                 .strip_prefix("key-")
-                .is_some_and(|id| uuid::Uuid::parse_str(id).is_ok())
+                .is_none_or(|id| uuid::Uuid::parse_str(id).is_err())
         {
             return Self::Invalid;
         }
@@ -87,18 +87,56 @@ pub(crate) struct Snapshot {
     reference: String,
 }
 
-impl Snapshot {
-    pub(crate) fn authorized_by(&self, policy: &Policy) -> bool {
-        matches!(policy, Policy::OpenAi {reference} if reference == &self.reference)
+/// The controller owns the sender. Local recognition may finish before the
+/// writer closes, so an ASR result alone never authorizes a text request.
+pub(crate) struct Pending {
+    snapshot: Snapshot,
+    receipt: tokio::sync::oneshot::Receiver<u64>,
+}
+
+impl Pending {
+    pub(crate) fn new(snapshot: Snapshot) -> (Self, tokio::sync::oneshot::Sender<u64>) {
+        let (sender, receipt) = tokio::sync::oneshot::channel();
+        (Self { snapshot, receipt }, sender)
     }
-    pub(crate) fn process(&self, text: &str, cancel: &CancellationToken) -> Result<String, String> {
+
+    pub(crate) fn process(
+        self,
+        generation: u64,
+        text: &str,
+        cancel: &CancellationToken,
+    ) -> Result<String, String> {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .map_err(|_| FAILED)?;
-        runtime.block_on(self.send(text, cancel, &TextKeychain))
+        runtime.block_on(after_capture(self.receipt, generation, cancel, || {
+            self.snapshot.send(text, cancel, &TextKeychain)
+        }))
     }
+}
 
+pub(crate) async fn after_capture<F: std::future::Future<Output = Result<String, String>>>(
+    receipt: tokio::sync::oneshot::Receiver<u64>,
+    generation: u64,
+    cancel: &CancellationToken,
+    transport: impl FnOnce() -> F,
+) -> Result<String, String> {
+    let confirmed = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Err("已取消文字整理。".into()),
+        result = receipt => result.ok(),
+    };
+    if confirmed != Some(generation) || cancel.is_cancelled() {
+        return Err("未确认本轮完整录音，已停止文字整理。".into());
+    }
+    transport().await
+}
+
+impl Snapshot {
+    pub(crate) fn authorized_by(&self, policy: &Policy) -> bool {
+        matches!(policy, Policy::OpenAi {reference} if reference == &self.reference)
+    }
     fn request(&self, client: &reqwest::Client, text: &str) -> Result<reqwest::Request, String> {
         let request = json!({
             "model": MODEL,
@@ -233,6 +271,43 @@ mod tests {
             json!({"role":"user", "content":"样例\n原文"})
         );
         assert!(!json.to_string().contains("synthetic-key"));
+    }
+
+    #[tokio::test]
+    async fn only_same_generation_success_reaches_fake_transport() {
+        use std::{cell::Cell, future::Future, task::Poll};
+        let calls = Cell::new(0);
+        for case in ["failed", "interrupted", "cancelled", "stale", "success"] {
+            let (sender, receipt) = tokio::sync::oneshot::channel();
+            let cancel = CancellationToken::new();
+            let work = after_capture(receipt, 5, &cancel, || async {
+                calls.set(calls.get() + 1);
+                Ok("整理结果".into())
+            });
+            tokio::pin!(work);
+            assert!(
+                std::future::poll_fn(|cx| Poll::Ready(work.as_mut().poll(cx)))
+                    .await
+                    .is_pending()
+            );
+            assert_eq!(calls.get(), 0);
+            match case {
+                "failed" => drop(sender),
+                "interrupted" => {
+                    cancel.cancel();
+                    drop(sender);
+                }
+                "cancelled" => {
+                    sender.send(5).unwrap();
+                    cancel.cancel();
+                }
+                "stale" => sender.send(4).unwrap(),
+                "success" => sender.send(5).unwrap(),
+                _ => unreachable!(),
+            }
+            assert_eq!(work.await.is_ok(), case == "success");
+            assert_eq!(calls.get(), usize::from(case == "success"));
+        }
     }
 
     #[tokio::test]

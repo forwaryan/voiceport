@@ -93,6 +93,7 @@ fn long_dictation() {
         });
         assert!(c.state.transcribe());
         c.active = Some(ActiveJob {
+text_receipt: None,
             generation,
             cancel: CancellationToken::new(),
             custody: Custody::default(),

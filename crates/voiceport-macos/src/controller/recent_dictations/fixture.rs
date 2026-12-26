@@ -225,6 +225,7 @@ impl SyntheticDictations {
         // Move the synthetic capture to finalization without opening a device or an audio file.
         assert!(controller.state.transcribe());
         controller.active = Some(ActiveJob {
+            text_receipt: None,
             generation,
             cancel: CancellationToken::new(),
             custody: Custody::default(),
@@ -420,6 +421,7 @@ pub(in crate::controller) fn verify_refused_shortcut_history() {
         } else {
             assert!(c.state.transcribe());
             c.active = Some(ActiveJob {
+                text_receipt: None,
                 generation,
                 cancel: CancellationToken::new(),
                 custody: Custody::default(),
