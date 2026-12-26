@@ -524,7 +524,12 @@ impl Store {
         })
     }
 
+    #[cfg(any(test, debug_assertions))]
     pub(super) fn clear(&self) -> io::Result<usize> {
+        self.clear_with_visible(None).map(|(removed, _)| removed)
+    }
+
+    pub(super) fn clear_with_visible(&self, visible: Option<&str>) -> io::Result<(usize, bool)> {
         let dir = self.open_directory()?;
         dir.try_lock()?;
         let legacy = if self.has_legacy() {
@@ -548,7 +553,7 @@ impl Store {
             Err(e) => return Err(e),
             Ok(_) => {}
         }
-        let removed = self.write_locked(&dir, |db| {
+        let result = self.write_locked(&dir, |db| {
             // A concurrent overview may still be finishing an index or body
             // read. Give COMMIT a short window to acquire its exclusive lock.
             // The dedicated connection closes on return, including rollback.
@@ -556,8 +561,13 @@ impl Store {
             db.run(LEGACY_SCHEMA, &[])?;
             db.run(c"DELETE FROM legacy_import", &[])?;
             db.run(c"UPDATE state SET clear_id=?", &[&new_id()])?;
+            // Observe the last reservation under the same lock as deletion.
+            // Missing or unreadable evidence cannot prove a safe second write.
+            let protected = visible.is_some_and(|id| {
+                stored_entry(db, id).map_or(true, |entry| entry.write_risk().is_some())
+            });
             db.run(c"DELETE FROM bodies", &[])?;
-            db.run(c"DELETE FROM entries", &[])
+            Ok((db.run(c"DELETE FROM entries", &[])?, protected))
         })?;
         // The committed clear fence also covers interruption before v1 removal.
         if let Some(file) = legacy {
@@ -569,7 +579,7 @@ impl Store {
             fs::remove_file(self.parent.join(LEGACY))?;
             dir.sync_all()?;
         }
-        Ok(removed)
+        Ok(result)
     }
 
     pub(super) fn write_risk(&self, id: &str) -> io::Result<Option<super::WriteRisk>> {

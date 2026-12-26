@@ -237,6 +237,7 @@ impl Controller {
                 Ok(true) => self.latest_output.repaste_reserved = true,
                 Ok(false) => {
                     self.latest_output.delivery.clear();
+                    self.mark_repasted(generation, Some(id));
                     return self.reject_duplicate_repaste(generation);
                 }
                 Err(_) => {

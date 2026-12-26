@@ -347,8 +347,20 @@ impl RecentDictations {
     }
 
     fn clear(&mut self) -> io::Result<usize> {
+        let visible = self
+            .entries
+            .iter()
+            .find(|entry| entry.generation.is_some() && entry.generation == self.latest_visible);
         let removed = if let Some(store) = &self.store {
-            store.clear()?
+            let saved = visible.filter(|entry| entry.text.is_none());
+            let (removed, protected) =
+                store.clear_with_visible(saved.map(|entry| entry.metadata.id.as_str()))?;
+            if protected || visible.is_some_and(|entry| entry.text.is_some() && entry.repasted) {
+                self.repasted_visible = self.latest_visible;
+            } else if saved.is_some() {
+                self.repasted_visible = None;
+            }
+            removed
                 + self
                     .entries
                     .iter()
@@ -448,7 +460,7 @@ impl RecentDictations {
 }
 
 impl Entry {
-    fn write_risk(&self) -> Option<WriteRisk> {
+    fn original_risk(&self) -> Option<WriteRisk> {
         self.prior_write
             .or_else(|| {
                 WriteRisk::from_delivery(
@@ -457,8 +469,24 @@ impl Entry {
                 )
             })
             .or_else(|| {
-                (self.possible_duplicate || self.repasted).then_some(WriteRisk::PossibleDuplicate)
+                self.possible_duplicate
+                    .then_some(WriteRisk::PossibleDuplicate)
             })
+    }
+
+    fn write_risk(&self) -> Option<WriteRisk> {
+        self.original_risk()
+            .or_else(|| self.repasted.then_some(WriteRisk::PossibleDuplicate))
+    }
+
+    // A stored reservation can be released by another process after startup.
+    // Consult the database at action time, not the cached index flag.
+    fn local_write_risk(&self) -> Option<WriteRisk> {
+        if self.text.is_some() {
+            self.write_risk()
+        } else {
+            self.original_risk()
+        }
     }
 
     fn order_key(&self) -> (u64, Option<CompletionOrder>) {
@@ -970,9 +998,9 @@ impl Controller {
                 history_id: entry.map(|entry| entry.metadata.id.as_str()),
                 text: std::borrow::Cow::Borrowed(&self.transcript),
                 write_risk: original_write_risk(&receipt)
-                    .or_else(|| entry.and_then(Entry::write_risk))
+                    .or_else(|| entry.and_then(Entry::local_write_risk))
                     .or_else(|| {
-                        (history.repasted_visible == Some(generation))
+                        (entry.is_none() && history.repasted_visible == Some(generation))
                             .then_some(WriteRisk::PossibleDuplicate)
                     }),
             });
@@ -986,7 +1014,7 @@ impl Controller {
                     generation: entry.generation,
                     history_id: Some(entry.metadata.id.as_str()),
                     text: std::borrow::Cow::Owned(self.read_recent_dictation(&entry.metadata.id)?),
-                    write_risk: entry.write_risk(),
+                    write_risk: entry.local_write_risk(),
                 })
             })
     }

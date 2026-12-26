@@ -94,6 +94,75 @@ fn saved_write_risk_survives_restart_and_tracks_peer_reservations() {
 }
 
 #[test]
+fn peer_repaste_stays_protected_after_clearing_the_visible_generation() {
+    let profile = tempfile::tempdir().unwrap();
+    let sources = profile.path().join("sources.json");
+    let peer = Store::for_sources(&sources).unwrap();
+    let id = uuid::Uuid::new_v4().to_string();
+    let row = stored_entry(peer.begin_dictation().unwrap(), &id, "可见终稿");
+    peer.flush([&row].into_iter(), &[]).unwrap();
+    let mut c = Controller::new();
+    c.recent_dictations = RecentDictations::open(Store::for_sources(&sources).unwrap());
+    c.recent_dictations.entries[0].generation = Some(7);
+    c.recent_dictations.latest_visible = Some(7);
+    c.visible_transcript = Some(VisibleTranscript::Final(7));
+    c.transcript = "可见终稿".into();
+    c.gui_receipt = Some(super::super::GuiDictationReceipt {
+        session: 7,
+        generation: 7,
+        automatic: false,
+        transcription: TranscriptionState::Completed,
+        delivery: DeliveryReceipt::default(),
+        method: None,
+        failure_stage: None,
+        block_reason: Some(BlockReason::PanelOnly),
+    });
+    // The peer has reserved the ID and completed its write. Its protection
+    // remains set; the first local attempt reaches the database after capture.
+    assert!(peer.repaste(&id, true).unwrap());
+    let mut captured = false;
+    let refused = c.repaste_latest_with(|_| {
+        captured = true;
+        Ok(())
+    });
+    assert!(captured);
+    assert_eq!(refused.error.unwrap().code, "possible_duplicate");
+    assert_eq!(c.clear_recent_dictations().unwrap(), 1);
+    assert!(c.recent_dictation_metadata(&id).is_none());
+    let copied = c.copy_latest_with(|text| text == "可见终稿");
+    assert_eq!(copied.data["generation"], 7);
+    assert_eq!(copied.data["possible_duplicate"], true);
+    let refused = c.repaste_latest_with(|_| panic!("must not capture or write after clear"));
+    assert_eq!(refused.error.unwrap().code, "possible_duplicate");
+}
+
+#[test]
+fn released_reservation_overrides_the_restarted_index_for_copy_and_repaste() {
+    let profile = tempfile::tempdir().unwrap();
+    let sources = profile.path().join("sources.json");
+    let peer = Store::for_sources(&sources).unwrap();
+    let id = uuid::Uuid::new_v4().to_string();
+    let row = stored_entry(peer.begin_dictation().unwrap(), &id, "未写入");
+    peer.flush([&row].into_iter(), &[]).unwrap();
+    assert!(peer.repaste(&id, true).unwrap());
+    let mut c = Controller::new();
+    c.recent_dictations = RecentDictations::open(Store::for_sources(&sources).unwrap());
+    assert!(c.recent_dictations.entries[0].repasted);
+    assert_eq!(
+        c.copy_latest_with(|_| true).data["possible_duplicate"],
+        true
+    );
+    assert!(peer.repaste(&id, false).unwrap());
+    assert_eq!(c.history_write_risk(&id), None);
+    assert_eq!(
+        c.copy_latest_with(|text| text == "未写入").data["possible_duplicate"],
+        false
+    );
+    let refused = c.repaste_latest_with(|_| Err("no target".into()));
+    assert_eq!(refused.error.unwrap().code, "paste_blocked");
+}
+
+#[test]
 fn history_previews_collapse_whitespace_and_trim_utf8_boundaries() {
     let profile = tempfile::tempdir().unwrap();
     let store = Store::for_sources(&profile.path().join("sources.json")).unwrap();
