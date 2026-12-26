@@ -524,7 +524,7 @@ impl Store {
         })
     }
 
-    #[cfg(any(test, debug_assertions))]
+    #[cfg(test)]
     pub(super) fn clear(&self) -> io::Result<usize> {
         self.clear_with_visible(None).map(|(removed, _)| removed)
     }

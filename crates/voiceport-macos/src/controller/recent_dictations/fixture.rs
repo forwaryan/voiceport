@@ -565,6 +565,6 @@ fn update_protects_uncertain_unsaved_and_cleared_results() {
     assert!(c.has_unretrieved_dictation_text());
     replace_body("saved");
     assert!(!c.has_unretrieved_dictation_text());
-    store().clear().unwrap();
+    store().clear_with_visible(None).unwrap();
     assert!(c.has_unretrieved_dictation_text());
 }
