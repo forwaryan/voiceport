@@ -809,7 +809,7 @@ fn output_preview(workflows: &Workflows, text: &str, staged: bool) -> Response {
             Err(_) => return err("invalid_config", "Invalid saved dictionary rules."),
         }
     };
-    let stages = pipeline.process(text);
+    let stages = pipeline.process_final(text);
     if stages.after_dictionary.len() > 32_000 {
         return err(
             "output_too_large",
@@ -836,6 +836,7 @@ fn dictation_output_preview_respects_toggle_and_preserves_legacy_shape() {
         output_rules: OutputRules {
             trim_edges: true,
             normalize_newlines: true,
+            ..Default::default()
         },
         ..Workflows::default()
     };
