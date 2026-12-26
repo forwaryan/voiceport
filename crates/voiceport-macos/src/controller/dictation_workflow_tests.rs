@@ -29,8 +29,9 @@ fn dictation_workflow_frozen_gui_profile_preserves_original_and_keeps_cli_litera
     let mut c = Controller::new();
     c.workflows.rules = parse_rules("北经 → 北京\nvp → VoicePort").unwrap();
     c.workflows.dictionary_enabled = true;
-    const ORIGINAL: &str = "  北经的vp🙂\r\n第二行 ";
+    const ORIGINAL: &str = "  北经的vp🙂\r\n第二行 \r\n听写结束。";
     for gui in [true, false] {
+        c.workflows.output_rules.stop_phrase = Some(crate::dictation_output::StopPhrase::Chinese);
         c.workflows.output_rules.trim_edges = true;
         c.workflows.output_rules.normalize_newlines = true;
         assert!(c.state.can_start());
