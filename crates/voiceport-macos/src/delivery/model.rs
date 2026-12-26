@@ -1069,6 +1069,8 @@ pub trait TerminalTarget {
     }
     /// Includes exact app/element, permissions, monitor and user input checks.
     fn current(&mut self) -> Result<(), Failure>;
+    /// A toggle press accepted for this recording, before final delivery.
+    fn confirm_stop(&mut self, _at: std::time::Instant) {}
     /// Validate a final result before it enters the dispatch queue.
     fn prepare_final(&mut self) -> Result<(), Failure> {
         self.current()
@@ -1121,6 +1123,9 @@ impl<T: TerminalTarget + ?Sized> TerminalTarget for Box<T> {
     }
     fn current(&mut self) -> Result<(), Failure> {
         (**self).current()
+    }
+    fn confirm_stop(&mut self, at: std::time::Instant) {
+        (**self).confirm_stop(at);
     }
     fn prepare_final(&mut self) -> Result<(), Failure> {
         (**self).prepare_final()
@@ -1278,6 +1283,12 @@ impl<T: TerminalTarget> Terminal<T> {
 
     pub fn has_pending(&self) -> bool {
         !self.pending.is_empty() || self.in_flight_utf16.is_some()
+    }
+
+    pub(super) fn confirm_stop(&mut self, at: std::time::Instant) {
+        if !self.finalizing && !self.ended && self.pending.is_empty() {
+            self.target.confirm_stop(at);
+        }
     }
 
     /// Stop accepting new candidates but finish already accepted local text.

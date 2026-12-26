@@ -1055,6 +1055,7 @@ fn captured_target(
             comparison: None,
             atomic,
             draft: OrcaDraft::Quartz,
+            pending_key: None,
             final_input: None,
             expected: initial,
             pending: None,
@@ -1903,6 +1904,9 @@ struct OrcaTerminal {
     comparison: Option<(SnapshotComparison, Option<usize>)>,
     atomic: Option<terminal_focus::Watch>,
     draft: OrcaDraft,
+    // A single key down during idle AX or binding may precede its Carbon
+    // callback. No write can proceed until the current recording accepts it.
+    pending_key: Option<(terminal_focus::HidInput, terminal_focus::HidInput)>,
     final_input: Option<terminal_focus::HidInput>,
     // Legacy terminals also pin a snapshot for continuation after each event.
     expected: Option<Snapshot>,
@@ -1932,6 +1936,32 @@ impl TerminalTarget for OrcaTerminal {
         self.ready().map(|_| ())
     }
 
+    fn confirm_stop(&mut self, at: Instant) {
+        let Some(monitor) = self.target.monitor.as_ref() else {
+            return;
+        };
+        if monitor.activity.stop_shortcut.is_none()
+            || monitor.activity.first.get().is_some()
+            || self.final_input.is_some()
+        {
+            return;
+        }
+        let now = terminal_focus::HidInput::sample();
+        let interval = self.pending_key.or_else(|| match &self.draft {
+            OrcaDraft::Binding(_, start) => Some((*start, now)),
+            _ => None,
+        });
+        if let Some((before, after)) = interval
+            && after.matches_press(before, at)
+            && after.check_against(now).is_ok()
+        {
+            self.pending_key = None;
+            if let OrcaDraft::Binding(_, start) = &mut self.draft {
+                *start = now;
+            }
+        }
+    }
+
     fn prepare_final(&mut self) -> Result<(), Failure> {
         if self.single_event() {
             // Stop and menu controls have settled. Keep the first sample until
@@ -1942,6 +1972,9 @@ impl TerminalTarget for OrcaTerminal {
     }
 
     fn ready(&mut self) -> Result<bool, Failure> {
+        if self.pending_key.is_some() {
+            return Err(Failure::UserInput);
+        }
         let input = self
             .final_input
             .or_else(|| self.single_event().then(terminal_focus::HidInput::sample));
@@ -1962,7 +1995,27 @@ impl TerminalTarget for OrcaTerminal {
             monitor.check("terminal")?;
             return self.draft.ready().map(|_| ());
         }
-        self.current()
+        if !self.single_event()
+            || monitor.activity.stop_shortcut.is_none()
+            || self.final_input.is_some()
+        {
+            return self.current();
+        }
+        if self.pending_key.is_some() {
+            return Err(Failure::UserInput);
+        }
+        let before = match &self.draft {
+            OrcaDraft::Binding(_, start) => *start,
+            _ => terminal_focus::HidInput::sample(),
+        };
+        self.readiness()?;
+        let after = terminal_focus::HidInput::sample();
+        if after.single_key_since(before) {
+            self.pending_key = Some((before, after));
+            return Ok(());
+        }
+        before.check_against(after)?;
+        self.draft.ready().map(|_| ())
     }
 
     fn final_event_text(&self, raw: &str) -> Result<String, Failure> {

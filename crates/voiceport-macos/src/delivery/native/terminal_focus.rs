@@ -34,20 +34,40 @@ unsafe extern "C" {
 
 /// Physical input observed independently of main-thread AppKit callbacks.
 #[derive(Clone, Copy)]
-pub(super) struct HidInput([u32; 4]);
+pub(super) struct HidInput {
+    at: Instant,
+    counts: [u32; 4],
+}
 
 impl HidInput {
     pub(super) fn sample() -> Self {
+        let at = Instant::now();
         #[cfg(test)]
         if let Some(counts) = acceptance_fixture::hid_input() {
-            return Self(counts);
+            return Self { at, counts };
         }
         // LeftMouseDown, RightMouseDown, KeyDown, OtherMouseDown, HID system state.
-        Self([1, 3, 10, 25].map(|event| unsafe { CGEventSourceCounterForEventType(1, event) }))
+        let counts =
+            [1, 3, 10, 25].map(|event| unsafe { CGEventSourceCounterForEventType(1, event) });
+        Self { at, counts }
+    }
+
+    pub(super) fn single_key_since(self, before: Self) -> bool {
+        let mut expected = before.counts;
+        expected[2] = expected[2].wrapping_add(1);
+        self.counts == expected
+    }
+
+    pub(super) fn matches_press(self, before: Self, at: Instant) -> bool {
+        before.at <= at && at <= self.at && self.single_key_since(before)
     }
 
     pub(super) fn check(self) -> Result<(), Failure> {
-        if self.0 != Self::sample().0 {
+        self.check_against(Self::sample())
+    }
+
+    pub(super) fn check_against(self, other: Self) -> Result<(), Failure> {
+        if self.counts != other.counts {
             return Err(Failure::UserInput);
         }
         Ok(())

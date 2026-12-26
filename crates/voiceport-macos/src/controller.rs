@@ -2067,6 +2067,22 @@ impl Controller {
         self.stop_with_source(StopSource::Unknown);
     }
 
+    pub(crate) fn poll_toggle_before_delivery(&self) -> bool {
+        self.state.phase == Phase::Permissions
+            || (self.state.phase == Phase::Recording
+                && self.delivery.terminal_waits_for_final_text())
+    }
+
+    pub(crate) fn stop_from_toggle(&mut self, at: Option<Instant>) {
+        if self.state.phase == Phase::Recording
+            && self.capture_stop.is_none()
+            && let Some(at) = at
+        {
+            self.delivery.confirm_shortcut_stop(at);
+        }
+        self.stop_with_source(StopSource::ShortcutToggle);
+    }
+
     pub(crate) fn stop_with_source(&mut self, source: StopSource) {
         let opening = self.opening_microphone();
         if !opening && (self.state.phase != Phase::Recording || self.capture_stop.is_some()) {
@@ -4627,6 +4643,61 @@ pub(crate) mod stop_failure_regression {
         }
     }
 
+    fn stop_during_terminal_read() {
+        use crate::{delivery::AcceptanceFixture, shortcut::Shortcut};
+        for click in [false, true] {
+            let receiver = AcceptanceFixture::orca_terminal_without_echo();
+            let mut fixture = Fixture::with_start(Input::Valid, |c| {
+                c.automatic = true;
+                c.state.begin().unwrap()
+            });
+            let c = &mut fixture.controller;
+            let generation = c.state.generation();
+            c.begin_gui_receipt(generation, true);
+            c.gui_owns_delivery = true;
+            c.allow_delivery = true;
+            c.set_stop_shortcut(Some(Shortcut::DEFAULT.stop_chord()));
+            c.delivery.begin().unwrap();
+            assert!(c.poll_toggle_before_delivery());
+            let worker = controlled_worker(c, 1);
+            let origin = Instant::now();
+            receiver.stop_during_ax_read();
+            c.poll_delivery();
+            assert_eq!(receiver.readback().1, 0);
+            if click {
+                receiver.observe_local_click();
+            }
+            let at = receiver.stop_press_time();
+            c.stop_from_toggle(Some(at));
+            assert_eq!(
+                worker.started.recv_timeout(Duration::from_secs(5)).unwrap(),
+                generation
+            );
+            let result = "完整终稿🙂";
+            worker.reply.send(Ok(result.into())).unwrap();
+            worker
+                .published
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap();
+            for _ in 0..8 {
+                c.poll();
+            }
+            assert_eq!(c.transcript, result);
+            let (text, posts, _) = receiver.readback();
+            assert_eq!(posts, usize::from(!click));
+            assert_eq!(text, if click { "" } else { result });
+            assert_eq!(c.delivery.receipt().submitted_operations, posts);
+            assert_eq!(c.delivery.receipt().confirmed_operations, 0);
+            println!(
+                "generation={generation} phase=idle_ax edge_us={} elapsed_us={} click={click} posts={posts} guard={:?}",
+                at.duration_since(origin).as_micros(),
+                origin.elapsed().as_micros(),
+                c.delivery.trace_observation().guard
+            );
+            worker.thread.join().unwrap();
+        }
+    }
+
     fn gui_delivery_without_devices() {
         use crate::delivery::model::{
             Failure as InputFailure, ReplacementFailure, Snapshot, Target, TextRange, byte_range,
@@ -6269,6 +6340,7 @@ pub(crate) mod stop_failure_regression {
                 crate::delivery::reject_acceptance_fixture(case, prefs);
             }
             "gui-delivery" => {
+                stop_during_terminal_read();
                 gui_delivery_without_devices();
                 menu_terminal_stop();
                 #[cfg(debug_assertions)]

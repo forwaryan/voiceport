@@ -531,6 +531,16 @@ impl Delivery {
         self.result_message(result, success)
     }
 
+    pub(crate) fn terminal_waits_for_final_text(&self) -> bool {
+        matches!(&self.session, Some(Session::Terminal(terminal)) if !terminal.allows_preview())
+    }
+
+    pub(crate) fn confirm_shortcut_stop(&mut self, at: std::time::Instant) {
+        if let Some(Session::Terminal(terminal)) = self.session.as_mut() {
+            terminal.confirm_stop(at);
+        }
+    }
+
     /// Flush the last local terminal result at Stop, before cloud correction.
     /// Ordinary previews already contain the latest result and need no write.
     pub fn finish_preview(&mut self) -> String {
