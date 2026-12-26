@@ -68,9 +68,37 @@ fn network_error(error: &reqwest::Error, otherwise: PublicError) -> PublicError 
     otherwise
 }
 
-fn update_proxy() -> Option<String> {
+const ASSET_HOSTS: [&str; 2] = [
+    "release-assets.githubusercontent.com",
+    "objects.githubusercontent.com",
+];
+const UPDATE_HOSTS: [&str; 4] = [
+    "api.github.com",
+    "github.com",
+    ASSET_HOSTS[0],
+    ASSET_HOSTS[1],
+];
+
+#[derive(Clone)]
+struct UpdateProxy {
+    address: String,
+    bypass: String,
+    excluded: Vec<&'static str>,
+}
+
+fn update_proxy() -> Option<UpdateProxy> {
     // Resolve the same HTTPS route for reqwest and the environment-cleared gh child.
-    environment_proxy(|key| std::env::var_os(key)).or_else(crate::proxy::system_https_proxy)
+    let (address, excluded) = environment_proxy(|key| std::env::var_os(key))
+        .map(|address| (address, Vec::new()))
+        .or_else(|| crate::proxy::system_update_proxy(&UPDATE_HOSTS))?;
+    let bypass = std::env::var("NO_PROXY")
+        .or_else(|_| std::env::var("no_proxy"))
+        .unwrap_or_default();
+    Some(UpdateProxy {
+        address,
+        bypass,
+        excluded,
+    })
 }
 
 fn environment_proxy(read: impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<String> {
@@ -82,19 +110,41 @@ fn environment_proxy(read: impl Fn(&str) -> Option<std::ffi::OsString>) -> Optio
 }
 
 fn public_client(
-    proxy: Option<String>,
-    bypass: Option<reqwest::NoProxy>,
+    proxy: Option<UpdateProxy>,
 ) -> std::result::Result<reqwest::ClientBuilder, PublicError> {
     let mut builder = Client::builder()
         .https_only(true)
+        .no_proxy()
         .referer(false)
         .user_agent("VoicePort-Updater")
         .connect_timeout(Duration::from_secs(10));
     if let Some(proxy) = proxy {
-        let proxy = reqwest::Proxy::https(proxy).map_err(|_| PublicError::Transport)?;
-        builder = builder.proxy(proxy.no_proxy(bypass));
+        builder = builder.proxy(proxy.public()?);
     }
     Ok(builder)
+}
+
+impl UpdateProxy {
+    fn public(self) -> std::result::Result<reqwest::Proxy, PublicError> {
+        if self.excluded.is_empty() {
+            return reqwest::Proxy::https(self.address)
+                .map(|proxy| proxy.no_proxy(reqwest::NoProxy::from_string(&self.bypass)))
+                .map_err(|_| PublicError::Transport);
+        }
+        // NO_PROXY treats a parent domain as a suffix. Preserve exact native
+        // decisions across redirects, including github.com versus api.github.com.
+        let matcher = hyper_util::client::proxy::matcher::Matcher::builder()
+            .https(self.address.as_str())
+            .no(self.bypass.as_str())
+            .build();
+        Ok(reqwest::Proxy::custom(move |url| {
+            if self.excluded.contains(&url.host_str()?) {
+                return None;
+            }
+            matcher.intercept(&url.as_str().parse().ok()?)?;
+            Some(self.address.clone())
+        }))
+    }
 }
 
 fn allowed_asset_redirect(url: &Url, hops: usize) -> bool {
@@ -103,10 +153,9 @@ fn allowed_asset_redirect(url: &Url, hops: usize) -> bool {
         && url.port_or_known_default() == Some(443)
         && url.username().is_empty()
         && url.password().is_none()
-        && matches!(
-            url.host_str(),
-            Some("release-assets.githubusercontent.com" | "objects.githubusercontent.com")
-        )
+        && url
+            .host_str()
+            .is_some_and(|host| ASSET_HOSTS.contains(&host))
 }
 
 async fn get(
@@ -288,7 +337,7 @@ fn github(
     home: &Path,
     endpoint: &str,
     media_type: &str,
-    proxy: Option<String>,
+    proxy: Option<UpdateProxy>,
 ) -> Result<Command> {
     let mut command = Command::new(gh);
     // The CLI manages its saved GitHub login. Do not inherit shell tokens,
@@ -311,12 +360,17 @@ fn github(
             "--header",
             media_type,
         ]);
-    if let Some(proxy) = proxy {
+    if let Some(UpdateProxy {
+        address,
+        mut bypass,
+        excluded,
+    }) = proxy
+    {
         // Never forward embedded credentials or silently connect directly.
-        let proxy = if proxy.contains("://") {
-            proxy
+        let proxy = if address.contains("://") {
+            address
         } else {
-            format!("http://{proxy}")
+            format!("http://{address}")
         };
         let url =
             Url::parse(&proxy).map_err(|_| "GitHub CLI 需要有效的 HTTP 或 HTTPS 代理地址。")?;
@@ -330,8 +384,15 @@ fn github(
             return Err("GitHub CLI 需要不含凭据的 HTTP 或 HTTPS 代理地址。");
         }
         command.env("HTTPS_PROXY", proxy);
-        if let Some(bypass) = std::env::var_os("NO_PROXY").or_else(|| std::env::var_os("no_proxy"))
-        {
+        // gh uses the API and asset hosts. Adding github.com to Go's suffix
+        // list would also bypass the API when only the web host is excluded.
+        for host in excluded.into_iter().filter(|host| *host != "github.com") {
+            if !bypass.is_empty() {
+                bypass.push(',');
+            }
+            bypass.push_str(host);
+        }
+        if !bypass.is_empty() {
             command.env("NO_PROXY", bypass);
         }
     }
@@ -340,6 +401,7 @@ fn github(
 
 fn latest_with(
     home: &Path,
+    proxy: Option<UpdateProxy>,
     public: std::result::Result<Vec<u8>, PublicError>,
     find_cli: impl FnOnce(&Path) -> Option<PathBuf>,
 ) -> CheckResult<(Vec<u8>, Source)> {
@@ -392,7 +454,7 @@ fn latest_with(
             home,
             LATEST,
             "Accept: application/vnd.github+json",
-            update_proxy(),
+            proxy,
         )
         .map_err(|message| CheckError::lookup(message, LookupFailure::Network))?,
         MAX_METADATA,
@@ -452,8 +514,9 @@ async fn public_metadata(
 }
 
 pub(super) fn latest(home: &Path) -> CheckResult<(Vec<u8>, Source)> {
+    let proxy = update_proxy();
     let response = public_runtime().and_then(|runtime| {
-        let client = public_client(update_proxy(), reqwest::NoProxy::from_env())?
+        let client = public_client(proxy.clone())?
             .redirect(Policy::none())
             .retry(reqwest::retry::never())
             .read_timeout(Duration::from_secs(20))
@@ -465,7 +528,7 @@ pub(super) fn latest(home: &Path) -> CheckResult<(Vec<u8>, Source)> {
             REQUEST_TIMEOUT,
         ))
     });
-    latest_with(home, response, github_client)
+    latest_with(home, proxy, response, github_client)
 }
 
 fn asset_endpoint(id: u64) -> String {
@@ -475,7 +538,7 @@ fn asset_endpoint(id: u64) -> String {
 fn public_archive(update: &Update, progress: &DownloadProgress) -> Result<Vec<u8>> {
     public_runtime()
         .and_then(|runtime| {
-            let client = public_client(update_proxy(), reqwest::NoProxy::from_env())?
+            let client = public_client(update_proxy())?
                 .redirect(Policy::custom(|attempt| {
                     if allowed_asset_redirect(attempt.url(), attempt.previous().len()) {
                         attempt.follow()
