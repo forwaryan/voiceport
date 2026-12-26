@@ -7,6 +7,7 @@ use objc2_foundation::NSPoint;
 use std::cell::RefCell;
 
 mod orca_routes;
+mod selection;
 
 const WINDOW: i64 = 10;
 const OTHER_WINDOW: i64 = 11;
@@ -15,11 +16,14 @@ const OTHER_COMPOSER: i64 = 101;
 const PARAGRAPH: i64 = 102;
 const INLINE: i64 = 103;
 
+type SelectedReadHook = (usize, fn(&mut State));
+
 struct State {
     prefs: &'static Preferences,
     bundle: &'static str,
     range_error: Option<i32>,
     move_after_range: Option<TextRange>,
+    on_selected_read: Option<SelectedReadHook>,
     input: Option<Rc<InputActivity>>,
     terminal_focus: Option<std::rc::Weak<terminal_focus::State>>,
     terminal_menu_focus: Option<(bool, Option<isize>)>,
@@ -85,6 +89,7 @@ impl Fixture {
                 bundle: ORCA,
                 range_error: None,
                 move_after_range: None,
+                on_selected_read: None,
                 input: None,
                 terminal_focus: None,
                 terminal_menu_focus: None,
@@ -575,6 +580,19 @@ pub(super) fn attribute(element: CFTypeRef, name: &str) -> Option<Result<OwnedCf
             (COMPOSER | OTHER_COMPOSER, "AXWindow") => number(state.owner),
             (COMPOSER | OTHER_COMPOSER, "AXNumberOfCharacters") => {
                 return Some(state.character_count.map(number).ok_or(AX_UNSUPPORTED));
+            }
+            (COMPOSER | OTHER_COMPOSER, "AXSelectedText") => {
+                let Some(range) = model::byte_range(&state.text, state.selection) else {
+                    return Some(Err(AX_NO_VALUE));
+                };
+                let selected = string(&state.text[range]);
+                if let Some((read, change)) = state.on_selected_read
+                    && read == state.body_reads
+                {
+                    state.on_selected_read = None;
+                    change(state);
+                }
+                selected
             }
             (COMPOSER | OTHER_COMPOSER, "AXValue") => {
                 state.body_reads += 1;

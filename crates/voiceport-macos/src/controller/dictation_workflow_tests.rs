@@ -108,6 +108,42 @@ fn dictation_workflow_stop_phrase_only_has_no_retrievable_raw_text() {
 }
 
 #[test]
+fn rejected_start_keeps_corrected_result_and_copy_receipts_on_the_original_generation() {
+    let mut c = Controller::new();
+    c.workflows.dictionary_enabled = true;
+    c.workflows.rules = crate::dictation_dictionary::parse_rules("北经 → 北京").unwrap();
+    let (generation, _) = c
+        .prepare_start_with(StartProfile::gui(None), false, |_| unreachable!())
+        .unwrap();
+    c.capture_started(generation, false, None, None);
+    assert!(c.state.transcribe());
+    complete(&mut c, generation, "北经");
+
+    c.reject_start("目标应用发生变化。");
+    let rejected = c.gui_dictation_receipt().unwrap();
+    assert_eq!(rejected.transcription, TranscriptionState::NotStarted);
+    assert_ne!(rejected.generation, generation);
+    assert_eq!(
+        c.retained_gui_result().unwrap().receipt.generation,
+        generation
+    );
+    assert_eq!(c.transcript, "北京");
+    assert_eq!(c.raw_transcript.as_deref(), Some("北经"));
+    assert_eq!(c.raw_transcript_generation(), generation);
+
+    c.record_final_copy(rejected.generation, "北京");
+    c.record_raw_copy(rejected.generation, "北经");
+    c.record_raw_copy(generation, "北京");
+    assert!(c.has_unretrieved_dictation_text());
+    assert!(c.has_unretrieved_raw_transcript());
+    c.record_final_copy(generation, "北京");
+    assert!(!c.has_unretrieved_dictation_text());
+    assert!(c.has_unretrieved_raw_transcript());
+    c.record_raw_copy(generation, "北经");
+    assert!(!c.has_unretrieved_raw_transcript());
+}
+
+#[test]
 fn app_rules_gui_start_freezes_scene_or_global_output_only() {
     use crate::{
         dictation_dictionary::parse_rules, dictation_output::OutputRules,
