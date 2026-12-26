@@ -14,6 +14,7 @@ fn without_history_skips_memory_storage_and_overview_but_keeps_manual_recovery()
     let sources = profile.path().join("sources.json");
     let mut rig = SyntheticDictations::new();
     open_private_history(&mut rig.controller, &sources);
+    rig.set_focus_safe(true);
     let trace = Journal::for_socket_in(
         &profile.path().join("control.sock"),
         &profile.path().join("diagnostics"),
@@ -29,10 +30,21 @@ fn without_history_skips_memory_storage_and_overview_but_keeps_manual_recovery()
     rig.finish_with_timing(generation, " PRIVATE_TEXT ", Some(Duration::from_secs(1)));
     assert_eq!(rig.controller.history_revision(), before);
     let c = &mut rig.controller;
-    let receipt = c.gui_receipt.as_mut().unwrap();
-    receipt.delivery.submitted(true);
-    receipt.delivery.confirmed();
+    c.gui_receipt.as_mut().unwrap().delivery.submitted(true);
     c.observe_recent_dictation();
+    assert_eq!(
+        c.gui_dictation_receipt().unwrap().delivery.state,
+        DeliveryState::AwaitingConfirmation
+    );
+    assert_eq!(c.history_revision(), before);
+    let delivery = &mut c.gui_receipt.as_mut().unwrap().delivery;
+    delivery.confirmed();
+    delivery.finish();
+    c.observe_recent_dictation();
+    assert_eq!(
+        c.gui_dictation_receipt().unwrap().delivery.state,
+        DeliveryState::Confirmed
+    );
     assert_eq!(c.history_revision(), before);
     assert!(!c.dictation_saved(generation));
     assert_eq!(c.transcript, "PRIVATE_TEXT");
