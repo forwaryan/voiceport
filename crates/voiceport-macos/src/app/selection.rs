@@ -92,7 +92,16 @@ impl Panel {
 
     fn poll(&mut self, c: &mut Controller, now: Instant) -> bool {
         if !c.state.accepts(self.generation) {
-            return false;
+            if !self.waiting && !self.writing && !self.confirm.isEnabled() {
+                return true;
+            }
+            self.waiting = false;
+            self.stop.setEnabled(false);
+            self.confirm.setEnabled(false);
+            self.cancel.setTitle(ns_string!("关闭"));
+            self.writing = false;
+            self.message("原会话已结束，无法继续替换。请检查原文。");
+            return true;
         }
         if self.writing {
             match self.selection.poll() {
@@ -130,12 +139,15 @@ impl Panel {
                     self.message("请核对预览。确认后仅替换原选区。");
                 }
                 Phase::Ready => self.message(
-                    "请说「把周三改成周五」。原词须在选区内唯一匹配，且替换后文字有变化。",
+                    "仅支持单次字面替换。请说「把周三改成周五」，原词须在选区内唯一匹配。",
                 ),
                 _ => self.message("本机识别失败，未替换。请关闭后检查语音模型和麦克风。"),
             }
         }
         self.waiting = false;
+        if !self.confirm.isEnabled() {
+            self.cancel.setTitle(ns_string!("关闭"));
+        }
         self.stop.setEnabled(false);
         c.close_first_run_trial();
         true
@@ -152,10 +164,12 @@ impl Panel {
         c: &mut Controller,
         copy: impl FnOnce(&str) -> bool,
     ) -> bool {
-        if !c.state.accepts(self.generation) || std::ptr::eq(sender, &*self.cancel) {
+        if std::ptr::eq(sender, &*self.cancel) {
             return false;
         }
-        if !sender.isEnabled() {
+        if !sender.isEnabled()
+            || (!c.state.accepts(self.generation) && !std::ptr::eq(sender, &*self.copy))
+        {
             return true;
         }
         if std::ptr::eq(sender, &*self.stop) && self.waiting && c.first_run_trial().is_some() {
@@ -169,6 +183,7 @@ impl Panel {
             });
         } else if std::ptr::eq(sender, &*self.confirm) {
             self.confirm.setEnabled(false);
+            self.cancel.setTitle(ns_string!("关闭"));
             self.writing = true;
             self.message("正在核对原选区及替换结果…");
             if self.selection.confirm().is_err() {
@@ -188,7 +203,14 @@ impl Panel {
 
 impl Delegate {
     pub(super) fn start_selection(&self) {
-        if self.ivars().selection.borrow().is_some() {
+        let existing = self
+            .ivars()
+            .selection
+            .borrow()
+            .as_ref()
+            .map(|panel| panel.window.clone());
+        if let Some(window) = existing {
+            window.orderFrontRegardless();
             return;
         }
         let unlocked = self.trial_unlocked()
@@ -199,23 +221,35 @@ impl Delegate {
                 .is_some_and(|panel| panel.dictation_handoff_pending());
         let mut error = None;
         self.with_controller(|c| {
-            let controls = MenuInput::default();
-            let selection = match Selection::capture(controls.clone()) {
-                Ok(selection) => selection,
-                Err(_) => {
-                    error = Some("请在支持直接编辑的输入框中选中文字，并检查辅助功能授权。");
+            let source = match first_run::selection_source(c, unlocked) {
+                Ok(source) => source,
+                Err(message) => {
+                    error = Some(message);
                     return;
                 }
             };
-            match first_run::start_selection_trial(c, unlocked) {
-                Ok(generation) => {
-                    let panel = Panel::new(self, selection, generation, controls);
-                    panel.window.orderFrontRegardless();
-                    self.ivars().selection.replace(Some(panel));
-                }
-                Err(message) => error = Some(message),
+            let controls = MenuInput::default();
+            let Ok(selection) = Selection::capture(controls.clone()) else {
+                error = Some("请在支持直接编辑的输入框中选中文字，并检查辅助功能授权。");
+                return;
+            };
+            c.start_first_run_trial(source);
+            if c.first_run_trial().is_none() {
+                error = Some("本机录音未开始。");
+                return;
             }
+            let panel = Panel::new(self, selection, c.state.generation(), controls);
+            self.ivars().selection.replace(Some(panel));
         });
+        let window = self
+            .ivars()
+            .selection
+            .borrow()
+            .as_ref()
+            .map(|panel| panel.window.clone());
+        if let Some(window) = window {
+            window.orderFrontRegardless();
+        }
         if let Some(message) = error {
             let alert = NSAlert::new(self.mtm());
             alert.setMessageText(ns_string!("无法开始选区语音替换"));
@@ -281,8 +315,10 @@ pub(super) fn fixture(
         let selection =
             Selection::capture_target(Box::new(SyntheticTarget(editor.clone()))).unwrap();
         let mut generation = 0;
-        delegate
-            .with_controller(|c| generation = first_run::start_selection_trial(c, true).unwrap());
+        delegate.with_controller(|c| {
+            c.start_first_run_trial(first_run::selection_source(c, true).unwrap());
+            generation = c.state.generation();
+        });
         let mut panel = Panel::new(delegate, selection, generation, controls);
         assert!(!panel.window.isVisible());
         assert!(!panel.confirm.isEnabled() && !panel.copy.isEnabled());
