@@ -31,6 +31,8 @@ fn snapshot<'a>(current: ResultDetails<'a>, retained: Option<ResultDetails<'a>>)
             can_cancel: false,
             can_retry: retained.is_some(),
             can_discard: retained.is_some(),
+            playing: false,
+            playback_failed: false,
             can_transcribe_fragment: false,
         },
     }
@@ -169,7 +171,8 @@ pub(super) fn run(mtm: MainThreadMarker) {
         );
         assert!(page.discard_generation(&page.retry).is_none());
         if retained.is_some() {
-            assert!(page.guidance.frame().max().x <= page.discard.frame().origin.x);
+            assert!(page.guidance.frame().max().x <= page.playback.frame().origin.x);
+            assert!(page.playback.frame().max().x <= page.discard.frame().origin.x);
             assert!(page.discard.frame().max().x <= page.retry.frame().origin.x);
         }
         assert!(page.disclosure.isEnabled());
@@ -276,6 +279,7 @@ pub(super) fn run(mtm: MainThreadMarker) {
     let mut snapshot_with_risk = snapshot(attempt(&risky), Some(attempt(&confirmed)));
     page.refresh(snapshot_with_risk);
     assert!(page.retry.isHidden() && page.discard.isEnabled());
+    assert!(page.playback.isHidden());
     assert!(
         page.guidance
             .stringValue()

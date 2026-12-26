@@ -230,6 +230,7 @@ define_class!(
         }
         #[unsafe(method(applicationWillTerminate:))]
         fn will_terminate(&self, _notification: &NSNotification) {
+            self.with_controller(|c| c.stop_playback());
             self.ivars().acceptance_stage.borrow_mut().take();
             if let Some(mut commit) = self.ivars().update_commit.borrow_mut().take() {
                 use std::io::Write;
@@ -248,6 +249,7 @@ define_class!(
         #[unsafe(method(applicationShouldTerminate:))]
         fn should_terminate(&self, _app: &NSApplication) -> NSApplicationTerminateReply {
             self.ivars().quitting.set(true);
+            self.with_controller(|c| c.stop_playback());
             self.ivars().space_stop.borrow_mut().take();
             self.cancel_first_run_practice("");
             self.close_quick_panel();
@@ -361,6 +363,18 @@ define_class!(
                 if fragment.is_none() { c.retry(); }
             });
             if let Some(plan) = fragment { self.confirm_interrupted_dictation(plan); }
+            self.refresh();
+        }
+        #[unsafe(method(toggleFailedRecordingPlayback:))]
+        fn toggle_failed_recording_playback(&self, sender: &NSButton) {
+            let Some(page) = self.ivars().dictation_result.get() else { return; };
+            let Some(generation) = page.playback_generation(sender) else { return; };
+            if self.settings_locked() || self.ivars().quitting.get() { return; }
+            self.with_controller(|c| {
+                if c.is_playing_recording() || c.gui_dictation_receipt().as_ref().is_some_and(dictation_page::retry_allowed) {
+                    c.toggle_failed_recording_playback(generation);
+                }
+            });
             self.refresh();
         }
         #[unsafe(method(discardGuiRecording:))]
@@ -693,7 +707,8 @@ impl Delegate {
             || self.ivars().permission_rx.borrow().is_some()
             || self.ivars().editing_shortcut.get()
             || self.ivars().managing_models.get()
-            || self.ivars().managing_sources.replace(true)
+            || self.ivars().managing_sources.get()
+            || !self.try_lock_settings(&self.ivars().managing_sources)
         {
             return;
         }
@@ -1443,6 +1458,8 @@ impl Delegate {
                             || (!self.settings_locked() && c.gui_fragment_retained()),
                         can_transcribe_fragment: !self.settings_locked()
                             && interrupted_dictation::FragmentPlan::read_gui(c).is_some(),
+                        playing: c.is_playing_recording(),
+                        playback_failed: c.playback_failed(),
                         can_discard: !self.settings_locked()
                             && !self.ivars().quitting.get()
                             && c.gui_failed_recording().is_some(),

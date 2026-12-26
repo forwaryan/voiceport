@@ -687,7 +687,7 @@ impl Delegate {
                     control.files.clear_proposal();
                     match crate::file_transcription::Plan::resolve(&c.catalog, &source, &language) {
                         Ok(plan) => {
-                            self.background_control(control, pending, move || {
+                            self.background_control(c, control, pending, move || {
                                 match crate::file_transcription::Input::open(&path) {
                                     Ok(input) => Outcome::PreparedFile(Box::new(files::Prepared {
                                         input,
@@ -710,7 +710,7 @@ impl Delegate {
                 let was_running = control.models.running();
                 let response = control.models.dispatch(c, request, unavailable);
                 if !was_running && control.models.running() {
-                    self.ivars().managing_models.set(true);
+                    shortcut_editor::acquire_settings_lock(c, &self.ivars().managing_models);
                 }
                 response
             }
@@ -876,8 +876,7 @@ impl Delegate {
                         response
                     }
                     Ok(source @ SessionSource::Plugin(_)) => {
-                        drop(slot);
-                        self.prepare_control(control, pending, source, String::new(), true);
+                        self.prepare_control(c, control, pending, source, String::new(), true);
                         return;
                     }
                     Ok(_) => err(
@@ -901,8 +900,7 @@ impl Delegate {
                 } else {
                     match c.catalog.snapshot(&source) {
                         Ok(source) => {
-                            drop(slot);
-                            self.prepare_control(control, pending, source, language, false);
+                            self.prepare_control(c, control, pending, source, language, false);
                             return;
                         }
                         Err(_) => err(
@@ -914,8 +912,7 @@ impl Delegate {
             }
             action => {
                 let catalog: Vec<_> = c.catalog.entries.iter().map(source_listing).collect();
-                drop(slot);
-                self.background_control(control, pending, move || manage(action, catalog));
+                self.background_control(c, control, pending, move || manage(action, catalog));
                 return;
             }
         };
@@ -961,13 +958,14 @@ impl Delegate {
     }
     fn prepare_control(
         &self,
+        c: &mut Controller,
         control: &mut Control,
         pending: Pending,
         source: SessionSource,
         language: String,
         sample: bool,
     ) {
-        self.background_control(control, pending, move || match source.pin() {
+        self.background_control(c, control, pending, move || match source.pin() {
             Ok(source) => Outcome::Pinned(source, language, sample),
             Err(_) => Outcome::Reply(
                 err(
@@ -980,11 +978,12 @@ impl Delegate {
     }
     fn background_control(
         &self,
+        c: &mut Controller,
         control: &mut Control,
         pending: Pending,
         action: impl FnOnce() -> Outcome + Send + 'static,
     ) {
-        self.ivars().managing_sources.set(true);
+        shortcut_editor::acquire_settings_lock(c, &self.ivars().managing_sources);
         let (tx, rx) = mpsc::sync_channel(1);
         control.background = Some(rx);
         let spawned = std::thread::Builder::new()

@@ -31,6 +31,8 @@ pub(super) struct Activity<'a> {
     pub(super) can_cancel: bool,
     pub(super) can_retry: bool,
     pub(super) can_discard: bool,
+    pub(super) playing: bool,
+    pub(super) playback_failed: bool,
     pub(super) can_transcribe_fragment: bool,
 }
 
@@ -181,6 +183,10 @@ fn waiting_for_delivery(receipt: &GuiDictationReceipt) -> bool {
                 | DeliveryState::AwaitingConfirmation
                 | DeliveryState::PartiallySent
         )
+}
+
+pub(super) fn retry_allowed(receipt: &GuiDictationReceipt) -> bool {
+    !needs_inspection(receipt) && !waiting_for_delivery(receipt)
 }
 
 fn needs_inspection(receipt: &GuiDictationReceipt) -> bool {
@@ -420,6 +426,7 @@ pub(super) struct Page {
     cancel: Retained<NSButton>,
     pub(super) retry: Retained<NSButton>,
     pub(super) discard: Retained<NSButton>,
+    pub(super) playback: Retained<NSButton>,
     discard_generation: Cell<Option<u64>>,
     origin: Cell<Option<TranscriptOrigin>>,
     original: RefCell<String>,
@@ -617,6 +624,16 @@ impl Page {
         );
         discard.setHidden(true);
         discard.setEnabled(false);
+        let playback = make(
+            "回听录音",
+            sel!(toggleFailedRecordingPlayback:),
+            "voiceport.dictation.playback-recording",
+            width - 376.,
+            top(259.),
+            96.,
+        );
+        playback.setHidden(true);
+        playback.setEnabled(false);
         let guidance = label(mtm, area, "", rect(2., top(254.), width - 4., 36.), 12.);
         let previous_source = label(mtm, area, "", rect(2., top(235.), width - 4., 18.), 12.);
         for line in [&source, &previous_source] {
@@ -722,6 +739,7 @@ impl Page {
             cancel,
             retry,
             discard,
+            playback,
             discard_generation: Cell::new(None),
             origin: Cell::new(None),
             original: RefCell::new(String::new()),
@@ -735,13 +753,14 @@ impl Page {
 
     // Link document views themselves, not the NSScrollView wrappers. Native
     // AppKit still decides which disabled/hidden views are valid key targets.
-    pub(super) fn key_views(&self) -> [&NSView; 12] {
+    pub(super) fn key_views(&self) -> [&NSView; 13] {
         [
             &self.open_file,
             &self.recovery,
             &self.disclosure,
             &self.retry,
             &self.discard,
+            &self.playback,
             &self.raw_original,
             &self.edit,
             &self.copy,
@@ -808,7 +827,9 @@ impl Page {
         self.previous_source.setHidden(previous.is_none());
 
         let source_issue = s.activity.source_issue.map(|(_, detail)| detail);
-        let next = if s.activity.can_transcribe_fragment {
+        let next = if s.activity.playback_failed && self.playback.isEnabled() {
+            "无法回听，请检查本轮录音。"
+        } else if s.activity.can_transcribe_fragment {
             "可确认原来源、语言及音频去向后转写片段。原输入框可能已有实时文字。"
         } else if incomplete {
             "不完整 · 仅供查看或复制。原输入框可能已有实时文字。"
@@ -820,6 +841,9 @@ impl Page {
             next_step(attempt)
         };
         match recovery {
+            _ if s.activity.playback_failed && self.playback.isEnabled() => {
+                set_label(&self.guidance, next)
+            }
             Some(hint) if source_issue.is_some() || attempt.is_some_and(needs_inspection) => {
                 set_label(&self.guidance, &format!("{}\n{next}", hint.observation));
             }
@@ -1058,11 +1082,7 @@ impl Page {
     fn update_retry_button(&self, s: &Snapshot<'_>, attempt: Option<&GuiDictationReceipt>) {
         let fragment = s.activity.can_transcribe_fragment;
         let can_retry = s.activity.can_retry
-            && attempt.is_some_and(|r| {
-                r.generation == s.active_generation
-                    && !needs_inspection(r)
-                    && !waiting_for_delivery(r)
-            });
+            && attempt.is_some_and(|r| r.generation == s.active_generation && retry_allowed(r));
         let available = fragment || can_retry;
         set_title(
             &self.retry,
@@ -1081,9 +1101,21 @@ impl Page {
         self.discard_generation.set(discard.map(|r| r.generation));
         let retry_changed = show_action(&self.retry, available, &self.open_file);
         let discard_changed = show_action(&self.discard, discard.is_some(), &self.open_file);
-        if retry_changed || discard_changed {
+        let can_play = can_retry && discard.is_some();
+        set_title(
+            &self.playback,
+            if s.activity.playing {
+                "停止回听"
+            } else {
+                "回听录音"
+            },
+        );
+        let playback_changed = show_action(&self.playback, can_play, &self.open_file);
+        if retry_changed || discard_changed || playback_changed {
             let mut size = self.guidance.frame().size;
-            size.width = if discard.is_some() {
+            size.width = if can_play {
+                self.playback.frame().origin.x - 10.
+            } else if discard.is_some() {
                 self.discard.frame().origin.x - 10.
             } else if available {
                 self.retry.frame().origin.x - 10.
@@ -1092,6 +1124,16 @@ impl Page {
             };
             self.guidance.setFrameSize(size);
         }
+    }
+
+    pub(super) fn playback_generation(&self, sender: &NSButton) -> Option<u64> {
+        if !std::ptr::eq(sender, &*self.playback)
+            || self.playback.isHidden()
+            || !self.playback.isEnabled()
+        {
+            return None;
+        }
+        self.discard_generation.get()
     }
 
     pub(super) fn discard_generation(&self, sender: &NSButton) -> Option<u64> {
