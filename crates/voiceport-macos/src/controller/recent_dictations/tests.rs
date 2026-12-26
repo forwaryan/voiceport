@@ -141,7 +141,13 @@ fn without_history_follows_retry_and_fragment_but_resets_after_cancel() {
         None,
     );
     let folder = tempfile::tempdir().unwrap();
-    let storage = crate::storage::Storage::at(folder.path().join(crate::storage::NAMESPACE));
+    let storage = crate::storage::Storage::at(
+        folder
+            .path()
+            .canonicalize()
+            .unwrap()
+            .join(crate::storage::NAMESPACE),
+    );
     let fragment = std::sync::Arc::new(storage.create_recording().unwrap());
     rig.install_audio_input(crate::audio::devices::fixture::Backend::new(storage));
     let c = &mut rig.controller;
