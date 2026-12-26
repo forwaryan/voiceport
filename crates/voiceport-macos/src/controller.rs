@@ -484,6 +484,7 @@ pub struct Controller {
     worker: Option<Worker>,
     active: Option<ActiveJob>,
     cleanup: Option<CleanupBlock>,
+    playback: crate::failed_recording_playback::Playback,
     recording: Option<Arc<Recording>>,
     interrupted_recording: Option<InterruptedRecording>,
     recorded_language: String,
@@ -697,6 +698,7 @@ impl Controller {
             active: None,
             cleanup: None,
             recording: None,
+            playback: Default::default(),
             interrupted_recording: None,
             recorded_language: String::new(),
             started: None,
@@ -1101,6 +1103,7 @@ impl Controller {
         );
     }
     fn discard_recording(&mut self) {
+        self.playback.stop();
         self.recording = None;
         self.recorded_app_assets = None;
     }
@@ -1408,6 +1411,7 @@ impl Controller {
         });
     }
     fn mark_start_rejected(&mut self, message: &str) {
+        self.playback.stop();
         if self.interrupted_recording.take().is_some() {
             self.discard_recording();
         }
@@ -2432,6 +2436,74 @@ impl Controller {
             && self.interrupted_recording.is_none()
     }
 
+    pub(crate) fn gui_failed_recording(&self) -> Option<(u64, &Arc<Recording>)> {
+        let receipt = self.gui_receipt.as_ref()?;
+        if !self.can_retry_recording()
+            || !self.state.accepts(receipt.generation)
+            || receipt.transcription != TranscriptionState::Failed
+            || self.audio_input_busy()
+            || self.capture.is_some()
+            || self.capture_stop.is_some()
+            || self.deferred_completion.is_some()
+            || self.delivery_settle.is_some()
+            || self.first_run_trial().is_some()
+        {
+            return None;
+        }
+        Some((receipt.generation, self.recording.as_ref()?))
+    }
+
+    pub(crate) fn toggle_failed_recording_playback(&mut self, generation: u64) {
+        if self.playback.playing(generation) {
+            self.playback.stop();
+            return;
+        }
+        if let Some((current, recording)) = self.gui_failed_recording()
+            && current == generation
+        {
+            let recording = Arc::clone(recording);
+            self.playback.start(generation, &recording);
+        }
+    }
+
+    pub(crate) fn stop_playback(&mut self) {
+        self.playback.stop();
+    }
+
+    pub(crate) fn is_playing_recording(&self) -> bool {
+        self.playback.playing(self.state.generation())
+    }
+
+    pub(crate) fn playback_failed(&self) -> bool {
+        self.playback.failed(self.state.generation())
+    }
+
+    pub(crate) fn discard_gui_recording(
+        &mut self,
+        generation: u64,
+        expected: &std::sync::Weak<Recording>,
+    ) -> Option<&'static str> {
+        let (current, recording) = self.gui_failed_recording()?;
+        if current != generation || !expected.ptr_eq(&Arc::downgrade(recording)) {
+            return None;
+        }
+        self.playback.stop();
+        let recording = match Arc::try_unwrap(self.recording.take()?) {
+            Ok(recording) => recording,
+            Err(shared) => {
+                self.recording = Some(shared);
+                return Some("录音仍在使用，未放弃。请稍后再试。");
+            }
+        };
+        self.state.retry_available = false;
+        self.discard_recording();
+        Some(if recording.discard_finalized() {
+            "已放弃本轮录音，无法再重试。"
+        } else {
+            "已取消重试，但无法确认录音已清除。"
+        })
+    }
+
     pub(crate) fn fragment_offer(&self) -> Option<(u64, &str, &SessionSource, &str)> {
         let fragment = self.interrupted_recording.as_ref()?;
         (!self.busy()
@@ -2504,6 +2576,7 @@ impl Controller {
     }
 
     fn retry_retained(&mut self, incomplete: bool) -> bool {
+        self.playback.stop();
         if !incomplete
             && let Some(snapshot) = &self.recorded_text_processing
             && !snapshot.authorized_by(&self.text_processing)
@@ -2783,6 +2856,7 @@ impl Controller {
         }
     }
     pub fn cancel(&mut self) {
+        self.playback.stop();
         if self.cancel_repaste() {
             return;
         }
@@ -3304,6 +3378,9 @@ impl Controller {
             Option<crate::local_audio::Input>,
         ) -> Result<Option<bool>, String>,
     ) {
+        let mut playback = std::mem::take(&mut self.playback);
+        playback.poll(self.gui_failed_recording());
+        self.playback = playback;
         self.flush_recent_dictations();
         self.file_jobs.poll();
         self.poll_microphone_test();

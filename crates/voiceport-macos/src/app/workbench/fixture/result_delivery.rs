@@ -30,6 +30,9 @@ fn snapshot<'a>(current: ResultDetails<'a>, retained: Option<ResultDetails<'a>>)
             can_toggle: true,
             can_cancel: false,
             can_retry: retained.is_some(),
+            can_discard: retained.is_some(),
+            playing: false,
+            playback_failed: false,
             can_transcribe_fragment: false,
         },
     }
@@ -162,6 +165,16 @@ pub(super) fn run(mtm: MainThreadMarker) {
             !page.retry.isHidden() && page.retry.isEnabled(),
             retained.is_some()
         );
+        assert_eq!(
+            page.discard_generation(&page.discard),
+            retained.map(|_| current.receipt.generation)
+        );
+        assert!(page.discard_generation(&page.retry).is_none());
+        if retained.is_some() {
+            assert!(page.guidance.frame().max().x <= page.playback.frame().origin.x);
+            assert!(page.playback.frame().max().x <= page.discard.frame().origin.x);
+            assert!(page.discard.frame().max().x <= page.retry.frame().origin.x);
+        }
         assert!(page.disclosure.isEnabled());
         assert!(page.copy.isEnabled());
         assert!(
@@ -258,6 +271,24 @@ pub(super) fn run(mtm: MainThreadMarker) {
             Some(&****page.disclosure)
         );
     }
+
+    let risky = GuiDictationReceipt {
+        transcription: TranscriptionState::Failed,
+        ..uncertain.clone()
+    };
+    let mut snapshot_with_risk = snapshot(attempt(&risky), Some(attempt(&confirmed)));
+    page.refresh(snapshot_with_risk);
+    assert!(page.retry.isHidden() && page.discard.isEnabled());
+    assert!(page.playback.isHidden());
+    assert!(
+        page.guidance
+            .stringValue()
+            .to_string()
+            .contains("先检查原输入框")
+    );
+    snapshot_with_risk.active_generation += 1;
+    page.refresh(snapshot_with_risk);
+    assert!(page.discard.isHidden() && page.discard_generation(&page.discard).is_none());
 
     check_copy_and_focus(
         window,

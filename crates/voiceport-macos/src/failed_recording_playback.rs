@@ -119,15 +119,15 @@ impl Playback {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::storage::Storage;
     use std::{cell::Cell, fs, rc::Rc};
 
     #[derive(Default)]
-    struct Fake {
+    pub(crate) struct Fake {
         starts: Cell<usize>,
-        stops: Cell<usize>,
+        pub(crate) stops: Cell<usize>,
         playing: Cell<bool>,
         reject: Cell<bool>,
     }
@@ -158,8 +158,13 @@ mod tests {
         (temp, Arc::new(recording))
     }
 
-    fn start(playback: &mut Playback, recording: &Arc<Recording>, fake: &Rc<Fake>) {
-        playback.start_with(7, recording, |bytes| {
+    pub(crate) fn start(
+        playback: &mut Playback,
+        generation: u64,
+        recording: &Arc<Recording>,
+        fake: &Rc<Fake>,
+    ) {
+        playback.start_with(generation, recording, |bytes| {
             assert_eq!(bytes, b"synthetic");
             Some(Box::new(fake.clone()))
         });
@@ -172,13 +177,13 @@ mod tests {
         let mut playback = Playback::default();
         playback.poll(Some((7, &recording)));
         assert_eq!(fake.starts.get(), 0);
-        start(&mut playback, &recording, &fake);
+        start(&mut playback, 7, &recording, &fake);
         assert!(playback.playing(7));
         assert_eq!(Arc::strong_count(&recording), 1);
         playback.stop();
         playback.stop();
         assert_eq!(fake.stops.get(), 1);
-        start(&mut playback, &recording, &fake);
+        start(&mut playback, 7, &recording, &fake);
         fake.playing.set(false);
         playback.poll(Some((7, &recording)));
         assert!(!playback.playing(7) && !playback.failed(7));
@@ -192,11 +197,11 @@ mod tests {
         let fake = Rc::new(Fake::default());
         let mut playback = Playback::default();
         for current in [Some((8, &recording)), Some((7, &other)), None] {
-            start(&mut playback, &recording, &fake);
+            start(&mut playback, 7, &recording, &fake);
             playback.poll(current);
             assert!(!playback.playing(7));
         }
-        start(&mut playback, &recording, &fake);
+        start(&mut playback, 7, &recording, &fake);
         drop(playback);
         assert_eq!((fake.starts.get(), fake.stops.get()), (4, 4));
     }
@@ -247,7 +252,7 @@ mod tests {
         assert_eq!(fake.starts.get(), 0);
         assert!(playback.failed(7));
         let (_temp, recording) = fixture();
-        start(&mut playback, &recording, &fake);
+        start(&mut playback, 7, &recording, &fake);
         fs::remove_file(recording.path()).unwrap();
         playback.poll(Some((7, &recording)));
         assert!(!playback.playing(7) && playback.failed(7));
@@ -287,7 +292,7 @@ mod tests {
         assert!(playback.failed(7));
         let fake = Rc::new(Fake::default());
         fake.reject.set(true);
-        start(&mut playback, &recording, &fake);
+        start(&mut playback, 7, &recording, &fake);
         assert!(playback.failed(7) && !playback.playing(7));
         assert_eq!(fake.stops.get(), 1);
         playback.poll(Some((8, &recording)));

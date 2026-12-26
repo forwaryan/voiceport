@@ -30,6 +30,9 @@ impl dictation_page::Page {
                 can_toggle: false,
                 can_cancel: false,
                 can_retry: false,
+                can_discard: false,
+                playing: false,
+                playback_failed: false,
                 can_transcribe_fragment: false,
             },
         });

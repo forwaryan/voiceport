@@ -534,6 +534,209 @@ fn fail_preview(rig: &mut SyntheticDictations, generation: u64) {
     rig.poll();
 }
 
+#[cfg(test)]
+fn failed_gui_recording(rig: &mut SyntheticDictations, gui: bool) -> (tempfile::TempDir, u64) {
+    let (generation, _) = if gui {
+        rig.begin_without_history(true)
+    } else {
+        rig.begin(false, false)
+    };
+    let folder = tempfile::tempdir().unwrap();
+    let storage = crate::storage::Storage::at(
+        folder
+            .path()
+            .canonicalize()
+            .unwrap()
+            .join(crate::storage::NAMESPACE),
+    );
+    let recording = storage.create_recording().unwrap();
+    std::fs::write(recording.path(), b"synthetic").unwrap();
+    recording.secure_audio_file().unwrap();
+    recording.validate_finalized().unwrap();
+    rig.controller.recording = Some(Arc::new(recording));
+    rig.controller
+        .update_dictation_partial(generation, "preview".into());
+    fail_preview(rig, generation);
+    (folder, generation)
+}
+
+#[test]
+fn failed_recording_playback_stops_before_release_retry_and_replacement() {
+    use crate::failed_recording_playback::tests::{Fake, start};
+    for action in ["stop", "discard", "retry", "cancel", "replace", "rejected"] {
+        let mut rig = SyntheticDictations::new();
+        let (_folder, generation) = failed_gui_recording(&mut rig, true);
+        let c = &mut rig.controller;
+        let receipt = c.gui_dictation_receipt().unwrap();
+        let recording = c.recording.as_ref().unwrap();
+        let expected = Arc::downgrade(recording);
+        let fake = Rc::new(Fake::default());
+        start(&mut c.playback, generation, recording, &fake);
+        assert_eq!(c.gui_dictation_receipt().unwrap(), receipt);
+        assert!(!c.has_recent_dictations() && !c.has_latest_result());
+        match action {
+            "stop" => {
+                c.toggle_failed_recording_playback(generation);
+                assert!(c.can_retry_recording());
+            }
+            "discard" => assert_eq!(
+                c.discard_gui_recording(generation, &expected),
+                Some("已放弃本轮录音，无法再重试。")
+            ),
+            "retry" => c.retry(),
+            "cancel" => c.cancel(),
+            "replace" => {
+                rig.begin_without_history(false);
+            }
+            "rejected" => c.reject_start("synthetic rejection"),
+            _ => unreachable!(),
+        }
+        assert_eq!(fake.stops.get(), 1, "{action}");
+        assert!(!rig.controller.playback.playing(generation));
+    }
+}
+
+#[test]
+fn failed_recording_playback_rechecks_current_gui_failure_before_decoding() {
+    let mut rig = SyntheticDictations::new();
+    let (_folder, generation) = failed_gui_recording(&mut rig, true);
+    let c = &mut rig.controller;
+    c.toggle_failed_recording_playback(generation - 1);
+    assert!(!c.playback_failed());
+    c.gui_receipt.as_mut().unwrap().transcription = TranscriptionState::Pending;
+    c.toggle_failed_recording_playback(generation);
+    assert!(!c.playback_failed());
+    c.gui_receipt.as_mut().unwrap().transcription = TranscriptionState::Failed;
+    std::fs::remove_file(c.recording.as_ref().unwrap().path()).unwrap();
+    c.toggle_failed_recording_playback(generation);
+    assert!(c.playback_failed() && !c.is_playing_recording());
+    assert!(c.can_retry_recording());
+    let (_folder, cli) = failed_gui_recording(&mut rig, false);
+    rig.controller.toggle_failed_recording_playback(cli);
+    assert!(!rig.controller.playback_failed() && !rig.controller.is_playing_recording());
+}
+
+#[test]
+fn discard_gui_recording_preserves_preview_risk_and_receipts_without_history() {
+    let mut rig = SyntheticDictations::new();
+    let (_folder, generation) = failed_gui_recording(&mut rig, true);
+    let c = &mut rig.controller;
+    // Off-main libtest cannot submit native input. Exercise a frozen receipt
+    // from an attempt whose preview may already have reached the target.
+    c.detach_gui_delivery();
+    c.gui_receipt.as_mut().unwrap().delivery = voiceport_control::DeliveryReceipt {
+        state: voiceport_control::DeliveryState::Uncertain,
+        submitted_operations: 1,
+        confirmed_operations: 0,
+        stopped: true,
+    };
+    let receipt = c.gui_dictation_receipt().unwrap();
+    let diagnostics = c.gui_dictation_diagnostics();
+    let (_, recording) = c.gui_failed_recording().unwrap();
+    let path = recording.path().to_owned();
+    let expected = Arc::downgrade(recording);
+    assert_eq!(
+        c.discard_gui_recording(generation, &expected),
+        Some("已放弃本轮录音，无法再重试。")
+    );
+    assert!(!path.parent().unwrap().exists() && expected.upgrade().is_none());
+    assert_eq!(c.state.phase, Phase::Failed);
+    assert_eq!(c.state.generation(), generation);
+    assert!(!c.can_retry_recording() && c.gui_retry_offer().is_none());
+    assert!(c.discard_gui_recording(generation, &expected).is_none());
+    c.retry();
+    assert!(c.active.is_none());
+    assert_eq!(c.gui_dictation_receipt().unwrap(), receipt);
+    assert_eq!(c.gui_dictation_diagnostics(), diagnostics);
+    assert!(c.copy_failed_preview(generation, "preview", |text| text == "preview"));
+    assert!(!c.has_recent_dictations() && !c.has_latest_result());
+}
+
+#[test]
+fn discard_gui_recording_keeps_retained_final_and_original_across_a_failed_attempt() {
+    let mut rig = SyntheticDictations::new();
+    rig.controller.workflows.dictionary_enabled = true;
+    rig.controller.workflows.rules =
+        crate::dictation_dictionary::parse_rules("北经 → 北京").unwrap();
+    let (previous, _) = rig.begin_without_history(false);
+    rig.finish(previous, "北经");
+    let receipt = rig.controller.gui_dictation_receipt().unwrap();
+    let (_folder, failed) = failed_gui_recording(&mut rig, true);
+    let c = &mut rig.controller;
+    // Model an attempt that left the prior result visible.
+    c.transcript = "北京".into();
+    c.raw_transcript = Some("北经".into());
+    c.visible_transcript = Some(VisibleTranscript::Final(previous));
+    c.retained_gui_result = Some(RetainedGuiResult {
+        diagnostics: c.gui_diagnostics.projection(&receipt),
+        receipt: receipt.clone(),
+        context: Default::default(),
+    });
+    let expected = Arc::downgrade(c.recording.as_ref().unwrap());
+    assert!(c.discard_gui_recording(failed, &expected).is_some());
+    assert_eq!(c.transcript, "北京");
+    assert_eq!(c.raw_transcript.as_deref(), Some("北经"));
+    assert_eq!(c.raw_transcript_generation(), previous);
+    assert_eq!(c.retained_gui_result().unwrap().receipt, receipt);
+    assert!(!c.has_recent_dictations());
+}
+
+#[test]
+fn discard_gui_recording_rechecks_generation_identity_and_exclusive_lease() {
+    let mut rig = SyntheticDictations::new();
+    let (_folder, generation) = failed_gui_recording(&mut rig, true);
+    let c = &mut rig.controller;
+    let shared = c.recording.clone().unwrap();
+    let expected = Arc::downgrade(&shared);
+    assert!(c.discard_gui_recording(generation - 1, &expected).is_none());
+    assert!(
+        c.discard_gui_recording(generation, &std::sync::Weak::new())
+            .is_none()
+    );
+    assert!(
+        c.discard_gui_recording(generation, &expected)
+            .unwrap()
+            .contains("仍在使用")
+    );
+    assert!(shared.path().exists() && c.can_retry_recording());
+    drop(shared);
+    c.gui_receipt.as_mut().unwrap().transcription = TranscriptionState::Pending;
+    assert!(c.discard_gui_recording(generation, &expected).is_none());
+    c.gui_receipt.as_mut().unwrap().transcription = TranscriptionState::Failed;
+    c.state.phase = Phase::Stopping;
+    assert!(c.discard_gui_recording(generation, &expected).is_none());
+    c.state.phase = Phase::Failed;
+    assert!(c.recording.as_ref().unwrap().path().exists());
+    assert!(c.discard_gui_recording(generation, &expected).is_some());
+
+    let (_next, cli) = failed_gui_recording(&mut rig, false);
+    let c = &mut rig.controller;
+    let recording = c.recording.as_ref().unwrap();
+    let expected = Arc::downgrade(recording);
+    assert!(c.discard_gui_recording(cli, &expected).is_none());
+    assert!(c.can_retry_recording() && c.recording.as_ref().unwrap().path().exists());
+}
+
+#[test]
+fn discard_gui_recording_reports_unconfirmed_removal_and_revokes_retry() {
+    let mut rig = SyntheticDictations::new();
+    let (_folder, generation) = failed_gui_recording(&mut rig, true);
+    let c = &mut rig.controller;
+    let recording = c.recording.as_ref().unwrap();
+    let path = recording.path().to_owned();
+    let expected = Arc::downgrade(recording);
+    std::fs::remove_file(&path).unwrap();
+    std::fs::write(&path, b"replacement").unwrap();
+    assert!(
+        c.discard_gui_recording(generation, &expected)
+            .unwrap()
+            .contains("无法确认")
+    );
+    assert_eq!(std::fs::read(path).unwrap(), b"replacement");
+    assert!(!c.has_retained_recording() && !c.state.retry_available);
+    assert_eq!(c.failed_preview(), Some((generation, "preview")));
+}
+
 #[test]
 fn failed_preview_copies_only_the_visible_attempt_without_delivery_or_history() {
     const PREVIEW: &str = "  预览🙂\n第二行  ";
