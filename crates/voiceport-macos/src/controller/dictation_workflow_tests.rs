@@ -265,11 +265,12 @@ fn app_rules_gui_start_freezes_scene_or_global_output_only() {
         (true, true, None, GLOBAL, Some("全局规则")),
         (true, true, Some(&different_case), GLOBAL, Some("全局规则")),
         (true, true, Some(&own), GLOBAL, Some("全局规则")),
-        (true, false, Some(&editor), GLOBAL, None),
+        (true, false, Some(&editor), "  EditorPort\n🙂  ", None),
         (false, true, Some(&editor), ORIGINAL, None),
     ] {
         let mut c = Controller::new();
-        c.workflows.rules = parse_rules("vp → VoicePort").unwrap();
+        c.workflows.rules =
+            parse_rules("vp → VoicePort\n[com.example.Editor]\nvp → EditorPort").unwrap();
         c.workflows.dictionary_enabled = true;
         c.workflows.output_rules.normalize_newlines = true;
         c.workflows
@@ -366,6 +367,43 @@ fn editor() -> ApplicationTarget {
     ApplicationTarget {
         pid: 1,
         bundle: "com.example.Editor".into(),
+    }
+}
+
+#[test]
+fn scoped_dictionary_freezes_start_application_until_completion() {
+    let mut c = Controller::new();
+    c.automatic = false;
+    c.workflows.dictionary_enabled = true;
+    c.workflows.rules = crate::dictation_dictionary::parse_rules(
+        "vp → global\n[com.example.Chat]\nvp → chat\n[com.example.Editor]\nvp → editor",
+    )
+    .unwrap();
+    let mut app = ApplicationTarget {
+        pid: 1,
+        bundle: "com.example.Chat".into(),
+    };
+    for (expected, next_pid) in [
+        ("chat", 1),
+        ("editor", std::process::id() as i32),
+        ("global", 0),
+        ("global", 0),
+    ] {
+        let target = (app.pid != 0).then_some(&app);
+        let (generation, _) = c
+            .prepare_gui_start(
+                GuiStartOrigin::Shortcut(target),
+                None,
+                |_, _, _| panic!("panel-only start cannot capture a target"),
+                |_| None,
+            )
+            .unwrap();
+        c.capture_started(generation, false, None, None);
+        app.bundle = "com.example.Editor".into();
+        app.pid = next_pid;
+        assert!(c.state.transcribe());
+        complete(&mut c, generation, "vp");
+        assert_eq!(c.transcript, expected);
     }
 }
 
@@ -536,21 +574,91 @@ fn app_local_rejects_unavailable_and_external_sources_without_dispatch() {
     assert!(c.app_source_issue().is_some());
 }
 
+#[cfg(debug_assertions)]
+fn synthetic_receiver() -> std::rc::Rc<std::cell::RefCell<recent_dictations::fixture::ReceiverState>>
+{
+    use crate::{
+        controller::recent_dictations::fixture::ReceiverState,
+        delivery::model::{Snapshot, TextRange},
+    };
+    use std::{cell::RefCell, rc::Rc};
+    Rc::new(RefCell::new(ReceiverState {
+        snapshot: Snapshot {
+            text: "A|B".into(),
+            selection: TextRange {
+                location: 1,
+                length: 1,
+            },
+        },
+        writes: 0,
+        confirm: true,
+        failure: None,
+    }))
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn scoped_dictionary_binds_frontmost_identity_before_input_capture() {
+    use crate::{
+        controller::recent_dictations::fixture::{SyntheticDictations, SyntheticTarget},
+        delivery::model::{OwnedSpan, verify_application},
+        dictation_dictionary::parse_rules,
+    };
+    let original = editor();
+    let changed = ApplicationTarget {
+        pid: 2,
+        bundle: "com.example.Other".into(),
+    };
+    for (observed, writes) in [(&original, 1), (&changed, 0)] {
+        let mut rig = SyntheticDictations::new();
+        let c = &mut rig.controller;
+        c.automatic = true;
+        c.workflows.dictionary_enabled = true;
+        c.workflows.rules = parse_rules("[com.example.Editor]\nvp → EditorPort").unwrap();
+        let receiver = synthetic_receiver();
+        let mut captured = None;
+        // Use the production identity check and owned span independently of the AppKit main-thread gate.
+        c.prepare_gui_start(
+            GuiStartOrigin::Frontmost,
+            Some(&original),
+            |_, expected, _| {
+                verify_application(expected, observed.pid, &observed.bundle)
+                    .map_err(|e| e.message())?;
+                captured = Some(OwnedSpan::capture(SyntheticTarget(receiver.clone())).unwrap());
+                Ok(())
+            },
+            |_| unreachable!(),
+        )
+        .unwrap();
+        assert!(!c.recorded_output.is_identity());
+        c.update_dictation_partial(c.state.generation(), "vp".into());
+        assert_eq!(c.transcript, "vp");
+        assert_eq!(receiver.borrow().writes, 0);
+        c.apply_dictation_final("vp".into(), None);
+        assert_eq!(c.transcript, "EditorPort");
+        if let Some(mut span) = captured {
+            span.update(&c.transcript, true).unwrap();
+        }
+        assert_eq!(receiver.borrow().writes, writes);
+        assert_eq!(
+            receiver.borrow().snapshot.text,
+            if writes == 0 { "A|B" } else { "AEditorPortB" }
+        );
+    }
+}
+
 #[cfg(all(debug_assertions, target_arch = "aarch64"))]
 pub(super) fn verify_app_local_delivery_and_retry() {
     use crate::{
         audio::devices::fixture::Backend,
-        controller::recent_dictations::fixture::{
-            ReceiverState, SyntheticDictations, SyntheticTarget,
-        },
-        delivery::model::{Snapshot, TextRange},
+        controller::recent_dictations::fixture::{SyntheticDictations, SyntheticTarget},
         dictation_app_rules::AppRules,
         local_models::{LEGACY_RUNTIME_VERSION, ModelKind, PARAFORMER, RUNTIME_VERSION, title},
         local_runtime::{fixture_catalog, install_fixture_sherpa, probe, write_fixture_weights},
         model_library::{MODELS, Paths},
         storage::{NAMESPACE, Storage},
     };
-    use std::{cell::RefCell, fs, rc::Rc};
+    use std::fs;
     assert!(objc2::MainThreadMarker::new().is_some());
     let temp = tempfile::tempdir().unwrap();
     let (catalog, [ort, sherpa]) = fixture_catalog(temp.path());
@@ -595,18 +703,7 @@ pub(super) fn verify_app_local_delivery_and_retry() {
             asr.assert_no_job();
             c.cancel();
         }
-        let receiver = Rc::new(RefCell::new(ReceiverState {
-            snapshot: Snapshot {
-                text: "A|B".into(),
-                selection: TextRange {
-                    location: 1,
-                    length: 1,
-                },
-            },
-            writes: 0,
-            confirm: true,
-            failure: None,
-        }));
+        let receiver = synthetic_receiver();
         let (jobs, queued) = mpsc::sync_channel(1);
         let (replies, results) = mpsc::channel();
         c.worker = Some(Worker { jobs, results });
@@ -778,18 +875,7 @@ pub(super) fn verify_app_local_delivery_and_retry() {
             )
             .unwrap();
         }
-        let receiver = Rc::new(RefCell::new(ReceiverState {
-            snapshot: Snapshot {
-                text: "A|B".into(),
-                selection: TextRange {
-                    location: 1,
-                    length: 1,
-                },
-            },
-            writes: 0,
-            confirm: true,
-            failure: None,
-        }));
+        let receiver = synthetic_receiver();
         let (generation, speech) = c
             .prepare_gui_start(
                 GuiStartOrigin::Frontmost,
