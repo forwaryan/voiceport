@@ -496,7 +496,7 @@ pub fn isolated_history_restart_regression(mtm: MainThreadMarker, cli: &Path, ph
             with_rig(&fixture, &mut rig, |rig| {
                 assert_eq!(
                     rig.controller.recent_dictation_for_copy(id),
-                    Some((None, CONFIRMED.to_owned()))
+                    Some((None, CONFIRMED.to_owned(), None))
                 );
                 let copied = rig.controller.copy_latest_with(|text| text == CONFIRMED);
                 assert_eq!(

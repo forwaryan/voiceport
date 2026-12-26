@@ -630,6 +630,7 @@ pub(super) fn history_show(path: &std::path::Path, id: String) -> Result<Respons
     let malformed = || Response::error("protocol_error", "Incomplete history reply.");
     let mut text = String::new();
     let mut expected = None;
+    let mut risk = None;
     loop {
         let part = call(HistoryRequest::ShowPart {
             id: id.clone(),
@@ -649,9 +650,22 @@ pub(super) fn history_show(path: &std::path::Path, id: String) -> Result<Respons
         {
             return Err(malformed());
         }
+        if let Some(value) = data.get("writeRisk") {
+            if !matches!(
+                value.as_str(),
+                Some("partial" | "uncertain" | "possibleDuplicate")
+            ) {
+                return Err(malformed());
+            }
+            risk = Some(value.clone());
+        }
         text.push_str(chunk);
         if text.len() == bytes as usize {
-            return Ok(Response::ok(serde_json::json!({"id":id,"text":text})));
+            let mut data = serde_json::json!({"id":id,"text":text});
+            if let Some(risk) = risk {
+                data["writeRisk"] = risk;
+            }
+            return Ok(Response::ok(data));
         }
     }
 }

@@ -27,6 +27,7 @@ fn entry(epoch: &str, body: &str) -> Entry {
         recognition_ms: None,
         text: Some(body.to_owned()),
         possible_duplicate: false,
+        prior_write: None,
         repasted: false,
     }
 }

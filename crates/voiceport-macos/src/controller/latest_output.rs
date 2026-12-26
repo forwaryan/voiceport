@@ -167,7 +167,9 @@ impl Controller {
             return self.no_latest_result();
         };
         let generation = result.generation;
-        let possible_duplicate = result.possible_duplicate;
+        let write_risk = result
+            .write_risk
+            .or_else(|| result.history_id.and_then(|id| self.history_write_risk(id)));
         let current = generation.is_some_and(|g| self.is_current_final_text(g, &result.text));
         if !copy(&result.text) {
             if let Some(generation) = generation {
@@ -182,14 +184,17 @@ impl Controller {
         if let Some(generation) = generation {
             self.trace_copy(generation, CopyKind::Final, Outcome::Completed);
         }
-        if possible_duplicate {
-            self.latest_feedback("已复制 · 粘贴可能重复", format!("文字已复制。{DUPLICATE}"));
+        let mut data = json!({"generation":generation,"copied":true,"possible_duplicate":write_risk.is_some()});
+        if let Some(risk) = write_risk {
+            data["write_risk"] = json!(risk);
+            self.latest_feedback(
+                "已复制 · 粘贴可能重复",
+                format!("文字已复制。{}。{DUPLICATE}", risk.warning()),
+            );
         } else {
             self.latest_feedback("文字已复制", "最近听写已复制。");
         }
-        Response::ok(
-            json!({"generation":generation,"copied":true,"possible_duplicate":possible_duplicate}),
-        )
+        Response::ok(data)
     }
 
     pub(crate) fn repaste_latest(&mut self, target: ApplicationTarget) -> Response {
@@ -217,7 +222,7 @@ impl Controller {
             return self.no_latest_result();
         };
         let generation = result.generation;
-        if result.possible_duplicate {
+        if result.write_risk.is_some() {
             return self.reject_duplicate_repaste(generation);
         }
         let text = result.text.into_owned();
@@ -232,7 +237,6 @@ impl Controller {
                 Ok(true) => self.latest_output.repaste_reserved = true,
                 Ok(false) => {
                     self.latest_output.delivery.clear();
-                    self.mark_repasted(generation, Some(id));
                     return self.reject_duplicate_repaste(generation);
                 }
                 Err(_) => {

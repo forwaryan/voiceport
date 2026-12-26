@@ -185,14 +185,19 @@ fn show(c: &Controller, id: String, offset: Option<usize>) -> Response {
         Err(e) if e.kind() != std::io::ErrorKind::InvalidInput => return storage_error(),
         _ => return err("invalid_request", "Invalid history text offset."),
     };
-    if offset.is_some() {
-        Response::ok(json!({"id":id,"offset":start,"bytes":bytes,"text":text}))
-    } else if text.len() < bytes {
-        err(
+    if offset.is_none() && text.len() < bytes {
+        return err(
             "frame_too_large",
             "This history entry requires chunked reading.",
-        )
-    } else {
-        Response::ok(json!({"id":id,"text":text}))
+        );
     }
+    let mut data = json!({"id":id,"text":text});
+    if offset.is_some() {
+        data["offset"] = json!(start);
+        data["bytes"] = json!(bytes);
+    }
+    if let Some(risk) = c.history_write_risk(&id) {
+        data["writeRisk"] = json!(risk);
+    }
+    Response::ok(data)
 }

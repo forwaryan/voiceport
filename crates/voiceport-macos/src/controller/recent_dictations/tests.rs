@@ -25,8 +25,72 @@ fn stored_entry(clear_id: ClearId, id: &str, body: &str) -> Entry {
         recognition_ms: None,
         text: Some(body.to_owned()),
         possible_duplicate: false,
+        prior_write: None,
         repasted: false,
     }
+}
+
+#[test]
+fn saved_write_risk_survives_restart_and_tracks_peer_reservations() {
+    let profile = tempfile::tempdir().unwrap();
+    let sources = profile.path().join("sources.json");
+    let peer = Store::for_sources(&sources).unwrap();
+    let epoch = peer.begin_dictation().unwrap();
+    let make = || {
+        stored_entry(
+            epoch.clone(),
+            &uuid::Uuid::new_v4().to_string(),
+            "终稿\n第二行",
+        )
+    };
+    let mut retry = make();
+    retry.possible_duplicate = true;
+    retry.prior_write = Some(WriteRisk::Partial);
+    let mut old = make();
+    old.possible_duplicate = true;
+    let mut uncertain = make();
+    uncertain.metadata.delivery.state = DeliveryState::Uncertain;
+    let mut partial = make();
+    partial.metadata.delivery = DeliveryReceipt {
+        state: DeliveryState::PartiallySent,
+        submitted_operations: 1,
+        confirmed_operations: 1,
+        stopped: true,
+    };
+    let clean = make();
+    peer.flush(
+        [&retry, &old, &uncertain, &partial, &clean].into_iter(),
+        &[],
+    )
+    .unwrap();
+    let mut c = Controller::new();
+    c.recent_dictations = RecentDictations::open(Store::for_sources(&sources).unwrap());
+    for (row, risk) in [
+        (&retry, WriteRisk::Partial),
+        (&old, WriteRisk::PossibleDuplicate),
+        (&uncertain, WriteRisk::Uncertain),
+        (&partial, WriteRisk::Partial),
+    ] {
+        let id = &row.metadata.id;
+        assert_eq!(
+            c.recent_dictation_for_copy(id),
+            Some((None, "终稿\n第二行".into(), Some(risk)))
+        );
+        assert!(!peer.repaste(id, true).unwrap());
+    }
+    assert_eq!(
+        c.recent_dictation_metadata(&retry.metadata.id)
+            .unwrap()
+            .delivery_filter(),
+        HistoryDelivery::NotSent
+    );
+    let id = &clean.metadata.id;
+    assert_eq!(c.history_write_risk(id), None);
+    assert!(peer.repaste(id, true).unwrap());
+    assert_eq!(c.history_write_risk(id), Some(WriteRisk::PossibleDuplicate));
+    assert!(!c.reserve_repaste(id).unwrap());
+    assert!(peer.repaste(id, false).unwrap());
+    assert_eq!(c.history_write_risk(id), None);
 }
 
 #[test]
@@ -104,6 +168,7 @@ fn history_previews_collapse_whitespace_and_trim_utf8_boundaries() {
         recognition_ms: None,
         text: Some(format!("{}内存正文🙂", " \n".repeat(200))),
         possible_duplicate: false,
+        prior_write: None,
         repasted: false,
     });
     assert_eq!(
@@ -130,6 +195,7 @@ fn history_previews_collapse_whitespace_and_trim_utf8_boundaries() {
         recognition_ms: None,
         text: Some(" \n\t".repeat(200)),
         possible_duplicate: false,
+        prior_write: None,
         repasted: false,
     });
     assert_eq!(
@@ -184,6 +250,7 @@ fn history_previews_truncate_on_grapheme_boundaries() {
         recognition_ms: None,
         text: Some(families),
         possible_duplicate: false,
+        prior_write: None,
         repasted: false,
     });
     let memory_combining_id = "memory-combining".to_owned();
@@ -198,6 +265,7 @@ fn history_previews_truncate_on_grapheme_boundaries() {
         recognition_ms: None,
         text: Some(combining),
         possible_duplicate: false,
+        prior_write: None,
         repasted: false,
     });
     assert_eq!(
@@ -252,6 +320,7 @@ fn history_previews_reject_oversized_first_grapheme() {
         recognition_ms: None,
         text: Some(combining),
         possible_duplicate: false,
+        prior_write: None,
         repasted: false,
     });
     let memory_zwj_id = "memory-zwj".to_owned();
@@ -266,6 +335,7 @@ fn history_previews_reject_oversized_first_grapheme() {
         recognition_ms: None,
         text: Some(zwj_chain),
         possible_duplicate: false,
+        prior_write: None,
         repasted: false,
     });
     assert_eq!(
@@ -295,6 +365,7 @@ fn history_previews_handle_long_single_grapheme_clusters_quickly() {
             recognition_ms: None,
             text: Some(text),
             possible_duplicate: false,
+            prior_write: None,
             repasted: false,
         });
     }

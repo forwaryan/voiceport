@@ -572,20 +572,14 @@ impl Store {
         Ok(removed)
     }
 
+    pub(super) fn write_risk(&self, id: &str) -> io::Result<Option<super::WriteRisk>> {
+        Ok(stored_entry(&self.database(false)?, id)?.write_risk())
+    }
+
     pub(super) fn repaste(&self, id: &str, reserve: bool) -> io::Result<bool> {
         self.write(|db| {
-            let mut allowed = None;
-            db.query(
-                c"SELECT info, repasted FROM entries WHERE id=?",
-                &[id],
-                |info, repasted| {
-                    let entry: Entry =
-                        serde_json::from_str(info).map_err(|_| io::ErrorKind::InvalidData)?;
-                    allowed = Some(!reserve || (repasted == "0" && !entry.possible_duplicate));
-                    Ok(())
-                },
-            )?;
-            if !allowed.ok_or(io::ErrorKind::NotFound)? {
+            let entry = stored_entry(db, id)?;
+            if reserve && entry.write_risk().is_some() {
                 return Ok(false);
             }
             db.run(
@@ -595,6 +589,22 @@ impl Store {
             Ok(true)
         })
     }
+}
+
+fn stored_entry(db: &Database, id: &str) -> io::Result<Entry> {
+    let mut result = None;
+    db.query(
+        c"SELECT info, repasted FROM entries WHERE id=?",
+        &[id],
+        |info, repasted| {
+            let mut entry: Entry =
+                serde_json::from_str(info).map_err(|_| io::ErrorKind::InvalidData)?;
+            entry.repasted = repasted != "0";
+            result = Some(entry);
+            Ok(())
+        },
+    )?;
+    result.ok_or_else(|| io::ErrorKind::NotFound.into())
 }
 
 const LEGACY_SCHEMA: &std::ffi::CStr =
@@ -612,6 +622,7 @@ fn merge_legacy(db: &Database, entry: &Entry, replay: bool) -> io::Result<()> {
             if stored.metadata != entry.metadata
                 || stored.completion_order != entry.completion_order
                 || stored.possible_duplicate != entry.possible_duplicate
+                || stored.prior_write != entry.prior_write
             {
                 return Err(io::ErrorKind::InvalidData.into());
             }
