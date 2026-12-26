@@ -167,7 +167,7 @@ impl Controller {
             return self.no_latest_result();
         };
         let generation = result.generation;
-        let write_risk = result.current_risk(self);
+        let write_risk = result.copy_risk(self);
         let current = generation.is_some_and(|g| self.is_current_final_text(g, &result.text));
         if !copy(&result.text) {
             if let Some(generation) = generation {
@@ -216,12 +216,16 @@ impl Controller {
                 "Incomplete dictation can only be viewed or copied.",
             );
         }
-        let Some(result) = self.latest_result() else {
-            return self.no_latest_result();
+        let result = match self.try_latest_result() {
+            Ok(Some(result)) => result,
+            Ok(None) => return self.no_latest_result(),
+            Err(_) => return self.reject_repaste_storage(None),
         };
         let generation = result.generation;
-        if result.current_risk(self).is_some() {
-            return self.reject_duplicate_repaste(generation);
+        match result.checked_risk(self) {
+            Ok(Some(_)) => return self.reject_duplicate_repaste(generation),
+            Ok(None) => (),
+            Err(_) => return self.reject_repaste_storage(generation),
         }
         let text = result.text.into_owned();
         let history_id = result.history_id.map(str::to_owned);
@@ -240,21 +244,28 @@ impl Controller {
                 }
                 Err(_) => {
                     self.latest_output.delivery.clear();
-                    self.latest_feedback(
-                        "未重贴 · 无法保存防重复状态",
-                        format!("无法保存最近听写的防重复状态。{COPY_MANUALLY}"),
-                    );
-                    let mut response = Response::error(
-                        "storage_error",
-                        "Could not secure the local history against duplicate pastes. Copy the result for manual paste.",
-                    );
-                    response.data = self.latest_output.receipt();
-                    return response;
+                    return self.reject_repaste_storage(generation);
                 }
             }
         }
         let message = self.latest_output.delivery.deliver(&text, true);
         self.repaste_feedback(message)
+    }
+
+    fn reject_repaste_storage(&mut self, generation: Option<u64>) -> Response {
+        self.latest_output.delivery = Delivery::default();
+        self.latest_output.generation = generation;
+        self.latest_output.history_id = None;
+        self.latest_feedback(
+            "未重贴 · 无法保存防重复状态",
+            format!("无法核对或保存最近听写的防重复状态。{COPY_MANUALLY}"),
+        );
+        let mut response = Response::error(
+            "storage_error",
+            "Could not verify or save duplicate protection for this dictation. Copy the result for manual paste.",
+        );
+        response.data = self.latest_output.receipt();
+        response
     }
 
     fn reject_duplicate_repaste(&mut self, generation: Option<u64>) -> Response {

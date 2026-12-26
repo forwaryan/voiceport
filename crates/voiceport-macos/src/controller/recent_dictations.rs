@@ -650,16 +650,27 @@ impl Controller {
         previews
     }
 
-    pub(crate) fn history_write_risk(&self, id: &str) -> Option<WriteRisk> {
-        let entry = self.recent_dictation_entry(id)?;
+    fn checked_history_write_risk(&self, id: &str) -> io::Result<Option<WriteRisk>> {
+        let entry = self
+            .recent_dictation_entry(id)
+            .ok_or(io::ErrorKind::NotFound)?;
         if entry.text.is_some() {
-            return entry.write_risk();
+            return Ok(entry.write_risk());
         }
         // Another process may have reserved or released this ID since load.
-        let store = self.recent_dictations.store.as_ref()?;
-        store
+        self.recent_dictations
+            .store
+            .as_ref()
+            .ok_or(io::ErrorKind::NotFound)?
             .write_risk(id)
-            .unwrap_or_else(|_| entry.write_risk().or(Some(WriteRisk::Uncertain)))
+    }
+
+    pub(crate) fn history_write_risk(&self, id: &str) -> Option<WriteRisk> {
+        self.checked_history_write_risk(id).unwrap_or_else(|_| {
+            self.recent_dictation_entry(id)
+                .and_then(Entry::write_risk)
+                .or(Some(WriteRisk::Uncertain))
+        })
     }
 
     pub(crate) fn recent_dictation_for_copy(
@@ -912,7 +923,14 @@ pub(super) struct LatestResult<'a> {
 }
 
 impl LatestResult<'_> {
-    pub(super) fn current_risk(&self, controller: &Controller) -> Option<WriteRisk> {
+    pub(super) fn checked_risk(&self, controller: &Controller) -> io::Result<Option<WriteRisk>> {
+        match (self.write_risk, self.history_id) {
+            (None, Some(id)) => controller.checked_history_write_risk(id),
+            (risk, _) => Ok(risk),
+        }
+    }
+
+    pub(super) fn copy_risk(&self, controller: &Controller) -> Option<WriteRisk> {
         self.write_risk.or_else(|| {
             self.history_id
                 .and_then(|id| controller.history_write_risk(id))
@@ -985,6 +1003,10 @@ fn original_write_risk(gui: &super::GuiDictationReceipt) -> Option<WriteRisk> {
 
 impl Controller {
     pub(super) fn latest_result(&self) -> Option<LatestResult<'_>> {
+        self.try_latest_result().ok().flatten()
+    }
+
+    pub(super) fn try_latest_result(&self) -> io::Result<Option<LatestResult<'_>>> {
         let history = &self.recent_dictations;
         if let Some(generation) = history.latest_visible
             && matches!(self.visible_transcript, Some(VisibleTranscript::Final(g)) if g == generation)
@@ -1002,7 +1024,7 @@ impl Controller {
                 .entries
                 .iter()
                 .find(|entry| entry.generation == Some(generation));
-            return Some(LatestResult {
+            return Ok(Some(LatestResult {
                 generation: Some(generation),
                 history_id: entry.map(|entry| entry.metadata.id.as_str()),
                 text: std::borrow::Cow::Borrowed(&self.transcript),
@@ -1012,20 +1034,24 @@ impl Controller {
                         (entry.is_none() && history.repasted_visible == Some(generation))
                             .then_some(WriteRisk::PossibleDuplicate)
                     }),
-            });
+            }));
         }
-        history
+        let Some(entry) = history
             .entries
             .iter()
-            .find(|e| e.metadata.text_available)
-            .and_then(|entry| {
-                Some(LatestResult {
-                    generation: entry.generation,
-                    history_id: Some(entry.metadata.id.as_str()),
-                    text: std::borrow::Cow::Owned(self.read_recent_dictation(&entry.metadata.id)?),
-                    write_risk: entry.local_write_risk(),
-                })
-            })
+            .find(|entry| entry.metadata.text_available)
+        else {
+            return Ok(None);
+        };
+        let text = self
+            .read_recent_dictation(&entry.metadata.id)
+            .ok_or(io::ErrorKind::NotFound)?;
+        Ok(Some(LatestResult {
+            generation: entry.generation,
+            history_id: Some(entry.metadata.id.as_str()),
+            text: std::borrow::Cow::Owned(text),
+            write_risk: entry.local_write_risk(),
+        }))
     }
 
     /// Claim a persisted result before attempting a write to the input field.

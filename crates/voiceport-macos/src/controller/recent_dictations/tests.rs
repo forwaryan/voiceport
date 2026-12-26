@@ -93,8 +93,7 @@ fn saved_write_risk_survives_restart_and_tracks_peer_reservations() {
     assert_eq!(c.history_write_risk(id), None);
 }
 
-#[test]
-fn peer_repaste_stays_protected_after_clearing_the_visible_generation() {
+fn saved_visible_result() -> (tempfile::TempDir, Store, String, Controller) {
     let profile = tempfile::tempdir().unwrap();
     let sources = profile.path().join("sources.json");
     let peer = Store::for_sources(&sources).unwrap();
@@ -117,6 +116,42 @@ fn peer_repaste_stays_protected_after_clearing_the_visible_generation() {
         failure_stage: None,
         block_reason: Some(BlockReason::PanelOnly),
     });
+    (profile, peer, id, c)
+}
+
+#[test]
+fn missing_database_blocks_repaste_before_capture_but_allows_retry_after_restore() {
+    let (profile, peer, id, mut c) = saved_visible_result();
+    let database = profile.path().join("recent-dictations-v2.sqlite3");
+    let displaced = profile.path().join("displaced");
+    let mut restored = Controller::new();
+    restored.recent_dictations =
+        RecentDictations::open(Store::for_sources(&profile.path().join("sources.json")).unwrap());
+    std::fs::rename(&database, &displaced).unwrap();
+    for controller in [&mut c, &mut restored] {
+        let response = controller.repaste_latest_with(|_| panic!("storage failure reached input"));
+        assert_eq!(response.error.unwrap().code, "storage_error");
+        assert_eq!(response.data["delivery"]["state"], "notSent");
+        assert_eq!(response.data["delivery"]["submittedOperations"], 0);
+    }
+    let copied = c.copy_latest_with(|text| text == "可见终稿");
+    assert_eq!(copied.data["possible_duplicate"], true);
+    assert_eq!(copied.data["write_risk"], "uncertain");
+    std::fs::rename(&displaced, &database).unwrap();
+    assert_eq!(c.history_write_risk(&id), None);
+    let retry = c.repaste_latest_with(|_| Err("no target".into()));
+    assert_eq!(retry.error.unwrap().code, "paste_blocked");
+    assert!(peer.repaste(&id, true).unwrap());
+    let duplicate = c.repaste_latest_with(|_| panic!("duplicate reached input"));
+    assert_eq!(duplicate.error.unwrap().code, "possible_duplicate");
+    peer.clear().unwrap();
+    let cleared = c.repaste_latest_with(|_| panic!("removed entry reached input"));
+    assert_eq!(cleared.error.unwrap().code, "storage_error");
+}
+
+#[test]
+fn peer_repaste_stays_protected_after_clearing_the_visible_generation() {
+    let (_profile, peer, id, mut c) = saved_visible_result();
     // The peer wins after the initial check but before the atomic reservation.
     let refused = c.repaste_latest_with(|_| {
         assert!(peer.repaste(&id, true).unwrap());
