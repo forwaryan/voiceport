@@ -103,6 +103,25 @@ fn trial_action(c: &Controller, microphone: &str, unlocked: bool) -> TrialAction
     }
 }
 
+pub(super) fn start_selection_trial(
+    c: &mut Controller,
+    unlocked: bool,
+) -> Result<u64, &'static str> {
+    if c.first_run_trial().is_some() || c.has_retained_recording() || c.fragment_offer().is_some() {
+        return Err("请先结束试用或处理保留的录音。");
+    }
+    match trial_action(c, c.capture_permission_status().0, unlocked) {
+        TrialAction::Start => start_trial(c)?,
+        TrialAction::Microphone => return Err("请先在自检中允许使用麦克风。"),
+        TrialAction::Wait("") => return Err("请先选择可用的本机语音模型。"),
+        TrialAction::Wait(message) | TrialAction::Models(message) => return Err(message),
+        TrialAction::Stop => return Err("请先结束当前录音。"),
+    }
+    c.first_run_trial()
+        .map(|_| c.state.generation())
+        .ok_or("本机录音未开始。")
+}
+
 fn start_trial(c: &mut Controller) -> Result<(), &'static str> {
     c.close_first_run_trial();
     let Ok(SessionSource::Local(model)) = c.catalog.snapshot(&c.source_id) else {
@@ -711,7 +730,7 @@ impl Delegate {
         }
     }
 
-    fn trial_unlocked(&self) -> bool {
+    pub(super) fn trial_unlocked(&self) -> bool {
         self.can_prepare_permissions() && !self.ivars().control.borrow().preparing()
     }
 
@@ -1375,6 +1394,7 @@ fn trial_fixture(delegate: &Delegate, panel: Panel, close_phase: Phase) {
     settled(Phase::Ready, Some(""));
 
     if close_phase == Phase::Recording {
+        selection::fixture(delegate, &asr, &until);
         let practice_delegate = Delegate::new(delegate.mtm());
         practice_delegate
             .ivars()

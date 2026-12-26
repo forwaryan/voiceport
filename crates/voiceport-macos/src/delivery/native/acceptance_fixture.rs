@@ -7,6 +7,7 @@ use objc2_foundation::NSPoint;
 use std::cell::RefCell;
 
 mod orca_routes;
+mod selection;
 
 const WINDOW: i64 = 10;
 const OTHER_WINDOW: i64 = 11;
@@ -575,6 +576,12 @@ pub(super) fn attribute(element: CFTypeRef, name: &str) -> Option<Result<OwnedCf
             (COMPOSER | OTHER_COMPOSER, "AXWindow") => number(state.owner),
             (COMPOSER | OTHER_COMPOSER, "AXNumberOfCharacters") => {
                 return Some(state.character_count.map(number).ok_or(AX_UNSUPPORTED));
+            }
+            (COMPOSER | OTHER_COMPOSER, "AXSelectedText") => {
+                let Some(range) = model::byte_range(&state.text, state.selection) else {
+                    return Some(Err(AX_NO_VALUE));
+                };
+                string(&state.text[range])
             }
             (COMPOSER | OTHER_COMPOSER, "AXValue") => {
                 state.body_reads += 1;
