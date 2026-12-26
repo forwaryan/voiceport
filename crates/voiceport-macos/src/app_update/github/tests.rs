@@ -353,6 +353,7 @@ async fn recovery_does_not_retry_a_rejected_tls_handshake() {
     let progress = DownloadProgress::default();
     progress.set_total(Some(8));
     let client = public_client()
+        .unwrap()
         .no_proxy()
         .retry(reqwest::retry::never())
         .build()

@@ -68,12 +68,29 @@ fn network_error(error: &reqwest::Error, otherwise: PublicError) -> PublicError 
     otherwise
 }
 
-fn public_client() -> reqwest::ClientBuilder {
-    Client::builder()
+fn update_proxy() -> Option<String> {
+    // Keep reqwest's explicit environment proxy precedence. The updater must
+    // not use the transcription-specific override or copy shell credentials to gh.
+    if ["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"]
+        .iter()
+        .any(|key| std::env::var_os(key).is_some_and(|value| !value.is_empty()))
+    {
+        return None;
+    }
+    crate::proxy::system_https_proxy()
+}
+
+fn public_client() -> std::result::Result<reqwest::ClientBuilder, PublicError> {
+    let mut builder = Client::builder()
         .https_only(true)
         .referer(false)
         .user_agent("VoicePort-Updater")
-        .connect_timeout(Duration::from_secs(10))
+        .connect_timeout(Duration::from_secs(10));
+    if let Some(proxy) = update_proxy() {
+        let proxy = reqwest::Proxy::https(proxy).map_err(|_| PublicError::Transport)?;
+        builder = builder.proxy(proxy.no_proxy(reqwest::NoProxy::from_env()));
+    }
+    Ok(builder)
 }
 
 fn allowed_asset_redirect(url: &Url, hops: usize) -> bool {
@@ -284,6 +301,13 @@ fn github(gh: &Path, home: &Path, endpoint: &str, media_type: &str) -> Command {
             "--header",
             media_type,
         ]);
+    if let Some(proxy) = update_proxy() {
+        command.env("HTTPS_PROXY", proxy);
+        if let Some(bypass) = std::env::var_os("NO_PROXY").or_else(|| std::env::var_os("no_proxy"))
+        {
+            command.env("NO_PROXY", bypass);
+        }
+    }
     command
 }
 
@@ -376,7 +400,7 @@ fn latest_with(
 
 pub(super) fn latest(home: &Path) -> CheckResult<(Vec<u8>, Source)> {
     let response = public_runtime().and_then(|runtime| {
-        let client = public_client()
+        let client = public_client()?
             .redirect(Policy::none())
             .timeout(REQUEST_TIMEOUT)
             .build()
@@ -396,20 +420,20 @@ fn asset_endpoint(id: u64) -> String {
 }
 
 fn public_archive(update: &Update, progress: &DownloadProgress) -> Result<Vec<u8>> {
-    let client = public_client()
-        .redirect(Policy::custom(|attempt| {
-            if allowed_asset_redirect(attempt.url(), attempt.previous().len()) {
-                attempt.follow()
-            } else {
-                attempt.error("unexpected GitHub asset redirect")
-            }
-        }))
-        .retry(reqwest::retry::never())
-        .read_timeout(ASSET_IDLE_TIMEOUT)
-        .build();
     public_runtime()
         .and_then(|runtime| {
-            let client = client.map_err(|_| PublicError::Connection)?;
+            let client = public_client()?
+                .redirect(Policy::custom(|attempt| {
+                    if allowed_asset_redirect(attempt.url(), attempt.previous().len()) {
+                        attempt.follow()
+                    } else {
+                        attempt.error("unexpected GitHub asset redirect")
+                    }
+                }))
+                .retry(reqwest::retry::never())
+                .read_timeout(ASSET_IDLE_TIMEOUT)
+                .build()
+                .map_err(|_| PublicError::Connection)?;
             runtime.block_on(download_public(
                 &client,
                 &format!(
