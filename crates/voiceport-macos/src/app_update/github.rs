@@ -69,15 +69,16 @@ fn network_error(error: &reqwest::Error, otherwise: PublicError) -> PublicError 
 }
 
 fn update_proxy() -> Option<String> {
-    // Keep reqwest's explicit environment proxy precedence. The updater must
-    // not use the transcription-specific override or copy shell credentials to gh.
-    if ["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"]
-        .iter()
-        .any(|key| std::env::var_os(key).is_some_and(|value| !value.is_empty()))
-    {
-        return None;
-    }
-    crate::proxy::system_https_proxy()
+    // Resolve the same HTTPS route for reqwest and the environment-cleared gh child.
+    environment_proxy(|key| std::env::var_os(key)).or_else(crate::proxy::system_https_proxy)
+}
+
+fn environment_proxy(read: impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<String> {
+    ["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"]
+        .into_iter()
+        .filter_map(read)
+        .find(|value| !value.is_empty())
+        .map(|value| value.into_string().unwrap_or_default())
 }
 
 fn public_client(
@@ -288,7 +289,7 @@ fn github(
     endpoint: &str,
     media_type: &str,
     proxy: Option<String>,
-) -> Command {
+) -> Result<Command> {
     let mut command = Command::new(gh);
     // The CLI manages its saved GitHub login. Do not inherit shell tokens,
     // inspect credentials, run a shell, or let the release specify a host.
@@ -311,13 +312,30 @@ fn github(
             media_type,
         ]);
     if let Some(proxy) = proxy {
+        // Never forward embedded credentials or silently connect directly.
+        let proxy = if proxy.contains("://") {
+            proxy
+        } else {
+            format!("http://{proxy}")
+        };
+        let url =
+            Url::parse(&proxy).map_err(|_| "GitHub CLI 需要有效的 HTTP 或 HTTPS 代理地址。")?;
+        if !matches!(url.scheme(), "http" | "https")
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || url.path() != "/"
+            || url.query().is_some()
+            || url.fragment().is_some()
+        {
+            return Err("GitHub CLI 需要不含凭据的 HTTP 或 HTTPS 代理地址。");
+        }
         command.env("HTTPS_PROXY", proxy);
         if let Some(bypass) = std::env::var_os("NO_PROXY").or_else(|| std::env::var_os("no_proxy"))
         {
             command.env("NO_PROXY", bypass);
         }
     }
-    command
+    Ok(command)
 }
 
 fn latest_with(
@@ -375,7 +393,8 @@ fn latest_with(
             LATEST,
             "Accept: application/vnd.github+json",
             update_proxy(),
-        ),
+        )
+        .map_err(|message| CheckError::lookup(message, LookupFailure::Network))?,
         MAX_METADATA,
         REQUEST_TIMEOUT,
     )
@@ -583,7 +602,7 @@ pub(super) fn download(
                 &asset_endpoint(update.id),
                 "Accept: application/octet-stream",
                 update_proxy(),
-            ),
+            )?,
             update.bytes,
             progress,
             ASSET_IDLE_TIMEOUT,

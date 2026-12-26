@@ -939,6 +939,58 @@ async fn public_requests_use_https_connect_and_never_retry_proxy_rejection() {
 }
 
 #[test]
+fn gh_uses_explicit_https_then_all_proxy_for_both_requests() {
+    let mut env = std::collections::HashMap::from([
+        ("VOICEPORT_HTTPS_PROXY", "http://ignored.test:1"),
+        ("all_proxy", "http://all-lower.test:2"),
+        ("ALL_PROXY", "http://all.test:3"),
+        ("https_proxy", "http://https-lower.test:4"),
+        ("HTTPS_PROXY", "http://https.test:5"),
+    ]);
+    for key in ["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"] {
+        let proxy = environment_proxy(|name| env.get(name).map(Into::into));
+        for endpoint in [LATEST, &asset_endpoint(7)] {
+            let command = github(
+                Path::new("/gh"),
+                Path::new("/home"),
+                endpoint,
+                "Accept: */*",
+                proxy.clone(),
+            )
+            .unwrap();
+            let actual = command
+                .get_envs()
+                .find(|(name, _)| *name == "HTTPS_PROXY")
+                .unwrap()
+                .1;
+            assert_eq!(actual, Some(std::ffi::OsStr::new(env[key])));
+        }
+        env.remove(key);
+    }
+    assert!(environment_proxy(|name| env.get(name).map(Into::into)).is_none());
+}
+
+#[test]
+fn gh_rejects_credentials_and_invalid_proxies_instead_of_connecting_directly() {
+    for address in [
+        "http://user:secret@proxy.test",
+        "http://:secret@proxy.test",
+        "bad host",
+        "socks5://proxy.test",
+    ] {
+        let error = github(
+            Path::new("/gh"),
+            Path::new("/home"),
+            LATEST,
+            "Accept: */*",
+            Some(address.into()),
+        )
+        .unwrap_err();
+        assert!(!error.contains(address));
+    }
+}
+
+#[test]
 fn gh_receives_only_the_configured_proxy_and_minimal_environment() {
     let proxy = "http://127.0.0.1:12345";
     let command = github(
@@ -947,7 +999,8 @@ fn gh_receives_only_the_configured_proxy_and_minimal_environment() {
         LATEST,
         "Accept: application/vnd.github+json",
         Some(proxy.into()),
-    );
+    )
+    .unwrap();
     let env: std::collections::HashMap<_, _> = command.get_envs().collect();
     assert_eq!(
         env[std::ffi::OsStr::new("HTTPS_PROXY")],
