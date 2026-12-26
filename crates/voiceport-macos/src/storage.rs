@@ -101,6 +101,7 @@ impl Storage {
                 directory,
                 lease,
                 marker: made[SESSION],
+                cleanup_on_drop: true,
                 name,
                 audio: Mutex::new(AudioOutput {
                     file: audio,
@@ -274,6 +275,7 @@ pub struct Recording {
     directory: File,
     lease: File,
     marker: libc::stat,
+    cleanup_on_drop: bool,
     name: String,
     audio: Mutex<AudioOutput>,
 }
@@ -422,35 +424,49 @@ impl Recording {
         }
         Err(unavailable())
     }
-}
 
-impl Drop for Recording {
-    fn drop(&mut self) {
-        // No recursive deletion and no unlink through an unverified path. Unknown
-        // data causes retention; a later launch may inspect it conservatively.
-        // A name replaced after preparation is unknown content, even if its
-        // replacement happens to be an owned regular file with mode 0600.
-        let original_audio = self
-            .audio
-            .lock()
-            .ok()
-            .and_then(|output| info(output.file.as_raw_fd()).ok());
-        if !original_audio.is_some_and(|stat| matches_at(self.directory.as_raw_fd(), AUDIO, &stat))
-        {
-            return;
+    /// The caller owns the last strong lease. Report the actual removal result
+    /// and never retry an unconfirmed or partial deletion from Drop.
+    pub(crate) fn discard_finalized(mut self) -> bool {
+        self.cleanup_on_drop = false;
+        self.remove_owned_files(true)
+    }
+
+    fn remove_owned_files(&self, require_finalized: bool) -> bool {
+        let Ok(output) = self.audio.lock() else {
+            return false;
+        };
+        let Ok(audio) = info(output.file.as_raw_fd()) else {
+            return false;
+        };
+        if require_finalized && (!output.prepared || audio.st_size == 0) {
+            return false;
         }
         let Ok(now) = seconds(SystemTime::now()) else {
-            return;
+            return false;
         };
-        if let Ok(files) = inspect(
+        let directory = self.directory.as_raw_fd();
+        let Ok(files) = inspect(
             &self.root,
-            self.directory.as_raw_fd(),
+            directory,
             self.lease.as_raw_fd(),
             &self.name,
             now,
             false,
-        ) {
-            remove_files(&self.root, self.directory.as_raw_fd(), &self.name, &files);
+        ) else {
+            return false;
+        };
+        // Match the descriptor we retained, not just the file found during inspection.
+        files.get(AUDIO).is_some_and(|stat| same_file(stat, &audio))
+            && same_file(&files[SESSION], &self.marker)
+            && remove_files(&self.root, directory, &self.name, &files)
+    }
+}
+
+impl Drop for Recording {
+    fn drop(&mut self) {
+        if self.cleanup_on_drop {
+            self.remove_owned_files(false);
         }
     }
 }

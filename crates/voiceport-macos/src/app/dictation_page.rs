@@ -30,6 +30,7 @@ pub(super) struct Activity<'a> {
     pub(super) can_toggle: bool,
     pub(super) can_cancel: bool,
     pub(super) can_retry: bool,
+    pub(super) can_discard: bool,
     pub(super) can_transcribe_fragment: bool,
 }
 
@@ -418,6 +419,8 @@ pub(super) struct Page {
     pub(super) open_file: Retained<NSButton>,
     cancel: Retained<NSButton>,
     pub(super) retry: Retained<NSButton>,
+    pub(super) discard: Retained<NSButton>,
+    discard_generation: Cell<Option<u64>>,
     origin: Cell<Option<TranscriptOrigin>>,
     original: RefCell<String>,
     editing: Cell<bool>,
@@ -604,6 +607,16 @@ impl Page {
         );
         retry.setHidden(true);
         retry.setEnabled(false);
+        let discard = make(
+            "放弃本轮录音…",
+            sel!(discardGuiRecording:),
+            "voiceport.dictation.discard-recording",
+            width - 270.,
+            top(259.),
+            124.,
+        );
+        discard.setHidden(true);
+        discard.setEnabled(false);
         let guidance = label(mtm, area, "", rect(2., top(254.), width - 4., 36.), 12.);
         let previous_source = label(mtm, area, "", rect(2., top(235.), width - 4., 18.), 12.);
         for line in [&source, &previous_source] {
@@ -708,6 +721,8 @@ impl Page {
             open_file,
             cancel,
             retry,
+            discard,
+            discard_generation: Cell::new(None),
             origin: Cell::new(None),
             original: RefCell::new(String::new()),
             editing: Cell::new(false),
@@ -720,12 +735,13 @@ impl Page {
 
     // Link document views themselves, not the NSScrollView wrappers. Native
     // AppKit still decides which disabled/hidden views are valid key targets.
-    pub(super) fn key_views(&self) -> [&NSView; 11] {
+    pub(super) fn key_views(&self) -> [&NSView; 12] {
         [
             &self.open_file,
             &self.recovery,
             &self.disclosure,
             &self.retry,
+            &self.discard,
             &self.raw_original,
             &self.edit,
             &self.copy,
@@ -1056,15 +1072,40 @@ impl Page {
                 "重试本轮转写"
             },
         );
-        if show_action(&self.retry, available, &self.open_file) {
+        let discard = attempt.filter(|r| {
+            s.activity.can_discard
+                && r.generation == s.active_generation
+                && r.transcription == TranscriptionState::Failed
+                && !waiting_for_delivery(r)
+        });
+        self.discard_generation.set(discard.map(|r| r.generation));
+        let retry_changed = show_action(&self.retry, available, &self.open_file);
+        let discard_changed = show_action(&self.discard, discard.is_some(), &self.open_file);
+        if retry_changed || discard_changed {
             let mut size = self.guidance.frame().size;
-            size.width = if available {
+            size.width = if discard.is_some() {
+                self.discard.frame().origin.x - 10.
+            } else if available {
                 self.retry.frame().origin.x - 10.
             } else {
                 self.area.bounds().size.width - 4.
             };
             self.guidance.setFrameSize(size);
         }
+    }
+
+    pub(super) fn discard_generation(&self, sender: &NSButton) -> Option<u64> {
+        if !std::ptr::eq(sender, &*self.discard)
+            || self.discard.isHidden()
+            || !self.discard.isEnabled()
+        {
+            return None;
+        }
+        self.discard_generation.get()
+    }
+
+    pub(super) fn show_discard_feedback(&self, message: &str) {
+        set_label(&self.feedback, message);
     }
 
     fn layout_text_panes(&self) {

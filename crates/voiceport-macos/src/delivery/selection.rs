@@ -60,11 +60,15 @@ impl Selection {
     }
 
     pub(crate) fn preview(&mut self, instruction: &str) -> bool {
+        self.preview_text(rewrite(self.original(), instruction).unwrap_or_default())
+    }
+
+    pub(crate) fn preview_text(&mut self, text: String) -> bool {
         if self.received || self.submitted {
             return false;
         }
         self.received = true;
-        self.result = rewrite(self.original(), instruction).filter(|text| {
+        self.result = Some(text).filter(|text| {
             !text.trim().is_empty()
                 && text.encode_utf16().count() <= model::MAX_TEXT
                 && model::automatic(text) == *text

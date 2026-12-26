@@ -158,6 +158,7 @@ pub(in crate::app::quick_panel) fn run(
             can_toggle: true,
             can_cancel: false,
             can_retry: false,
+            can_discard: false,
             can_transcribe_fragment: false,
         },
     };
