@@ -1,7 +1,7 @@
 //! Explicit GUI entry points for dictation output and manual presets.
 use super::*;
 use crate::{
-    dictation_output::OutputRules,
+    dictation_output::{OutputRules, StopPhrase},
     dictation_workflows::{Preset, Workflows},
     dictionary_exchange as exchange,
 };
@@ -45,6 +45,7 @@ fn gguf_scene_final_check_preserves_all_preferences_then_switches_together() {
         output_rules: OutputRules {
             trim_edges: true,
             normalize_newlines: true,
+            ..Default::default()
         },
     };
     c.catalog.entries.push(entry);
@@ -185,11 +186,15 @@ fn gguf_scene_final_check_preserves_all_preferences_then_switches_together() {
     println!("scene sync failed, rollback read back, prepared ChatGPT/en then GGUF/zh, ASR jobs=0");
 }
 
+const STOP_PHRASES: [Option<StopPhrase>; 3] =
+    [None, Some(StopPhrase::Chinese), Some(StopPhrase::English)];
+
 struct DictionaryFields {
     rules: Retained<NSTextView>,
     enable: Retained<NSButton>,
     trim: Retained<NSButton>,
     normalize: Retained<NSButton>,
+    stop_phrase: Retained<NSPopUpButton>,
     sample: Retained<NSTextView>,
     result: Retained<NSTextView>,
 }
@@ -201,6 +206,10 @@ impl DictionaryFields {
         preferences.output_rules = OutputRules {
             trim_edges: self.trim.state() == NSControlStateValueOn,
             normalize_newlines: self.normalize.state() == NSControlStateValueOn,
+            stop_phrase: STOP_PHRASES
+                .get(self.stop_phrase.indexOfSelectedItem() as usize)
+                .copied()
+                .flatten(),
         };
         Ok(preferences)
     }
@@ -220,7 +229,7 @@ define_class!(
                 Ok(draft) => {
                     let sample = fields.sample.string().to_string();
                     let pipeline = draft.output_for_session(draft.dictionary_enabled, draft.output_rules);
-                    let stages = pipeline.process(&sample);
+                    let stages = pipeline.process_final(&sample);
                     format!("词典结果\n{}\n\n最终输出\n{}", stages.after_dictionary, stages.final_text())
                 }
                 Err(error) => format!("检查草稿规则：{error}"),
@@ -318,19 +327,19 @@ impl Delegate {
         Retained<DictionaryPreview>,
         Retained<NSButton>,
     ) {
-        let view = self.workflow_view(449.);
+        let view = self.workflow_view(484.);
         let enable = self.workflow_checkbox(
             &view,
             "启用转写后替换",
             preferences.dictionary_enabled,
-            422.,
+            457.,
         );
-        self.label(&view, "词典草稿", rect(0., 393., 410., 22.), 13.);
+        self.label(&view, "词典草稿", rect(0., 428., 410., 22.), 13.);
         let rules = self.workflow_text(
             &view,
             &exchange::format_editor(&preferences.rules),
             "词典草稿规则",
-            271.,
+            306.,
             116.,
             true,
         );
@@ -338,13 +347,27 @@ impl Delegate {
             &view,
             "去除首尾空白",
             preferences.output_rules.trim_edges,
-            244.,
+            279.,
         );
         let normalize = self.workflow_checkbox(
             &view,
             "统一换行为 LF",
             preferences.output_rules.normalize_newlines,
-            216.,
+            251.,
+        );
+        let stop_titles = STOP_PHRASES.map(|phrase| {
+            let title = phrase.map_or("关闭", StopPhrase::text);
+            format!("去除结束词 · {title}")
+        });
+        let stop_phrase = self.workflow_picker(
+            &view,
+            stop_titles.iter().map(String::as_str),
+            "去除独立成句的结束词",
+            217.,
+            STOP_PHRASES
+                .iter()
+                .position(|&phrase| phrase == preferences.output_rules.stop_phrase)
+                .unwrap_or_default(),
         );
         self.label(&view, "样例原文", rect(0., 190., 200., 22.), 13.);
         let sample = self.workflow_text(&view, "", "输出预览样例原文", 132., 54., true);
@@ -362,6 +385,7 @@ impl Delegate {
             enable,
             trim,
             normalize,
+            stop_phrase,
             sample,
             result,
         });
@@ -707,9 +731,17 @@ impl Delegate {
         } else {
             "关闭"
         };
+        let stop_phrase = preset
+            .output_rules
+            .stop_phrase
+            .map(|phrase| format!("去除结束词「{}」", phrase.text()));
         let output = [
             (preset.output_rules.trim_edges, "去除首尾空白"),
             (preset.output_rules.normalize_newlines, "统一换行为 LF"),
+            (
+                stop_phrase.is_some(),
+                stop_phrase.as_deref().unwrap_or_default(),
+            ),
         ]
         .into_iter()
         .filter_map(|(enabled, title)| enabled.then_some(title))

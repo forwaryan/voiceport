@@ -2760,7 +2760,13 @@ impl Controller {
     fn apply_dictation_final(&mut self, text: String) {
         self.copied_final_generation = None;
         self.copied_raw_generation = None;
-        let corrected = self.recorded_output.process(&text).into_final();
+        let body = self.recorded_output.without_stop_phrase(&text);
+        if body.is_empty() {
+            self.transcript.clear();
+            self.raw_transcript = None;
+            return;
+        }
+        let corrected = self.recorded_output.process(body).into_final();
         if corrected == text {
             self.transcript = text;
             self.raw_transcript = None;
@@ -5586,6 +5592,24 @@ pub(crate) mod stop_failure_regression {
         );
         assert_eq!(empty_receiver.borrow().snapshot.text, "A|B");
         assert_eq!(empty_receiver.borrow().writes, 0);
+
+        c.workflows.output_rules = Default::default();
+        c.workflows.output_rules.stop_phrase = Some(crate::dictation_output::StopPhrase::Chinese);
+        let (generation, stop_receiver) = start(&mut c);
+        c.update_dictation_partial(generation, "正文。听写结束".into());
+        assert_eq!(c.transcript, "正文。听写结束");
+        assert_eq!(stop_receiver.borrow().writes, 0);
+        finish(&mut c, &outgoing, generation, "正文。听写结束。听写结束。");
+        finish(&mut c, &outgoing, generation, "重复结果");
+        assert_eq!(c.transcript, "正文。听写结束。");
+        assert_eq!(stop_receiver.borrow().writes, 1);
+        assert_eq!(stop_receiver.borrow().snapshot.text, "A正文。听写结束。B");
+        let (generation, empty_receiver) = start(&mut c);
+        finish(&mut c, &outgoing, generation, "听写结束。");
+        assert!(c.transcript.is_empty());
+        assert!(c.visible_transcript.is_none());
+        assert_eq!(empty_receiver.borrow().writes, 0);
+        c.workflows.output_rules = Default::default();
 
         // Real synthetic PCM/AAC and production Stop/Job dispatch, with an
         // isolated receiver and an ASR stand-in that returns a successful empty

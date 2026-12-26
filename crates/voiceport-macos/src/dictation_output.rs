@@ -8,6 +8,24 @@ use std::borrow::Cow;
 pub(crate) struct OutputRules {
     pub(crate) trim_edges: bool,
     pub(crate) normalize_newlines: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) stop_phrase: Option<StopPhrase>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum StopPhrase {
+    Chinese,
+    English,
+}
+
+impl StopPhrase {
+    pub(crate) fn text(self) -> &'static str {
+        match self {
+            Self::Chinese => "听写结束",
+            Self::English => "end dictation",
+        }
+    }
 }
 
 #[derive(Default)]
@@ -46,6 +64,36 @@ impl OutputPipeline {
         self.dictionary.is_empty() && self.rules == OutputRules::default()
     }
 
+    /// Strip at most one standalone command from the recognition result, before any rewriting.
+    pub(crate) fn without_stop_phrase<'a>(&self, raw: &'a str) -> &'a str {
+        let Some(phrase) = self.rules.stop_phrase.map(StopPhrase::text) else {
+            return raw;
+        };
+        let end = raw.trim_end().trim_end_matches(['.', '。', '!', '！']);
+        let Some((prefix, suffix)) = end.split_at_checked(end.len().saturating_sub(phrase.len()))
+        else {
+            return raw;
+        };
+        if !suffix.eq_ignore_ascii_case(phrase) {
+            return raw;
+        }
+        let body = prefix.trim_end();
+        if body.is_empty()
+            || body.ends_with(['.', '。', '!', '！', '?', '？'])
+            || prefix[body.len()..].contains(['\r', '\n'])
+        {
+            body
+        } else {
+            raw
+        }
+    }
+
+    pub(crate) fn process_final<'a>(&self, original: &'a str) -> OutputStages<'a> {
+        let mut stages = self.process(self.without_stop_phrase(original));
+        stages.original = original;
+        stages
+    }
+
     pub(crate) fn process<'a>(&self, original: &'a str) -> OutputStages<'a> {
         let after_dictionary = self.dictionary.apply(original);
         let trimmed = if self.rules.trim_edges {
@@ -70,6 +118,67 @@ impl OutputPipeline {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn stop_phrase_requires_an_explicit_choice_and_a_sentence_boundary() {
+        use super::{OutputPipeline, OutputRules, StopPhrase};
+        let raw = "  明天见。听写结束！  ";
+        let old: OutputRules = serde_json::from_str(r#"{"trim_edges":true}"#).unwrap();
+        assert_eq!(old.stop_phrase, None);
+        assert_eq!(OutputPipeline::default().without_stop_phrase(raw), raw);
+        let rules = OutputRules {
+            stop_phrase: Some(StopPhrase::Chinese),
+            ..Default::default()
+        };
+        let saved = serde_json::to_string(&rules).unwrap();
+        let pipeline = OutputPipeline::compile(&[], serde_json::from_str(&saved).unwrap()).unwrap();
+        assert!(!pipeline.is_identity());
+        assert_eq!(pipeline.without_stop_phrase(raw), "  明天见。");
+        assert_eq!(pipeline.without_stop_phrase("正文🙂\r\n听写结束"), "正文🙂");
+        assert_eq!(pipeline.without_stop_phrase("  听写结束。 "), "");
+        assert_eq!(
+            pipeline.without_stop_phrase("听写结束。听写结束。"),
+            "听写结束。"
+        );
+        for text in [
+            "等待听写结束。",
+            "即将 听写结束",
+            "他说，听写结束",
+            "「听写结束」",
+            "听写结束后再说",
+            "正文。听写结束🙂",
+        ] {
+            assert_eq!(pipeline.without_stop_phrase(text), text);
+        }
+    }
+
+    #[test]
+    fn stop_phrase_matches_english_without_reprocessing_dictionary_output() {
+        use super::{OutputPipeline, OutputRules, StopPhrase};
+        let rules = OutputRules {
+            stop_phrase: Some(StopPhrase::English),
+            ..Default::default()
+        };
+        let dictionary = crate::dictation_dictionary::parse_rules("vp → end dictation").unwrap();
+        let pipeline = OutputPipeline::compile(&dictionary, rules).unwrap();
+        assert_eq!(pipeline.without_stop_phrase(" END DICTATION! "), "");
+        assert_eq!(pipeline.without_stop_phrase("end dictation"), "");
+        assert_eq!(
+            pipeline.without_stop_phrase("end dictation. END DICTATION!"),
+            "end dictation."
+        );
+        let stages = pipeline.process_final("vp. END DICTATION!");
+        assert_eq!(stages.original, "vp. END DICTATION!");
+        assert_eq!(stages.final_text(), "end dictation.");
+        for text in [
+            "We will end dictation.",
+            "weekend dictation",
+            "end dictation?",
+            "你。听写结束",
+        ] {
+            assert_eq!(pipeline.without_stop_phrase(text), text);
+        }
+    }
+
     #[test]
     fn dictation_output_preserves_default_bytes_and_applies_rules_independently() {
         use super::{OutputPipeline, OutputRules};
@@ -118,6 +227,7 @@ mod tests {
             OutputRules {
                 trim_edges: true,
                 normalize_newlines: true,
+                ..Default::default()
             },
         )
         .unwrap();
