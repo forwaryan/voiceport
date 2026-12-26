@@ -466,6 +466,113 @@ pub(in crate::controller) fn verify_refused_shortcut_history() {
 }
 
 #[cfg(test)]
+fn fail_preview(rig: &mut SyntheticDictations, generation: u64) {
+    rig.completions
+        .send(Completion {
+            generation,
+            elapsed: None,
+            result: Err(Failure::from("synthetic failure".to_owned())),
+        })
+        .unwrap();
+    rig.poll();
+}
+
+#[test]
+fn failed_preview_copies_only_the_visible_attempt_without_delivery_or_history() {
+    const PREVIEW: &str = "  预览🙂\n第二行  ";
+    let mut rig = SyntheticDictations::new();
+    let (generation, target) = rig.begin_in_application("com.example.Editor", true);
+    rig.controller
+        .update_dictation_partial(generation, PREVIEW.into());
+    assert!(rig.controller.failed_preview().is_none());
+    let writes = target.borrow().writes;
+    fail_preview(&mut rig, generation);
+    let c = &mut rig.controller;
+    let receipt = c.gui_dictation_receipt().unwrap();
+    assert_eq!(c.failed_preview(), Some((generation, PREVIEW)));
+    assert!(!c.copy_failed_preview(generation, "stale", |_| panic!("stale text")));
+    assert!(!c.copy_failed_preview(generation, PREVIEW, |_| false));
+    let mut copied = Vec::new();
+    assert!(c.copy_failed_preview(generation, PREVIEW, |text| {
+        copied.push(text.to_owned());
+        true
+    }));
+    assert_eq!(copied, [PREVIEW]);
+    assert_eq!(c.gui_dictation_receipt().unwrap(), receipt);
+    assert_eq!(target.borrow().writes, writes);
+    assert!(c.has_unretrieved_dictation_text());
+    assert!(!c.has_latest_result());
+    assert!(!c.has_recent_dictations());
+    assert!(c.raw_transcript.is_none());
+
+    let (next, _) = rig.begin(true, false);
+    assert!(rig.controller.transcript.is_empty());
+    assert!(rig.controller.failed_preview().is_none());
+    rig.controller
+        .update_dictation_partial(next, PREVIEW.into());
+    fail_preview(&mut rig, next);
+    let c = &mut rig.controller;
+    assert_eq!(c.failed_preview(), Some((next, PREVIEW)));
+    assert!(!c.copy_failed_preview(generation, PREVIEW, |_| panic!("stale generation")));
+    c.cancel();
+    assert!(c.failed_preview().is_none());
+}
+
+#[test]
+fn failed_preview_expires_on_retry_even_if_the_same_text_is_still_visible() {
+    let mut rig = SyntheticDictations::new();
+    let (generation, _) = rig.begin(true, false);
+    let recording = tempfile::tempdir().unwrap();
+    let storage = crate::storage::Storage::at(
+        recording
+            .path()
+            .canonicalize()
+            .unwrap()
+            .join(crate::storage::NAMESPACE),
+    );
+    rig.controller.recording = Some(Arc::new(storage.create_recording().unwrap()));
+    rig.controller
+        .update_dictation_partial(generation, "preview".into());
+    fail_preview(&mut rig, generation);
+    let c = &mut rig.controller;
+    assert_eq!(c.failed_preview(), Some((generation, "preview")));
+    let (jobs, queued) = mpsc::sync_channel(1);
+    c.worker.as_mut().unwrap().jobs = jobs;
+    c.retry();
+    let retry = queued.try_recv().unwrap();
+    assert_eq!(c.transcript, "preview");
+    assert!(c.failed_preview().is_none());
+    assert!(!c.copy_failed_preview(generation, "preview", |_| panic!("stale preview")));
+    let next = retry.generation;
+    drop(retry);
+    fail_preview(&mut rig, next);
+    assert!(rig.controller.failed_preview().is_none());
+    assert!(!rig.controller.has_recent_dictations());
+}
+
+#[test]
+fn failed_preview_excludes_blank_capture_failure_and_empty_final() {
+    let mut rig = SyntheticDictations::new();
+    let (generation, _) = rig.begin(true, false);
+    rig.controller
+        .update_dictation_partial(generation, " \n ".into());
+    fail_preview(&mut rig, generation);
+    let c = &mut rig.controller;
+    assert!(c.failed_preview().is_none());
+    c.transcript = "preview".into();
+    c.gui_receipt.as_mut().unwrap().block_reason = Some(BlockReason::CaptureFailed);
+    assert!(c.failed_preview().is_none());
+
+    let mut rig = SyntheticDictations::new();
+    let (generation, _) = rig.begin(true, false);
+    rig.controller
+        .update_dictation_partial(generation, "preview".into());
+    rig.finish(generation, "");
+    assert!(rig.controller.transcript.is_empty());
+    assert!(rig.controller.failed_preview().is_none());
+}
+
+#[cfg(test)]
 pub(in crate::controller) fn verify_update_result_protection() {
     update_waits_for_confirmed_delivery_and_the_exact_saved_result();
     update_protects_uncertain_unsaved_and_cleared_results();
