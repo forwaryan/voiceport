@@ -48,6 +48,8 @@ struct State {
     class_error: Option<i32>,
     hid_input: [u32; 4],
     return_on_read: Option<(&'static str, usize)>,
+    stop_on_read: bool,
+    stop_at: Option<Instant>,
     terminal_round: usize,
     empty_paragraph_echo: bool,
     move_focus_on_paragraph_read: Option<usize>,
@@ -114,6 +116,8 @@ impl Fixture {
                 class_error: None,
                 hid_input: [0; 4],
                 return_on_read: None,
+                stop_on_read: false,
+                stop_at: None,
                 terminal_round: 1,
                 empty_paragraph_echo: false,
                 move_focus_on_paragraph_read: None,
@@ -130,6 +134,14 @@ impl Fixture {
             });
         });
         Self
+    }
+
+    pub(crate) fn stop_during_ax_read(&self) {
+        STATE.with_borrow_mut(|slot| slot.as_mut().unwrap().stop_on_read = true);
+    }
+
+    pub(crate) fn stop_press_time(&self) -> Instant {
+        STATE.with_borrow(|slot| slot.as_ref().unwrap().stop_at.unwrap())
     }
 
     pub(crate) fn observe_stop(&self) {
@@ -457,6 +469,11 @@ impl State {
 pub(super) fn attribute(element: CFTypeRef, name: &str) -> Option<Result<OwnedCf, i32>> {
     STATE.with_borrow_mut(|slot| {
         let state = slot.as_mut()?;
+        if state.stop_on_read && name == "AXIdentifier" {
+            state.stop_on_read = false;
+            state.stop_at = Some(Instant::now());
+            state.hid_input[2] += 1;
+        }
         if let Some((key, remaining)) = &mut state.return_on_read
             && name == *key
         {

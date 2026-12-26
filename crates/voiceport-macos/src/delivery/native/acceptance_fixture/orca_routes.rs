@@ -407,7 +407,107 @@ impl Fixture {
         );
     }
 
+    fn verify_stop_during_read() {
+        for case in [
+            "matched",
+            "carbon-only",
+            "no-press",
+            "stale-press",
+            "late-press",
+            "unmatched",
+            "click",
+            "edit",
+            "focus",
+            "extra-key",
+            "extra-click",
+            "final",
+        ] {
+            let fixture = Self::orca_terminal_without_echo();
+            if case == "edit" {
+                STATE.with_borrow_mut(|s| s.as_mut().unwrap().echo = true);
+            }
+            let mut delivery = Delivery::new();
+            let chord = crate::shortcut::Shortcut::DEFAULT.stop_chord();
+            delivery.set_stop_shortcut(Some(chord));
+            delivery.begin().unwrap();
+            let origin = Instant::now();
+            fixture.stop_during_ax_read();
+            delivery.poll();
+            let at = fixture.stop_press_time();
+            let activity = input_activity().unwrap();
+            if case != "carbon-only" {
+                let event = OwnedCf::new(unsafe {
+                    CGEventCreateKeyboardEvent(ptr::null(), chord.key_code, true)
+                })
+                .unwrap();
+                let flags = if case == "unmatched" {
+                    0
+                } else {
+                    chord.modifiers
+                };
+                unsafe { CGEventSetFlags(event.0, flags) };
+                activity.observe(&appkit_event(&event), MonitorScope::Global);
+                assert_eq!(activity.first.get().is_some(), case == "unmatched");
+            }
+            match case {
+                "click" => fixture.observe_local_click(),
+                "edit" => fixture.edit(
+                    "用户草稿",
+                    TextRange {
+                        location: 4,
+                        length: 0,
+                    },
+                ),
+                "focus" => fixture.change_focus(),
+                "extra-key" => STATE.with_borrow_mut(|s| s.as_mut().unwrap().hid_input[2] += 1),
+                "extra-click" => STATE.with_borrow_mut(|s| s.as_mut().unwrap().hid_input[0] += 1),
+                _ => {}
+            }
+            match case {
+                "no-press" => {
+                    delivery.poll();
+                }
+                "stale-press" => delivery.confirm_shortcut_stop(origin),
+                "late-press" => delivery.confirm_shortcut_stop(Instant::now()),
+                _ => delivery.confirm_shortcut_stop(at),
+            }
+            if case == "final" {
+                fixture.stop_during_ax_read();
+            }
+            delivery.deliver("终稿", true);
+            delivery.poll();
+            delivery.deliver("重复", true);
+            delivery.poll();
+            let (text, posts, _) = fixture.readback();
+            let expected = usize::from(matches!(case, "matched" | "carbon-only"));
+            assert_eq!(posts, expected, "{case}");
+            assert_eq!(delivery.receipt().submitted_operations, expected, "{case}");
+            assert_eq!(delivery.receipt().confirmed_operations, 0);
+            assert_eq!(
+                text,
+                if expected == 1 {
+                    "终稿"
+                } else if case == "edit" {
+                    "用户草稿"
+                } else {
+                    ""
+                },
+                "{case}"
+            );
+            if expected == 0 {
+                assert!(delivery.trace_observation().guard.is_some(), "{case}");
+            }
+            println!(
+                "phase=idle_ax case={case} edge_us={} elapsed_us={} posts={posts} guard={:?}",
+                at.duration_since(origin).as_micros(),
+                origin.elapsed().as_micros(),
+                delivery.trace_observation().guard
+            );
+        }
+    }
+
     pub(crate) fn compare_xterm_shortcut() {
+        Self::verify_stop_during_read();
         let baseline = false;
         let sample = "中 English🙂";
         for (units, text) in [

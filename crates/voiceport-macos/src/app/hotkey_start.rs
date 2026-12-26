@@ -64,19 +64,21 @@ impl Delegate {
         // A Toggle cancellation must run before either a foreground retry or
         // an already queued permission success can start the microphone.
         let pending = self.ivars().pending_hotkey.borrow().is_some();
-        let preparing = self
+        // A toggle received during a synchronous terminal check must be
+        // consumed before the next idle check resolves its pending input.
+        let before_delivery = self
             .ivars()
             .controller
             .borrow()
             .as_ref()
-            .is_some_and(|c| c.state.phase == Phase::Permissions);
-        if pending || preparing {
+            .is_some_and(Controller::poll_toggle_before_delivery);
+        if pending || before_delivery {
             self.poll_toggle_shortcut();
             if let Some(press) = self.ivars().pending_hotkey.take() {
                 self.route_hotkey(press, false, false);
             }
         }
-        pending || preparing
+        pending || before_delivery
     }
 
     fn active_shortcut_stroke(&self) -> Option<Stroke> {
@@ -270,7 +272,7 @@ impl Delegate {
                     if c.state.phase == Phase::Permissions && !c.opening_microphone() {
                         c.cancel();
                     } else {
-                        c.stop_with_source(StopSource::ShortcutToggle);
+                        c.stop_from_toggle(event.binding.as_ref().map(|_| event.at));
                     }
                     self.sync_space_stop(c);
                 }

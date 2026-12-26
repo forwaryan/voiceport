@@ -52,7 +52,7 @@ case "$mode" in
     lost-reply) exit 2 ;;
     mismatched-reply) runtime=wrong ;;
 esac
-case "$mode" in accepted|mismatched-reply|cancel-write) state=accepted ;; *) state=$mode ;; esac
+case "$mode" in accepted|delayed-bind|mismatched-reply|cancel-write) state=accepted ;; *) state=$mode ;; esac
 printf '{"ok":true,"_meta":{"runtimeId":"%s"},"result":{"state":"%s"}}\n' "$runtime" "$state"
 "#;
 
@@ -109,6 +109,9 @@ fn begin(menu: bool, cli: orca_draft::Cli) -> (Fixture, Delivery) {
     let fixture = Fixture::orca_terminal_without_echo();
     orca_draft::FIXTURE_CLI.set(Some(cli));
     let mut delivery = Delivery::new();
+    if !menu {
+        delivery.set_stop_shortcut(Some(crate::shortcut::Shortcut::DEFAULT.stop_chord()));
+    }
     let mut original = crate::delivery::OriginalApplication::default();
     let app = model::ApplicationTarget {
         pid: pid().unwrap(),
@@ -157,6 +160,57 @@ fn finish_text(delivery: &mut Delivery, text: &str) {
 
 impl Fixture {
     pub(crate) fn verify_guarded_draft() {
+        for case in [
+            "before-poll",
+            "after-poll",
+            "extra-key",
+            "click",
+            "not-stopped",
+        ] {
+            let endpoint = Endpoint::new("delayed-bind", true);
+            let (fixture, mut delivery) = begin(false, endpoint.cli());
+            until(|| endpoint.calls() == "bind\n");
+            let at = Instant::now();
+            STATE.with_borrow_mut(|slot| {
+                let state = slot.as_mut().unwrap();
+                state.hid_input[2] += if case == "extra-key" { 2 } else { 1 };
+                if case == "click" {
+                    state.hid_input[0] += 1;
+                }
+            });
+            if case != "before-poll" {
+                delivery.poll();
+            }
+            if case != "not-stopped" {
+                delivery.confirm_shortcut_stop(at);
+            }
+            fs::write(endpoint.root().join("release"), b"").unwrap();
+            finish(&mut delivery);
+            let accepted = matches!(case, "before-poll" | "after-poll");
+            assert_eq!(
+                delivery.receipt().submitted_operations,
+                usize::from(accepted),
+                "{case}"
+            );
+            assert_eq!(fixture.readback().1, 0);
+            assert_eq!(
+                endpoint.calls().lines().count(),
+                1 + usize::from(accepted),
+                "{case}"
+            );
+            if accepted {
+                assert_eq!(
+                    fs::read(endpoint.root().join("body")).unwrap(),
+                    SAMPLE.as_bytes()
+                );
+            } else {
+                assert_eq!(
+                    delivery.trace_observation().guard,
+                    Some(DeliveryGuard::UserInput)
+                );
+            }
+            println!("phase=binding case={case} accepted={accepted}");
+        }
         for (mode, expected, write, quartz) in [
             ("accepted", DeliveryState::Submitted, true, false),
             ("refused", DeliveryState::NotSent, true, false),
