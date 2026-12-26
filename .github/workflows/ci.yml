@@ -111,19 +111,20 @@ jobs:
           CARGO_NET_OFFLINE: 'true'
         run: cargo build --workspace --release --locked
 
-      - name: Check weak Translation links in the app and CLI
+      - name: Check weak Translation and FoundationModels links in the app and CLI
         if: steps.scope.outputs.full != 'false'
         run: |
           python3 -I - <<'PY'
           import subprocess
           for binary in ('voiceport-macos', 'voiceport-rs', 'voiceport'):
               output = subprocess.check_output(['otool', '-l', 'target/release/' + binary], text=True)
-              links = [cmd for cmd in output.split('Load command ') if '/Translation.framework/' in cmd]
-              if len(links) != 1 or 'cmd LC_LOAD_WEAK_DYLIB' not in links[0]:
-                  raise SystemExit(f'{binary}: expected weak Translation link, got {links}')
+              for framework in ('Translation', 'FoundationModels'):
+                  links = [cmd for cmd in output.split('Load command ') if f'/{framework}.framework/' in cmd]
+                  if len(links) != 1 or 'cmd LC_LOAD_WEAK_DYLIB' not in links[0]:
+                      raise SystemExit(f'{binary}: expected weak {framework} link, got {links}')
+                  print(f'{binary}: {framework} LC_LOAD_WEAK_DYLIB')
               if '@rpath/libswift_' in output and 'path /usr/lib/swift ' not in output:
                   raise SystemExit(f'{binary}: missing Swift runtime search path')
-              print(f'{binary}: Translation LC_LOAD_WEAK_DYLIB')
           PY
 
       - name: Run full offline checks in parallel

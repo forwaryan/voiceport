@@ -61,7 +61,7 @@ pub(crate) fn availability() -> Result<(), RewriteError> {
     status(code)
 }
 
-pub(crate) fn start(original: &str, instruction: &str) -> Result<RewriteJob, RewriteError> {
+fn checked_instruction<'a>(original: &str, instruction: &'a str) -> Result<&'a str, RewriteError> {
     let instruction = instruction.trim();
     if original.trim().is_empty() || instruction.is_empty() {
         return Err(RewriteError::InvalidInput);
@@ -69,13 +69,21 @@ pub(crate) fn start(original: &str, instruction: &str) -> Result<RewriteJob, Rew
     if original.len() > MAX_ORIGINAL_BYTES || instruction.len() > MAX_INSTRUCTION_BYTES {
         return Err(RewriteError::TooLong);
     }
+    Ok(instruction)
+}
+
+pub(crate) fn start(original: &str, instruction: &str) -> Result<RewriteJob, RewriteError> {
+    let instruction = checked_instruction(original, instruction)?;
     #[cfg(voiceport_swift)]
     {
         let handle = native::Handle::start(original, instruction)?;
         Ok(RewriteJob::new(original, move || handle.poll()))
     }
     #[cfg(not(voiceport_swift))]
-    Err(RewriteError::Unsupported)
+    {
+        let _ = instruction;
+        Err(RewriteError::Unsupported)
+    }
 }
 
 type Poll = Box<dyn FnMut() -> Option<Result<String, RewriteError>>>;
@@ -104,7 +112,12 @@ impl RewriteJob {
         let result = if self.started.elapsed() >= LIMIT {
             Err(RewriteError::Timeout)
         } else {
-            poll()?
+            let result = poll()?;
+            if self.started.elapsed() >= LIMIT {
+                Err(RewriteError::Timeout)
+            } else {
+                result
+            }
         };
         // Dropping the closure releases the native task, including on timeout.
         self.poll = None;
@@ -243,6 +256,18 @@ mod tests {
                 Some(RewriteError::TooLong)
             );
         }
+    }
+
+    #[test]
+    fn instruction_limit_counts_utf8_bytes_after_trimming() {
+        let exact = format!("{}a", "中".repeat(341));
+        assert_eq!(exact.len(), MAX_INSTRUCTION_BYTES);
+        let padded = format!("\u{3000}{exact} \n");
+        assert_eq!(checked_instruction("原文", &padded), Ok(exact.as_str()));
+        assert_eq!(
+            checked_instruction("原文", &(exact + "a")),
+            Err(RewriteError::TooLong)
+        );
     }
 
     #[test]

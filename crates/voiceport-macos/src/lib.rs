@@ -57,6 +57,8 @@ pub mod plugins;
 #[cfg(target_os = "macos")]
 mod proxy;
 #[cfg(target_os = "macos")]
+mod selection_rewrite;
+#[cfg(target_os = "macos")]
 mod shortcut;
 #[cfg(target_os = "macos")]
 mod shortcut_recorder;
