@@ -24,6 +24,8 @@ mod file_acl;
 #[cfg(target_os = "macos")]
 mod file_transcript;
 #[cfg(target_os = "macos")]
+mod failed_recording_playback;
+#[cfg(target_os = "macos")]
 mod text_processing;
 #[cfg(target_os = "macos")]
 pub use file_transcript::FileTranscript;
