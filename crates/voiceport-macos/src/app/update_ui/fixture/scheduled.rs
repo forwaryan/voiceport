@@ -116,9 +116,16 @@ pub(super) fn verify(mtm: MainThreadMarker) {
     };
     refresh(wake + HOUR, Err("合成网络故障。"));
     assert!(prompt.isHidden());
-    owner.update_tick_at(wake + HOUR + Duration::from_secs(1));
+    let failed = owner.update_snapshot();
+    assert_eq!(failed["last_check_state"], "failed");
+    assert_eq!(failed["latest_version_stale"], true);
+    owner.update_tick_at(wake + 2 * HOUR - Duration::from_secs(1));
     assert!(checks.try_recv().is_err());
     refresh(wake + 2 * HOUR, Ok(release(NEWER, false)));
+    let recovered = owner.update_snapshot();
+    assert_eq!(recovered["last_check_state"], "incompatible");
+    assert_eq!(recovered["latest_version_stale"], false);
+    assert_ne!(recovered["trace"]["trace_id"], failed["trace"]["trace_id"]);
     assert!(prompt.isHidden());
     refresh(
         wake + 3 * HOUR,

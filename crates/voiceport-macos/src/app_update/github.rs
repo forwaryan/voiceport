@@ -80,15 +80,18 @@ fn update_proxy() -> Option<String> {
     crate::proxy::system_https_proxy()
 }
 
-fn public_client() -> std::result::Result<reqwest::ClientBuilder, PublicError> {
+fn public_client(
+    proxy: Option<String>,
+    bypass: Option<reqwest::NoProxy>,
+) -> std::result::Result<reqwest::ClientBuilder, PublicError> {
     let mut builder = Client::builder()
         .https_only(true)
         .referer(false)
         .user_agent("VoicePort-Updater")
         .connect_timeout(Duration::from_secs(10));
-    if let Some(proxy) = update_proxy() {
+    if let Some(proxy) = proxy {
         let proxy = reqwest::Proxy::https(proxy).map_err(|_| PublicError::Transport)?;
-        builder = builder.proxy(proxy.no_proxy(reqwest::NoProxy::from_env()));
+        builder = builder.proxy(proxy.no_proxy(bypass));
     }
     Ok(builder)
 }
@@ -279,7 +282,13 @@ fn github_client(home: &Path) -> Option<PathBuf> {
     ])
 }
 
-fn github(gh: &Path, home: &Path, endpoint: &str, media_type: &str) -> Command {
+fn github(
+    gh: &Path,
+    home: &Path,
+    endpoint: &str,
+    media_type: &str,
+    proxy: Option<String>,
+) -> Command {
     let mut command = Command::new(gh);
     // The CLI manages its saved GitHub login. Do not inherit shell tokens,
     // inspect credentials, run a shell, or let the release specify a host.
@@ -301,7 +310,7 @@ fn github(gh: &Path, home: &Path, endpoint: &str, media_type: &str) -> Command {
             "--header",
             media_type,
         ]);
-    if let Some(proxy) = update_proxy() {
+    if let Some(proxy) = proxy {
         command.env("HTTPS_PROXY", proxy);
         if let Some(bypass) = std::env::var_os("NO_PROXY").or_else(|| std::env::var_os("no_proxy"))
         {
@@ -360,7 +369,13 @@ fn latest_with(
     };
     let gh = find_cli(home).ok_or_else(|| CheckError::lookup(unavailable.0, unavailable.1))?;
     let bytes = bounded_output(
-        &mut github(&gh, home, LATEST, "Accept: application/vnd.github+json"),
+        &mut github(
+            &gh,
+            home,
+            LATEST,
+            "Accept: application/vnd.github+json",
+            update_proxy(),
+        ),
         MAX_METADATA,
         REQUEST_TIMEOUT,
     )
@@ -398,18 +413,37 @@ fn latest_with(
     Ok((bytes, Source::Cli(gh)))
 }
 
+async fn public_metadata(
+    client: &Client,
+    url: &str,
+    deadline: Duration,
+) -> std::result::Result<Vec<u8>, PublicError> {
+    // Keep both attempts inside the original lookup budget and use the same
+    // client. A failed response is discarded before starting a fresh GET.
+    tokio::time::timeout(deadline, async {
+        match get(client, url, MAX_METADATA, None).await {
+            Err(PublicError::Connection | PublicError::TimedOut) => {
+                get(client, url, MAX_METADATA, None).await
+            }
+            result => result,
+        }
+    })
+    .await
+    .unwrap_or(Err(PublicError::Deadline))
+}
+
 pub(super) fn latest(home: &Path) -> CheckResult<(Vec<u8>, Source)> {
     let response = public_runtime().and_then(|runtime| {
-        let client = public_client()?
+        let client = public_client(update_proxy(), reqwest::NoProxy::from_env())?
             .redirect(Policy::none())
-            .timeout(REQUEST_TIMEOUT)
+            .retry(reqwest::retry::never())
+            .read_timeout(Duration::from_secs(20))
             .build()
             .map_err(|_| PublicError::Connection)?;
-        runtime.block_on(get(
+        runtime.block_on(public_metadata(
             &client,
             &format!("https://api.github.com/{LATEST}"),
-            MAX_METADATA,
-            None,
+            REQUEST_TIMEOUT,
         ))
     });
     latest_with(home, response, github_client)
@@ -422,7 +456,7 @@ fn asset_endpoint(id: u64) -> String {
 fn public_archive(update: &Update, progress: &DownloadProgress) -> Result<Vec<u8>> {
     public_runtime()
         .and_then(|runtime| {
-            let client = public_client()?
+            let client = public_client(update_proxy(), reqwest::NoProxy::from_env())?
                 .redirect(Policy::custom(|attempt| {
                     if allowed_asset_redirect(attempt.url(), attempt.previous().len()) {
                         attempt.follow()
@@ -548,6 +582,7 @@ pub(super) fn download(
                 home,
                 &asset_endpoint(update.id),
                 "Accept: application/octet-stream",
+                update_proxy(),
             ),
             update.bytes,
             progress,

@@ -352,7 +352,7 @@ async fn recovery_does_not_retry_a_rejected_tls_handshake() {
     });
     let progress = DownloadProgress::default();
     progress.set_total(Some(8));
-    let client = public_client()
+    let client = public_client(None, None)
         .unwrap()
         .no_proxy()
         .retry(reqwest::retry::never())
@@ -902,6 +902,120 @@ fn gh_reports_stdout_with_asset_size_and_requires_a_successful_exit() {
     assert!(last.rate(Instant::now()).is_some_and(|rate| rate > 0.0));
     assert!(!last.verifying);
     println!("synthetic gh: 2 → 8 B, 25 → 99%, nonzero exit blocked verification");
+}
+
+#[tokio::test]
+async fn public_requests_use_https_connect_and_never_retry_proxy_rejection() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy = format!("http://{}", listener.local_addr().unwrap());
+    let client = public_client(Some(proxy), None).unwrap().build().unwrap();
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut stream = tokio::io::BufReader::new(stream);
+        let mut line = String::new();
+        stream.read_line(&mut line).await.unwrap();
+        assert_eq!(line.trim_end(), "CONNECT api.github.com:443 HTTP/1.1");
+        stream
+            .get_mut()
+            .write_all(b"HTTP/1.1 403 Forbidden\r\n\r\n")
+            .await
+            .unwrap();
+        listener
+    });
+    let result = public_metadata(
+        &client,
+        "https://api.github.com/releases/latest",
+        Duration::from_secs(2),
+    )
+    .await;
+    assert_eq!(result, Err(PublicError::Transport));
+    let listener = server.await.unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(20), listener.accept())
+            .await
+            .is_err()
+    );
+}
+
+#[test]
+fn gh_receives_only_the_configured_proxy_and_minimal_environment() {
+    let proxy = "http://127.0.0.1:12345";
+    let command = github(
+        Path::new("/gh"),
+        Path::new("/home"),
+        LATEST,
+        "Accept: application/vnd.github+json",
+        Some(proxy.into()),
+    );
+    let env: std::collections::HashMap<_, _> = command.get_envs().collect();
+    assert_eq!(
+        env[std::ffi::OsStr::new("HTTPS_PROXY")],
+        Some(std::ffi::OsStr::new(proxy))
+    );
+    for key in [
+        "GH_TOKEN",
+        "GITHUB_TOKEN",
+        "ALL_PROXY",
+        "VOICEPORT_HTTPS_PROXY",
+    ] {
+        assert!(!env.contains_key(std::ffi::OsStr::new(key)));
+    }
+}
+
+#[tokio::test]
+async fn metadata_retries_only_transient_errors_within_one_deadline() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let client = Client::builder()
+        .no_proxy()
+        .retry(reqwest::retry::never())
+        .read_timeout(Duration::from_millis(100))
+        .build()
+        .unwrap();
+    let success = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+    let limited = "HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\n\r\n";
+    let partial = "HTTP/1.1 200 OK\r\nContent-Length: 8\r\n\r\nold";
+    for (replies, budget, expected) in [
+        (vec![partial, success], 1000, Ok(b"{}".to_vec())),
+        (vec![partial, partial], 1000, Err(PublicError::TimedOut)),
+        (vec![partial, partial], 150, Err(PublicError::Deadline)),
+        (vec![limited], 1000, Err(PublicError::RateLimited)),
+        (
+            vec!["HTTP/1.1 200 OK\r\nContent-Length: bad\r\n\r\n"],
+            1000,
+            Err(PublicError::Response),
+        ),
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/latest", listener.local_addr().unwrap());
+        let count = replies.len();
+        let server = tokio::spawn(async move {
+            let mut held = Vec::new();
+            for reply in replies {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut stream = tokio::io::BufReader::new(stream);
+                let mut line = String::new();
+                stream.read_line(&mut line).await.unwrap();
+                assert_eq!(line.trim_end(), "GET /latest HTTP/1.1");
+                stream.get_mut().write_all(reply.as_bytes()).await.unwrap();
+                held.push(stream);
+            }
+            (listener, held)
+        });
+        let result = public_metadata(&client, &url, Duration::from_millis(budget)).await;
+        assert_eq!(result, expected, "expected {count} requests");
+        let (listener, _held) = tokio::time::timeout(Duration::from_secs(1), server)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), listener.accept())
+                .await
+                .is_err()
+        );
+    }
 }
 
 #[test]
