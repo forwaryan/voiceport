@@ -103,6 +103,7 @@ impl Recovery {
     }
 }
 
+#[derive(Clone, Copy)]
 pub(super) struct Snapshot<'a> {
     pub(super) attempt: Option<ResultDetails<'a>>,
     pub(super) retained: Option<ResultDetails<'a>>,
@@ -1137,18 +1138,23 @@ impl Page {
         }
     }
 
-    pub(super) fn copy(&self, write: impl FnOnce(TranscriptOrigin, &str) -> bool) {
-        let Some(origin) = self.origin.get().filter(|_| self.copy.isEnabled()) else {
-            return;
-        };
+    pub(super) fn preview_generation(&self) -> Option<u64> {
+        self.origin
+            .get()
+            .filter(|origin| !origin.final_text)
+            .map(|origin| origin.generation)
+    }
+
+    pub(super) fn copy(&self, write: impl FnOnce(&str) -> bool) -> Option<(u64, String)> {
+        let origin = self.origin.get().filter(|_| self.copy.isEnabled())?;
         let text = self.result.string().to_string();
         if text.trim().is_empty() {
             set_label(&self.feedback, "当前副本没有可复制的文字。");
-            return;
+            return None;
         }
-        if !write(origin, &text) {
+        if !write(&text) {
             set_label(&self.feedback, "复制失败，请选择文字后手动复制。");
-            return;
+            return None;
         }
         let feedback = if !origin.final_text {
             "已复制失败预览，原输入框可能已有部分文字。"
@@ -1158,5 +1164,6 @@ impl Page {
             "原文已复制。"
         };
         set_label(&self.feedback, feedback);
+        origin.final_text.then_some((origin.generation, text))
     }
 }

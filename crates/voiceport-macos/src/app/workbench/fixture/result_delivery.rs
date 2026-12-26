@@ -348,7 +348,7 @@ fn check_copy_and_focus(
     assert_eq!(*page.result.string(), *draft);
     assert_eq!(page.copy.title().to_string(), "复制上一轮副本");
     let mut copies = Vec::new();
-    page.copy(|_, text| {
+    page.copy(|text| {
         copies.push(text.to_owned());
         true
     });

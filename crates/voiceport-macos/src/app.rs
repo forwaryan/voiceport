@@ -424,18 +424,13 @@ define_class!(
         fn copy_dictation_result(&self, _sender: Option<&AnyObject>) {
             if let Some(page) = self.ivars().dictation_result.get() {
                 self.with_controller(|c| {
-                    page.copy(|origin, text| {
-                        if !origin.final_text {
-                            return c.copy_failed_preview(origin.generation, text, |preview| {
-                                self.copy_dictation_text(preview)
-                            });
-                        }
-                        let copied = self.copy_dictation_text(text);
-                        if copied {
-                            c.record_final_copy(origin.generation, text);
-                        }
-                        copied
-                    });
+                    if let Some(generation) = page.preview_generation() {
+                        page.copy(|text| c.copy_failed_preview(generation, text, |preview| {
+                            self.copy_dictation_text(preview)
+                        }));
+                    } else if let Some((generation, text)) = page.copy(|text| self.copy_dictation_text(text)) {
+                        c.record_final_copy(generation, &text);
+                    }
                 });
             }
         }
