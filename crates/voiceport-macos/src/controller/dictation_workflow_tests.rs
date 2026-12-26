@@ -99,7 +99,8 @@ fn app_rules_gui_start_freezes_scene_or_global_output_only() {
         (false, true, Some(&editor), ORIGINAL, None),
     ] {
         let mut c = Controller::new();
-        c.workflows.rules = parse_rules("vp → VoicePort\n[com.example.Editor]\nvp → EditorPort").unwrap();
+        c.workflows.rules =
+            parse_rules("vp → VoicePort\n[com.example.Editor]\nvp → EditorPort").unwrap();
         c.workflows.dictionary_enabled = true;
         c.workflows.output_rules.normalize_newlines = true;
         c.workflows
