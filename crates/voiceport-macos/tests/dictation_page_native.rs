@@ -179,6 +179,7 @@ fn main() {
                     shortcut: "Fixture shortcut · 按住说话，松开转写",
                     activity,
                 },
+                false,
                 trace_id,
             )
         };
@@ -328,6 +329,57 @@ fn main() {
         assert!(!page.edit.isEnabled() && !page.copy.isEnabled());
         page.copy(|_| panic!("preview must not enter final-copy action"));
 
+        let failure = GuiDictationReceipt {
+            transcription: TranscriptionState::Failed,
+            block_reason: Some(DictationBlockReason::TranscriptionFailed),
+            ..receipt.clone()
+        };
+        let preview = Snapshot {
+            attempt: Some(ResultDetails {
+                receipt: &failure,
+                ..attempt
+            }),
+            retained: None,
+            active_generation: failure.generation,
+            origin: Some(TranscriptOrigin {
+                generation: failure.generation,
+                final_text: false,
+                incomplete: false,
+            }),
+            original: &original,
+            raw_available: false,
+            can_open_raw: false,
+            shortcut: "",
+            activity,
+        };
+        page.refresh_with_traces(preview, true, trace_id);
+        assert_eq!(page.preview_generation(), Some(failure.generation));
+        assert!(page.copy.isEnabled() && !page.edit.isEnabled());
+        assert_eq!(page.copy.title().to_string(), "复制失败预览");
+        assert_eq!(
+            NSAccessibility::accessibilityLabel(&*page.copy)
+                .unwrap()
+                .to_string(),
+            "复制失败预览"
+        );
+        assert_eq!(
+            page.result.accessibilityLabel().unwrap().to_string(),
+            "失败预览（非最终文字）（只读）"
+        );
+        let copied = Cell::new(false);
+        assert!(
+            page.copy(|text| {
+                assert_eq!(text, original);
+                copied.set(true);
+                true
+            })
+            .is_none()
+        );
+        assert!(copied.get());
+        page.refresh_with_traces(preview, false, trace_id);
+        assert!(!page.copy.isEnabled());
+        page.copy(|_| panic!("stale preview"));
+
         let show = |attempt: Option<ResultDetails<'_>>,
                     retained: Option<ResultDetails<'_>>,
                     generation: Option<u64>,
@@ -348,6 +400,7 @@ fn main() {
                     shortcut: "",
                     activity,
                 },
+                false,
                 trace_id,
             );
         };
