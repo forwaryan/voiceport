@@ -1129,6 +1129,7 @@ impl Fixture {
                     field: OrcaField::Editor,
                     terminal_window: None,
                     monitor: Some(monitor),
+                    selection_binding: None,
                     acceptance: None,
                     pending: None,
                     _main_only: std::marker::PhantomData,

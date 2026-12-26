@@ -168,17 +168,17 @@ pub(super) fn copy(text: &str, pasteboard: impl FnOnce() -> Retained<NSPasteboar
 }
 
 fn check_input_access() -> Result<(), Failure> {
+    #[cfg(test)]
+    if acceptance_fixture::active() {
+        return Ok(());
+    }
     if !main_thread() {
         return Err(Failure::MainThread);
     }
-    #[cfg(test)]
-    let fixture = acceptance_fixture::active();
-    #[cfg(not(test))]
-    let fixture = false;
-    if !fixture && !trusted() {
+    if !trusted() {
         return Err(Failure::Accessibility);
     }
-    if !fixture && secure_input() {
+    if secure_input() {
         return Err(Failure::SecureInput);
     }
     Ok(())
@@ -994,6 +994,7 @@ fn captured_target(
         // All targets are monitored before the first snapshot. Reuse the
         // preparation monitor without restarting it or losing invalidation.
         monitor: Some(monitor),
+        selection_binding: None,
         acceptance: None,
         pending: None,
         _main_only: std::marker::PhantomData,
@@ -1422,7 +1423,34 @@ impl Target for KeyboardTarget {
     }
 }
 
+// Selection replacement requires an exact, directly writable AX range. Never
+// use the keyboard, clipboard or whole-field fallback used by dictation.
+pub(super) fn capture_selection(controls: super::MenuInput) -> Result<Box<dyn Target>, Failure> {
+    check_input_access()?;
+    let (pid, bundle) = frontmost()?;
+    if bundle.is_empty() {
+        return Err(Failure::Application);
+    }
+    let monitor = UserMonitor::start(None, Some(controls))?;
+    let launch = acceptance_target::application_launch(pid, &bundle)?;
+    let window = application_window(pid)?;
+    let element = focused(pid, None, Some(&window))?;
+    Ok(Box::new(NativeTarget {
+        pid,
+        bundle,
+        element,
+        field: OrcaField::Editor,
+        terminal_window: None,
+        monitor: Some(monitor),
+        selection_binding: Some((window, launch)),
+        acceptance: None,
+        pending: None,
+        _main_only: std::marker::PhantomData,
+    }))
+}
+
 struct NativeTarget {
+    selection_binding: Option<(OwnedCf, f64)>,
     pid: libc::pid_t,
     bundle: String,
     element: OwnedCf,
@@ -1579,6 +1607,27 @@ impl NativeTarget {
             Err(status) => (status, None),
         };
         enabled_result(status, enabled)?;
+        if let Some((window, launch)) = &self.selection_binding {
+            let owner = attribute(self.element.0, "AXWindow").map_err(|_| Failure::Focus)?;
+            let current = application_window(self.pid)?;
+            if acceptance_target::application_launch(self.pid, &self.bundle)? != *launch
+                || unsafe { CFEqual(window.0, current.0) == 0 || CFEqual(window.0, owner.0) == 0 }
+            {
+                return Err(Failure::FocusElementChanged);
+            }
+            if clipboard::optional_boolean(&self.element, "AXEditable")? == Some(false)
+                || keyboard_pacing(
+                    &self.bundle,
+                    &role,
+                    false,
+                    focus::web_content(&self.element)?,
+                )
+                .is_some()
+                || !settable(self.element.0, "AXSelectedText")?
+            {
+                return Err(Failure::Writable);
+            }
+        }
         if !settable(self.element.0, "AXSelectedTextRange")? {
             return Err(Failure::Writable);
         }
@@ -1617,6 +1666,12 @@ fn selection_range(value: &OwnedCf) -> Result<TextRange, Failure> {
 }
 
 impl NativeTarget {
+    fn current_range(&self) -> Result<TextRange, Failure> {
+        let value =
+            attribute(self.element.0, "AXSelectedTextRange").map_err(|_| Failure::Selection)?;
+        selection_range(&value)
+    }
+
     // AX reads text and range independently. The caller must check that they
     // form a valid pair before using the snapshot for any write.
     fn raw_snapshot(&self) -> Result<Snapshot, Failure> {
@@ -1632,9 +1687,7 @@ impl NativeTarget {
             .ok()
             .and_then(|v| v.string(model::MAX_FIELD))
             .ok_or(Failure::Content)?;
-        let value =
-            attribute(self.element.0, "AXSelectedTextRange").map_err(|_| Failure::Selection)?;
-        let selection = selection_range(&value)?;
+        let selection = self.current_range()?;
         if let Some(pin) = self.shortcut() {
             pin.check_selection(selection)?;
         }
@@ -1646,7 +1699,17 @@ impl NativeTarget {
 
     fn snapshot(&self) -> Result<Snapshot, Failure> {
         let snapshot = self.raw_snapshot()?;
-        model::byte_range(&snapshot.text, snapshot.selection).ok_or(Failure::Selection)?;
+        let bytes =
+            model::byte_range(&snapshot.text, snapshot.selection).ok_or(Failure::Selection)?;
+        if self.selection_binding.is_some() && !bytes.is_empty() {
+            let selected = attribute(self.element.0, "AXSelectedText")
+                .ok()
+                .and_then(|value| value.string(model::MAX_TEXT))
+                .ok_or(Failure::Selection)?;
+            if selected != snapshot.text[bytes] {
+                return Err(Failure::Ownership);
+            }
+        }
         Ok(snapshot)
     }
 }
@@ -1683,6 +1746,9 @@ impl Target for NativeTarget {
         };
         let deadline = Instant::now() + READBACK_TIMEOUT;
         let selected_text = settable(self.element.0, "AXSelectedText").map_err(BeforeWrite)?;
+        if self.selection_binding.is_some() && (!selected_text || expected.selection != range) {
+            return Err(BeforeWrite(Failure::Writable));
+        }
         if !selected_text && !settable(self.element.0, "AXValue").map_err(BeforeWrite)? {
             return Err(BeforeWrite(Failure::Writable));
         }
@@ -1717,6 +1783,15 @@ impl Target for NativeTarget {
         let value = CFString::new(replacement);
         if self.read().map_err(BeforeWrite)? != *expected {
             return Err(BeforeWrite(Failure::Ownership));
+        }
+        if self.selection_binding.is_some() {
+            // AXSelectedText can be identical at another offset. Recheck identity
+            // and the exact range after reading it, immediately before the setter.
+            self.validate().map_err(BeforeWrite)?;
+            let current = self.current_range().map_err(BeforeWrite)?;
+            if current != range {
+                return Err(BeforeWrite(Failure::Ownership));
+            }
         }
         set(self.element.0, attribute, value.as_CFTypeRef()).map_err(Uncertain)?;
         if let Some(pin) = self.shortcut() {
@@ -1767,6 +1842,9 @@ impl Target for NativeTarget {
                     CFString::new(text).as_CFTypeRef(),
                 )?;
                 pending.step = WriteStep::Text { before: current };
+            }
+            ConfirmationAction::SetCaret if self.selection_binding.is_some() => {
+                return Err(Failure::Ownership);
             }
             ConfirmationAction::SetCaret => {
                 let selection = Self::selection_value(pending.next.selection)?;
@@ -2388,9 +2466,6 @@ impl UserMonitor {
         stop_shortcut: Option<model::StopShortcut>,
         menu: Option<super::MenuInput>,
     ) -> Result<Self, Failure> {
-        if !main_thread() {
-            return Err(Failure::MainThread);
-        }
         let activity = Rc::new(InputActivity {
             stop_shortcut,
             menu,
@@ -2405,6 +2480,9 @@ impl UserMonitor {
                 handles: None,
                 activity,
             });
+        }
+        if !main_thread() {
+            return Err(Failure::MainThread);
         }
         let mask = user_input_event_mask();
         let global_activity = activity.clone();
