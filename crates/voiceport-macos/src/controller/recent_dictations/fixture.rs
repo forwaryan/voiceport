@@ -287,36 +287,11 @@ impl SyntheticDictations {
 
     pub(crate) fn retry_after_confirmed_preview(&mut self, final_text: &str) {
         let (original, target) = self.begin_in_application("com.example.VoicePortRetry", true);
-        self.retry_preview(original, target, final_text);
-    }
-
-    pub(super) fn retry_preview(
-        &mut self,
-        original: u64,
-        target: Rc<RefCell<ReceiverState>>,
-        final_text: &str,
-    ) {
         self.controller
             .update_dictation_partial(original, "Synthetic preview".into());
         assert_eq!(target.borrow().writes, 1);
 
-        let folder = tempfile::tempdir().unwrap();
-        let storage = crate::storage::Storage::at(
-            folder
-                .path()
-                .canonicalize()
-                .unwrap()
-                .join(crate::storage::NAMESPACE),
-        );
-        self.controller.recording = Some(Arc::new(storage.create_recording().unwrap()));
-        self.completions
-            .send(Completion {
-                generation: original,
-                elapsed: None,
-                result: Err(Failure::from("synthetic ASR failure".to_owned())),
-            })
-            .unwrap();
-        self.poll();
+        self.fail_recording(original);
         assert_eq!(self.controller.state.phase, Phase::Failed);
         assert_eq!(
             self.controller
@@ -338,6 +313,26 @@ impl SyntheticDictations {
         self.controller.worker.as_mut().unwrap().jobs = original_sender;
         self.finish(generation, final_text);
         assert_eq!(target.borrow().writes, 1);
+    }
+
+    pub(super) fn fail_recording(&mut self, generation: u64) {
+        let folder = tempfile::tempdir().unwrap();
+        let storage = crate::storage::Storage::at(
+            folder
+                .path()
+                .canonicalize()
+                .unwrap()
+                .join(crate::storage::NAMESPACE),
+        );
+        self.controller.recording = Some(Arc::new(storage.create_recording().unwrap()));
+        self.completions
+            .send(Completion {
+                generation,
+                elapsed: None,
+                result: Err(Failure::from("synthetic ASR failure".to_owned())),
+            })
+            .unwrap();
+        self.poll();
     }
 
     pub(crate) fn finish_at(&mut self, generation: u64, text: &str, timestamp_ms: u64) {

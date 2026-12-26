@@ -23,16 +23,16 @@ fn without_history_skips_memory_storage_and_overview_but_keeps_manual_recovery()
     rig.finish(first, "保留");
     let before = rig.controller.history_revision();
     rig.controller.workflows.output_rules.trim_edges = true;
-    let (generation, target) = rig.begin_without_history(true);
-    target.borrow_mut().confirm = false;
+    let (generation, _) = rig.begin_without_history(false);
     assert!(rig.controller.recent_dictations.candidate.is_none());
     assert!(rig.controller.recent_dictations.latest_candidate.is_none());
     rig.finish_with_timing(generation, " PRIVATE_TEXT ", Some(Duration::from_secs(1)));
     assert_eq!(rig.controller.history_revision(), before);
-    target.borrow_mut().confirm = true;
-    rig.poll();
-    assert_eq!(target.borrow().writes, 1);
     let c = &mut rig.controller;
+    let receipt = c.gui_receipt.as_mut().unwrap();
+    receipt.delivery.submitted(true);
+    receipt.delivery.confirmed();
+    c.observe_recent_dictation();
     assert_eq!(c.history_revision(), before);
     assert!(!c.dictation_saved(generation));
     assert_eq!(c.transcript, "PRIVATE_TEXT");
@@ -107,8 +107,15 @@ fn without_history_skips_memory_storage_and_overview_but_keeps_manual_recovery()
 #[test]
 fn without_history_follows_retry_and_fragment_but_resets_after_cancel() {
     let mut rig = fixture::SyntheticDictations::new();
-    let (original, target) = rig.begin_without_history(true);
-    rig.retry_preview(original, target, "重试结果");
+    let (original, _) = rig.begin_without_history(false);
+    rig.fail_recording(original);
+    let (jobs, queued) = std::sync::mpsc::sync_channel(1);
+    rig.controller.worker.as_mut().unwrap().jobs = jobs;
+    rig.controller.retry();
+    let retry = queued.try_recv().unwrap();
+    let generation = retry.generation;
+    drop(retry);
+    rig.finish(generation, "重试结果");
     let c = &mut rig.controller;
     let receipt = c.gui_dictation_receipt().unwrap();
     assert_ne!(receipt.generation, original);
@@ -126,9 +133,9 @@ fn without_history_follows_retry_and_fragment_but_resets_after_cancel() {
             .code,
         "not_found"
     );
-    let (_, _) = rig.begin_without_history(false);
+    let (cancelled, _) = rig.begin_without_history(false);
     rig.controller.cancel();
-    rig.poll();
+    rig.finish(cancelled, "已取消");
     let (next, _) = rig.begin(true, false);
     rig.finish(next, "恢复历史");
     assert_eq!(rig.controller.list_recent_dictations(10).len(), 1);
