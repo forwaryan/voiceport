@@ -705,7 +705,8 @@ impl Delegate {
             || self.ivars().permission_rx.borrow().is_some()
             || self.ivars().editing_shortcut.get()
             || self.ivars().managing_models.get()
-            || self.ivars().managing_sources.replace(true)
+            || self.ivars().managing_sources.get()
+            || !self.try_lock_settings(&self.ivars().managing_sources)
         {
             return;
         }

@@ -2,7 +2,29 @@
 use super::*;
 use crate::shortcut::{Shortcut, ShortcutMode};
 
+// A settings lock hides playback controls. Release the player before making
+// the lock visible, without changing the failed attempt or its recording.
+pub(super) fn acquire_settings_lock(c: &mut Controller, lock: &Cell<bool>) {
+    c.stop_playback();
+    lock.set(true);
+}
+
+fn try_lock_settings(slot: &RefCell<Option<Controller>>, lock: &Cell<bool>) -> bool {
+    let Ok(mut slot) = slot.try_borrow_mut() else {
+        return false;
+    };
+    let Some(c) = slot.as_mut() else {
+        return false;
+    };
+    acquire_settings_lock(c, lock);
+    true
+}
+
 impl Delegate {
+    pub(super) fn try_lock_settings(&self, lock: &Cell<bool>) -> bool {
+        try_lock_settings(&self.ivars().controller, lock)
+    }
+
     pub(super) fn settings_locked(&self) -> bool {
         self.ivars().managing_sources.get()
             || self.ivars().managing_models.get()
@@ -82,7 +104,9 @@ impl Delegate {
     }
 
     fn record_shortcut(&self) -> Option<Shortcut> {
-        self.ivars().editing_shortcut.set(true);
+        if !self.try_lock_settings(&self.ivars().editing_shortcut) {
+            return None;
+        }
         // Drop both registration and queue: neither a captured key nor
         // an event queued before the editor can later start dictation.
         self.ivars().hotkey.borrow_mut().take();
@@ -162,5 +186,51 @@ impl Delegate {
         self.install_repaste_shortcut();
         self.refresh();
         outcome
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::controller::recent_dictations::fixture::playing_failed_gui_recording;
+
+    #[test]
+    fn failed_recording_playback_stops_on_foreground_and_background_settings_locks() {
+        for foreground in [true, false] {
+            let (_folder, controller, player) = playing_failed_gui_recording();
+            let slot = RefCell::new(Some(controller));
+            let lock = Cell::new(false);
+            let receipt = slot
+                .borrow()
+                .as_ref()
+                .unwrap()
+                .gui_dictation_receipt()
+                .unwrap();
+            assert!(slot.borrow().as_ref().unwrap().is_playing_recording());
+            if foreground {
+                let held = slot.borrow();
+                assert!(!try_lock_settings(&slot, &lock));
+                assert!(!lock.get() && player.stops.get() == 0);
+                drop(held);
+                assert!(try_lock_settings(&slot, &lock));
+            } else {
+                let mut held = slot.borrow_mut();
+                acquire_settings_lock(held.as_mut().unwrap(), &lock);
+            }
+            assert!(lock.get());
+            assert_eq!(player.stops.get(), 1);
+            assert_eq!(std::rc::Rc::strong_count(&player), 1);
+            let mut held = slot.borrow_mut();
+            let c = held.as_mut().unwrap();
+            assert!(!c.is_playing_recording() && !c.playback_failed());
+            assert_eq!(c.gui_dictation_receipt().unwrap(), receipt);
+            lock.set(false);
+            c.poll();
+            assert!(!c.is_playing_recording());
+            let (generation, recording) = c.gui_failed_recording().unwrap();
+            assert_eq!(generation, receipt.generation);
+            assert_eq!(std::sync::Arc::strong_count(recording), 1);
+            assert!(recording.path().exists() && c.gui_retry_offer().is_some());
+        }
     }
 }

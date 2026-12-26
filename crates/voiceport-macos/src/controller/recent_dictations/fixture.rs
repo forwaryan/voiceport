@@ -560,6 +560,26 @@ fn failed_gui_recording(rig: &mut SyntheticDictations, gui: bool) -> (tempfile::
     (folder, generation)
 }
 
+#[cfg(test)]
+pub(crate) fn playing_failed_gui_recording() -> (
+    tempfile::TempDir,
+    Controller,
+    Rc<crate::failed_recording_playback::tests::Fake>,
+) {
+    use crate::failed_recording_playback::tests::{Fake, start};
+    let mut rig = SyntheticDictations::new();
+    let (folder, generation) = failed_gui_recording(&mut rig, true);
+    let c = &mut rig.controller;
+    let fake = Rc::new(Fake::default());
+    start(
+        &mut c.playback,
+        generation,
+        c.recording.as_ref().unwrap(),
+        &fake,
+    );
+    (folder, rig.controller, fake)
+}
+
 #[test]
 fn failed_recording_playback_stops_before_release_retry_and_replacement() {
     use crate::failed_recording_playback::tests::{Fake, start};

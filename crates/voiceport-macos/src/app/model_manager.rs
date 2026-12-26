@@ -808,11 +808,11 @@ fn model_size(bytes: u64) -> String {
 }
 
 pub(super) fn show(owner: &Delegate) -> Result<(), String> {
-    let manager = build(
-        owner,
-        Paths::system()?,
-        crate::local_models::orca_model_root(),
-    );
+    let paths = Paths::system()?;
+    if !owner.try_lock_settings(&owner.ivars().managing_models) {
+        return Err("当前无法打开模型管理，请稍后重试。".into());
+    }
+    let manager = build(owner, paths, crate::local_models::orca_model_root());
     manager.window().center();
     manager.bring_forward();
     Ok(())
@@ -855,7 +855,6 @@ fn build(owner: &Delegate, paths: Paths, orca_root: Option<PathBuf>) -> Retained
     });
     let manager: Retained<Manager> = unsafe { msg_send![super(manager), init] };
     presentation::build(&manager, owner);
-    owner.ivars().managing_models.set(true);
     *owner.ivars().model_manager.borrow_mut() = Some(manager.clone());
     manager
 }
@@ -875,6 +874,7 @@ pub(super) fn click_installed_model_fixture(owner: &Delegate, paths: Paths, id: 
             .entries
             .push(crate::local_models::local_entry(id, model))
     });
+    assert!(owner.try_lock_settings(&owner.ivars().managing_models));
     let manager = build(owner, paths, None);
     manager.refresh_for(RefreshReason::Open);
     let button = manager
