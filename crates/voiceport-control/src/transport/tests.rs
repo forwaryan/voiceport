@@ -22,6 +22,44 @@ fn next(server: &Server) -> Pending {
     }
 }
 #[test]
+fn oversized_dictation_results_round_trip_across_frames() {
+    use crate::result_parts;
+    use serde_json::json;
+
+    let (_temp, path) = socket();
+    let server = Server::bind(&path).unwrap();
+    for text in ["中".repeat(100_000), "\0".repeat(46_000)] {
+        let data = json!({"operation":"test-id", "state":"ready", "text":text,
+            "empty":false, "incomplete":true, "delivery":"none"});
+        let result = Response::ok(data.clone());
+        assert!(serde_json::to_vec(&result).unwrap().len() > MAX_FRAME);
+        let address = path.clone();
+        let client = std::thread::spawn(move || {
+            result_parts::read("test-id".into(), |action| call(&address, action))
+        });
+        let first = next(&server);
+        assert!(
+            matches!(&first.request.action, Action::Result { operation } if operation == "test-id")
+        );
+        first.respond(Response::ok(data.clone()));
+        let mut received = 0;
+        while received < text.len() {
+            let request = next(&server);
+            let Action::ResultPart { operation, offset } = &request.request.action else {
+                panic!("Expected result part request");
+            };
+            assert_eq!(operation, "test-id");
+            assert_eq!(*offset, received);
+            let reply = result_parts::part(&result, *offset);
+            assert!(serde_json::to_vec(&reply).unwrap().len() <= MAX_FRAME);
+            received += reply.data["text"].as_str().unwrap().len();
+            request.respond(reply);
+        }
+        assert_eq!(client.join().unwrap().unwrap().data, data);
+    }
+}
+
+#[test]
 fn actual_same_uid_round_trip_and_owned_socket_cleanup() {
     let (_temp, path) = socket();
     let server = Server::bind(&path).unwrap();
