@@ -1645,7 +1645,6 @@ dependencies = [
  "block2",
  "core-foundation",
  "core-graphics",
- "hyper-util",
  "libc",
  "objc2",
  "objc2-app-kit",

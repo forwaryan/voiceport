@@ -942,25 +942,68 @@ async fn public_requests_use_https_connect_and_never_retry_proxy_rejection() {
 }
 
 fn test_proxy(address: impl Into<String>) -> UpdateProxy {
-    UpdateProxy {
-        address: address.into(),
-        bypass: String::new(),
-        excluded: Vec::new(),
-    }
+    UpdateProxy::new(address.into(), Vec::new(), "")
 }
 
 #[tokio::test]
 async fn system_exceptions_and_no_proxy_apply_per_host_without_bypassing_the_api() {
-    use tokio::io::AsyncReadExt;
     use tokio::net::TcpListener;
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    let proxy = UpdateProxy {
-        address: format!("http://{address}"),
-        bypass: "objects.githubusercontent.com".into(),
-        excluded: vec!["github.com", "release-assets.githubusercontent.com"],
-    };
+    let proxy = UpdateProxy::new(
+        format!("http://{address}"),
+        vec!["github.com", "release-assets.githubusercontent.com"],
+        "objects.githubusercontent.com:443",
+    );
+    assert_routes(
+        &listener,
+        proxy,
+        "release-assets.githubusercontent.com,objects.githubusercontent.com",
+        &["github.com", ASSET_HOSTS[0], ASSET_HOSTS[1]],
+    )
+    .await;
+    for (rules, cli, direct) in [
+        (
+            "api.github.com:443",
+            "api.github.com",
+            &["api.github.com"][..],
+        ),
+        ("api.github.com:80", "", &[]),
+        (
+            " .GITHUB.COM, unrelated.test ",
+            "api.github.com",
+            &["api.github.com"],
+        ),
+        (
+            "github.com",
+            "api.github.com",
+            &["api.github.com", "github.com"],
+        ),
+        (
+            "*.githubusercontent.com:443",
+            "release-assets.githubusercontent.com,objects.githubusercontent.com",
+            &ASSET_HOSTS,
+        ),
+        (
+            "*",
+            "api.github.com,release-assets.githubusercontent.com,objects.githubusercontent.com",
+            &UPDATE_HOSTS,
+        ),
+        ("", "", &[]),
+    ] {
+        let proxy = UpdateProxy::new(format!("http://{address}"), Vec::new(), rules);
+        assert_routes(&listener, proxy, cli, direct).await;
+    }
+}
+
+async fn assert_routes(
+    listener: &tokio::net::TcpListener,
+    proxy: UpdateProxy,
+    cli: &str,
+    direct: &[&str],
+) {
+    use tokio::io::AsyncReadExt;
     let command = github(
         Path::new("/gh"),
         Path::new("/home"),
@@ -972,14 +1015,9 @@ async fn system_exceptions_and_no_proxy_apply_per_host_without_bypassing_the_api
     let bypass = command
         .get_envs()
         .find(|(key, _)| *key == "NO_PROXY")
-        .unwrap()
-        .1
-        .unwrap();
-    assert_eq!(
-        bypass,
-        "objects.githubusercontent.com,release-assets.githubusercontent.com"
-    );
-
+        .and_then(|(_, value)| value);
+    assert_eq!(bypass, (!cli.is_empty()).then(|| std::ffi::OsStr::new(cli)));
+    let address = listener.local_addr().unwrap();
     let mut builder = public_client(Some(proxy)).unwrap();
     for host in UPDATE_HOSTS {
         builder = builder.resolve(host, address);
@@ -991,10 +1029,10 @@ async fn system_exceptions_and_no_proxy_apply_per_host_without_bypassing_the_api
             let (mut stream, _) = listener.accept().await.unwrap();
             let mut prefix = [0; 7];
             stream.read_exact(&mut prefix).await.unwrap();
-            if host == "api.github.com" {
-                assert_eq!(&prefix, b"CONNECT");
-            } else {
+            if direct.contains(&host) {
                 assert_eq!(prefix[0], 0x16, "expected direct TLS for {host}");
+            } else {
+                assert_eq!(&prefix, b"CONNECT", "expected proxy for {host}");
             }
         };
         let (result, ()) = tokio::time::timeout(Duration::from_secs(3), async {
@@ -1003,6 +1041,24 @@ async fn system_exceptions_and_no_proxy_apply_per_host_without_bypassing_the_api
         .await
         .unwrap();
         assert!(result.is_err());
+    }
+}
+
+#[test]
+fn bypass_prefers_nonempty_uppercase_and_falls_back_to_lowercase() {
+    for (upper, lower, expected) in [
+        (Some("api.github.com:443"), Some("*"), "api.github.com:443"),
+        (Some(""), Some(".github.com"), ".github.com"),
+        (None, Some("*"), "*"),
+        (Some(""), Some(""), ""),
+        (None, None, ""),
+    ] {
+        let read = |key: &str| match key {
+            "NO_PROXY" => upper.map(String::from),
+            "no_proxy" => lower.map(String::from),
+            _ => panic!("unexpected variable"),
+        };
+        assert_eq!(environment_bypass(read), expected);
     }
 }
 
@@ -1169,8 +1225,11 @@ fn restricted_or_rate_limited_requests_find_home_gh_with_minimal_path() {
     assert!(find_cli(home.path()).is_none());
     fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
     for error in [PublicError::Restricted, PublicError::RateLimited] {
-        let mut proxy = test_proxy("http://proxy.test:9000");
-        proxy.bypass = "api.github.com".into();
+        let proxy = UpdateProxy::new(
+            "http://proxy.test:9000".into(),
+            Vec::new(),
+            "API.GITHUB.COM:443",
+        );
         let (bytes, source) = latest_with(home.path(), Some(proxy), Err(error), find_cli).unwrap();
         assert_eq!(bytes, br#"{"tag_name":"v0.3.14"}"#);
         assert!(matches!(source, Source::Cli(gh) if gh == path));

@@ -82,7 +82,6 @@ const UPDATE_HOSTS: [&str; 4] = [
 #[derive(Clone)]
 struct UpdateProxy {
     address: String,
-    bypass: String,
     excluded: Vec<&'static str>,
 }
 
@@ -91,13 +90,38 @@ fn update_proxy() -> Option<UpdateProxy> {
     let (address, excluded) = environment_proxy(|key| std::env::var_os(key))
         .map(|address| (address, Vec::new()))
         .or_else(|| crate::proxy::system_update_proxy(&UPDATE_HOSTS))?;
-    let bypass = std::env::var("NO_PROXY")
-        .or_else(|_| std::env::var("no_proxy"))
-        .unwrap_or_default();
-    Some(UpdateProxy {
-        address,
-        bypass,
-        excluded,
+    let bypass = environment_bypass(|key| std::env::var(key).ok());
+    Some(UpdateProxy::new(address, excluded, &bypass))
+}
+
+fn environment_bypass(read: impl Fn(&str) -> Option<String>) -> String {
+    ["NO_PROXY", "no_proxy"]
+        .into_iter()
+        .filter_map(read)
+        .find(|value| !value.is_empty())
+        .unwrap_or_default()
+}
+
+// All updater destinations are HTTPS on port 443. Resolve these names once
+// instead of handing the original rules to two different HTTP stacks.
+fn bypasses_host(rules: &str, host: &str) -> bool {
+    rules.split(',').any(|rule| {
+        let rule = rule.trim().to_ascii_lowercase();
+        let rule = rule.strip_suffix(":443").unwrap_or(&rule);
+        if rule == "*" {
+            return true;
+        }
+        let rule = rule
+            .strip_prefix('*')
+            .filter(|suffix| suffix.starts_with('.'))
+            .unwrap_or(rule);
+        if rule.starts_with('.') {
+            return host.ends_with(rule);
+        }
+        host == rule
+            || host
+                .strip_suffix(rule)
+                .is_some_and(|prefix| prefix.ends_with('.'))
     })
 }
 
@@ -125,25 +149,25 @@ fn public_client(
 }
 
 impl UpdateProxy {
-    fn public(self) -> std::result::Result<reqwest::Proxy, PublicError> {
-        if self.excluded.is_empty() {
-            return reqwest::Proxy::https(self.address)
-                .map(|proxy| proxy.no_proxy(reqwest::NoProxy::from_string(&self.bypass)))
-                .map_err(|_| PublicError::Transport);
-        }
-        // NO_PROXY treats a parent domain as a suffix. Preserve exact native
-        // decisions across redirects, including github.com versus api.github.com.
-        let matcher = hyper_util::client::proxy::matcher::Matcher::builder()
-            .https(self.address.as_str())
-            .no(self.bypass.as_str())
-            .build();
-        Ok(reqwest::Proxy::custom(move |url| {
-            if self.excluded.contains(&url.host_str()?) {
-                return None;
+    fn new(address: String, mut excluded: Vec<&'static str>, bypass: &str) -> Self {
+        for host in UPDATE_HOSTS {
+            if !excluded.contains(&host) && bypasses_host(bypass, host) {
+                excluded.push(host);
             }
-            matcher.intercept(&url.as_str().parse().ok()?)?;
-            Some(self.address.clone())
-        }))
+        }
+        Self { address, excluded }
+    }
+
+    fn public(self) -> std::result::Result<reqwest::Proxy, PublicError> {
+        // Only a native exact exception can exclude github.com alone. A suffix
+        // rule would also bypass api.github.com, so match the fixed hosts directly.
+        if self.excluded.contains(&"github.com") && !self.excluded.contains(&"api.github.com") {
+            return Ok(reqwest::Proxy::custom(move |url| {
+                (!self.excluded.contains(&url.host_str()?)).then(|| self.address.clone())
+            }));
+        }
+        let proxy = reqwest::Proxy::https(self.address).map_err(|_| PublicError::Transport)?;
+        Ok(proxy.no_proxy(reqwest::NoProxy::from_string(&self.excluded.join(","))))
     }
 }
 
@@ -362,8 +386,7 @@ fn github(
         ]);
     if let Some(UpdateProxy {
         address,
-        mut bypass,
-        excluded,
+        mut excluded,
     }) = proxy
     {
         // Never forward embedded credentials or silently connect directly.
@@ -386,14 +409,9 @@ fn github(
         command.env("HTTPS_PROXY", proxy);
         // gh uses the API and asset hosts. Adding github.com to Go's suffix
         // list would also bypass the API when only the web host is excluded.
-        for host in excluded.into_iter().filter(|host| *host != "github.com") {
-            if !bypass.is_empty() {
-                bypass.push(',');
-            }
-            bypass.push_str(host);
-        }
-        if !bypass.is_empty() {
-            command.env("NO_PROXY", bypass);
+        excluded.retain(|host| *host != "github.com");
+        if !excluded.is_empty() {
+            command.env("NO_PROXY", excluded.join(","));
         }
     }
     Ok(command)
