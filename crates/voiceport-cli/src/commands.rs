@@ -346,6 +346,11 @@ async fn execute(mut args: Vec<String>) -> Result<Response, Response> {
             Action::History {
                 request: voiceport_control::HistoryRequest::Show { id },
             } => product::history_show(&path, id),
+            Action::Result { operation } => {
+                voiceport_control::result_parts::read(operation, |action| {
+                    transport::call(&path, action)
+                })
+            }
             other => transport::call(&path, other),
         });
         if let Some((bundle, pid)) = expectation {

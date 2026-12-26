@@ -52,7 +52,7 @@ fn optional_text(element: &OwnedCf, key: &str) -> Result<Option<String>, Failure
     }
 }
 
-fn optional_boolean(element: &OwnedCf, key: &str) -> Result<Option<bool>, Failure> {
+pub(super) fn optional_boolean(element: &OwnedCf, key: &str) -> Result<Option<bool>, Failure> {
     match attribute(element.0, key) {
         Ok(value) => unsafe {
             if CFGetTypeID(value.0) != CFBooleanGetTypeID() {

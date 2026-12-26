@@ -47,6 +47,7 @@ mod preferences;
 mod quick_panel;
 mod recent_dictations;
 mod recording_ready_cue;
+mod selection;
 mod shortcut_editor;
 mod source_manager;
 mod source_page;
@@ -90,6 +91,7 @@ struct Ivars {
     control: RefCell<control::Control>,
     status: OnceCell<Retained<NSStatusItem>>,
     quick_panel: OnceCell<quick_panel::QuickPanel>,
+    selection: RefCell<Option<selection::Panel>>,
     first_run: OnceCell<first_run::Panel>,
     context_menu: OnceCell<Retained<NSMenu>>,
     context_menu_visible: Cell<bool>,
@@ -248,6 +250,7 @@ define_class!(
             self.ivars().space_stop.borrow_mut().take();
             self.cancel_first_run_practice("");
             self.close_quick_panel();
+            self.close_selection();
             self.close_file_sheet();
             if let Ok(mut overlay) = self.ivars().overlay.try_borrow_mut() { overlay.close(); }
             let manager = self.ivars().source_manager.borrow().clone();
@@ -265,7 +268,7 @@ define_class!(
                         c.discard_recent_dictation_candidate();
                         c.cancel();
                     }
-                    if c.busy() || !c.finish_recent_dictation_saves() {
+                    if self.selection_write_pending() || c.busy() || !c.finish_recent_dictation_saves() {
                         return NSApplicationTerminateReply::TerminateLater;
                     }
                 }
@@ -324,6 +327,10 @@ define_class!(
         fn first_run_transcribe_only_action(&self, _sender: Option<&AnyObject>) {
             self.transcribe_only_from_first_run();
         }
+        #[unsafe(method(startSelectionReplacement:))]
+        fn start_selection_action(&self, _sender: &NSMenuItem) { self.start_selection(); }
+        #[unsafe(method(selectionAction:))]
+        fn selection_action(&self, sender: &NSButton) { self.handle_selection(sender); }
         #[unsafe(method(toggle:))]
         fn toggle_action(&self, _sender: Option<&AnyObject>) {
             self.toggle_dictation(false);
@@ -334,7 +341,7 @@ define_class!(
         }
         #[unsafe(method(cancel:))]
         fn cancel_action(&self, _sender: Option<&AnyObject>) {
-            if !self.cancel_quick_handoff() && !self.cancel_shortcut_session() {
+            if !self.close_selection() && !self.cancel_quick_handoff() && !self.cancel_shortcut_session() {
                 self.with_controller(|c| {
                     c.cancel();
                     self.sync_space_stop(c);
@@ -536,6 +543,7 @@ define_class!(
                 }
                 c.use_keyboard_delivery_timer();
                 self.poll_dictation(c);
+                self.poll_selection(c);
                 self.sync_space_stop(c);
                 if c.keyboard_delivery_pending() {
                     self.ensure_keyboard_delivery_timer(c.state.generation(), false);
@@ -595,7 +603,11 @@ impl Delegate {
                     slot.as_mut()
                         .is_none_or(|c| !c.busy() && c.finish_recent_dictation_saves())
                 });
-        if stopped && !self.settings_locked() && self.ivars().cli_quit_at.get().is_none() {
+        if stopped
+            && !self.selection_write_pending()
+            && !self.settings_locked()
+            && self.ivars().cli_quit_at.get().is_none()
+        {
             self.ivars().control.borrow_mut().server.take();
             NSApplication::sharedApplication(self.mtm()).replyToApplicationShouldTerminate(true);
         }
@@ -745,6 +757,11 @@ impl Delegate {
         for (title, action, symbol) in [
             ("打开结果与设置…", sel!(showWindow:), "macwindow"),
             ("开始听写", sel!(toggle:), "mic"),
+            (
+                "选区语音替换…",
+                sel!(startSelectionReplacement:),
+                "text.cursor",
+            ),
             ("复制最近听写", sel!(copyText:), "doc.on.doc"),
         ] {
             let item = self.menu_item(title, action, "");

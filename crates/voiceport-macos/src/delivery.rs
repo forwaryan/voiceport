@@ -13,6 +13,8 @@ pub(crate) use native::acceptance_fixture::{
 #[doc(hidden)]
 pub mod model;
 mod native;
+mod selection;
+pub(crate) use selection::Selection;
 mod trace;
 #[doc(hidden)]
 pub use native::overlay_focus::ShortcutFocus;

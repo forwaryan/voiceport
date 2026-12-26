@@ -389,6 +389,7 @@ pub(super) fn isolated_recovery_regression(mtm: MainThreadMarker) {
         sel!(showWindow:),
         sel!(toggle:),
         sel!(copyText:),
+        sel!(startSelectionReplacement:),
         sel!(toggleDictationOverlay:),
         sel!(updateVoicePort:),
         sel!(terminate:),
