@@ -1857,33 +1857,40 @@ mod tests {
             let whole = capture_comparison(rate, channels, rate);
             let split = capture_comparison(rate, channels, 1024);
             let expected = super::super::OUTPUT_RATE as usize;
-            let mut peak_delta = 0.0_f32;
-            for (&a, &b) in whole.iter().zip(&split) {
-                peak_delta = peak_delta.max((a - b).abs());
-            }
-            eprintln!(
-                "{rate} Hz x {channels}: whole={} split={} peak delta={peak_delta}",
-                whole.len(),
-                split.len()
-            );
             assert_eq!(whole.len(), expected);
             assert_eq!(split.len(), expected);
-            for (index, window) in split.chunks_exact(240).enumerate() {
-                let error = window
-                    .iter()
-                    .enumerate()
-                    .map(|(i, sample)| {
-                        let reference =
-                            comparison_sample((index * 240 + i) as f64 / expected as f64);
-                        (sample - reference).powi(2)
-                    })
-                    .sum::<f32>();
-                let rms = (error / window.len() as f32).sqrt();
+            // Use 10 ms windows so a missing onset or tail cannot be hidden by
+            // a whole-recording average. AAC is lossy, so compare RMS errors.
+            let mut errors = Vec::new();
+            let mut max_delta = 0.0_f32;
+            for (index, (a, b)) in whole
+                .chunks_exact(240)
+                .zip(split.chunks_exact(240))
+                .enumerate()
+            {
+                let mut error = 0.0;
+                let mut delta = 0.0;
+                for (i, (&a, &b)) in a.iter().zip(b).enumerate() {
+                    let reference = comparison_sample((index * 240 + i) as f64 / expected as f64);
+                    error += (b - reference).powi(2);
+                    delta += (b - a).powi(2);
+                }
+                let rms = (error / 240.0).sqrt();
+                let difference = (delta / 240.0).sqrt();
                 assert!(
-                    rms < 0.08,
-                    "{rate} Hz x {channels}, window {index}: RMS error {rms}"
+                    rms < 0.08 && difference < 0.08,
+                    "{rate} Hz x {channels}, window {index}: RMS error {rms}, difference {difference}"
                 );
+                errors.push(rms);
+                max_delta = max_delta.max(difference);
             }
+            eprintln!(
+                "{rate} Hz x {channels}: {} frames, RMS first={} last={} max={} max_delta={max_delta}",
+                split.len(),
+                errors[0],
+                errors.last().unwrap(),
+                errors.iter().copied().fold(0.0, f32::max)
+            );
         }
     }
 
