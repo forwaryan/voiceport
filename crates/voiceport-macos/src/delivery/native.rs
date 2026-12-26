@@ -1947,7 +1947,7 @@ impl TerminalTarget for OrcaTerminal {
             return;
         }
         let now = terminal_focus::HidInput::sample();
-        let interval = self.pending_key.or_else(|| match &self.draft {
+        let interval = self.pending_key.or(match &self.draft {
             OrcaDraft::Binding(_, start) => Some((*start, now)),
             _ => None,
         });
