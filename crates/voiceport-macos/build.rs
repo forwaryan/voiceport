@@ -85,7 +85,7 @@ fn main() {
 
 fn build_swift(out: &std::path::Path, arch: &str) {
     let sdk = Command::new("/usr/bin/xcrun")
-        .args(["--sdk", "macosx", "--show-sdk-version"])
+        .arg("--show-sdk-version")
         .output()
         .expect("macOS SDK version");
     assert!(sdk.status.success(), "cannot determine macOS SDK version");
@@ -104,8 +104,6 @@ fn build_swift(out: &std::path::Path, arch: &str) {
     assert!(
         Command::new("/usr/bin/xcrun")
             .args([
-                "--sdk",
-                "macosx",
                 "swiftc",
                 "-parse-as-library",
                 "-emit-object",
@@ -114,14 +112,9 @@ fn build_swift(out: &std::path::Path, arch: &str) {
                 "-target"
             ])
             .arg(format!("{arch}-apple-macosx13.0"))
-            .args([
-                "-Xfrontend",
-                "-disable-autolink-framework",
-                "-Xfrontend",
-                "Translation",
-                "src/local_runtime/translation.swift",
-                "-o"
-            ])
+            // Swift's framework autolink must also reach binaries consuming our rlib.
+            // The deployment target predates Translation, so ld weak-links it there.
+            .args(["src/local_runtime/translation.swift", "-o"])
             .arg(&object)
             .status()
             .expect("Swift compiler")
@@ -137,6 +130,8 @@ fn build_swift(out: &std::path::Path, arch: &str) {
             .success()
     );
     println!("cargo:rustc-cfg=voiceport_swift");
+    println!("cargo:swift=1");
     println!("cargo:rustc-link-lib=static=voiceport_swift");
     println!("cargo:rustc-link-arg=-Wl,-weak_framework,Translation");
+    println!("cargo:rustc-link-arg=-Wl,-rpath,/usr/lib/swift");
 }

@@ -22,11 +22,14 @@ pub(super) fn preview(
 pub(super) struct Job {
     receiver: Receiver<ResultText>,
     #[cfg(voiceport_swift)]
-    task: *mut std::ffi::c_void,
+    _task: Option<native::Task>,
 }
 
 impl Job {
-    pub(super) fn poll(&self) -> Option<ResultText> {
+    pub(super) fn poll(&self, expired: bool) -> Option<ResultText> {
+        if expired {
+            return Some(Err("翻译超时，已取消。请关闭后重新开始。"));
+        }
         match self.receiver.try_recv() {
             Ok(result) => Some(result),
             Err(TryRecvError::Empty) => None,
@@ -84,12 +87,27 @@ mod native {
                 finish,
             )
         };
-        Job { receiver, task }
+        Job {
+            receiver,
+            _task: Some(Task(task)),
+        }
     }
 
-    impl Drop for Job {
+    #[test]
+    fn selection_translation_callback_distinguishes_missing_languages_and_failure() {
+        for (status, expected) in [(1, MISSING), (2, FAILED), (0, FAILED)] {
+            let (sender, receiver) = mpsc::channel::<ResultText>();
+            let context = Box::into_raw(Box::new(sender)) as usize;
+            unsafe { finish(context, status, std::ptr::null(), 0) };
+            assert_eq!(receiver.try_recv().unwrap(), Err(expected));
+        }
+    }
+
+    pub(super) struct Task(*mut c_void);
+
+    impl Drop for Task {
         fn drop(&mut self) {
-            unsafe { voiceport_translation_cancel(self.task) }
+            unsafe { voiceport_translation_cancel(self.0) }
         }
     }
 }
@@ -107,4 +125,113 @@ pub(super) fn start(_: &str, _: bool) -> Job {
     let (sender, receiver) = std::sync::mpsc::channel();
     let _ = sender.send(Err(UNAVAILABLE));
     Job { receiver }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        controller::recent_dictations::fixture::{ReceiverState, SyntheticTarget},
+        delivery::{
+            Selection,
+            model::{Snapshot, TextRange},
+        },
+    };
+    use std::{cell::RefCell, rc::Rc, sync::mpsc};
+
+    fn editor() -> (Selection, Rc<RefCell<ReceiverState>>) {
+        let state = Rc::new(RefCell::new(ReceiverState {
+            snapshot: Snapshot {
+                text: "左🙂开会右".into(),
+                selection: TextRange {
+                    location: 3,
+                    length: 2,
+                },
+            },
+            writes: 0,
+            confirm: true,
+            failure: None,
+        }));
+        let selection =
+            Selection::capture_target(Box::new(SyntheticTarget(state.clone()))).unwrap();
+        (selection, state)
+    }
+
+    #[test]
+    fn selection_translation_requires_a_valid_preview_and_explicit_confirmation() {
+        let (mut selection, state) = editor();
+        assert_eq!(selection.original(), "开会");
+        preview(&mut selection, Ok("Meeting".into())).unwrap();
+        assert_eq!(state.borrow().writes, 0);
+        assert!(selection.copy(|text| text == "Meeting"));
+        assert_eq!(state.borrow().writes, 0);
+        assert!(preview(&mut selection, Ok("Late".into())).is_err());
+        selection.confirm().unwrap();
+        assert!(selection.poll().unwrap());
+        assert!(selection.confirm().is_err());
+        assert_eq!(state.borrow().snapshot.text, "左🙂Meeting右");
+        assert_eq!(state.borrow().writes, 1);
+    }
+
+    #[test]
+    fn selection_translation_rejects_changed_target_and_keeps_copy() {
+        let (mut selection, state) = editor();
+        preview(&mut selection, Ok("Meeting".into())).unwrap();
+        state.borrow_mut().snapshot.selection.location = 0;
+        assert!(selection.confirm().is_err());
+        assert_eq!(state.borrow().writes, 0);
+        assert!(selection.copy(|text| text == "Meeting"));
+    }
+
+    #[test]
+    fn selection_translation_failure_and_invalid_output_cannot_write_or_copy() {
+        for result in [
+            Err(UNAVAILABLE),
+            Err(FAILED),
+            Ok(" ".into()),
+            Ok("开会".into()),
+            Ok("a\nb".into()),
+            Ok("x".repeat(100_001)),
+        ] {
+            let (mut selection, state) = editor();
+            assert!(preview(&mut selection, result).is_err());
+            assert!(!selection.copy(|_| unreachable!()));
+            assert!(selection.confirm().is_err());
+            assert_eq!(state.borrow().writes, 0);
+        }
+    }
+
+    fn job() -> (Job, mpsc::Sender<ResultText>) {
+        let (sender, receiver) = mpsc::channel();
+        (
+            Job {
+                receiver,
+                #[cfg(voiceport_swift)]
+                _task: None,
+            },
+            sender,
+        )
+    }
+
+    #[test]
+    fn selection_translation_cancel_and_expiry_isolate_late_results() {
+        let (old, late) = job();
+        let (current, sender) = job();
+        assert!(old.poll(false).is_none());
+        drop(old);
+        assert!(late.send(Ok("Cancelled".into())).is_err());
+        assert!(current.poll(false).is_none());
+        sender.send(Ok("Expired".into())).unwrap();
+        let (mut selection, state) = editor();
+        assert!(preview(&mut selection, current.poll(true).unwrap()).is_err());
+        assert!(selection.result().is_none());
+        assert_eq!(state.borrow().writes, 0);
+    }
+
+    #[cfg(not(voiceport_swift))]
+    #[test]
+    fn selection_translation_old_sdk_is_unavailable() {
+        assert!(!available());
+        assert_eq!(start("text", true).poll(false), Some(Err(UNAVAILABLE)));
+    }
 }

@@ -144,11 +144,7 @@ impl Panel {
         match &self.work {
             Work::Finished | Work::ChoosingLanguage => return true,
             Work::Translating(job) => {
-                let result = if now.duration_since(self.started) >= LIMIT {
-                    Err("翻译超时，已取消。请关闭后重新开始。")
-                } else if let Some(result) = job.poll() {
-                    result
-                } else {
+                let Some(result) = job.poll(now.duration_since(self.started) >= LIMIT) else {
                     return true;
                 };
                 match translation::preview(&mut self.selection, result) {
