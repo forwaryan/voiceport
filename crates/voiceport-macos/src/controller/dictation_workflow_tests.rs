@@ -134,6 +134,39 @@ fn dictation_workflow_frozen_gui_profile_preserves_original_and_keeps_cli_litera
 }
 
 #[test]
+fn dictation_workflow_whitespace_preserves_asr_until_explicitly_trimmed() {
+    use crate::dictation_output::StopPhrase;
+
+    let raw = " \n";
+    for stop_phrase in [None, Some(StopPhrase::Chinese)] {
+        for trim_edges in [false, true] {
+            let mut c = Controller::new();
+            c.workflows.output_rules.stop_phrase = stop_phrase;
+            c.workflows.output_rules.trim_edges = trim_edges;
+            let (generation, _) = c
+                .prepare_start_with(StartProfile::gui(None), false, |_| unreachable!())
+                .unwrap();
+            c.capture_started(generation, false, None, None);
+            assert!(c.state.transcribe());
+            complete_with_processing(
+                &mut c,
+                generation,
+                raw,
+                Some(Err("unexpected upload".into())),
+            );
+            assert_eq!(c.transcript, if trim_edges { "" } else { raw });
+            assert!(c.visible_transcript.is_none());
+            assert!(!c.has_unretrieved_raw_transcript());
+            assert!(c.gui_result_context.text_issue.is_none());
+            assert_eq!(
+                c.gui_dictation_receipt().unwrap().transcription,
+                TranscriptionState::Empty
+            );
+        }
+    }
+}
+
+#[test]
 fn dictation_workflow_stop_phrase_only_has_no_retrievable_raw_text() {
     use crate::dictation_output::StopPhrase;
 

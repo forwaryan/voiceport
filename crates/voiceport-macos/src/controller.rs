@@ -2858,7 +2858,9 @@ impl Controller {
         self.copied_final_generation = None;
         self.copied_raw_generation = None;
         let body = processed.as_deref().unwrap_or(&text);
-        if body.trim().is_empty() {
+        // Only a truly empty body clears the original. Whitespace still follows
+        // the frozen formatting rules, while delivery checks for visible text.
+        if body.is_empty() {
             self.transcript.clear();
             self.raw_transcript = None;
             return;
