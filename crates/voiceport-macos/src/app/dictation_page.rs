@@ -909,7 +909,7 @@ impl Page {
         self.edit.setEnabled(can_edit);
         self.copy.setEnabled(is_final || failed_preview);
         let raw_visible =
-            s.raw_available && (!has_text || (is_final && !incomplete && current_round));
+            s.raw_available && (!has_text || (is_final && !incomplete && text_receipt.is_some()));
         self.raw_original.setHidden(!raw_visible);
         self.raw_original.setEnabled(raw_visible && s.can_open_raw);
         self.disclosure
