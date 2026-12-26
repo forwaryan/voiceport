@@ -18,6 +18,7 @@ pub use product::{
     UpdateRequest,
 };
 pub mod readiness;
+pub mod result_parts;
 pub mod trace;
 
 pub const VERSION: u32 = 1;
@@ -111,6 +112,10 @@ pub enum Action {
     },
     Result {
         operation: String,
+    },
+    ResultPart {
+        operation: String,
+        offset: usize,
     },
     Capabilities,
     UpdateCheck,
