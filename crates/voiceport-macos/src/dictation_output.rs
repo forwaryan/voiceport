@@ -96,6 +96,21 @@ impl OutputPipeline {
         }
     }
 
+    // Keep the raw ASR in Completion. Only allocate a local body when the tail changed.
+    pub(crate) fn prepare_text(
+        &self,
+        raw: &str,
+        process: impl FnOnce(&str) -> Option<Result<String, String>>,
+    ) -> Option<Result<String, String>> {
+        let body = self.without_stop_phrase(raw);
+        if !body.trim().is_empty()
+            && let Some(result) = process(body)
+        {
+            return Some(result);
+        }
+        (body != raw).then(|| Ok(body.to_owned()))
+    }
+
     pub(crate) fn process_final<'a>(&self, original: &'a str) -> OutputStages<'a> {
         let mut stages = self.process(self.without_stop_phrase(original));
         stages.original = original;

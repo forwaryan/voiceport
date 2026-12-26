@@ -16,6 +16,15 @@ pub(in crate::app) mod app_rules;
 const APPLY: &str = "应用场景";
 
 pub(super) fn load(controller: &mut Controller, defaults: &NSUserDefaults) {
+    let key = ns_string!("dictationTextProcessingV1");
+    let saved = defaults.stringForKey(key);
+    controller.text_processing = if saved.is_none() && defaults.objectForKey(key).is_some() {
+        crate::text_processing::Policy::Invalid
+    } else {
+        crate::text_processing::Policy::load(
+            saved.as_ref().map(|value| value.to_string()).as_deref(),
+        )
+    };
     let saved = defaults.stringForKey(ns_string!("dictationWorkflowsV1"));
     match Workflows::load(saved.as_ref().map(|value| value.to_string()).as_deref()) {
         Ok(preferences) => controller.workflows = preferences,
@@ -321,6 +330,93 @@ impl Delegate {
         }
         iv.workflow_dialog.set(false);
         self.refresh();
+    }
+
+    pub(super) fn show_text_processing(&self) {
+        self.workflow_dialog(|| {
+            use crate::text_processing::{Policy, ENDPOINT, MODEL};
+            let current = self.ivars().controller.borrow().as_ref().unwrap().text_processing.clone();
+            let mode = match current {
+                Policy::OpenAi { .. } => "OpenAI 云端整理",
+                Policy::Invalid => "设置无效，请重新选择",
+                _ => "仅本机规则",
+            };
+            let detail = format!("当前：{mode}。转写来源单独选择。\n\n启用后，每次普通听写（含本机转写与手动重试）会先按设置去掉原文末尾的一个结束词。正文非空时，将全部正文和整理指令发送到 OpenAI 的 {ENDPOINT}，使用 {MODEL}，可能产生费用。整理后再应用本机词典、首尾修剪和换行规则。整理失败时保留原文，停止自动输入。\n\n选择仅本机规则后停止发送文字，保留已存密钥。音频仍按转写来源处理。");
+            let alert = self.workflow_alert("文字处理", &detail, &["仅本机规则", "同意发送并启用 OpenAI", "取消"]);
+            let key = NSSecureTextField::initWithFrame(NSSecureTextField::alloc(self.mtm()), rect(0., 0., 410., 24.));
+            let hint = if current.reference().is_some() { "留空使用已存的文字密钥，输入新密钥可替换" } else { "输入 OpenAI API 密钥，保存在钥匙串" };
+            key.setAccessibilityLabel(Some(ns_string!("OpenAI 文字整理密钥")));
+            key.setPlaceholderString(Some(&NSString::from_str(hint)));
+            alert.setAccessoryView(Some(&key));
+            let result = alert.runModal();
+            if self.ivars().quitting.get() { return Ok(()); }
+            let enable = if result == NSAlertSecondButtonReturn { true }
+                else if result == NSAlertFirstButtonReturn { false }
+                else { return Ok(()); };
+            let secret = key.stringValue().to_string();
+            let mut result = Err("听写尚未就绪。".into());
+            self.with_controller(|c| result = self.set_text_processing(c, enable, &secret));
+            result
+        });
+    }
+
+    pub(in crate::app) fn set_text_processing(
+        &self,
+        c: &mut Controller,
+        enable: bool,
+        secret: &str,
+    ) -> Result<(), String> {
+        use crate::{plugin_credentials::TextKeychain, text_processing::Policy};
+        if c.busy() || self.ivars().quitting.get() {
+            return Err("请在听写结束后更改文字处理。".into());
+        }
+        let old = c.text_processing.reference();
+        let created = enable && !secret.is_empty();
+        let next = if enable {
+            let reference = if created {
+                if secret.trim().is_empty() {
+                    return Err("请输入有效的文字整理密钥。".into());
+                }
+                TextKeychain.create(secret)?
+            } else {
+                old.ok_or("请先在偏好设置的「文字处理」中配置 OpenAI 密钥。")?
+                    .to_owned()
+            };
+            Policy::OpenAi { reference }
+        } else {
+            c.text_processing.disabled()
+        };
+        let defaults = self.workflow_defaults();
+        let saved = (|| {
+            next.snapshot()?;
+            let value = serde_json::to_string(&next).map_err(|_| "无法保存文字设置。")?;
+            Self::sync_workflow_preferences(
+                &defaults,
+                &[(
+                    ns_string!("dictationTextProcessingV1"),
+                    NSString::from_str(&value),
+                )],
+                || defaults.synchronize(),
+            )
+        })();
+        if let Err(error) = saved {
+            if created && let Some(reference) = next.reference() {
+                let _ = TextKeychain.delete(reference);
+            }
+            return Err(error);
+        }
+        let cleanup_failed =
+            created && old.is_some_and(|reference| TextKeychain.delete(reference).is_err());
+        c.text_processing = next;
+        c.message = if cleanup_failed {
+            "已启用 OpenAI 文字整理，旧密钥清理失败，请检查钥匙串。"
+        } else if enable {
+            "已启用 OpenAI 文字整理。"
+        } else {
+            "已切换至仅本机文字处理。"
+        }
+        .into();
+        Ok(())
     }
 
     pub(super) fn show_dictionary(&self) {

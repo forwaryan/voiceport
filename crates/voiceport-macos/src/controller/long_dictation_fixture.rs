@@ -93,6 +93,7 @@ fn long_dictation() {
         });
         assert!(c.state.transcribe());
         c.active = Some(ActiveJob {
+text_receipt: None,
             generation,
             cancel: CancellationToken::new(),
             custody: Custody::default(),
@@ -104,6 +105,7 @@ fn long_dictation() {
         let complete = || {
             outgoing
                 .send(Completion {
+processed: None,
                     generation,
                     elapsed: None,
                     result: Ok(text.into()),

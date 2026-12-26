@@ -191,6 +191,7 @@ impl SyntheticDictations {
         let (generation, receiver) = self.begin_capture(start, automatic, observed);
         assert!(self.controller.state.transcribe());
         self.controller.active = Some(ActiveJob {
+            text_receipt: None,
             generation,
             cancel: CancellationToken::new(),
             custody: Custody::default(),
@@ -271,6 +272,22 @@ impl SyntheticDictations {
         self.finish_with_timing(generation, text, None);
     }
 
+    #[cfg(test)]
+    pub(crate) fn fail_text_processing(&mut self, generation: u64, text: &str) {
+        self.completions
+            .send(Completion {
+                processed: self
+                    .controller
+                    .recorded_output
+                    .prepare_text(text, |_| Some(Err("服务不可用。".into()))),
+                generation,
+                elapsed: None,
+                result: Ok(text.into()),
+            })
+            .unwrap();
+        self.poll();
+    }
+
     pub(crate) fn finish_with_timing(
         &mut self,
         generation: u64,
@@ -284,6 +301,7 @@ impl SyntheticDictations {
         }
         self.completions
             .send(Completion {
+                processed: self.controller.recorded_output.prepare_text(text, |_| None),
                 generation,
                 elapsed,
                 result: Ok(text.to_owned()),
@@ -334,6 +352,7 @@ impl SyntheticDictations {
         self.controller.recording = Some(Arc::new(storage.create_recording().unwrap()));
         self.completions
             .send(Completion {
+                processed: None,
                 generation,
                 elapsed: None,
                 result: Err(Failure::from("synthetic ASR failure".to_owned())),
@@ -452,6 +471,7 @@ pub(in crate::controller) fn verify_refused_shortcut_history() {
         } else {
             assert!(c.state.transcribe());
             c.active = Some(ActiveJob {
+                text_receipt: None,
                 generation,
                 cancel: CancellationToken::new(),
                 custody: Custody::default(),
@@ -505,6 +525,7 @@ pub(in crate::controller) fn verify_refused_shortcut_history() {
 fn fail_preview(rig: &mut SyntheticDictations, generation: u64) {
     rig.completions
         .send(Completion {
+            processed: None,
             generation,
             elapsed: None,
             result: Err(Failure::from("synthetic failure".to_owned())),

@@ -62,6 +62,8 @@ use voiceport_control::{
 use voiceport_core::{CancellationToken, TranscriptionClient};
 
 struct Job {
+    output: Arc<OutputPipeline>,
+    text_processing: Option<crate::text_processing::Pending>,
     generation: u64,
     recording: Option<Arc<Recording>>,
     sample: bool,
@@ -78,6 +80,23 @@ struct Job {
     trace: Option<Trace>,
 }
 impl Job {
+    fn prepare_text(
+        &mut self,
+        raw: &str,
+        send: impl FnOnce(
+            crate::text_processing::Pending,
+            u64,
+            &str,
+            &CancellationToken,
+        ) -> Result<String, String>,
+    ) -> Option<Result<String, String>> {
+        self.output.prepare_text(raw, |body| {
+            self.text_processing
+                .take()
+                .map(|pending| send(pending, self.generation, body, &self.cancel))
+        })
+    }
+
     fn trace_started(&self) {
         if let Some(trace) = &self.trace {
             trace.record(TraceEvent::TranscriptionStarted);
@@ -85,11 +104,13 @@ impl Job {
     }
 }
 struct Completion {
+    processed: Option<Result<String, String>>,
     generation: u64,
     elapsed: Option<Duration>,
     result: Result<String, Failure>,
 }
 struct ActiveJob {
+    text_receipt: Option<tokio::sync::oneshot::Sender<u64>>,
     generation: u64,
     cancel: CancellationToken,
     custody: Custody,
@@ -215,10 +236,14 @@ impl Worker {
                     } else {
                         result
                     };
+                    let processed = result.as_ref().ok().and_then(|raw| {
+                        job.prepare_text(raw, crate::text_processing::Pending::process)
+                    });
                     let elapsed = started.finish(Instant::now);
                     drop(job);
                     if outgoing
                         .send(Completion {
+                            processed,
                             generation,
                             elapsed,
                             result,
@@ -407,7 +432,9 @@ pub struct Controller {
     copied_final_generation: Option<u64>,
     copied_raw_generation: Option<u64>,
     pub(crate) workflows: Workflows,
-    recorded_output: OutputPipeline,
+    pub(crate) text_processing: crate::text_processing::Policy,
+    recorded_text_processing: Option<crate::text_processing::Snapshot>,
+    recorded_output: Arc<OutputPipeline>,
     recorded_menu: Option<crate::delivery::MenuInput>,
     pub message: String,
     pub preview_status: String,
@@ -593,6 +620,7 @@ impl AudioFixtureAsr {
     pub fn send_result(&self, generation: u64, result: Result<&str, &str>) {
         self.results
             .send(Completion {
+                processed: None,
                 generation,
                 elapsed: None,
                 result: result.map(str::to_owned).map_err(Failure::from),
@@ -618,7 +646,9 @@ impl Controller {
             copied_final_generation: None,
             copied_raw_generation: None,
             workflows: Workflows::default(),
-            recorded_output: OutputPipeline::default(),
+            text_processing: Default::default(),
+            recorded_text_processing: None,
+            recorded_output: Arc::default(),
             recorded_menu: None,
             message: "聚焦输入框，按快捷键开始听写。".into(),
             preview_status: "本机预览尚未启动".into(),
@@ -981,6 +1011,9 @@ impl Controller {
             return None;
         }
         let context = &self.gui_result_context;
+        if let Some(issue) = context.text_issue.as_deref() {
+            return Some(("文字处理失败", issue));
+        }
         if let Some(issue) = context.app_source_issue.as_deref() {
             let title = if receipt.transcription == TranscriptionState::NotStarted {
                 "场景本机来源不可用 · 未录音"
@@ -1958,6 +1991,18 @@ impl Controller {
             }
         };
         let gui = gui_settings.is_some();
+        let text_processing = if let Some(trigger) = trigger {
+            match self.text_processing.snapshot() {
+                Ok(snapshot) => snapshot,
+                Err(message) => {
+                    self.reject_gui_start(&message, BlockReason::TranscriptionFailed, trigger);
+                    self.gui_result_context.text_issue = Some(message);
+                    return None;
+                }
+            }
+        } else {
+            None
+        };
         if !voiceport_core::language::supported(&language)
             || matches!(&source, SessionSource::Local(model) if !model.kind.supports_language(&language))
         {
@@ -2005,12 +2050,18 @@ impl Controller {
         }
         self.discard_recent_dictation_candidate();
         self.recorded_menu = None;
-        self.recorded_output = if let Some((context, output)) = gui_settings {
+        self.recorded_text_processing = text_processing;
+        self.recorded_output = Arc::new(if let Some((context, output)) = gui_settings {
             self.gui_result_context = context;
+            if self.recorded_text_processing.is_some()
+                && let Some(source) = self.gui_result_context.source.as_mut()
+            {
+                source.push_str(" · 正文发往 OpenAI");
+            }
             output
         } else {
             OutputPipeline::default()
-        };
+        });
         self.cancel_capture(TraceOutcome::Cancelled);
         self.discard_recording();
         self.interrupted_recording = None;
@@ -2065,7 +2116,8 @@ impl Controller {
         self.visible_transcript = None;
         self.retained_gui_result = None;
         self.raw_transcript = None;
-        self.recorded_output = OutputPipeline::default();
+        self.recorded_text_processing = None;
+        self.recorded_output = Arc::default();
         let generation = self.state.begin()?;
         self.discard_recent_dictation_candidate();
         self.state.permissions(generation, true);
@@ -2163,7 +2215,10 @@ impl Controller {
     fn finish_capture(&mut self, recording: Result<Arc<Recording>, String>) {
         match recording {
             Ok(recording) => {
-                if self.recorded_menu.is_none() && self.recorded_output.is_identity() {
+                if self.recorded_menu.is_none()
+                    && self.recorded_text_processing.is_none()
+                    && self.recorded_output.is_identity()
+                {
                     self.delivery_status = self.delivery.finish_preview();
                 } else if self.allow_delivery && self.delivery.failure_stage().is_none() {
                     self.delivery_status = "文字处理完成后，再输入最终文字。".into();
@@ -2171,6 +2226,15 @@ impl Controller {
                 self.recording = Some(recording);
                 self.state.transcribe();
                 if self.recorded_source.is_local() && self.active.is_some() {
+                    let generation = self.state.generation();
+                    if let Some(active) = self.active.as_mut()
+                        && active.generation == generation
+                        && self.state.phase == Phase::Transcribing
+                        && !active.cancel.is_cancelled()
+                        && let Some(sender) = active.text_receipt.take()
+                    {
+                        let _ = sender.send(generation);
+                    }
                     self.message = "正在本地处理剩余音频并完成最终转写…".into();
                 } else {
                     self.submit();
@@ -2388,6 +2452,10 @@ impl Controller {
         })
     }
 
+    pub(crate) fn gui_retry_sends_text(&self) -> bool {
+        self.recorded_text_processing.is_some()
+    }
+
     pub(crate) fn gui_retry_offer(&self) -> Option<(u64, &SessionSource, &str)> {
         let receipt = self.gui_receipt.as_ref()?;
         (self.state.accepts(receipt.generation) && self.can_retry_recording()).then_some((
@@ -2436,6 +2504,13 @@ impl Controller {
     }
 
     fn retry_retained(&mut self, incomplete: bool) -> bool {
+        if !incomplete
+            && let Some(snapshot) = &self.recorded_text_processing
+            && !snapshot.authorized_by(&self.text_processing)
+        {
+            self.message = "文字处理设置已改变，录音已保留。请重新开始听写。".into();
+            return false;
+        }
         if let Some(assets) = &self.recorded_app_assets
             && let Err(error) = assets.verify()
         {
@@ -2497,8 +2572,26 @@ impl Controller {
             // These local clones survive send and are installed synchronously in
             // Controller. No worker/channel path can become the sole custodian.
             let retained_recording = recording.clone();
+            let generation = self.state.generation();
+            let mut text_receipt = None;
+            let text_processing = if self.testing || self.fragment_generation(generation) {
+                None
+            } else {
+                self.recorded_text_processing.clone().map(|snapshot| {
+                    let (pending, sender) = crate::text_processing::Pending::new(snapshot);
+                    if incoming.is_some() {
+                        text_receipt = Some(sender);
+                    } else if self.state.phase == Phase::Transcribing && recording.is_some() {
+                        // File-based jobs start only after Stop or an explicit retry of that lease.
+                        let _ = sender.send(generation);
+                    }
+                    pending
+                })
+            };
             let job = Job {
-                generation: self.state.generation(),
+                output: self.recorded_output.clone(),
+                text_processing,
+                generation,
                 recording,
                 custody: custody.clone(),
                 sample: self.testing,
@@ -2517,7 +2610,8 @@ impl Controller {
                 trace: self.gui_traces.get(self.state.generation()).cloned(),
             };
             self.active = Some(ActiveJob {
-                generation: self.state.generation(),
+                text_receipt,
+                generation,
                 cancel,
                 custody,
                 _recording: retained_recording,
@@ -2781,16 +2875,21 @@ impl Controller {
         // Menu recording can temporarily give the popover focus during Stop.
         // Its final result uses the ordinary delivery guard after that handoff.
         // An append-only target also cannot undo raw partial text after correction.
-        if self.recorded_menu.is_none() && self.recorded_output.is_identity() {
+        if self.recorded_menu.is_none()
+            && self.recorded_text_processing.is_none()
+            && self.recorded_output.is_identity()
+        {
             self.delivery_status = self.delivery.preview(&self.transcript);
             self.observe_gui_delivery(false);
         }
     }
 
-    fn apply_dictation_final(&mut self, text: String) {
+    fn apply_dictation_final(&mut self, text: String, processed: Option<String>) {
         self.copied_final_generation = None;
         self.copied_raw_generation = None;
-        let body = self.recorded_output.without_stop_phrase(&text);
+        let body = processed.as_deref().unwrap_or(&text);
+        // Only a truly empty body clears the original. Whitespace still follows
+        // the frozen formatting rules, while delivery checks for visible text.
         if body.is_empty() {
             self.transcript.clear();
             self.raw_transcript = None;
@@ -3443,7 +3542,22 @@ impl Controller {
                     }
                     (None, Ok(text)) => {
                         let incomplete = self.fragment_generation(completion.generation);
-                        self.apply_dictation_final(text);
+                        self.gui_result_context.text_issue = None;
+                        let processing_failure = match completion.processed {
+                            Some(Err(message)) => {
+                                self.allow_delivery = false;
+                                self.delivery.retain_preview();
+                                self.transcript = text;
+                                self.raw_transcript = None;
+                                self.copied_final_generation = None;
+                                self.copied_raw_generation = None;
+                                Some(message)
+                            }
+                            result => {
+                                self.apply_dictation_final(text, result.and_then(Result::ok));
+                                None
+                            }
+                        };
                         if incomplete {
                             self.raw_transcript = None;
                         }
@@ -3491,7 +3605,7 @@ impl Controller {
                             self.gui_traces
                                 .record(completion.generation, TraceEvent::ResultReady { kind });
                         }
-                        if !incomplete {
+                        if !incomplete && processing_failure.is_none() {
                             if self.gui_diagnostics.delivery.is_some() {
                                 self.gui_traces
                                     .record(completion.generation, TraceEvent::DeliveryStarted);
@@ -3509,7 +3623,11 @@ impl Controller {
                             (false, true) => "最终转写完成。",
                         }
                         .into();
-                        if incomplete {
+                        if let Some(message) = processing_failure {
+                            self.message = format!("{message} 已保留转写原文，未自动输入。");
+                            self.delivery_status = self.message.clone();
+                            self.gui_result_context.text_issue = Some(self.message.clone());
+                        } else if incomplete {
                             self.message = if has_text {
                                 "不完整 · 已转写录音片段；仅供查看或复制。"
                             } else {
@@ -3831,6 +3949,7 @@ pub(crate) mod stop_failure_regression {
                 drop(job);
                 completion
                     .send(Completion {
+                        processed: None,
                         elapsed,
                         generation,
                         result: result.map_err(Failure::from),
@@ -3956,6 +4075,7 @@ pub(crate) mod stop_failure_regression {
             control
                 .outgoing
                 .send(Completion {
+                    processed: None,
                     elapsed: None,
                     generation: first,
                     result: Ok("stale result".into()),
@@ -4013,6 +4133,7 @@ pub(crate) mod stop_failure_regression {
         control
             .outgoing
             .send(Completion {
+                processed: None,
                 elapsed: None,
                 generation: generation - 1,
                 result: Ok("stale".into()),
@@ -4077,6 +4198,7 @@ pub(crate) mod stop_failure_regression {
         control
             .outgoing
             .send(Completion {
+                processed: None,
                 elapsed: None,
                 generation: generation - 1,
                 result: Ok("stale local result".into()),
@@ -4573,6 +4695,7 @@ pub(crate) mod stop_failure_regression {
             }
             assert!(c.state.transcribe());
             c.active = Some(ActiveJob {
+                text_receipt: None,
                 generation,
                 cancel: CancellationToken::new(),
                 custody: Custody::default(),
@@ -4583,6 +4706,7 @@ pub(crate) mod stop_failure_regression {
             c.worker = Some(Worker { jobs, results });
             outgoing
                 .send(Completion {
+                    processed: None,
                     generation,
                     elapsed: None,
                     result: Ok("测".into()),
@@ -4812,6 +4936,7 @@ pub(crate) mod stop_failure_regression {
             assert!(c.state.transcribe());
             assert_eq!(c.overlay_snapshot().stage, Some(Stage::Transcribing));
             c.active = Some(ActiveJob {
+                text_receipt: None,
                 generation,
                 cancel: CancellationToken::new(),
                 custody: Custody::default(),
@@ -4822,6 +4947,7 @@ pub(crate) mod stop_failure_regression {
         fn finish(c: &mut Controller, outgoing: &Sender<Completion>, generation: u64, text: &str) {
             outgoing
                 .send(Completion {
+                    processed: c.recorded_output.prepare_text(text, |_| None),
                     elapsed: None,
                     generation,
                     result: Ok(text.into()),
@@ -4891,6 +5017,7 @@ pub(crate) mod stop_failure_regression {
                     assert!(visibility.observe(initial, true).is_none());
                     assert!(c.state.transcribe());
                     c.active = Some(ActiveJob {
+                        text_receipt: None,
                         generation,
                         cancel: CancellationToken::new(),
                         custody: Custody::default(),
@@ -5012,6 +5139,7 @@ pub(crate) mod stop_failure_regression {
                 assert!(fixture.take_focus_reads().is_empty());
                 assert!(c.state.transcribe());
                 c.active = Some(ActiveJob {
+                    text_receipt: None,
                     generation,
                     cancel: CancellationToken::new(),
                     custody: Custody::default(),
@@ -5189,6 +5317,7 @@ pub(crate) mod stop_failure_regression {
                     }
                     if exit != Exit::Stop {
                         c.active = Some(ActiveJob {
+                            text_receipt: None,
                             generation,
                             cancel: CancellationToken::new(),
                             custody: Custody::default(),
@@ -5288,6 +5417,7 @@ pub(crate) mod stop_failure_regression {
                     assert_eq!(fixture.readback().1, 0);
                     assert!(c.state.transcribe());
                     c.active = Some(ActiveJob {
+                        text_receipt: None,
                         generation,
                         cancel: CancellationToken::new(),
                         custody: Custody::default(),
@@ -5357,6 +5487,7 @@ pub(crate) mod stop_failure_regression {
                         assert!(c.shortcut_focus.ptr_eq(&Rc::downgrade(&pin)));
                     }
                     c.active = Some(ActiveJob {
+                        text_receipt: None,
                         generation,
                         cancel: CancellationToken::new(),
                         custody: Custody::default(),
@@ -5678,6 +5809,7 @@ pub(crate) mod stop_failure_regression {
         drop(job);
         outgoing
             .send(Completion {
+                processed: None,
                 generation,
                 elapsed,
                 result: Ok(String::new()),
@@ -6426,6 +6558,7 @@ pub(crate) mod tests {
         c.state.permissions(generation, true);
         c.state.transcribe();
         c.active = Some(ActiveJob {
+            text_receipt: None,
             generation,
             cancel: CancellationToken::new(),
             custody: Custody::default(),
@@ -6611,6 +6744,95 @@ pub(crate) mod tests {
         Worker { jobs, results }
     }
 
+    #[test]
+    fn text_processing_pinned_local_trial_skips_gui_policy() {
+        let mut c = Controller::new();
+        c.text_processing = crate::text_processing::Policy::Invalid;
+        let generation =
+            c.start_pinned_with_permissions(local_source(), "zh".into(), false, || {
+                ("authorized", "authorized")
+            });
+        assert!(generation.is_some());
+        assert!(c.recorded_text_processing.is_none());
+        assert!(c.recorded_source.is_local());
+    }
+
+    #[tokio::test]
+    async fn text_processing_requires_successful_current_capture_receipt() {
+        use std::{cell::Cell, future::Future, task::Poll};
+        for case in ["failed", "interrupted", "cancelled", "stale", "success"] {
+            let temp = tempfile::tempdir().unwrap();
+            let store = crate::storage::Storage::at(
+                temp.path()
+                    .canonicalize()
+                    .unwrap()
+                    .join(crate::storage::NAMESPACE),
+            );
+            let recording = Arc::new(store.create_recording().unwrap());
+            std::fs::write(recording.path(), b"synthetic").unwrap();
+            recording.secure_audio_file().unwrap();
+            recording.validate_finalized().unwrap();
+            let mut c = Controller::new();
+            let generation = c.state.begin().unwrap();
+            assert!(c.state.permissions(generation, true));
+            c.recorded_source = local_source();
+            c.recording = Some(recording.clone());
+            let (sender, receipt) = tokio::sync::oneshot::channel();
+            let cancel = CancellationToken::new();
+            let active_generation = if case == "stale" {
+                generation - 1
+            } else {
+                generation
+            };
+            c.active = Some(ActiveJob {
+                text_receipt: Some(sender),
+                generation: active_generation,
+                cancel: cancel.clone(),
+                custody: Custody::default(),
+                _recording: Some(recording.clone()),
+            });
+            let calls = Cell::new(0);
+            let work = crate::text_processing::after_capture(
+                receipt,
+                active_generation,
+                &cancel,
+                || async {
+                    calls.set(calls.get() + 1);
+                    Ok("整理结果".into())
+                },
+            );
+            tokio::pin!(work);
+            assert!(
+                std::future::poll_fn(|cx| Poll::Ready(work.as_mut().poll(cx)))
+                    .await
+                    .is_pending()
+            );
+            match case {
+                "failed" => c.finish_capture(Err("写入失败".into())),
+                "interrupted" => c.settle_capture_failure("设备断开".into(), Some(recording)),
+                "cancelled" => c.cancel(),
+                "stale" | "success" => c.finish_capture(Ok(recording)),
+                _ => unreachable!(),
+            }
+            if case == "stale" {
+                assert!(
+                    std::future::poll_fn(|cx| Poll::Ready(work.as_mut().poll(cx)))
+                        .await
+                        .is_pending()
+                );
+                c.cancel();
+            }
+            assert_eq!(
+                tokio::time::timeout(Duration::from_secs(1), work)
+                    .await
+                    .unwrap()
+                    .is_ok(),
+                case == "success"
+            );
+            assert_eq!(calls.get(), usize::from(case == "success"));
+        }
+    }
+
     fn local_source() -> SessionSource {
         SessionSource::Local(crate::local_models::Model {
             managed: false,
@@ -6685,6 +6907,100 @@ pub(crate) mod tests {
             assert!(c.message.contains("不支持此语言"));
         }
     }
+    #[test]
+    fn text_processing_stop_phrase_precedes_upload_on_initial_job_and_retry() {
+        use crate::dictation_output::StopPhrase;
+        let temp = tempfile::tempdir().unwrap();
+        let store = crate::storage::Storage::at(
+            temp.path()
+                .canonicalize()
+                .unwrap()
+                .join(crate::storage::NAMESPACE),
+        );
+        let recording = Arc::new(store.create_recording().unwrap());
+        std::fs::write(recording.path(), b"synthetic").unwrap();
+        recording.secure_audio_file().unwrap();
+        recording.validate_finalized().unwrap();
+        let (policy, snapshot) = crate::text_processing::synthetic_policy();
+        let mut calls = Vec::new();
+        for (retry, raw, expected) in [
+            (false, "北经。听写结束。听写结束。", "北京。听写结束。"),
+            (true, "北经。听写结束。", "北京。听写结束。"),
+            (true, "听写结束！", ""),
+        ] {
+            let mut c = transcribing();
+            c.active = None;
+            c.recording = Some(recording.clone());
+            c.recorded_source = local_source();
+            c.text_processing = policy.clone();
+            c.recorded_text_processing = Some(snapshot.clone());
+            c.workflows.output_rules.stop_phrase = Some(StopPhrase::Chinese);
+            c.workflows.dictionary_enabled = true;
+            c.workflows.rules = crate::dictation_dictionary::parse_rules(
+                "北经 → 全局\n[com.example.Editor]\n北经 → 北京",
+            )
+            .unwrap();
+            c.recorded_output = Arc::new(c.workflows.output_for_target(
+                true,
+                c.workflows.output_rules,
+                Some("com.example.Editor"),
+            ));
+            let (jobs, incoming) = mpsc::sync_channel(1);
+            let (outgoing, results) = mpsc::channel();
+            c.worker = Some(Worker { jobs, results });
+            c.submit();
+            c.workflows.output_rules.stop_phrase = None;
+            c.workflows.rules.clear();
+            let mut job = incoming.try_recv().unwrap();
+            if retry {
+                let first = job.generation;
+                drop(job);
+                outgoing
+                    .send(Completion {
+                        processed: None,
+                        generation: first,
+                        elapsed: None,
+                        result: Err("转写失败".into()),
+                    })
+                    .unwrap();
+                c.poll();
+                c.retry();
+                job = incoming.try_recv().unwrap();
+                assert_ne!(job.generation, first);
+            }
+            let generation = job.generation;
+
+            assert!(job.text_processing.is_some());
+            let processed = job.prepare_text(raw, |pending, generation, body, cancel| {
+                pending.process_with(generation, cancel, |_| async {
+                    calls.push(body.to_owned());
+                    Ok("北经。听写结束。".into())
+                })
+            });
+            if retry {
+                c.gui_result_context.text_issue = Some("旧错误".into());
+            }
+            drop(job);
+            outgoing
+                .send(Completion {
+                    processed,
+                    generation,
+                    elapsed: None,
+                    result: Ok(raw.into()),
+                })
+                .unwrap();
+            c.poll();
+            assert_eq!(c.transcript, expected);
+            assert_eq!(
+                c.raw_transcript.as_deref(),
+                (!expected.is_empty()).then_some(raw)
+            );
+            assert_eq!(c.visible_transcript.is_some(), !expected.is_empty());
+            assert!(c.gui_result_context.text_issue.is_none());
+        }
+        assert_eq!(calls, ["北经。听写结束。", "北经。"]);
+    }
+
     #[test]
     fn retry_snapshots_original_local_source_and_language_without_cloud_dispatch() {
         check_control_retry(|c, _| c.retry());
@@ -6884,6 +7200,7 @@ pub(crate) mod tests {
         drop(job);
         outgoing
             .send(Completion {
+                processed: None,
                 elapsed: None,
                 generation,
                 result: Ok("late".into()),
@@ -6984,6 +7301,7 @@ pub(crate) mod tests {
         c.recorded_source = local_source();
         let cancel = CancellationToken::new();
         c.active = Some(ActiveJob {
+            text_receipt: None,
             generation,
             cancel: cancel.clone(),
             custody: Custody::default(),
@@ -6998,6 +7316,7 @@ pub(crate) mod tests {
         assert!(c.state.begin().is_none());
         outgoing
             .send(Completion {
+                processed: None,
                 elapsed: None,
                 generation,
                 result: Err("cancelled".into()),
@@ -7054,6 +7373,7 @@ pub(crate) mod tests {
         let (outgoing, results) = mpsc::channel();
         outgoing
             .send(Completion {
+                processed: None,
                 elapsed: None,
                 generation: current - 1,
                 result: Ok("stale".into()),
@@ -7074,6 +7394,7 @@ pub(crate) mod tests {
         let (outgoing, results) = mpsc::channel();
         outgoing
             .send(Completion {
+                processed: None,
                 elapsed: None,
                 generation: job_generation - 1,
                 result: Ok("stale".into()),
@@ -7081,6 +7402,7 @@ pub(crate) mod tests {
             .unwrap();
         outgoing
             .send(Completion {
+                processed: None,
                 elapsed: None,
                 generation: job_generation,
                 result: Ok("cancelled".into()),
@@ -7294,6 +7616,7 @@ pub(crate) mod tests {
             if mode == "stale" {
                 outgoing
                     .send(Completion {
+                        processed: None,
                         elapsed: None,
                         generation: generation + 1,
                         result: Err(failure()),
@@ -7307,6 +7630,7 @@ pub(crate) mod tests {
             };
             drop(job);
             let sent = outgoing.send(Completion {
+                processed: None,
                 elapsed: None,
                 generation,
                 result,
@@ -7463,6 +7787,7 @@ pub(crate) mod tests {
         let (outgoing, results) = mpsc::channel();
         outgoing
             .send(Completion {
+                processed: None,
                 elapsed: None,
                 generation,
                 result: Ok("duplicate must not deliver".into()),

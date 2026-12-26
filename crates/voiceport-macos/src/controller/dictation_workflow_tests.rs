@@ -2,10 +2,20 @@
 use super::*;
 
 fn complete(c: &mut Controller, generation: u64, original: &str) {
+    complete_with_processing(c, generation, original, None);
+}
+
+fn complete_with_processing(
+    c: &mut Controller,
+    generation: u64,
+    original: &str,
+    processed: Option<Result<String, String>>,
+) {
     let (jobs, _incoming) = mpsc::sync_channel(1);
     let (outgoing, results) = mpsc::channel();
     c.worker = Some(Worker { jobs, results });
     c.active = Some(ActiveJob {
+        text_receipt: None,
         generation,
         cancel: CancellationToken::new(),
         custody: Custody::default(),
@@ -13,6 +23,7 @@ fn complete(c: &mut Controller, generation: u64, original: &str) {
     });
     outgoing
         .send(Completion {
+            processed: c.recorded_output.prepare_text(original, |_| processed),
             generation,
             elapsed: None,
             result: Ok(original.into()),
@@ -20,6 +31,96 @@ fn complete(c: &mut Controller, generation: u64, original: &str) {
         .unwrap();
     c.poll();
     assert_eq!(c.state.phase, Phase::Ready);
+}
+
+#[test]
+fn text_processing_preserves_original_and_blocks_delivery_on_failure() {
+    for success in [true, false] {
+        let mut c = Controller::new();
+        c.workflows.output_rules.trim_edges = true;
+        let (generation, _) = c
+            .prepare_start_with(StartProfile::gui(None), false, |_| unreachable!())
+            .unwrap();
+        c.capture_started(generation, false, None, None);
+        assert!(c.state.transcribe());
+        c.allow_delivery = true;
+        let processed = if success {
+            Ok(" 整理后的文字。 ".into())
+        } else {
+            Err("服务不可用。".into())
+        };
+        complete_with_processing(&mut c, generation, " 原始文字 ", Some(processed));
+        if success {
+            assert_eq!(c.transcript, "整理后的文字。");
+            assert_eq!(c.raw_transcript.as_deref(), Some(" 原始文字 "));
+        } else {
+            assert_eq!(c.transcript, " 原始文字 ");
+            assert!(!c.allow_delivery);
+            assert!(c.message.contains("未自动输入"));
+            assert_eq!(
+                c.app_source_issue(),
+                Some(("文字处理失败", c.message.as_str()))
+            );
+        }
+    }
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn text_processing_without_history_preserves_manual_recovery_and_skips_history() {
+    use crate::controller::recent_dictations::fixture::SyntheticDictations;
+
+    let original = "原文。听写结束。";
+    for success in [true, false] {
+        let mut rig = SyntheticDictations::new();
+        rig.controller.workflows.output_rules.stop_phrase =
+            Some(crate::dictation_output::StopPhrase::Chinese);
+        let (generation, target) = rig.begin_without_history(false);
+        let c = &mut rig.controller;
+        let processed = if success {
+            Ok("整理结果。".into())
+        } else {
+            Err("服务不可用。".into())
+        };
+        complete_with_processing(c, generation, original, Some(processed));
+        assert!(c.gui_result_context.without_history);
+        assert_eq!(c.gui_result_context.text_issue.is_some(), !success);
+        assert_eq!(c.transcript, if success { "整理结果。" } else { original });
+        assert_eq!(c.raw_transcript.as_deref(), success.then_some(original));
+        assert!(c.has_unretrieved_dictation_text());
+        assert_eq!(c.has_unretrieved_raw_transcript(), success);
+        assert!(!c.has_latest_result());
+        assert!(!c.has_recent_dictations());
+        assert_eq!(target.borrow().writes, 0);
+        assert_eq!(
+            c.copy_latest_with(|_| unreachable!()).error.unwrap().code,
+            "not_found"
+        );
+        if success {
+            c.record_raw_copy(generation, original);
+            assert!(!c.has_unretrieved_raw_transcript());
+        }
+    }
+}
+
+#[test]
+fn text_processing_invalid_settings_block_gui_but_never_pinned_capture() {
+    let mut c = Controller::new();
+    c.text_processing = crate::text_processing::Policy::Invalid;
+    assert!(
+        c.prepare_start_with(StartProfile::gui(None), false, |_| unreachable!())
+            .is_none()
+    );
+    assert!(c.message.contains("文字处理设置无效"));
+    assert!(
+        c.prepare_start_with(
+            StartProfile::Pinned(SessionSource::ChatGpt, "zh".into()),
+            false,
+            |_| unreachable!()
+        )
+        .is_some()
+    );
+    assert!(c.recorded_text_processing.is_none());
 }
 
 #[test]
@@ -66,6 +167,39 @@ fn dictation_workflow_frozen_gui_profile_preserves_original_and_keeps_cli_litera
         } else {
             assert_eq!(c.transcript, ORIGINAL);
             assert!(c.raw_transcript.is_none());
+        }
+    }
+}
+
+#[test]
+fn dictation_workflow_whitespace_preserves_asr_until_explicitly_trimmed() {
+    use crate::dictation_output::StopPhrase;
+
+    let raw = " \n";
+    for stop_phrase in [None, Some(StopPhrase::Chinese)] {
+        for trim_edges in [false, true] {
+            let mut c = Controller::new();
+            c.workflows.output_rules.stop_phrase = stop_phrase;
+            c.workflows.output_rules.trim_edges = trim_edges;
+            let (generation, _) = c
+                .prepare_start_with(StartProfile::gui(None), false, |_| unreachable!())
+                .unwrap();
+            c.capture_started(generation, false, None, None);
+            assert!(c.state.transcribe());
+            complete_with_processing(
+                &mut c,
+                generation,
+                raw,
+                Some(Err("unexpected upload".into())),
+            );
+            assert_eq!(c.transcript, if trim_edges { "" } else { raw });
+            assert!(c.visible_transcript.is_none());
+            assert!(!c.has_unretrieved_raw_transcript());
+            assert!(c.gui_result_context.text_issue.is_none());
+            assert_eq!(
+                c.gui_dictation_receipt().unwrap().transcription,
+                TranscriptionState::Empty
+            );
         }
     }
 }
@@ -538,7 +672,7 @@ fn scoped_dictionary_binds_frontmost_identity_before_input_capture() {
         c.update_dictation_partial(c.state.generation(), "vp".into());
         assert_eq!(c.transcript, "vp");
         assert_eq!(receiver.borrow().writes, 0);
-        c.apply_dictation_final("vp".into());
+        c.apply_dictation_final("vp".into(), None);
         assert_eq!(c.transcript, "EditorPort");
         if let Some(mut span) = captured {
             span.update(&c.transcript, true).unwrap();
@@ -683,6 +817,7 @@ pub(super) fn verify_app_local_delivery_and_retry() {
         let final_generation = if retry {
             replies
                 .send(Completion {
+                    processed: None,
                     generation,
                     elapsed: None,
                     result: Err("synthetic engine failure".into()),
@@ -719,6 +854,7 @@ pub(super) fn verify_app_local_delivery_and_retry() {
         };
         replies
             .send(Completion {
+                processed: None,
                 generation: final_generation,
                 elapsed: None,
                 result: Ok("  中🙂  ".into()),

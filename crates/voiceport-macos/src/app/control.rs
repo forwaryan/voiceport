@@ -728,6 +728,7 @@ impl Delegate {
                     request @ (DictionaryRequest::Show
                     | DictionaryRequest::ShowPage { .. }
                     | DictionaryRequest::Preview { .. }
+                    | DictionaryRequest::TextProcessingShow
                     | DictionaryRequest::OutputShow
                     | DictionaryRequest::OutputPreview { .. }),
             } => self.control_dictionary(control, c, request),

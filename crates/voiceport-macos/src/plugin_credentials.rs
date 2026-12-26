@@ -25,12 +25,13 @@ unsafe extern "C" {
 fn constant(p: CFStringRef) -> CFString {
     unsafe { CFString::wrap_under_get_rule(p) }
 }
-fn query(reference: &str) -> Vec<(CFString, CFType)> {
-    let service = if voiceport_core::test_build::active() {
-        "VoicePortTest.TranscriptionSources.v1"
+fn query(service: &str, reference: &str) -> Vec<(CFString, CFType)> {
+    let namespace = if voiceport_core::test_build::active() {
+        "VoicePortTest"
     } else {
-        "VoicePort.TranscriptionSources.v1"
+        "VoicePort"
     };
+    let service = format!("{namespace}.{service}.v1");
     unsafe {
         vec![
             (
@@ -39,7 +40,7 @@ fn query(reference: &str) -> Vec<(CFString, CFType)> {
             ),
             (
                 constant(kSecAttrService),
-                CFString::new(service).as_CFType(),
+                CFString::new(&service).as_CFType(),
             ),
             (
                 constant(kSecAttrAccount),
@@ -63,53 +64,77 @@ pub(crate) fn validate_secret(secret: &str) -> Result<(), String> {
     Ok(())
 }
 pub struct Keychain;
+pub(crate) struct TextKeychain;
+const AUDIO: &str = "TranscriptionSources";
+const TEXT: &str = "TextProcessing";
 impl Keychain {
     pub fn create(&self, secret: &str) -> Result<String, String> {
-        validate_secret(secret)?;
-        let reference = format!("key-{}", uuid::Uuid::new_v4());
-        let mut pairs = query(&reference);
-        pairs.push((
-            unsafe { constant(kSecValueData) },
-            CFData::from_buffer(secret.as_bytes()).as_CFType(),
-        ));
-        let dict = CFDictionary::from_CFType_pairs(&pairs);
-        if unsafe { SecItemAdd(dict.as_CFTypeRef(), std::ptr::null_mut()) } != 0 {
-            return Err("无法写入此来源的 Keychain 密钥。".into());
-        }
-        Ok(reference)
+        create(AUDIO, secret)
     }
     pub fn delete(&self, reference: &str) -> Result<(), String> {
-        let dict = CFDictionary::from_CFType_pairs(&query(reference));
-        match unsafe { SecItemDelete(dict.as_CFTypeRef()) } {
-            0 | -25300 => Ok(()),
-            _ => Err("无法删除此来源的 Keychain 密钥。".into()),
-        }
+        delete(AUDIO, reference)
     }
 }
 impl Credentials for Keychain {
     fn get(&self, reference: &str) -> Result<String, String> {
-        let mut pairs = query(reference);
-        pairs.push((
-            unsafe { constant(kSecReturnData) },
-            CFBoolean::true_value().as_CFType(),
-        ));
-        let dict = CFDictionary::from_CFType_pairs(&pairs);
-        let mut result = std::ptr::null();
-        if unsafe { SecItemCopyMatching(dict.as_CFTypeRef(), &mut result) } != 0 || result.is_null()
-        {
-            return Err("原来源的密钥已删除、锁定或不可读取，请重新确认配置。".into());
-        }
-        let value = unsafe { CFType::wrap_under_create_rule(result) };
-        let data = value
-            .downcast::<CFData>()
-            .ok_or("Keychain 返回的密钥类型无效。")?;
-        let secret =
-            String::from_utf8(data.bytes().to_vec()).map_err(|_| "Keychain 密钥编码无效。")?;
-        if secret.len() > 4096 || secret.chars().any(char::is_control) {
-            return Err("Keychain 密钥格式无效。".into());
-        }
-        Ok(secret)
+        get(AUDIO, reference)
     }
+}
+impl TextKeychain {
+    pub fn create(&self, secret: &str) -> Result<String, String> {
+        create(TEXT, secret)
+    }
+    pub fn delete(&self, reference: &str) -> Result<(), String> {
+        delete(TEXT, reference)
+    }
+}
+impl Credentials for TextKeychain {
+    fn get(&self, reference: &str) -> Result<String, String> {
+        get(TEXT, reference)
+    }
+}
+
+fn create(service: &str, secret: &str) -> Result<String, String> {
+    validate_secret(secret)?;
+    let reference = format!("key-{}", uuid::Uuid::new_v4());
+    let mut pairs = query(service, &reference);
+    pairs.push((
+        unsafe { constant(kSecValueData) },
+        CFData::from_buffer(secret.as_bytes()).as_CFType(),
+    ));
+    let dict = CFDictionary::from_CFType_pairs(&pairs);
+    if unsafe { SecItemAdd(dict.as_CFTypeRef(), std::ptr::null_mut()) } != 0 {
+        return Err("无法写入此来源的 Keychain 密钥。".into());
+    }
+    Ok(reference)
+}
+fn delete(service: &str, reference: &str) -> Result<(), String> {
+    let dict = CFDictionary::from_CFType_pairs(&query(service, reference));
+    match unsafe { SecItemDelete(dict.as_CFTypeRef()) } {
+        0 | -25300 => Ok(()),
+        _ => Err("无法删除此来源的 Keychain 密钥。".into()),
+    }
+}
+fn get(service: &str, reference: &str) -> Result<String, String> {
+    let mut pairs = query(service, reference);
+    pairs.push((
+        unsafe { constant(kSecReturnData) },
+        CFBoolean::true_value().as_CFType(),
+    ));
+    let dict = CFDictionary::from_CFType_pairs(&pairs);
+    let mut result = std::ptr::null();
+    if unsafe { SecItemCopyMatching(dict.as_CFTypeRef(), &mut result) } != 0 || result.is_null() {
+        return Err("原来源的密钥已删除、锁定或不可读取，请重新确认配置。".into());
+    }
+    let value = unsafe { CFType::wrap_under_create_rule(result) };
+    let data = value
+        .downcast::<CFData>()
+        .ok_or("Keychain 返回的密钥类型无效。")?;
+    let secret = String::from_utf8(data.bytes().to_vec()).map_err(|_| "Keychain 密钥编码无效。")?;
+    if secret.len() > 4096 || secret.chars().any(char::is_control) {
+        return Err("Keychain 密钥格式无效。".into());
+    }
+    Ok(secret)
 }
 #[derive(Clone, PartialEq, Eq)]
 pub struct Secrets(BTreeMap<String, (String, String)>);

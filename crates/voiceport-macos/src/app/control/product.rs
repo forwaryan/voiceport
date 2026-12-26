@@ -431,6 +431,25 @@ impl Delegate {
             DictionaryRequest::OutputPreview { text } => {
                 return output_preview(&c.workflows, &text, true);
             }
+            DictionaryRequest::TextProcessingShow => return text_processing_status(c),
+            DictionaryRequest::TextProcessingOpenAi {
+                accept_text_upload: false,
+            } => {
+                return err(
+                    "confirmation_required",
+                    "OpenAI receives full GUI transcripts after removal of any configured trailing stop phrase. Explicit text upload consent is required.",
+                );
+            }
+            DictionaryRequest::TextProcessingLocal
+            | DictionaryRequest::TextProcessingOpenAi {
+                accept_text_upload: true,
+            } => {
+                let enable = matches!(request, DictionaryRequest::TextProcessingOpenAi { .. });
+                return match self.set_text_processing(c, enable, "") {
+                    Ok(()) => text_processing_status(c),
+                    Err(error) => err("invalid_config", &error),
+                };
+            }
             DictionaryRequest::OutputShow => {
                 return Response::ok(json!(c.workflows.output_rules));
             }
@@ -793,6 +812,20 @@ fn scene_failure(c: &Controller, code: &str, message: &str) -> Response {
     response
 }
 
+fn text_processing_status(c: &Controller) -> Response {
+    use crate::text_processing::{ENDPOINT, MODEL, Policy};
+    let mode = match c.text_processing {
+        Policy::Local | Policy::Disabled { .. } => "local",
+        Policy::OpenAi { .. } => "openai",
+        Policy::Invalid => "invalid",
+    };
+    Response::ok(json!({
+        "mode":mode, "key_configured":c.text_processing.reference().is_some(),
+        "openai_endpoint":ENDPOINT, "model":MODEL,
+        "scope":"gui_dictation_and_retry", "sends_full_transcript":mode=="openai"
+    }))
+}
+
 fn output_preview(workflows: &Workflows, text: &str, staged: bool) -> Response {
     if text.len() > 24_000 {
         return err(
@@ -881,12 +914,18 @@ fn without_history_blocks_cli_result_and_original_for_the_current_generation_onl
 
     let mut rig = SyntheticDictations::new();
     rig.controller.workflows.output_rules.trim_edges = true;
-    let (generation, _) = rig.begin_without_history(false);
-    rig.finish(generation, " PRIVATE_TEXT ");
-    for original in [false, true] {
-        let reply = gui_result(&rig.controller, generation, original);
-        assert!(!reply.data.to_string().contains("PRIVATE_TEXT"));
-        assert_eq!(reply.error.unwrap().code, "not_found");
+    for failed in [false, true] {
+        let (generation, _) = rig.begin_without_history(false);
+        if failed {
+            rig.fail_text_processing(generation, " PRIVATE_TEXT ");
+        } else {
+            rig.finish(generation, " PRIVATE_TEXT ");
+        }
+        for original in [false, true] {
+            let reply = gui_result(&rig.controller, generation, original);
+            assert!(reply.data.is_null());
+            assert_eq!(reply.error.unwrap().code, "not_found");
+        }
     }
     let (next, _) = rig.begin(true, false);
     rig.finish(next, " normal ");
@@ -917,6 +956,37 @@ fn dictation_output_empty_result_does_not_expose_original_via_cli() {
     }
 }
 
+#[cfg(all(test, debug_assertions))]
+#[test]
+fn text_processing_oversized_gui_result_preserves_failure_and_panel_guidance() {
+    use crate::controller::recent_dictations::fixture::SyntheticDictations;
+
+    for failed in [false, true] {
+        let mut rig = SyntheticDictations::new();
+        let (generation, _) = rig.begin(true, false);
+        let raw = "原".repeat(10_667);
+        if failed {
+            rig.fail_text_processing(generation, &raw);
+        } else {
+            rig.finish(generation, &raw);
+        }
+        for original in [false, true] {
+            let reply = gui_result(&rig.controller, generation, original);
+            let error = reply.error.unwrap();
+            assert_eq!(error.code, "output_too_large");
+            assert!(error.message.contains("result panel"));
+            assert_eq!(error.message.contains("文字整理失败"), failed);
+            assert!(reply.data["text"].is_null());
+            if failed {
+                assert_eq!(reply.data["text_processing_error"], rig.controller.message);
+                assert_eq!(reply.data["next"], "app open result");
+            } else {
+                assert!(reply.data.is_null());
+            }
+        }
+    }
+}
+
 pub(super) fn capabilities() -> Response {
     let updates: &[&str] =
         if voiceport_core::test_build::active() || crate::acceptance::current().is_some() {
@@ -939,6 +1009,7 @@ pub(super) fn capabilities() -> Response {
         "shortcut":["get","validate","set"],
         "first_run":["status","check-input","open","trial","practice"],
         "gui_jobs":["list","dictation-result","dictation-retry","dictation-fragment","file-status","file-result","file-retry","batch-retry"],
+        "text_processing":["show","local","openai"],
         "scenes_plan":["preview","apply-plan"],
         "app_rule_local_source":["preview","local-source"],
         "app_open_workbench":[Page::File, Page::History, Page::Updates, Page::Diagnostics],
@@ -1040,14 +1111,21 @@ pub(super) fn gui_result(c: &Controller, generation: u64, original: bool) -> Res
             );
         }
     };
+    let issue = &c.gui_result_context().text_issue;
     if text.len() > 32_000 {
-        return err(
-            "output_too_large",
-            "Use the native result panel to read this long transcript.",
-        );
+        let panel = "Use the native result panel to read this long transcript.";
+        if let Some(issue) = issue {
+            let mut response = err(
+                "output_too_large",
+                &format!("文字整理失败。{issue} {panel}"),
+            );
+            response.data = json!({"text_processing_error":issue, "next":"app open result"});
+            return response;
+        }
+        return err("output_too_large", panel);
     }
     Response::ok(
-        json!({"generation":generation,"original":original,"text":text,"empty":text.is_empty(),"receipt":receipt,"incomplete":c.fragment_generation(generation)}),
+        json!({"generation":generation,"original":original,"text":text,"empty":text.is_empty(),"receipt":receipt,"incomplete":c.fragment_generation(generation),"text_processing_error":issue}),
     )
 }
 

@@ -12,6 +12,7 @@ pub(super) struct FragmentPlan {
     pub source_name: String,
     pub language: String,
     pub destination: Destination,
+    pub sends_text: bool,
 }
 
 impl FragmentPlan {
@@ -26,7 +27,9 @@ impl FragmentPlan {
 
     pub(super) fn read_gui_retry(c: &Controller) -> Option<Self> {
         let (generation, source, language) = c.gui_retry_offer()?;
-        Self::for_source(generation, "", source, language)
+        let mut plan = Self::for_source(generation, "", source, language)?;
+        plan.sends_text = c.gui_retry_sends_text();
+        Some(plan)
     }
 
     fn for_source(
@@ -67,6 +70,7 @@ impl FragmentPlan {
             }
             .into(),
             destination,
+            sends_text: false,
         })
     }
 }
