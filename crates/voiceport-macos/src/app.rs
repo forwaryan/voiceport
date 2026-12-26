@@ -332,6 +332,8 @@ define_class!(
         }
         #[unsafe(method(startSelectionReplacement:))]
         fn start_selection_action(&self, _sender: &NSMenuItem) { self.start_selection(); }
+        #[unsafe(method(startSelectionRewrite:))]
+        fn start_rewrite_action(&self, _sender: &NSMenuItem) { self.start_rewrite(); }
         #[unsafe(method(startSelectionTranslation:))]
         fn start_translation_action(&self, _sender: &NSMenuItem) { self.start_translation(); }
         #[unsafe(method(selectionAction:))]
@@ -820,6 +822,7 @@ impl Delegate {
                 sel!(startSelectionReplacement:),
                 "text.cursor",
             ),
+            ("选区语音改写…", sel!(startSelectionRewrite:), "pencil"),
             ("选区翻译…", sel!(startSelectionTranslation:), "globe"),
             ("复制最近听写", sel!(copyText:), "doc.on.doc"),
         ] {

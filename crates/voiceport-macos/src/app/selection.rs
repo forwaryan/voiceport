@@ -1,14 +1,24 @@
 //! One local preview, bound to the editor observed before presenting the panel.
 mod translation;
 
+use super::*;
+use crate::delivery::{MenuInput, Selection};
+use crate::selection_rewrite;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Replace,
+    Rewrite,
+    Translate,
+}
+
 enum Work {
     Recording,
     ChoosingLanguage,
     Translating(translation::Job),
+    Rewriting(selection_rewrite::RewriteJob),
     Finished,
 }
-use super::*;
-use crate::delivery::{MenuInput, Selection};
 use std::time::{Duration, Instant};
 
 const LIMIT: Duration = Duration::from_secs(60);
@@ -24,9 +34,21 @@ pub(super) struct Panel {
     confirm: Retained<NSButton>,
     copy: Retained<NSButton>,
     cancel: Retained<NSButton>,
+    mode: Mode,
     work: Work,
     to_english: Option<Retained<NSButton>>,
     writing: bool,
+}
+
+fn preview_rewrite(
+    selection: &mut Selection,
+    result: Result<String, selection_rewrite::RewriteError>,
+) -> Result<(), &'static str> {
+    let text = result.map_err(|error| error.message())?;
+    selection
+        .preview_text(text)
+        .then_some(())
+        .ok_or("改写结果无法预览，请关闭后重新开始。")
 }
 
 fn text_area(d: &Delegate, view: &NSView, title: &str, y: f64) -> Retained<NSTextView> {
@@ -53,9 +75,9 @@ impl Panel {
         selection: Selection,
         generation: u64,
         controls: MenuInput,
-        work: Work,
+        mode: Mode,
     ) -> Self {
-        let translating = matches!(work, Work::ChoosingLanguage);
+        let translating = mode == Mode::Translate;
         let window = NSPanel::initWithContentRect_styleMask_backing_defer(
             NSPanel::alloc(d.mtm()),
             rect(0., 0., 500., 378.),
@@ -64,10 +86,10 @@ impl Panel {
             false,
         );
         unsafe { window.setReleasedWhenClosed(false) };
-        window.setTitle(if translating {
-            ns_string!("选区翻译")
-        } else {
-            ns_string!("选区语音替换")
+        window.setTitle(match mode {
+            Mode::Translate => ns_string!("选区翻译"),
+            Mode::Rewrite => ns_string!("选区语音改写"),
+            Mode::Replace => ns_string!("选区语音替换"),
         });
         window.setHidesOnDeactivate(false);
         window.setExcludedFromWindowsMenu(true);
@@ -111,7 +133,12 @@ impl Panel {
             confirm,
             copy,
             cancel,
-            work,
+            mode,
+            work: if translating {
+                Work::ChoosingLanguage
+            } else {
+                Work::Recording
+            },
             to_english,
             writing: false,
         }
@@ -141,8 +168,19 @@ impl Panel {
                 Err(_) => self.write_failed(),
             }
         }
-        match &self.work {
+        match &mut self.work {
             Work::Finished | Work::ChoosingLanguage => return true,
+            Work::Rewriting(job) => {
+                let Some(result) = job.poll() else {
+                    return true;
+                };
+                match preview_rewrite(&mut self.selection, result) {
+                    Ok(()) => self.show_preview(),
+                    Err(message) => self.message(message),
+                }
+                self.finish_work();
+                return true;
+            }
             Work::Translating(job) => {
                 let Some(result) = job.poll(now.duration_since(self.started) >= LIMIT) else {
                     return true;
@@ -166,12 +204,32 @@ impl Panel {
                 Phase::Permissions => return true,
                 Phase::Recording => {
                     self.stop.setEnabled(true);
-                    self.message("请说「把周三改成周五」这样的指令，说完点「停止并识别」。");
+                    self.message(if self.mode == Mode::Rewrite {
+                        "请说「把这段话写得更简短」这样的指令，说完点「停止并识别」。"
+                    } else {
+                        "请说「把周三改成周五」这样的指令，说完点「停止并识别」。"
+                    });
                     return true;
                 }
                 Phase::Transcribing => {
                     self.stop.setEnabled(false);
                     self.message("正在本机识别指令…");
+                    return true;
+                }
+                Phase::Ready if self.mode == Mode::Rewrite => {
+                    let instruction = instruction.to_owned();
+                    c.close_first_run_trial();
+                    self.stop.setEnabled(false);
+                    match selection_rewrite::start(self.selection.original(), &instruction) {
+                        Ok(job) => {
+                            self.work = Work::Rewriting(job);
+                            self.message("正在本机改写选区…");
+                        }
+                        Err(error) => {
+                            self.message(error.message());
+                            self.finish_work();
+                        }
+                    }
                     return true;
                 }
                 Phase::Ready if self.selection.preview(instruction) => {
@@ -282,14 +340,18 @@ impl Panel {
 
 impl Delegate {
     pub(super) fn start_selection(&self) {
-        self.begin_selection(false);
+        self.begin_selection(Mode::Replace);
+    }
+
+    pub(super) fn start_rewrite(&self) {
+        self.begin_selection(Mode::Rewrite);
     }
 
     pub(super) fn start_translation(&self) {
-        self.begin_selection(true);
+        self.begin_selection(Mode::Translate);
     }
 
-    fn begin_selection(&self, translating: bool) {
+    fn begin_selection(&self, mode: Mode) {
         let existing = self
             .ivars()
             .selection
@@ -308,7 +370,13 @@ impl Delegate {
                 .is_some_and(|panel| panel.dictation_handoff_pending());
         let mut error = None;
         self.with_controller(|c| {
-            let source = if translating {
+            if mode == Mode::Rewrite
+                && let Err(reason) = selection_rewrite::availability()
+            {
+                error = Some(reason.message());
+                return;
+            }
+            let source = if mode == Mode::Translate {
                 if !translation::available() {
                     error = Some(translation::UNAVAILABLE);
                     return;
@@ -332,17 +400,14 @@ impl Delegate {
                 error = Some("请在支持直接编辑的输入框中选中文字，并检查辅助功能授权。");
                 return;
             };
-            let work = if let Some(source) = source {
+            if let Some(source) = source {
                 c.start_first_run_trial(source);
                 if c.first_run_trial().is_none() {
                     error = Some("本机录音未开始。");
                     return;
                 }
-                Work::Recording
-            } else {
-                Work::ChoosingLanguage
-            };
-            let panel = Panel::new(self, selection, c.state.generation(), controls, work);
+            }
+            let panel = Panel::new(self, selection, c.state.generation(), controls, mode);
             self.ivars().selection.replace(Some(panel));
         });
         let window = self
@@ -356,10 +421,10 @@ impl Delegate {
         }
         if let Some(message) = error {
             let alert = NSAlert::new(self.mtm());
-            alert.setMessageText(if translating {
-                ns_string!("无法开始选区翻译")
-            } else {
-                ns_string!("无法开始选区语音替换")
+            alert.setMessageText(match mode {
+                Mode::Translate => ns_string!("无法开始选区翻译"),
+                Mode::Rewrite => ns_string!("无法开始选区语音改写"),
+                Mode::Replace => ns_string!("无法开始选区语音替换"),
             });
             alert.setInformativeText(&NSString::from_str(message));
             alert.addButtonWithTitle(ns_string!("关闭"));
@@ -438,7 +503,7 @@ pub(super) fn fixture(
             c.start_first_run_trial(first_run::selection_source(c, true).unwrap());
             generation = c.state.generation();
         });
-        let mut panel = Panel::new(delegate, selection, generation, controls, Work::Recording);
+        let mut panel = Panel::new(delegate, selection, generation, controls, Mode::Replace);
         assert!(!panel.window.isVisible());
         assert!(!panel.confirm.isEnabled() && !panel.copy.isEnabled());
         until(Phase::Recording, &|c| c.capture_level().is_some());
@@ -484,4 +549,50 @@ pub(super) fn fixture(
     }
     assert_eq!(editor.borrow().snapshot.text, "左周五开会右");
     assert_eq!(editor.borrow().writes, 1);
+}
+
+#[cfg(test)]
+mod rewrite_tests {
+    use super::*;
+    use crate::{
+        controller::recent_dictations::fixture::{ReceiverState, SyntheticTarget},
+        delivery::model::{Snapshot, TextRange},
+    };
+    use std::rc::Rc;
+
+    #[test]
+    fn selection_rewrite_preview_requires_confirmation_and_rechecks_original() {
+        for changed in [false, true] {
+            let state = Rc::new(RefCell::new(ReceiverState {
+                snapshot: Snapshot {
+                    text: "左🙂周三开会右".into(),
+                    selection: TextRange {
+                        location: 3,
+                        length: 4,
+                    },
+                },
+                writes: 0,
+                confirm: true,
+                failure: None,
+            }));
+            let mut selection =
+                Selection::capture_target(Box::new(SyntheticTarget(state.clone()))).unwrap();
+            assert!(preview_rewrite(&mut selection, Ok("周三见".into())).is_ok());
+            assert!(selection.copy(|text| text == "周三见"));
+            assert_eq!(state.borrow().writes, 0);
+            assert!(preview_rewrite(&mut selection, Ok("迟到".into())).is_err());
+            if changed {
+                state.borrow_mut().snapshot.selection.location = 0;
+                assert!(selection.confirm().is_err());
+                assert!(selection.copy(|text| text == "周三见"));
+                assert_eq!(state.borrow().writes, 0);
+            } else {
+                selection.confirm().unwrap();
+                assert!(selection.poll().unwrap());
+                assert_eq!(state.borrow().snapshot.text, "左🙂周三见右");
+                assert_eq!(state.borrow().writes, 1);
+            }
+            assert!(selection.confirm().is_err());
+        }
+    }
 }

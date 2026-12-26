@@ -100,38 +100,38 @@ fn build_swift(out: &std::path::Path, arch: &str) {
     if major < 26 {
         return;
     }
-    let object = out.join("translation.o");
-    assert!(
-        Command::new("/usr/bin/xcrun")
-            .args([
-                "swiftc",
-                "-parse-as-library",
-                "-emit-object",
-                "-swift-version",
-                "6",
-                "-target"
-            ])
-            .arg(format!("{arch}-apple-macosx13.0"))
-            // Swift's framework autolink must also reach binaries consuming our rlib.
-            // The deployment target predates Translation, so ld weak-links it there.
-            .args(["src/local_runtime/translation.swift", "-o"])
-            .arg(&object)
-            .status()
-            .expect("Swift compiler")
-            .success()
-    );
-    assert!(
-        Command::new("/usr/bin/ar")
-            .arg("rcs")
-            .arg(out.join("libvoiceport_swift.a"))
-            .arg(object)
-            .status()
-            .expect("ar")
-            .success()
-    );
+    let mut archive = Command::new("/usr/bin/ar");
+    archive.arg("rcs").arg(out.join("libvoiceport_swift.a"));
+    for bridge in ["translation", "rewrite"] {
+        let object = out.join(format!("{bridge}.o"));
+        assert!(
+            Command::new("/usr/bin/xcrun")
+                .args([
+                    "swiftc",
+                    "-parse-as-library",
+                    "-emit-object",
+                    "-swift-version",
+                    "6",
+                    "-target",
+                ])
+                .arg(format!("{arch}-apple-macosx13.0"))
+                // Keep framework autolink for rlib consumers. The deployment target
+                // predates both frameworks, so ld weak-links them there.
+                .arg(format!("src/local_runtime/{bridge}.swift"))
+                .arg("-o")
+                .arg(&object)
+                .status()
+                .expect("Swift compiler")
+                .success(),
+            "failed to compile {bridge}.swift"
+        );
+        archive.arg(object);
+    }
+    assert!(archive.status().expect("ar").success());
     println!("cargo:rustc-cfg=voiceport_swift");
     println!("cargo:swift=1");
     println!("cargo:rustc-link-lib=static=voiceport_swift");
     println!("cargo:rustc-link-arg=-Wl,-weak_framework,Translation");
+    println!("cargo:rustc-link-arg=-Wl,-weak_framework,FoundationModels");
     println!("cargo:rustc-link-arg=-Wl,-rpath,/usr/lib/swift");
 }
