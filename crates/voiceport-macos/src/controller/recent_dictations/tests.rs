@@ -117,15 +117,11 @@ fn peer_repaste_stays_protected_after_clearing_the_visible_generation() {
         failure_stage: None,
         block_reason: Some(BlockReason::PanelOnly),
     });
-    // The peer has reserved the ID and completed its write. Its protection
-    // remains set; the first local attempt reaches the database after capture.
-    assert!(peer.repaste(&id, true).unwrap());
-    let mut captured = false;
+    // The peer wins after the initial check but before the atomic reservation.
     let refused = c.repaste_latest_with(|_| {
-        captured = true;
+        assert!(peer.repaste(&id, true).unwrap());
         Ok(())
     });
-    assert!(captured);
     assert_eq!(refused.error.unwrap().code, "possible_duplicate");
     assert_eq!(c.clear_recent_dictations().unwrap(), 1);
     assert!(c.recent_dictation_metadata(&id).is_none());
@@ -152,6 +148,8 @@ fn released_reservation_overrides_the_restarted_index_for_copy_and_repaste() {
         c.copy_latest_with(|_| true).data["possible_duplicate"],
         true
     );
+    let refused = c.repaste_latest_with(|_| panic!("restored duplicate reached input"));
+    assert_eq!(refused.error.unwrap().code, "possible_duplicate");
     assert!(peer.repaste(&id, false).unwrap());
     assert_eq!(c.history_write_risk(&id), None);
     assert_eq!(

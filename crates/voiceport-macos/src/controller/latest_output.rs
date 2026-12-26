@@ -167,9 +167,7 @@ impl Controller {
             return self.no_latest_result();
         };
         let generation = result.generation;
-        let write_risk = result
-            .write_risk
-            .or_else(|| result.history_id.and_then(|id| self.history_write_risk(id)));
+        let write_risk = result.current_risk(self);
         let current = generation.is_some_and(|g| self.is_current_final_text(g, &result.text));
         if !copy(&result.text) {
             if let Some(generation) = generation {
@@ -222,7 +220,7 @@ impl Controller {
             return self.no_latest_result();
         };
         let generation = result.generation;
-        if result.write_risk.is_some() {
+        if result.current_risk(self).is_some() {
             return self.reject_duplicate_repaste(generation);
         }
         let text = result.text.into_owned();

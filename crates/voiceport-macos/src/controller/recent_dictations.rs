@@ -911,6 +911,15 @@ pub(super) struct LatestResult<'a> {
     pub write_risk: Option<WriteRisk>,
 }
 
+impl LatestResult<'_> {
+    pub(super) fn current_risk(&self, controller: &Controller) -> Option<WriteRisk> {
+        self.write_risk.or_else(|| {
+            self.history_id
+                .and_then(|id| controller.history_write_risk(id))
+        })
+    }
+}
+
 fn sensitive(failure_stage: Option<&str>) -> bool {
     matches!(failure_stage, Some("secureInput" | "sensitive"))
 }
