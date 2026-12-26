@@ -80,11 +80,12 @@ mod plugin_dependencies {
     pub(crate) mod plugin_runtime;
     pub(crate) mod source_probe;
     pub(crate) mod source_tests;
+    pub(crate) mod text_processing;
 }
 #[cfg(target_os = "macos")]
 use plugin_dependencies::{
     delivery, file_transcription, model_library, plugin_credentials, plugin_process,
-    plugin_runtime, source_probe, source_tests,
+    plugin_runtime, source_probe, source_tests, text_processing,
 };
 #[cfg(target_os = "macos")]
 #[allow(dead_code)]

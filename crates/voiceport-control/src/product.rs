@@ -62,6 +62,8 @@ pub enum GuiJobsRequest {
         generation: u64,
         confirm: bool,
         accept_upload: bool,
+        #[serde(default)]
+        accept_text_upload: bool,
     },
     DictationFragment {
         instance: super::trace::TraceId,
@@ -250,6 +252,11 @@ pub enum DictionaryRequest {
         path: PathBuf,
     },
     OutputShow,
+    TextProcessingShow,
+    TextProcessingLocal,
+    TextProcessingOpenAi {
+        accept_text_upload: bool,
+    },
     OutputSet {
         rule: OutputRule,
         enabled: bool,

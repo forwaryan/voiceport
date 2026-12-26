@@ -104,6 +104,7 @@ fn long_dictation() {
         let complete = || {
             outgoing
                 .send(Completion {
+processed: None,
                     generation,
                     elapsed: None,
                     result: Ok(text.into()),

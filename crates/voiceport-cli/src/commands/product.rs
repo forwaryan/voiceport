@@ -239,11 +239,12 @@ fn gui_jobs(words: &[&str]) -> Result<GuiJobsRequest, Response> {
                 original: !tail.is_empty(),
             }
         }
-        ("dictation-retry", [g, tail @ ..]) if recovery_flags(tail) => DictationRetry {
+        ("dictation-retry", [g, tail @ ..]) if retry_flags(tail) => DictationRetry {
             instance,
             generation: generation(g)?,
             confirm: tail.contains(&"--confirm"),
             accept_upload: tail.contains(&"--accept-upload"),
+            accept_text_upload: tail.contains(&"--accept-text-upload"),
         },
         ("dictation-fragment", [g, token, tail @ ..])
             if positional(token) && recovery_flags(tail) =>
@@ -279,6 +280,17 @@ fn gui_jobs(words: &[&str]) -> Result<GuiJobsRequest, Response> {
         }
         _ => return Err(invalid()),
     })
+}
+
+fn retry_flags(words: &[&str]) -> bool {
+    let mut audio_flags = words.to_vec();
+    if let Some(index) = audio_flags
+        .iter()
+        .position(|&word| word == "--accept-text-upload")
+    {
+        audio_flags.remove(index);
+    }
+    recovery_flags(&audio_flags)
 }
 
 fn recovery_flags(words: &[&str]) -> bool {
@@ -474,6 +486,11 @@ fn dictionary(words: &[&str]) -> Result<DictionaryRequest, Response> {
             path: absolute_path(path)?,
         },
         ["output", "show"] => OutputShow,
+        ["output", "processing"] => TextProcessingShow,
+        ["output", "processing", "local"] => TextProcessingLocal,
+        ["output", "processing", "openai", "--accept-text-upload"] => TextProcessingOpenAi {
+            accept_text_upload: true,
+        },
         ["output", "set", rule, enabled] => OutputSet {
             rule: match *rule {
                 "trim-edges" => OutputRule::TrimEdges,
@@ -767,4 +784,30 @@ fn file(words: &[&str]) -> Result<FileRequest, Response> {
         },
         _ => return Err(invalid()),
     })
+}
+
+#[test]
+fn text_processing_requires_explicit_text_consent() {
+    assert!(retry_flags(&["--confirm", "--accept-text-upload"]));
+    assert!(!recovery_flags(&["--confirm", "--accept-text-upload"]));
+    assert!(!retry_flags(&[
+        "--accept-text-upload",
+        "--accept-text-upload"
+    ]));
+    assert!(matches!(
+        dictionary(&["output", "processing"]),
+        Ok(DictionaryRequest::TextProcessingShow)
+    ));
+    assert!(matches!(
+        dictionary(&["output", "processing", "local"]),
+        Ok(DictionaryRequest::TextProcessingLocal)
+    ));
+    assert!(dictionary(&["output", "processing", "openai"]).is_err());
+    assert!(dictionary(&["output", "processing", "openai", "--accept-upload"]).is_err());
+    assert!(matches!(
+        dictionary(&["output", "processing", "openai", "--accept-text-upload"]),
+        Ok(DictionaryRequest::TextProcessingOpenAi {
+            accept_text_upload: true
+        })
+    ));
 }

@@ -8,8 +8,6 @@ mod app_update;
 #[cfg(target_os = "macos")]
 mod cloud_models;
 #[cfg(target_os = "macos")]
-mod text_processing;
-#[cfg(target_os = "macos")]
 mod controller;
 #[cfg(target_os = "macos")]
 mod dictation_app_rules;
@@ -25,6 +23,8 @@ mod dictionary_exchange;
 mod file_acl;
 #[cfg(target_os = "macos")]
 mod file_transcript;
+#[cfg(target_os = "macos")]
+mod text_processing;
 #[cfg(target_os = "macos")]
 pub use file_transcript::FileTranscript;
 #[cfg(target_os = "macos")]

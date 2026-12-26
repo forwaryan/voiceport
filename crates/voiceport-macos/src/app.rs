@@ -118,6 +118,7 @@ struct Ivars {
     window: OnceCell<Retained<NSWindow>>,
     show_window_on_launch: Cell<bool>,
     show_models_on_launch: Cell<bool>,
+    text_processing_settings: OnceCell<Retained<NSButton>>,
     dictionary_settings: OnceCell<Retained<NSButton>>,
     preset_settings: OnceCell<Retained<NSButton>>,
     app_rules_settings: OnceCell<Retained<NSButton>>,
@@ -488,6 +489,8 @@ define_class!(
         fn language_action(&self, _sender: Option<&AnyObject>) {
             self.choose_preference_language();
         }
+        #[unsafe(method(showTextProcessing:))]
+        fn text_processing_action(&self, _sender: Option<&AnyObject>) { self.show_text_processing(); }
         #[unsafe(method(showPersonalDictionary:))]
         fn dictionary_action(&self, _sender: Option<&AnyObject>) { self.show_dictionary(); }
         #[unsafe(method(showDictationPresets:))]
@@ -1099,6 +1102,7 @@ impl Delegate {
                 iv.prepare_permissions.get().unwrap(),
                 &self_check,
                 &input_device,
+                iv.text_processing_settings.get().unwrap(),
                 iv.dictionary_settings.get().unwrap(),
                 iv.preset_settings.get().unwrap(),
                 iv.app_rules_settings.get().unwrap(),
@@ -1234,6 +1238,7 @@ impl Delegate {
             sources.refresh(c, idle);
         }
         for button in [
+            self.ivars().text_processing_settings.get(),
             self.ivars().dictionary_settings.get(),
             self.ivars().preset_settings.get(),
             self.ivars().app_rules_settings.get(),

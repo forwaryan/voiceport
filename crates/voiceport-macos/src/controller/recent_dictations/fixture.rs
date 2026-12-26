@@ -254,6 +254,7 @@ impl SyntheticDictations {
         }
         self.completions
             .send(Completion {
+                processed: None,
                 generation,
                 elapsed,
                 result: Ok(text.to_owned()),
@@ -279,6 +280,7 @@ impl SyntheticDictations {
         self.controller.recording = Some(Arc::new(storage.create_recording().unwrap()));
         self.completions
             .send(Completion {
+                processed: None,
                 generation: original,
                 elapsed: None,
                 result: Err(Failure::from("synthetic ASR failure".to_owned())),

@@ -89,7 +89,7 @@ impl Delegate {
                 Self::build_input_preferences,
             ),
             (
-                132.,
+                163.,
                 "词典、场景与输出",
                 ns_string!("voiceport.settings.output"),
                 Self::build_output_preferences,
@@ -301,6 +301,12 @@ impl Delegate {
         let iv = self.ivars();
         let width = section.bounds().size.width;
         for (setting, title, action, y) in [
+            (
+                &iv.text_processing_settings,
+                "文字处理",
+                sel!(showTextProcessing:),
+                100.,
+            ),
             (
                 &iv.dictionary_settings,
                 "个人词典与输出",
@@ -524,6 +530,17 @@ impl Delegate {
     }
 
     pub(super) fn refresh_source_preference(&self, c: &Controller) {
+        if let Some(button) = self.ivars().text_processing_settings.get() {
+            use crate::text_processing::Policy;
+            let title = match c.text_processing {
+                Policy::OpenAi { .. } => ns_string!("文字处理 · 完整原文发送至 OpenAI"),
+                Policy::Invalid => ns_string!("文字处理 · 请重新配置"),
+                _ => ns_string!("文字处理 · 仅本机规则"),
+            };
+            if *button.title() != *title {
+                button.setTitle(title);
+            }
+        }
         if let Some(label) = self.ivars().source_current.get() {
             let mut labels = self.ivars().preference_source_labels.borrow_mut();
             labels.refresh(&c.catalog, &c.source_id);

@@ -167,6 +167,9 @@ impl Delegate {
             Show
             | Set { .. }
             | Preview { .. }
+            | TextProcessingShow
+            | TextProcessingLocal
+            | TextProcessingOpenAi { .. }
             | OutputShow
             | OutputSet { .. }
             | OutputPreview { .. } => err("invalid_request", "Invalid exchange request."),

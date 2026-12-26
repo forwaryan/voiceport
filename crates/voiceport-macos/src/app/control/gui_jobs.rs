@@ -65,6 +65,7 @@ impl Delegate {
                 generation,
                 confirm,
                 accept_upload,
+                accept_text_upload,
                 ..
             } if gui_generation == Some(generation) => recover_dictation(
                 c,
@@ -72,6 +73,7 @@ impl Delegate {
                 None,
                 confirm,
                 accept_upload,
+                accept_text_upload,
                 locked,
             ),
             DictationFragment {
@@ -88,6 +90,7 @@ impl Delegate {
                     Some(token.as_str()),
                     confirm,
                     accept_upload,
+                    false,
                     locked,
                 )
             }
@@ -184,6 +187,8 @@ fn recovery_plan(plan: &FragmentPlan) -> Value {
         "source": plan.source, "language": plan.language,
         "destination": product::destination_data(&plan.destination),
         "requires_accept_upload": plan.destination.requires_confirmation(),
+        "requires_accept_text_upload": plan.sends_text,
+        "text_destination": plan.sends_text.then_some(crate::text_processing::ENDPOINT),
     })
 }
 
@@ -199,6 +204,7 @@ fn recover_dictation(
     fragment: Option<&str>,
     confirm: bool,
     accept_upload: bool,
+    accept_text_upload: bool,
     locked: bool,
 ) -> Response {
     if locked || c.busy() {
@@ -208,6 +214,13 @@ fn recover_dictation(
         return missing();
     };
     let data = recovery_plan(&plan);
+    if plan.sends_text && !accept_text_upload {
+        return job_failure(
+            "confirmation_required",
+            "The original session sends the full transcript to OpenAI. Confirm with --accept-text-upload.",
+            data,
+        );
+    }
     if !confirm || (plan.destination.requires_confirmation() && !accept_upload) {
         return job_failure(
             "confirmation_required",
@@ -232,4 +245,26 @@ fn recover_dictation(
         );
     }
     Response::ok(receipt)
+}
+
+#[test]
+fn text_processing_retry_requires_independent_consent_before_dispatch() {
+    let mut c = Controller::new();
+    let plan = FragmentPlan {
+        generation: 1,
+        confirmation: String::new(),
+        source: "local".into(),
+        source_name: "本机".into(),
+        language: "zh".into(),
+        destination: super::super::source_manager::destination::Destination::OnDevice,
+        sends_text: true,
+    };
+    let result = recover_dictation(&mut c, Some(plan), None, true, true, false, false);
+    assert_eq!(result.error.unwrap().code, "confirmation_required");
+    assert_eq!(result.data["requires_accept_text_upload"], true);
+    assert_eq!(
+        result.data["text_destination"],
+        crate::text_processing::ENDPOINT
+    );
+    assert!(c.state.can_start());
 }

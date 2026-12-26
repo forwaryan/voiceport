@@ -2,6 +2,15 @@
 use super::*;
 
 fn complete(c: &mut Controller, generation: u64, original: &str) {
+    complete_with_processing(c, generation, original, None);
+}
+
+fn complete_with_processing(
+    c: &mut Controller,
+    generation: u64,
+    original: &str,
+    processed: Option<Result<String, String>>,
+) {
     let (jobs, _incoming) = mpsc::sync_channel(1);
     let (outgoing, results) = mpsc::channel();
     c.worker = Some(Worker { jobs, results });
@@ -13,6 +22,7 @@ fn complete(c: &mut Controller, generation: u64, original: &str) {
     });
     outgoing
         .send(Completion {
+            processed,
             generation,
             elapsed: None,
             result: Ok(original.into()),
@@ -20,6 +30,58 @@ fn complete(c: &mut Controller, generation: u64, original: &str) {
         .unwrap();
     c.poll();
     assert_eq!(c.state.phase, Phase::Ready);
+}
+
+#[test]
+fn text_processing_preserves_original_and_blocks_delivery_on_failure() {
+    for success in [true, false] {
+        let mut c = Controller::new();
+        c.workflows.output_rules.trim_edges = true;
+        let (generation, _) = c
+            .prepare_start_with(StartProfile::gui(None), false, |_| unreachable!())
+            .unwrap();
+        c.capture_started(generation, false, None, None);
+        assert!(c.state.transcribe());
+        c.allow_delivery = true;
+        let processed = if success {
+            Ok(" 整理后的文字。 ".into())
+        } else {
+            Err("服务不可用。".into())
+        };
+        complete_with_processing(&mut c, generation, " 原始文字 ", Some(processed));
+        if success {
+            assert_eq!(c.transcript, "整理后的文字。");
+            assert_eq!(c.raw_transcript.as_deref(), Some(" 原始文字 "));
+        } else {
+            assert_eq!(c.transcript, " 原始文字 ");
+            assert!(!c.allow_delivery);
+            assert!(c.message.contains("未自动输入"));
+            assert_eq!(
+                c.app_source_issue(),
+                Some(("文字处理失败", c.message.as_str()))
+            );
+        }
+    }
+}
+
+#[test]
+fn text_processing_invalid_settings_block_gui_but_never_pinned_capture() {
+    let mut c = Controller::new();
+    c.text_processing = crate::text_processing::Policy::Invalid;
+    assert!(
+        c.prepare_start_with(StartProfile::gui(None), false, |_| unreachable!())
+            .is_none()
+    );
+    assert!(c.message.contains("文字处理设置无效"));
+    assert!(
+        c.prepare_start_with(
+            StartProfile::Pinned(SessionSource::ChatGpt, "zh".into()),
+            false,
+            |_| unreachable!()
+        )
+        .is_some()
+    );
+    assert!(c.recorded_text_processing.is_none());
 }
 
 #[test]
@@ -512,6 +574,7 @@ pub(super) fn verify_app_local_delivery_and_retry() {
         let final_generation = if retry {
             replies
                 .send(Completion {
+                    processed: None,
                     generation,
                     elapsed: None,
                     result: Err("synthetic engine failure".into()),
@@ -548,6 +611,7 @@ pub(super) fn verify_app_local_delivery_and_retry() {
         };
         replies
             .send(Completion {
+                processed: None,
                 generation: final_generation,
                 elapsed: None,
                 result: Ok("  中🙂  ".into()),

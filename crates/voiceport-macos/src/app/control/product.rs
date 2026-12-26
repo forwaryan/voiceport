@@ -431,6 +431,25 @@ impl Delegate {
             DictionaryRequest::OutputPreview { text } => {
                 return output_preview(&c.workflows, &text, true);
             }
+            DictionaryRequest::TextProcessingShow => return text_processing_status(c),
+            DictionaryRequest::TextProcessingOpenAi {
+                accept_text_upload: false,
+            } => {
+                return err(
+                    "confirmation_required",
+                    "OpenAI receives full GUI transcripts. Explicit text upload consent is required.",
+                );
+            }
+            DictionaryRequest::TextProcessingLocal
+            | DictionaryRequest::TextProcessingOpenAi {
+                accept_text_upload: true,
+            } => {
+                let enable = matches!(request, DictionaryRequest::TextProcessingOpenAi { .. });
+                return match self.set_text_processing(c, enable, "") {
+                    Ok(()) => text_processing_status(c),
+                    Err(error) => err("invalid_config", &error),
+                };
+            }
             DictionaryRequest::OutputShow => {
                 return Response::ok(json!(c.workflows.output_rules));
             }
@@ -793,6 +812,20 @@ fn scene_failure(c: &Controller, code: &str, message: &str) -> Response {
     response
 }
 
+fn text_processing_status(c: &Controller) -> Response {
+    use crate::text_processing::{ENDPOINT, MODEL, Policy};
+    let mode = match c.text_processing {
+        Policy::Local | Policy::Disabled { .. } => "local",
+        Policy::OpenAi { .. } => "openai",
+        Policy::Invalid => "invalid",
+    };
+    Response::ok(json!({
+        "mode":mode, "key_configured":c.text_processing.reference().is_some(),
+        "openai_endpoint":ENDPOINT, "model":MODEL,
+        "scope":"gui_dictation_and_retry", "sends_full_transcript":mode=="openai"
+    }))
+}
+
 fn output_preview(workflows: &Workflows, text: &str, staged: bool) -> Response {
     if text.len() > 24_000 {
         return err(
@@ -912,6 +945,7 @@ pub(super) fn capabilities() -> Response {
         "shortcut":["get","validate","set"],
         "first_run":["status","check-input","open","trial","practice"],
         "gui_jobs":["list","dictation-result","dictation-retry","dictation-fragment","file-status","file-result","file-retry","batch-retry"],
+        "text_processing":["show","local","openai"],
         "scenes_plan":["preview","apply-plan"],
         "app_rule_local_source":["preview","local-source"],
         "app_open_workbench":[Page::File, Page::History, Page::Updates, Page::Diagnostics],
@@ -1017,7 +1051,7 @@ pub(super) fn gui_result(c: &Controller, generation: u64, original: bool) -> Res
         );
     }
     Response::ok(
-        json!({"generation":generation,"original":original,"text":text,"empty":text.is_empty(),"receipt":receipt,"incomplete":c.fragment_generation(generation)}),
+        json!({"generation":generation,"original":original,"text":text,"empty":text.is_empty(),"receipt":receipt,"incomplete":c.fragment_generation(generation),"text_processing_error":c.gui_result_context().text_issue}),
     )
 }
 

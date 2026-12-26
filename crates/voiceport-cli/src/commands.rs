@@ -65,11 +65,14 @@ preferences get/set
 shortcut get/validate/set
 first-run status/check-input/open/trial/practice
 gui-jobs list/dictation-result/dictation-retry/dictation-fragment/file-status/file-result/file-retry/batch-retry
+   GUI dictation retry requires --accept-text-upload when the original session uses OpenAI text processing.
 microphone list/status/select/test-start/test-stop/open
 models recommend [--language CODE|auto] [--preview any|live|after-stop]
 models list/details/refresh/open/download/update/import/remove/install-engine/start/status/cancel
 dictionary show/set/preview/import/import-preview/import-apply/import-cancel/export (post-transcription replacements)
 dictionary output show/set/preview
+ dictionary output processing [local|openai --accept-text-upload]
+   OpenAI receives full GUI transcripts, including local dictation. Requires a separate key configured in Settings.
 scenes list/add/remove/apply/preview/apply-plan
 app-rules list/enable/set/remove/match/preview/local-source
 history list/show/overview/clear/settings
@@ -493,6 +496,7 @@ fn option_takes_value(option: &str) -> bool {
             | "--model"
             | "--language"
             | "--preview"
+            | "--accept-text-upload"
             | "--dictionary"
             | "--device"
             | "--limit"
@@ -652,7 +656,7 @@ fn contextual_help(args: &[String]) -> Option<String> {
         ),
         "dictionary output" => (
             "dictionary output",
-            &["show", "set", "preview"],
+            &["show", "set", "preview", "processing"],
             "Dictionary and scenes",
         ),
         "scenes" => (
