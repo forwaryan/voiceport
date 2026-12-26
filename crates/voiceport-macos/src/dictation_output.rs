@@ -160,6 +160,12 @@ mod tests {
         };
         let dictionary = crate::dictation_dictionary::parse_rules("vp → end dictation").unwrap();
         let pipeline = OutputPipeline::compile(&dictionary, rules).unwrap();
+        assert_eq!(pipeline.without_stop_phrase(" END DICTATION! "), "");
+        assert_eq!(pipeline.without_stop_phrase("end dictation"), "");
+        assert_eq!(
+            pipeline.without_stop_phrase("end dictation. END DICTATION!"),
+            "end dictation."
+        );
         let stages = pipeline.process_final("vp. END DICTATION!");
         assert_eq!(stages.original, "vp. END DICTATION!");
         assert_eq!(stages.final_text(), "end dictation.");

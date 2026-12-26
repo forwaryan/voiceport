@@ -2760,7 +2760,13 @@ impl Controller {
     fn apply_dictation_final(&mut self, text: String) {
         self.copied_final_generation = None;
         self.copied_raw_generation = None;
-        let corrected = self.recorded_output.process_final(&text).into_final();
+        let body = self.recorded_output.without_stop_phrase(&text);
+        if body.is_empty() {
+            self.transcript.clear();
+            self.raw_transcript = None;
+            return;
+        }
+        let corrected = self.recorded_output.process(body).into_final();
         if corrected == text {
             self.transcript = text;
             self.raw_transcript = None;

@@ -71,6 +71,43 @@ fn dictation_workflow_frozen_gui_profile_preserves_original_and_keeps_cli_litera
 }
 
 #[test]
+fn dictation_workflow_stop_phrase_only_has_no_retrievable_raw_text() {
+    use crate::dictation_output::StopPhrase;
+
+    let mut c = Controller::new();
+    for (phrase, raw, expected) in [
+        (StopPhrase::Chinese, "听写结束。", ""),
+        (StopPhrase::Chinese, "  听写结束！ ", ""),
+        (StopPhrase::English, "\n END DICTATION! ", ""),
+        (StopPhrase::English, "end dictation", ""),
+        (StopPhrase::Chinese, "听写结束。听写结束。", "听写结束。"),
+        (
+            StopPhrase::English,
+            "end dictation. END DICTATION!",
+            "end dictation.",
+        ),
+        (StopPhrase::Chinese, "正文。听写结束。", "正文。"),
+    ] {
+        c.workflows.output_rules.stop_phrase = Some(phrase);
+        let (generation, _) = c
+            .prepare_start_with(StartProfile::gui(None), false, |_| {
+                panic!("panel-only session cannot capture an input target")
+            })
+            .unwrap();
+        c.capture_started(generation, false, None, None);
+        assert!(c.state.transcribe());
+        complete(&mut c, generation, raw);
+        assert_eq!(c.transcript, expected);
+        assert_eq!(
+            c.raw_transcript.as_deref(),
+            (!expected.is_empty()).then_some(raw)
+        );
+        assert_eq!(c.has_unretrieved_raw_transcript(), !expected.is_empty());
+        assert_eq!(c.visible_transcript.is_some(), !expected.is_empty());
+    }
+}
+
+#[test]
 fn app_rules_gui_start_freezes_scene_or_global_output_only() {
     use crate::{
         dictation_dictionary::parse_rules, dictation_output::OutputRules,
