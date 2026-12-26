@@ -1,4 +1,12 @@
-//! One local instruction, bound to the editor observed before presenting the panel.
+//! One local preview, bound to the editor observed before presenting the panel.
+mod translation;
+
+enum Work {
+    Recording,
+    ChoosingLanguage,
+    Translating(translation::Job),
+    Finished,
+}
 use super::*;
 use crate::delivery::{MenuInput, Selection};
 use std::time::{Duration, Instant};
@@ -16,7 +24,8 @@ pub(super) struct Panel {
     confirm: Retained<NSButton>,
     copy: Retained<NSButton>,
     cancel: Retained<NSButton>,
-    waiting: bool,
+    work: Work,
+    to_english: Option<Retained<NSButton>>,
     writing: bool,
 }
 
@@ -39,7 +48,14 @@ fn text_area(d: &Delegate, view: &NSView, title: &str, y: f64) -> Retained<NSTex
 }
 
 impl Panel {
-    fn new(d: &Delegate, selection: Selection, generation: u64, controls: MenuInput) -> Self {
+    fn new(
+        d: &Delegate,
+        selection: Selection,
+        generation: u64,
+        controls: MenuInput,
+        work: Work,
+    ) -> Self {
+        let translating = matches!(work, Work::ChoosingLanguage);
         let window = NSPanel::initWithContentRect_styleMask_backing_defer(
             NSPanel::alloc(d.mtm()),
             rect(0., 0., 500., 378.),
@@ -48,25 +64,41 @@ impl Panel {
             false,
         );
         unsafe { window.setReleasedWhenClosed(false) };
-        window.setTitle(ns_string!("选区语音替换"));
+        window.setTitle(if translating {
+            ns_string!("选区翻译")
+        } else {
+            ns_string!("选区语音替换")
+        });
         window.setHidesOnDeactivate(false);
         window.setExcludedFromWindowsMenu(true);
         window.setLevel(NSFloatingWindowLevel);
         window.center();
         controls.panel_window.set(window.windowNumber());
         let view = window.contentView().unwrap();
-        let status = d.label(&view, "正在准备本机识别…", rect(20., 318., 460., 44.), 14.);
+        let initial = if translating {
+            "选择翻译方向。仅使用本机已安装的语言。"
+        } else {
+            "正在准备本机识别…"
+        };
+        let status = d.label(&view, initial, rect(20., 318., 460., 44.), 14.);
         let original = text_area(d, &view, "原文", 192.);
         original.setString(&NSString::from_str(selection.original()));
         let preview = text_area(d, &view, "替换预览", 62.);
         let button =
             |title, x, width| d.button(&view, title, sel!(selectionAction:), x, 15., width);
         let cancel = button("取消", 20., 82.);
-        let stop = button("停止并识别", 110., 112.);
+        let stop = if translating {
+            button("英语 → 简体中文", 110., 180.)
+        } else {
+            button("停止并识别", 110., 112.)
+        };
+        let to_english = translating.then(|| button("简体中文 → 英语", 300., 180.));
         let copy = button("复制结果", 230., 112.);
         let confirm = button("确认替换", 350., 130.);
-        for control in [&stop, &copy, &confirm] {
+        stop.setEnabled(translating);
+        for control in [&copy, &confirm] {
             control.setEnabled(false);
+            control.setHidden(translating);
         }
         Self {
             window,
@@ -79,7 +111,8 @@ impl Panel {
             confirm,
             copy,
             cancel,
-            waiting: true,
+            work,
+            to_english,
             writing: false,
         }
     }
@@ -92,11 +125,10 @@ impl Panel {
 
     fn poll(&mut self, c: &mut Controller, now: Instant) -> bool {
         if !self.writing && !c.state.accepts(self.generation) {
-            if !self.waiting && !self.confirm.isEnabled() {
+            if matches!(self.work, Work::Finished) && !self.confirm.isEnabled() {
                 return true;
             }
-            self.waiting = false;
-            self.stop.setEnabled(false);
+            self.finish_work();
             self.confirm.setEnabled(false);
             self.cancel.setTitle(ns_string!("关闭"));
             self.message("原会话已结束，无法继续替换。请检查原文。");
@@ -109,8 +141,24 @@ impl Panel {
                 Err(_) => self.write_failed(),
             }
         }
-        if !self.waiting {
-            return true;
+        match &self.work {
+            Work::Finished | Work::ChoosingLanguage => return true,
+            Work::Translating(job) => {
+                let result = if now.duration_since(self.started) >= LIMIT {
+                    Err("翻译超时，已取消。请关闭后重新开始。")
+                } else if let Some(result) = job.poll() {
+                    result
+                } else {
+                    return true;
+                };
+                match translation::preview(&mut self.selection, result) {
+                    Ok(()) => self.show_preview(),
+                    Err(message) => self.message(message),
+                }
+                self.finish_work();
+                return true;
+            }
+            Work::Recording => (),
         }
         let Some(instruction) = c.first_run_trial() else {
             return false;
@@ -131,11 +179,7 @@ impl Panel {
                     return true;
                 }
                 Phase::Ready if self.selection.preview(instruction) => {
-                    self.preview
-                        .setString(&NSString::from_str(self.selection.result().unwrap()));
-                    self.copy.setEnabled(true);
-                    self.confirm.setEnabled(true);
-                    self.message("请核对预览。确认后仅替换原选区。");
+                    self.show_preview();
                 }
                 Phase::Ready => self.message(
                     "仅支持单次字面替换。请说「把周三改成周五」，原词须在选区内唯一匹配。",
@@ -143,13 +187,28 @@ impl Panel {
                 _ => self.message("本机识别失败，未替换。请关闭后检查语音模型和麦克风。"),
             }
         }
-        self.waiting = false;
+        self.finish_work();
+        c.close_first_run_trial();
+        true
+    }
+
+    fn show_preview(&self) {
+        self.preview
+            .setString(&NSString::from_str(self.selection.result().unwrap()));
+        self.copy.setEnabled(true);
+        self.confirm.setEnabled(true);
+        self.message("请核对预览。确认后仅替换原选区。");
+    }
+
+    fn finish_work(&mut self) {
+        self.work = Work::Finished;
+        self.stop.setEnabled(false);
+        if let Some(button) = &self.to_english {
+            button.setEnabled(false);
+        }
         if !self.confirm.isEnabled() {
             self.cancel.setTitle(ns_string!("关闭"));
         }
-        self.stop.setEnabled(false);
-        c.close_first_run_trial();
-        true
     }
 
     fn write_failed(&mut self) {
@@ -172,7 +231,30 @@ impl Panel {
         {
             return true;
         }
-        if std::ptr::eq(sender, &*self.stop) && self.waiting && c.first_run_trial().is_some() {
+        let primary = std::ptr::eq(sender, &*self.stop);
+        if matches!(self.work, Work::ChoosingLanguage)
+            && (primary
+                || self
+                    .to_english
+                    .as_deref()
+                    .is_some_and(|button| std::ptr::eq(sender, button)))
+        {
+            self.stop.setEnabled(false);
+            self.stop.setHidden(true);
+            if let Some(button) = &self.to_english {
+                button.setEnabled(false);
+                button.setHidden(true);
+            }
+            self.copy.setHidden(false);
+            self.confirm.setHidden(false);
+            self.message(if primary {
+                "正在本机翻译为简体中文…"
+            } else {
+                "正在本机翻译为英语…"
+            });
+            self.started = Instant::now();
+            self.work = Work::Translating(translation::start(self.selection.original(), primary));
+        } else if primary && matches!(self.work, Work::Recording) && c.first_run_trial().is_some() {
             self.stop.setEnabled(false);
             c.stop();
         } else if std::ptr::eq(sender, &*self.copy) {
@@ -195,7 +277,7 @@ impl Panel {
     }
 
     fn close(self, c: &mut Controller) {
-        if self.waiting && c.state.accepts(self.generation) {
+        if matches!(self.work, Work::Recording) && c.state.accepts(self.generation) {
             c.close_first_run_trial();
         }
         self.window.orderOut(None);
@@ -204,6 +286,14 @@ impl Panel {
 
 impl Delegate {
     pub(super) fn start_selection(&self) {
+        self.begin_selection(false);
+    }
+
+    pub(super) fn start_translation(&self) {
+        self.begin_selection(true);
+    }
+
+    fn begin_selection(&self, translating: bool) {
         let existing = self
             .ivars()
             .selection
@@ -222,11 +312,23 @@ impl Delegate {
                 .is_some_and(|panel| panel.dictation_handoff_pending());
         let mut error = None;
         self.with_controller(|c| {
-            let source = match first_run::selection_source(c, unlocked) {
-                Ok(source) => source,
-                Err(message) => {
-                    error = Some(message);
+            let source = if translating {
+                if !translation::available() {
+                    error = Some(translation::UNAVAILABLE);
                     return;
+                }
+                if !unlocked || c.busy() || c.audio_input_busy() || c.first_run_trial().is_some() {
+                    error = Some("请先结束当前任务，再开始选区翻译。");
+                    return;
+                }
+                None
+            } else {
+                match first_run::selection_source(c, unlocked) {
+                    Ok(source) => Some(source),
+                    Err(message) => {
+                        error = Some(message);
+                        return;
+                    }
                 }
             };
             let controls = MenuInput::default();
@@ -234,12 +336,17 @@ impl Delegate {
                 error = Some("请在支持直接编辑的输入框中选中文字，并检查辅助功能授权。");
                 return;
             };
-            c.start_first_run_trial(source);
-            if c.first_run_trial().is_none() {
-                error = Some("本机录音未开始。");
-                return;
-            }
-            let panel = Panel::new(self, selection, c.state.generation(), controls);
+            let work = if let Some(source) = source {
+                c.start_first_run_trial(source);
+                if c.first_run_trial().is_none() {
+                    error = Some("本机录音未开始。");
+                    return;
+                }
+                Work::Recording
+            } else {
+                Work::ChoosingLanguage
+            };
+            let panel = Panel::new(self, selection, c.state.generation(), controls, work);
             self.ivars().selection.replace(Some(panel));
         });
         let window = self
@@ -253,7 +360,11 @@ impl Delegate {
         }
         if let Some(message) = error {
             let alert = NSAlert::new(self.mtm());
-            alert.setMessageText(ns_string!("无法开始选区语音替换"));
+            alert.setMessageText(if translating {
+                ns_string!("无法开始选区翻译")
+            } else {
+                ns_string!("无法开始选区语音替换")
+            });
             alert.setInformativeText(&NSString::from_str(message));
             alert.addButtonWithTitle(ns_string!("关闭"));
             alert.runModal();
@@ -331,7 +442,7 @@ pub(super) fn fixture(
             c.start_first_run_trial(first_run::selection_source(c, true).unwrap());
             generation = c.state.generation();
         });
-        let mut panel = Panel::new(delegate, selection, generation, controls);
+        let mut panel = Panel::new(delegate, selection, generation, controls, Work::Recording);
         assert!(!panel.window.isVisible());
         assert!(!panel.confirm.isEnabled() && !panel.copy.isEnabled());
         until(Phase::Recording, &|c| c.capture_level().is_some());
