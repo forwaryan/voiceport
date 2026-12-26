@@ -396,6 +396,10 @@ pub struct OwnedSpan<T: Target> {
 }
 
 impl<T: Target> OwnedSpan<T> {
+    pub(super) fn original(&self) -> &str {
+        &self.original
+    }
+
     pub fn capture(mut target: T) -> Result<Self, Failure> {
         let expected = target.read()?;
         if expected.text.encode_utf16().count() > MAX_FIELD {

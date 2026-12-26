@@ -11,13 +11,17 @@ pub(super) struct Binding {
 }
 
 pub(super) fn launch_time(pid: i32) -> Result<f64, Failure> {
+    application_launch(pid, ORCA)
+}
+
+pub(super) fn application_launch(pid: i32, bundle: &str) -> Result<f64, Failure> {
     #[cfg(test)]
     if let Some(result) = super::acceptance_fixture::launch_time(pid) {
         return result;
     }
     let app = frontmost_application()?;
     if app.processIdentifier() != pid
-        || bundle_identifier(&app) != ORCA
+        || bundle_identifier(&app) != bundle
         || app.isTerminated()
         || !app.isFinishedLaunching()
         || app.isHidden()
@@ -100,6 +104,7 @@ pub(super) fn capture(
         field: OrcaField::Editor,
         terminal_window: None,
         monitor: Some(monitor),
+        selection_binding: None,
         acceptance: Some(Binding {
             launch,
             window,

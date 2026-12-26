@@ -352,7 +352,7 @@ async fn recovery_does_not_retry_a_rejected_tls_handshake() {
     });
     let progress = DownloadProgress::default();
     progress.set_total(Some(8));
-    let client = public_client(None, None)
+    let client = public_client(None)
         .unwrap()
         .no_proxy()
         .retry(reqwest::retry::never())
@@ -909,7 +909,10 @@ async fn public_requests_use_https_connect_and_never_retry_proxy_rejection() {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let proxy = format!("http://{}", listener.local_addr().unwrap());
-    let client = public_client(Some(proxy), None).unwrap().build().unwrap();
+    let client = public_client(Some(test_proxy(proxy)))
+        .unwrap()
+        .build()
+        .unwrap();
     let server = tokio::spawn(async move {
         let (stream, _) = listener.accept().await.unwrap();
         let mut stream = tokio::io::BufReader::new(stream);
@@ -938,6 +941,179 @@ async fn public_requests_use_https_connect_and_never_retry_proxy_rejection() {
     );
 }
 
+fn test_proxy(address: impl Into<String>) -> UpdateProxy {
+    UpdateProxy::new(address.into(), Vec::new(), "")
+}
+
+#[tokio::test]
+async fn system_exceptions_and_no_proxy_apply_per_host_without_bypassing_the_api() {
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let proxy = UpdateProxy::new(
+        format!("http://{address}"),
+        vec!["github.com", "release-assets.githubusercontent.com"],
+        "objects.githubusercontent.com:443",
+    );
+    assert_routes(
+        &listener,
+        proxy,
+        "release-assets.githubusercontent.com,objects.githubusercontent.com",
+        &["github.com", ASSET_HOSTS[0], ASSET_HOSTS[1]],
+    )
+    .await;
+    for (rules, cli, direct) in [
+        (
+            "api.github.com:443",
+            "api.github.com",
+            &["api.github.com"][..],
+        ),
+        ("api.github.com:80", "", &[]),
+        (
+            " .GITHUB.COM, unrelated.test ",
+            "api.github.com",
+            &["api.github.com"],
+        ),
+        (
+            "github.com",
+            "api.github.com",
+            &["api.github.com", "github.com"],
+        ),
+        (
+            "*.githubusercontent.com:443",
+            "release-assets.githubusercontent.com,objects.githubusercontent.com",
+            &ASSET_HOSTS,
+        ),
+        (
+            "*",
+            "api.github.com,release-assets.githubusercontent.com,objects.githubusercontent.com",
+            &UPDATE_HOSTS,
+        ),
+        ("", "", &[]),
+    ] {
+        let proxy = UpdateProxy::new(format!("http://{address}"), Vec::new(), rules);
+        assert_routes(&listener, proxy, cli, direct).await;
+    }
+}
+
+async fn assert_routes(
+    listener: &tokio::net::TcpListener,
+    proxy: UpdateProxy,
+    cli: &str,
+    direct: &[&str],
+) {
+    use tokio::io::AsyncReadExt;
+    let command = github(
+        Path::new("/gh"),
+        Path::new("/home"),
+        LATEST,
+        "Accept: */*",
+        Some(proxy.clone()),
+    )
+    .unwrap();
+    let bypass = command
+        .get_envs()
+        .find(|(key, _)| *key == "NO_PROXY")
+        .and_then(|(_, value)| value);
+    assert_eq!(bypass, (!cli.is_empty()).then(|| std::ffi::OsStr::new(cli)));
+    let address = listener.local_addr().unwrap();
+    let mut builder = public_client(Some(proxy)).unwrap();
+    for host in UPDATE_HOSTS {
+        builder = builder.resolve(host, address);
+    }
+    let client = builder.build().unwrap();
+    for host in UPDATE_HOSTS {
+        let request = client.get(format!("https://{host}/")).send();
+        let observe = async {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut prefix = [0; 7];
+            stream.read_exact(&mut prefix).await.unwrap();
+            if direct.contains(&host) {
+                assert_eq!(prefix[0], 0x16, "expected direct TLS for {host}");
+            } else {
+                assert_eq!(&prefix, b"CONNECT", "expected proxy for {host}");
+            }
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::join!(request, observe)
+        })
+        .await
+        .unwrap();
+        assert!(result.is_err());
+    }
+}
+
+#[test]
+fn bypass_prefers_nonempty_uppercase_and_falls_back_to_lowercase() {
+    for (upper, lower, expected) in [
+        (Some("api.github.com:443"), Some("*"), "api.github.com:443"),
+        (Some(""), Some(".github.com"), ".github.com"),
+        (None, Some("*"), "*"),
+        (Some(""), Some(""), ""),
+        (None, None, ""),
+    ] {
+        let read = |key: &str| match key {
+            "NO_PROXY" => upper.map(String::from),
+            "no_proxy" => lower.map(String::from),
+            _ => panic!("unexpected variable"),
+        };
+        assert_eq!(environment_bypass(read), expected);
+    }
+}
+
+#[test]
+fn gh_uses_explicit_https_then_all_proxy_for_both_requests() {
+    let mut env = std::collections::HashMap::from([
+        ("VOICEPORT_HTTPS_PROXY", "http://ignored.test:1"),
+        ("all_proxy", "http://all-lower.test:2"),
+        ("ALL_PROXY", "http://all.test:3"),
+        ("https_proxy", "http://https-lower.test:4"),
+        ("HTTPS_PROXY", "http://https.test:5"),
+    ]);
+    for key in ["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"] {
+        let proxy = environment_proxy(|name| env.get(name).map(Into::into)).map(test_proxy);
+        for endpoint in [LATEST, &asset_endpoint(7)] {
+            let command = github(
+                Path::new("/gh"),
+                Path::new("/home"),
+                endpoint,
+                "Accept: */*",
+                proxy.clone(),
+            )
+            .unwrap();
+            let actual = command
+                .get_envs()
+                .find(|(name, _)| *name == "HTTPS_PROXY")
+                .unwrap()
+                .1;
+            assert_eq!(actual, Some(std::ffi::OsStr::new(env[key])));
+        }
+        env.remove(key);
+    }
+    assert!(environment_proxy(|name| env.get(name).map(Into::into)).is_none());
+}
+
+#[test]
+fn gh_rejects_credentials_and_invalid_proxies_instead_of_connecting_directly() {
+    for address in [
+        "http://user:secret@proxy.test",
+        "http://:secret@proxy.test",
+        "bad host",
+        "socks5://proxy.test",
+    ] {
+        let error = github(
+            Path::new("/gh"),
+            Path::new("/home"),
+            LATEST,
+            "Accept: */*",
+            Some(test_proxy(address)),
+        )
+        .unwrap_err();
+        assert!(!error.contains(address));
+    }
+}
+
 #[test]
 fn gh_receives_only_the_configured_proxy_and_minimal_environment() {
     let proxy = "http://127.0.0.1:12345";
@@ -946,8 +1122,9 @@ fn gh_receives_only_the_configured_proxy_and_minimal_environment() {
         Path::new("/home"),
         LATEST,
         "Accept: application/vnd.github+json",
-        Some(proxy.into()),
-    );
+        Some(test_proxy(proxy)),
+    )
+    .unwrap();
     let env: std::collections::HashMap<_, _> = command.get_envs().collect();
     assert_eq!(
         env[std::ffi::OsStr::new("HTTPS_PROXY")],
@@ -1022,7 +1199,7 @@ async fn metadata_retries_only_transient_errors_within_one_deadline() {
 fn public_metadata_works_without_gh_or_credentials() {
     let home = tempfile::tempdir().unwrap();
     let metadata = br#"{"tag_name":"v0.3.14"}"#;
-    let (bytes, source) = latest_with(home.path(), Ok(metadata.to_vec()), |_| {
+    let (bytes, source) = latest_with(home.path(), None, Ok(metadata.to_vec()), |_| {
         panic!("a successful public request does not discover or execute gh")
     })
     .unwrap();
@@ -1038,6 +1215,7 @@ fn restricted_or_rate_limited_requests_find_home_gh_with_minimal_path() {
     fs::write(&path, concat!(
         "#!/bin/sh\n",
         "[ \"$PATH\" = /usr/bin:/bin ] && [ \"$PWD\" = / ] && ",
+        "[ \"$HTTPS_PROXY\" = http://proxy.test:9000 ] && [ \"$NO_PROXY\" = api.github.com ] && ",
         "[ \"$GH_PROMPT_DISABLED\" = 1 ] && [ \"$HOME/.local/bin/gh\" = \"$0\" ] && ",
         "[ \"$*\" = 'api --hostname github.com --method GET repos/forwaryan/voiceport/releases/latest --header Accept: application/vnd.github+json' ] || exit 4\n",
         "printf '%s' '{\"tag_name\":\"v0.3.14\"}'\n",
@@ -1047,13 +1225,19 @@ fn restricted_or_rate_limited_requests_find_home_gh_with_minimal_path() {
     assert!(find_cli(home.path()).is_none());
     fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
     for error in [PublicError::Restricted, PublicError::RateLimited] {
-        let (bytes, source) = latest_with(home.path(), Err(error), find_cli).unwrap();
+        let proxy = UpdateProxy::new(
+            "http://proxy.test:9000".into(),
+            Vec::new(),
+            "API.GITHUB.COM:443",
+        );
+        let (bytes, source) = latest_with(home.path(), Some(proxy), Err(error), find_cli).unwrap();
         assert_eq!(bytes, br#"{"tag_name":"v0.3.14"}"#);
         assert!(matches!(source, Source::Cli(gh) if gh == path));
     }
     for (exit_code, expected) in [(4, "尚未登录 GitHub"), (1, "GitHub 登录状态")] {
         fs::write(&path, format!("#!/bin/sh\nexit {exit_code}\n")).unwrap();
-        let error = latest_with(home.path(), Err(PublicError::Restricted), find_cli).unwrap_err();
+        let error =
+            latest_with(home.path(), None, Err(PublicError::Restricted), find_cli).unwrap_err();
         assert!(error.message.contains(expected));
         assert_eq!(
             error.code,
@@ -1107,7 +1291,8 @@ fn distinct_public_and_missing_cli_failures_do_not_report_a_version() {
             LookupFailure::Parse,
         ),
     ] {
-        let error = latest_with(Path::new("/nonexistent"), Err(failure), |_| None).unwrap_err();
+        let error =
+            latest_with(Path::new("/nonexistent"), None, Err(failure), |_| None).unwrap_err();
         assert!(error.message.contains(message), "{}", error.message);
         assert_eq!(error.code, code, "{failure:?}");
     }
@@ -1118,6 +1303,7 @@ async fn transport_failures_are_network_failures_not_parse_errors() {
     use voiceport_control::trace::update::LookupFailure;
     let error = latest_with(
         Path::new("/nonexistent"),
+        None,
         Err(PublicError::Transport),
         |_| None,
     )
@@ -1126,6 +1312,7 @@ async fn transport_failures_are_network_failures_not_parse_errors() {
     assert!(error.message.contains("代理"));
     let error = latest_with(
         Path::new("/nonexistent"),
+        None,
         Err(PublicError::Response),
         |_| None,
     )

@@ -260,6 +260,29 @@ mod tests {
     }
 
     #[test]
+    fn scoped_preview_strips_one_stop_phrase_before_local_replacement() {
+        use super::*;
+        let settings = Workflows {
+            rules: crate::dictation_dictionary::parse_rules(
+                "vp → global\n[com.example.Chat]\nvp → local。听写结束",
+            )
+            .unwrap(),
+            output_rules: OutputRules {
+                stop_phrase: Some(crate::dictation_output::StopPhrase::Chinese),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let output =
+            settings.output_for_target(true, settings.output_rules, Some("com.example.Chat"));
+        assert_eq!(
+            output.process_final("vp。听写结束").final_text(),
+            "local。听写结束。"
+        );
+        assert_eq!(output.process_final("听写结束").final_text(), "");
+    }
+
+    #[test]
     fn workflow_output_uses_explicit_session_choices() {
         use super::*;
         use crate::dictation_dictionary::parse_rules;
