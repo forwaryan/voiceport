@@ -707,6 +707,7 @@ impl Delegate {
                 if !c.busy() && c.state.phase != Phase::Recording {
                     if without_history
                         && (iv.quitting.get()
+                            || self.selection_write_pending()
                             || c.audio_release_notice().is_some()
                             || iv
                                 .quick_panel

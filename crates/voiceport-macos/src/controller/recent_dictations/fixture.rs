@@ -188,6 +188,23 @@ impl SyntheticDictations {
         automatic: bool,
         observed: Option<&ApplicationTarget>,
     ) -> (u64, Rc<RefCell<ReceiverState>>) {
+        let (generation, receiver) = self.begin_capture(start, automatic, observed);
+        assert!(self.controller.state.transcribe());
+        self.controller.active = Some(ActiveJob {
+            generation,
+            cancel: CancellationToken::new(),
+            custody: Custody::default(),
+            _recording: None,
+        });
+        (generation, receiver)
+    }
+
+    pub(super) fn begin_capture(
+        &mut self,
+        start: Option<GuiStartOrigin<'_>>,
+        automatic: bool,
+        observed: Option<&ApplicationTarget>,
+    ) -> (u64, Rc<RefCell<ReceiverState>>) {
         let receiver = Rc::new(RefCell::new(ReceiverState {
             snapshot: Snapshot {
                 text: "A|B".into(),
@@ -243,14 +260,6 @@ impl SyntheticDictations {
             ))
             .unwrap();
         controller.poll_with_capture(|_| true, |_, _, _, _| Ok(false));
-        // Move the synthetic capture to finalization without opening a device or an audio file.
-        assert!(controller.state.transcribe());
-        controller.active = Some(ActiveJob {
-            generation,
-            cancel: CancellationToken::new(),
-            custody: Custody::default(),
-            _recording: None,
-        });
         (generation, receiver)
     }
 

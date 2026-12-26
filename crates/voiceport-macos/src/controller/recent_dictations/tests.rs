@@ -123,7 +123,32 @@ fn without_history_follows_retry_and_fragment_but_resets_after_cancel() {
     assert!(c.gui_result_context().without_history);
     assert!(!c.has_recent_dictations());
     assert!(!c.has_latest_result());
-    c.visible_transcript = Some(VisibleTranscript::Incomplete(receipt.generation));
+    let (interrupted, _) = rig.begin_capture(
+        Some(super::super::GuiStartOrigin::FrontmostWithoutHistory),
+        false,
+        None,
+    );
+    let folder = tempfile::tempdir().unwrap();
+    let storage = crate::storage::Storage::at(folder.path().join(crate::storage::NAMESPACE));
+    let fragment = std::sync::Arc::new(storage.create_recording().unwrap());
+    rig.install_audio_input(crate::audio::devices::fixture::Backend::new(storage));
+    let c = &mut rig.controller;
+    assert_eq!(c.state.phase, super::super::Phase::Recording);
+    c.settle_capture_failure("synthetic interruption".into(), Some(fragment));
+    let (generation, token, _, _) = c.fragment_offer().unwrap();
+    assert_eq!(generation, interrupted);
+    let token = token.to_owned();
+    assert!(c.transcribe_fragment(&token));
+    let job = queued.try_recv().unwrap();
+    assert!(job.incomplete);
+    let generation = job.generation;
+    drop(job);
+    rig.finish(generation, "片段");
+    let c = &mut rig.controller;
+    assert!(
+        matches!(c.visible_transcript, Some(VisibleTranscript::Incomplete(g)) if g == generation)
+    );
+    assert!(!c.has_latest_result());
     c.reject_start("synthetic rejection");
     assert!(!c.has_latest_result());
     assert_eq!(
