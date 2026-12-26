@@ -365,8 +365,9 @@
 - Cargo 锁文件或清单变更后，使用仓库生成器刷新原生许可证清单，检查差异，并离线校验清单和打包用例。[打包流程](PACKAGING.md#product-inputs-and-licence-materials)
 - 清单记录 Cargo 构建输入的摘要。为已有锁定依赖新增直接引用也会改变这些摘要，Rust 构建和转写测试通过时打包仍会拒绝旧清单。
 - PR #91 的 `4a907c3` 通过 release 构建，`packaging-bundle` 在 `RealBundleTests.setUpClass` 报 `source license manifest differs from locked native graph/reviewed selections/cached source materials`。离线重算和校验确认本次只需更新两个 Cargo 输入的摘要，162 个依赖记录及 971 份许可证材料内容一致。[PR #91 macOS 作业](https://github.com/forwaryan/voiceport/actions/runs/46148573821/job/140989904484)
+- PR #259 的 `8510e03` 为 `voiceport-macos` 增加 `links` 元数据，依赖图未变化。SDK 26.0 编译及三份成品弱链接检查通过后，`packaging-bundle` 因同一清单校验失败。重算仅发现 `crates/voiceport-macos/Cargo.toml` 摘要变化，生成后 162 个依赖及 971 份材料通过离线校验。提交前也应检查只改构建元数据的清单。[PR #259 macOS 作业](https://github.com/forwaryan/voiceport/actions/runs/52009756142/job/160809116625)
 
-独立观察：1 次（2026-11-28）。
+独立观察：2 次（2026-11-28、2026-12-27）。
 
 ## 快捷键作用域须在事件入队时确定（2026-12-02）
 
