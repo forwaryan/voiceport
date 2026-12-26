@@ -1526,14 +1526,15 @@ impl Controller {
                 .map(|target| target.pid)
                 .or_else(|| frontmost.as_ref().map(|app| app.processIdentifier())),
         };
-        let panel_target =
-            if self.workflows.app_rules.enabled && matches!(start, GuiStartOrigin::Frontmost) {
-                frontmost
-                    .as_deref()
-                    .and_then(crate::hotkey::application_target)
-            } else {
-                None
-            };
+        let panel_target = if matches!(start, GuiStartOrigin::Frontmost)
+            && self.workflows.needs_application_target()
+        {
+            frontmost
+                .as_deref()
+                .and_then(crate::hotkey::application_target)
+        } else {
+            None
+        };
         let prepared =
             self.prepare_gui_start(start, panel_target.as_ref(), capture_target, |target| {
                 if fixture {
@@ -1682,16 +1683,19 @@ impl Controller {
             |delivery| delivery.begin_in_application_reporting(None, None, None),
         )
     }
+    fn target_bundle_id(target: Option<&ApplicationTarget>) -> Option<&str> {
+        target
+            .filter(|target| target.pid > 0 && target.pid as u32 != std::process::id())
+            .map(|target| target.bundle.as_str())
+    }
+
     pub(crate) fn app_rule_for_target(
         &self,
         target: Option<&ApplicationTarget>,
     ) -> AppRuleSelection<'_> {
-        let bundle_id = target
-            .filter(|target| target.pid > 0 && target.pid as u32 != std::process::id())
-            .map(|target| target.bundle.as_str());
         self.workflows
             .app_rules
-            .selection(bundle_id, &self.workflows.presets)
+            .selection(Self::target_bundle_id(target), &self.workflows.presets)
     }
 
     pub(crate) fn requires_app_local_source(&self, target: Option<&ApplicationTarget>) -> bool {
@@ -1817,7 +1821,11 @@ impl Controller {
             app_assets,
             language: language.clone(),
             context,
-            output: self.workflows.output_for_session(dictionary, output),
+            output: self.workflows.output_for_target(
+                dictionary,
+                output,
+                Self::target_bundle_id(target),
+            ),
         })
     }
     fn prepare_gui_start(
@@ -1840,7 +1848,14 @@ impl Controller {
                     self.app_rule_for_target(frontmost),
                     AppRuleSelection::Application { .. }
                 );
-                (frontmost, frontmost.filter(|_| matched))
+                let scoped = self.workflows.dictionary_enabled
+                    && Self::target_bundle_id(frontmost).is_some_and(|id| {
+                        self.workflows
+                            .rules
+                            .iter()
+                            .any(|rule| rule.bundle_id.as_deref() == Some(id))
+                    });
+                (frontmost, frontmost.filter(|_| matched || scoped))
             }
         };
         let mut original = crate::delivery::OriginalApplication::default();

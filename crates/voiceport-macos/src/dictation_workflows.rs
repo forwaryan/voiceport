@@ -38,10 +38,24 @@ impl Workflows {
         Ok(preferences)
     }
 
+    pub(crate) fn needs_application_target(&self) -> bool {
+        self.app_rules.enabled
+            || self.dictionary_enabled && self.rules.iter().any(|rule| rule.bundle_id.is_some())
+    }
+
     pub(crate) fn output_for_session(
         &self,
         dictionary_enabled: bool,
         output_rules: OutputRules,
+    ) -> OutputPipeline {
+        self.output_for_target(dictionary_enabled, output_rules, None)
+    }
+
+    pub(crate) fn output_for_target(
+        &self,
+        dictionary_enabled: bool,
+        output_rules: OutputRules,
+        target: Option<&str>,
     ) -> OutputPipeline {
         let rules = if dictionary_enabled {
             &self.rules[..]
@@ -49,7 +63,7 @@ impl Workflows {
             &[]
         };
         // If validated settings somehow become invalid, preserve the source text.
-        OutputPipeline::compile(rules, output_rules).unwrap_or_default()
+        OutputPipeline::compile_for_target(rules, output_rules, target).unwrap_or_default()
     }
 
     pub(crate) fn add_preset(&mut self, mut preset: Preset) -> Result<(), String> {
@@ -203,6 +217,69 @@ mod tests {
         unavailable.source_id = CHATGPT.into();
         unavailable.language = "unsupported-language".into();
         assert!(unavailable.source(&catalog).is_err());
+    }
+
+    #[test]
+    fn workflow_dictionary_migrates_old_rules_and_roundtrips_target_selection() {
+        use super::*;
+        let legacy = r#"{"dictionary_enabled":true,"rules":[{"input":"vp","output":"global"}]}"#;
+        let mut settings = Workflows::load(Some(legacy)).unwrap();
+        assert_eq!(settings.rules[0].bundle_id, None);
+        assert_eq!(
+            serde_json::to_value(&settings.rules).unwrap(),
+            serde_json::from_str::<serde_json::Value>(legacy).unwrap()["rules"]
+        );
+        settings.rules.extend(
+            crate::dictation_dictionary::parse_rules("[com.example.Chat]\nvp → local\nchat → only")
+                .unwrap(),
+        );
+        let saved = serde_json::to_string(&settings).unwrap();
+        let restored = Workflows::load(Some(&saved)).unwrap();
+        assert!(restored.needs_application_target());
+        for (target, expected) in [
+            (None, "global chat"),
+            (Some("com.example.Chat"), "local only"),
+            (Some("com.example.chat"), "global chat"),
+            (Some("com.example.Editor"), "global chat"),
+        ] {
+            let output = restored.output_for_target(true, restored.output_rules, target);
+            assert_eq!(output.process("vp chat").final_text(), expected);
+            assert!(
+                restored
+                    .output_for_target(false, restored.output_rules, target)
+                    .is_identity()
+            );
+        }
+        assert!(Workflows::load(Some(&saved.replace("com.example.Chat", "bad id"))).is_err());
+        settings.rules.remove(0);
+        assert!(
+            settings
+                .output_for_session(true, settings.output_rules)
+                .is_identity()
+        );
+    }
+
+    #[test]
+    fn scoped_preview_strips_one_stop_phrase_before_local_replacement() {
+        use super::*;
+        let settings = Workflows {
+            rules: crate::dictation_dictionary::parse_rules(
+                "vp → global\n[com.example.Chat]\nvp → local。听写结束",
+            )
+            .unwrap(),
+            output_rules: OutputRules {
+                stop_phrase: Some(crate::dictation_output::StopPhrase::Chinese),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let output =
+            settings.output_for_target(true, settings.output_rules, Some("com.example.Chat"));
+        assert_eq!(
+            output.process_final("vp。听写结束").final_text(),
+            "local。听写结束。"
+        );
+        assert_eq!(output.process_final("听写结束").final_text(), "");
     }
 
     #[test]

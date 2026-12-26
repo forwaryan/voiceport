@@ -54,8 +54,16 @@ impl<'a> OutputStages<'a> {
 
 impl OutputPipeline {
     pub(crate) fn compile(dictionary: &[Rule], rules: OutputRules) -> Result<Self, String> {
+        Self::compile_for_target(dictionary, rules, None)
+    }
+
+    pub(crate) fn compile_for_target(
+        dictionary: &[Rule],
+        rules: OutputRules,
+        target: Option<&str>,
+    ) -> Result<Self, String> {
         Ok(Self {
-            dictionary: Dictionary::compile(dictionary)?,
+            dictionary: Dictionary::compile_for_target(dictionary, target)?,
             rules,
         })
     }

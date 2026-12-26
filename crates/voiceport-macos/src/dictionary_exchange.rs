@@ -1,6 +1,6 @@
 //! Local exchange for the post-transcription dictionary.
 use crate::{
-    dictation_dictionary::{Dictionary, RULE_LIMIT, Rule, canonical, format_rules, parse_rules},
+    dictation_dictionary::{Dictionary, RULE_LIMIT, Rule, format_rules, parse_rules},
     file_acl::has_no_extended_acl,
 };
 use std::{
@@ -19,10 +19,10 @@ use std::{
     path::Path,
     str::Chars,
 };
-use unicode_segmentation::UnicodeSegmentation;
 use voiceport_control::DictionaryImportMode;
 
 const HEADER: &str = "input,output";
+const SCOPED_HEADER: &str = "input,output,bundle_id";
 const MAX_BYTES: usize = 1024 * 1024;
 const FILE_ERROR: &str = "请选择可读取的 UTF-8 CSV 或 TXT 普通文件。";
 const SAVE_ERROR: &str = "无法导出词典。请选择一个新的 .csv 文件名。";
@@ -46,18 +46,10 @@ impl ImportPlan {
         let rules = match mode {
             DictionaryImportMode::Replace => incoming,
             DictionaryImportMode::Merge => {
-                // Both lists already passed compilation. Use the same grapheme
-                // keys as the matching trie to identify overlaps across lists.
-                let key = |rule: &Rule| {
-                    rule.input
-                        .graphemes(true)
-                        .map(|part| canonical(part).into_owned())
-                        .collect::<Vec<_>>()
-                };
-                let seen: HashSet<_> = current.iter().map(key).collect();
+                let seen: HashSet<_> = current.iter().map(Rule::key).collect();
                 let mut merged = current.to_vec();
                 for rule in incoming {
-                    if seen.contains(&key(&rule)) {
+                    if seen.contains(&rule.key()) {
                         skipped_duplicates += 1;
                     } else {
                         merged.push(rule);
@@ -230,8 +222,15 @@ fn without_bom(text: &str) -> &str {
     text.strip_prefix('\u{feff}').unwrap_or(text)
 }
 
+pub(crate) fn is_csv_editor(text: &str) -> bool {
+    matches!(
+        without_bom(text).lines().next(),
+        Some(HEADER | SCOPED_HEADER)
+    )
+}
+
 pub(crate) fn parse_editor(text: &str) -> Result<Vec<Rule>, String> {
-    if without_bom(text).lines().next() == Some(HEADER) {
+    if is_csv_editor(text) {
         parse_csv(text)
     } else {
         parse_rules(text)
@@ -251,9 +250,19 @@ pub(crate) fn format_editor(rules: &[Rule]) -> String {
 }
 
 pub(crate) fn format_csv(rules: &[Rule]) -> String {
-    let mut csv = format!("{HEADER}\n");
+    let scoped = rules.iter().any(|rule| rule.bundle_id.is_some());
+    let header = if scoped { SCOPED_HEADER } else { HEADER };
+    let mut csv = format!("{header}\n");
     for rule in rules {
-        for (field, separator) in [(&rule.input, ','), (&rule.output, '\n')] {
+        let fields = [
+            rule.input.as_str(),
+            &rule.output,
+            rule.bundle_id.as_deref().unwrap_or_default(),
+        ];
+        for (index, field) in fields.iter().take(if scoped { 3 } else { 2 }).enumerate() {
+            if index > 0 {
+                csv.push(',');
+            }
             csv.push('"');
             for ch in field.chars() {
                 if ch == '"' {
@@ -262,8 +271,8 @@ pub(crate) fn format_csv(rules: &[Rule]) -> String {
                 csv.push(ch);
             }
             csv.push('"');
-            csv.push(separator);
         }
+        csv.push('\n');
     }
     csv
 }
@@ -286,15 +295,25 @@ fn csv_field(chars: &mut Peekable<Chars<'_>>) -> Option<String> {
     Some(field)
 }
 
-fn csv_record(chars: &mut Peekable<Chars<'_>>) -> Option<(String, String)> {
+fn csv_record(chars: &mut Peekable<Chars<'_>>) -> Option<Rule> {
     let input = csv_field(chars)?;
     chars.next_if_eq(&',')?;
     let output = csv_field(chars)?;
+    let bundle_id = if chars.next_if_eq(&',').is_some() {
+        Some(csv_field(chars)?)
+    } else {
+        None
+    };
     match chars.next() {
-        None | Some('\n') => Some((input, output)),
-        Some('\r') if chars.next_if_eq(&'\n').is_some() => Some((input, output)),
-        _ => None,
+        None | Some('\n') => {}
+        Some('\r') if chars.next_if_eq(&'\n').is_some() => {}
+        _ => return None,
     }
+    Some(Rule {
+        input,
+        output,
+        bundle_id,
+    })
 }
 
 fn parse_csv(text: &str) -> Result<Vec<Rule>, String> {
@@ -302,22 +321,31 @@ fn parse_csv(text: &str) -> Result<Vec<Rule>, String> {
         return Err("词典 CSV 最多可读取 1 MiB。".into());
     }
     let mut chars = without_bom(text).chars().peekable();
-    if !matches!(csv_record(&mut chars), Some((input, output)) if input == "input" && output == "output")
-    {
-        return Err(format!("词典 CSV 的标题应为 {HEADER}。"));
-    }
+    let scoped = match csv_record(&mut chars) {
+        Some(header) if header.input == "input" && header.output == "output" => {
+            match header.bundle_id.as_deref() {
+                None => false,
+                Some("bundle_id") => true,
+                _ => return Err(format!("词典 CSV 的标题应为 {HEADER} 或 {SCOPED_HEADER}。")),
+            }
+        }
+        _ => return Err(format!("词典 CSV 的标题应为 {HEADER} 或 {SCOPED_HEADER}。")),
+    };
     let mut rules = Vec::new();
     while chars.peek().is_some() {
         if rules.len() == RULE_LIMIT {
             return Err(format!("词典最多可保存 {RULE_LIMIT} 条规则。"));
         }
-        let (input, output) = csv_record(&mut chars).ok_or_else(|| {
-            format!(
-                "CSV 第 {} 条规则须有两列，引号使用双引号转义。",
-                rules.len() + 1
-            )
-        })?;
-        rules.push(Rule { input, output });
+        let mut rule = csv_record(&mut chars)
+            .filter(|rule| rule.bundle_id.is_some() == scoped)
+            .ok_or_else(|| {
+                format!(
+                    "CSV 第 {} 条规则须与标题列数一致，引号使用双引号转义。",
+                    rules.len() + 1
+                )
+            })?;
+        rule.bundle_id = rule.bundle_id.filter(|id| !id.is_empty());
+        rules.push(rule);
     }
     Dictionary::compile(&rules)?;
     Ok(rules)
