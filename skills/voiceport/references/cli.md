@@ -148,6 +148,8 @@ The personal dictionary performs local post-transcription replacements on final 
 
 ## GUI jobs
 
+For a GUI dictation started with 「开始听写（本轮不留历史）」, `gui-jobs dictation-result` returns `not_found` for both final and original text, including retries. While that result is visible, `dictation copy-last` and `dictation paste-last` also return `not_found`. Use the native result page for manual recovery. [Single-round retention](../../../docs/DICTATION_WORKFLOWS.md#最近听写)
+
 - `gui-jobs list` discovers the current App instance ID, same-generation GUI dictation receipt and retry offers, and GUI-owned single file or batch receipts. It omits audio, recognized text and file paths. Operations started through `dictation start` or `file start` keep their original commands.
 - `gui-jobs dictation-result INSTANCE GENERATION [--original]` explicitly reads retained text for that receipt. `gui-jobs dictation-retry INSTANCE GENERATION --confirm [--accept-upload]` retries the original full recording. For a retained incomplete recording, use `gui-jobs dictation-fragment INSTANCE GENERATION TOKEN --confirm [--accept-upload]` with the token shown in the list. Approve any indicated external destination. Both retries stay in the panel. Read back the new generation.
 - `gui-jobs file-status INSTANCE OPERATION GENERATION` and `gui-jobs file-result INSTANCE OPERATION GENERATION` read the exact GUI file receipt and, for a result, its available text. `gui-jobs file-retry INSTANCE OPERATION GENERATION --confirm [--accept-upload]` requires a failed single-file operation with the original file and source plan still selected. Use `app open files` if the App requires a new selection.

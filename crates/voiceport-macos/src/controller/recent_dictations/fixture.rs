@@ -164,6 +164,32 @@ impl SyntheticDictations {
         target: Option<&ApplicationTarget>,
         observed: Option<&ApplicationTarget>,
     ) -> (u64, Rc<RefCell<ReceiverState>>) {
+        let start = gui.then(|| {
+            target.map_or(GuiStartOrigin::Frontmost, |app| {
+                GuiStartOrigin::Shortcut(Some(app))
+            })
+        });
+        self.begin_with_origin(start, automatic, observed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn begin_without_history(
+        &mut self,
+        automatic: bool,
+    ) -> (u64, Rc<RefCell<ReceiverState>>) {
+        self.begin_with_origin(
+            Some(GuiStartOrigin::FrontmostWithoutHistory),
+            automatic,
+            None,
+        )
+    }
+
+    fn begin_with_origin(
+        &mut self,
+        start: Option<GuiStartOrigin<'_>>,
+        automatic: bool,
+        observed: Option<&ApplicationTarget>,
+    ) -> (u64, Rc<RefCell<ReceiverState>>) {
         let receiver = Rc::new(RefCell::new(ReceiverState {
             snapshot: Snapshot {
                 text: "A|B".into(),
@@ -177,15 +203,12 @@ impl SyntheticDictations {
             failure: None,
         }));
         let controller = &mut self.controller;
-        let (generation, _) = if gui {
+        let (generation, _) = if let Some(start) = start {
             let safe = controller.recent_dictations.fixture_focus_safe.unwrap();
             let sample = |expected: Option<&ApplicationTarget>| {
                 let (pid, bundle) = observed.map_or((1, ""), |app| (app.pid, app.bundle.as_str()));
                 crate::delivery::HistoryFocus::checked(expected, pid, bundle, safe)
             };
-            let start = target.map_or(GuiStartOrigin::Frontmost, |app| {
-                GuiStartOrigin::Shortcut(Some(app))
-            });
             let previous = std::mem::replace(&mut controller.automatic, automatic);
             let prepared = controller.prepare_gui_start(
                 start,
@@ -264,6 +287,15 @@ impl SyntheticDictations {
 
     pub(crate) fn retry_after_confirmed_preview(&mut self, final_text: &str) {
         let (original, target) = self.begin_in_application("com.example.VoicePortRetry", true);
+        self.retry_preview(original, target, final_text);
+    }
+
+    pub(super) fn retry_preview(
+        &mut self,
+        original: u64,
+        target: Rc<RefCell<ReceiverState>>,
+        final_text: &str,
+    ) {
         self.controller
             .update_dictation_partial(original, "Synthetic preview".into());
         assert_eq!(target.borrow().writes, 1);

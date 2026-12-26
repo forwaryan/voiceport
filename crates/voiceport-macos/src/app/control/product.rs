@@ -875,6 +875,32 @@ fn dictation_output_preview_respects_toggle_and_preserves_legacy_shape() {
 
 #[cfg(all(test, debug_assertions))]
 #[test]
+fn without_history_blocks_cli_result_and_original_for_the_current_generation_only() {
+    use crate::controller::recent_dictations::fixture::SyntheticDictations;
+
+    let mut rig = SyntheticDictations::new();
+    rig.controller.workflows.output_rules.trim_edges = true;
+    let (generation, _) = rig.begin_without_history(false);
+    rig.finish(generation, " PRIVATE_TEXT ");
+    for original in [false, true] {
+        let reply = gui_result(&rig.controller, generation, original);
+        assert!(!reply.data.to_string().contains("PRIVATE_TEXT"));
+        assert_eq!(reply.error.unwrap().code, "not_found");
+    }
+    let (next, _) = rig.begin(true, false);
+    rig.finish(next, " normal ");
+    assert_eq!(
+        gui_result(&rig.controller, next, false).data["text"],
+        "normal"
+    );
+    assert_eq!(
+        gui_result(&rig.controller, next, true).data["text"],
+        " normal "
+    );
+}
+
+#[cfg(all(test, debug_assertions))]
+#[test]
 fn dictation_output_empty_result_does_not_expose_original_via_cli() {
     use crate::controller::recent_dictations::fixture::SyntheticDictations;
 
@@ -994,6 +1020,9 @@ pub(super) fn gui_result(c: &Controller, generation: u64, original: bool) -> Res
     else {
         return missing();
     };
+    if c.gui_result_context().without_history {
+        return missing();
+    }
     let text = match receipt.transcription {
         TranscriptionState::Empty => "",
         TranscriptionState::Completed if matches!(c.visible_transcript, Some(VisibleTranscript::Final(current) | VisibleTranscript::Incomplete(current)) if current == generation) => {

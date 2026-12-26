@@ -320,6 +320,9 @@ impl Delegate {
             set_menu_title(item, snapshot.toggle_title);
             set_menu_enabled(item, snapshot.can_toggle);
         }
+        if let Some(item) = iv.menu_without_history.get() {
+            set_menu_enabled(item, snapshot.idle && snapshot.can_toggle);
+        }
         if let Some(item) = iv.menu_copy.get() {
             set_menu_enabled(item, snapshot.can_copy);
         }

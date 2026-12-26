@@ -47,10 +47,20 @@ fn may_have_written(receipt: DeliveryReceipt) -> bool {
 }
 
 impl Controller {
+    fn visible_result_without_history(&self) -> bool {
+        self.visible_transcript.is_some()
+            && self
+                .retained_gui_result()
+                .map_or(self.gui_result_context.without_history, |result| {
+                    result.context.without_history
+                })
+    }
+
     pub(crate) fn has_latest_result(&self) -> bool {
-        self.incomplete_result().is_some()
-            || self.has_readable_history()
-            || self.latest_result().is_some()
+        !self.visible_result_without_history()
+            && (self.incomplete_result().is_some()
+                || self.has_readable_history()
+                || self.latest_result().is_some())
     }
 
     fn incomplete_result(&self) -> Option<u64> {
@@ -136,6 +146,9 @@ impl Controller {
     }
 
     pub(crate) fn copy_latest_with(&mut self, copy: impl FnOnce(&str) -> bool) -> Response {
+        if self.visible_result_without_history() {
+            return self.no_latest_result();
+        }
         if let Some(generation) = self.incomplete_result() {
             if !copy(&self.transcript) {
                 self.trace_copy(generation, CopyKind::Incomplete, Outcome::Failed);
@@ -205,6 +218,9 @@ impl Controller {
                 "busy",
                 "App is busy; wait for the current operation to settle.",
             );
+        }
+        if self.visible_result_without_history() {
+            return self.no_latest_result();
         }
         if self.incomplete_result().is_some() {
             self.latest_feedback("不完整 · 仅供查看或复制", "录音片段仅供查看或复制。");

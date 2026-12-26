@@ -96,6 +96,7 @@ struct Ivars {
     menu_snapshot: RefCell<Option<menu_surface::Snapshot>>,
     menu_device: RefCell<menu_surface::DeviceRefresh>,
     menu_toggle: OnceCell<Retained<NSMenuItem>>,
+    menu_without_history: OnceCell<Retained<NSMenuItem>>,
     menu_state: OnceCell<Retained<NSMenuItem>>,
     menu_recovery: RefCell<Option<(menu_surface::Recovery, Retained<NSMenuItem>)>>,
     menu_shortcut: OnceCell<Retained<NSMenuItem>>,
@@ -325,21 +326,11 @@ define_class!(
         }
         #[unsafe(method(toggle:))]
         fn toggle_action(&self, _sender: Option<&AnyObject>) {
-            if self.ivars().permission_rx.borrow().is_none() && !self.settings_locked() && self.ivars().pending_hotkey.borrow().is_none() {
-                self.with_controller(|c| {
-                    if !c.busy() && c.state.phase != Phase::Recording {
-                        *self.ivars().last_start_trace.borrow_mut() = Some(serde_json::json!({
-                            "origin":"window_or_menu", "outcome":"ui_start",
-                            "dispatch_pid":null,
-                        }));
-                        self.start_with_trace(c, Controller::toggle);
-                    } else {
-                        c.toggle();
-                        self.sync_space_stop(c);
-                    }
-                });
-            }
-            self.refresh();
+            self.toggle_dictation(false);
+        }
+        #[unsafe(method(startWithoutHistory:))]
+        fn start_without_history_action(&self, _sender: &NSMenuItem) {
+            self.toggle_dictation(true);
         }
         #[unsafe(method(cancel:))]
         fn cancel_action(&self, _sender: Option<&AnyObject>) {
@@ -694,6 +685,44 @@ impl Delegate {
         }
         item
     }
+    fn toggle_dictation(&self, without_history: bool) {
+        let iv = self.ivars();
+        if iv.permission_rx.borrow().is_none()
+            && !self.settings_locked()
+            && iv.pending_hotkey.borrow().is_none()
+        {
+            self.with_controller(|c| {
+                if !c.busy() && c.state.phase != Phase::Recording {
+                    if without_history
+                        && (iv.quitting.get()
+                            || c.audio_release_notice().is_some()
+                            || iv
+                                .quick_panel
+                                .get()
+                                .is_some_and(quick_panel::QuickPanel::dictation_handoff_pending))
+                    {
+                        return;
+                    }
+                    *iv.last_start_trace.borrow_mut() = Some(serde_json::json!({
+                        "origin":"window_or_menu", "outcome":"ui_start",
+                        "dispatch_pid":null,
+                    }));
+                    self.start_with_trace(
+                        c,
+                        if without_history {
+                            Controller::start_without_history
+                        } else {
+                            Controller::toggle
+                        },
+                    );
+                } else if !without_history {
+                    c.toggle();
+                    self.sync_space_stop(c);
+                }
+            });
+        }
+        self.refresh();
+    }
     fn build_context_menu(&self) {
         let mtm = self.mtm();
         let _ = self.ivars().update.borrow().running_version();
@@ -723,6 +752,14 @@ impl Delegate {
             menu.addItem(&item);
             if action == sel!(toggle:) {
                 let _ = self.ivars().menu_toggle.set(item);
+                let once =
+                    self.menu_item("开始听写（本轮不留历史）", sel!(startWithoutHistory:), "");
+                once.setImage(symbol_image("mic", 15.).as_deref());
+                once.setToolTip(Some(ns_string!(
+                    "沿用当前转写和输入设置，可在结果页手动复制。"
+                )));
+                menu.addItem(&once);
+                let _ = self.ivars().menu_without_history.set(once);
             } else if action == sel!(copyText:) {
                 let _ = self.ivars().menu_copy.set(item);
             }

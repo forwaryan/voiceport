@@ -1,5 +1,140 @@
 use super::*;
 
+#[cfg(debug_assertions)]
+#[test]
+fn without_history_skips_memory_storage_and_overview_but_keeps_manual_recovery() {
+    use fixture::{SyntheticDictations, open_private_history};
+    use std::os::unix::fs::PermissionsExt;
+    use voiceport_control::trace::Journal;
+
+    let profile = tempfile::Builder::new()
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir_in("/private/tmp")
+        .unwrap();
+    let sources = profile.path().join("sources.json");
+    let mut rig = SyntheticDictations::new();
+    open_private_history(&mut rig.controller, &sources);
+    let trace = Journal::for_socket_in(
+        &profile.path().join("control.sock"),
+        &profile.path().join("diagnostics"),
+    );
+    rig.controller.gui_traces.bind(trace.clone());
+    let (first, _) = rig.begin(true, false);
+    rig.finish(first, "保留");
+    let before = rig.controller.history_revision();
+    rig.controller.workflows.output_rules.trim_edges = true;
+    let (generation, target) = rig.begin_without_history(true);
+    target.borrow_mut().confirm = false;
+    assert!(rig.controller.recent_dictations.candidate.is_none());
+    assert!(rig.controller.recent_dictations.latest_candidate.is_none());
+    rig.finish_with_timing(generation, " PRIVATE_TEXT ", Some(Duration::from_secs(1)));
+    assert_eq!(rig.controller.history_revision(), before);
+    target.borrow_mut().confirm = true;
+    rig.poll();
+    assert_eq!(target.borrow().writes, 1);
+    let c = &mut rig.controller;
+    assert_eq!(c.history_revision(), before);
+    assert!(!c.dictation_saved(generation));
+    assert_eq!(c.transcript, "PRIVATE_TEXT");
+    assert_eq!(c.raw_transcript.as_deref(), Some(" PRIVATE_TEXT "));
+    assert!(c.has_unretrieved_dictation_text());
+    assert!(c.has_unretrieved_raw_transcript());
+    assert!(!c.has_latest_result());
+    assert_eq!(
+        c.copy_latest_with(|_| panic!("unexpected copy"))
+            .error
+            .unwrap()
+            .code,
+        "not_found"
+    );
+    assert_eq!(
+        c.repaste_latest_with(|_| panic!("unexpected paste"))
+            .error
+            .unwrap()
+            .code,
+        "not_found"
+    );
+    c.record_raw_copy(generation, " PRIVATE_TEXT ");
+    c.record_final_copy(generation, "PRIVATE_TEXT");
+    assert!(!c.has_unretrieved_raw_transcript());
+    assert!(!c.has_unretrieved_dictation_text());
+    assert!(c.finish_recent_dictation_saves());
+    assert!(
+        !std::fs::read_to_string(trace.current_path())
+            .unwrap()
+            .contains("PRIVATE_TEXT")
+    );
+    let diagnostics = serde_json::to_string(&c.gui_dictation_diagnostics()).unwrap();
+    assert!(!diagnostics.contains("PRIVATE_TEXT"));
+
+    let mut reopened = Controller::new();
+    open_private_history(&mut reopened, &sources);
+    let entries = reopened.list_recent_dictations(10);
+    assert_eq!(entries.len(), 1);
+    assert_eq!(
+        reopened.read_recent_dictation(&entries[0].id).as_deref(),
+        Some("保留")
+    );
+    let task = overview::OverviewTask::start(&reopened).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let summary = loop {
+        if let Some(result) = task.poll(&reopened) {
+            break result.unwrap();
+        }
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(1));
+    };
+    assert_eq!(
+        (
+            summary.entries,
+            summary.characters,
+            summary.recording_samples
+        ),
+        (1, 2, 0)
+    );
+    let (next, _) = rig.begin(true, false);
+    rig.finish(next, "下一轮");
+    assert!(rig.controller.dictation_saved(next));
+    assert!(
+        rig.controller
+            .copy_latest_with(|text| text == "下一轮")
+            .error
+            .is_none()
+    );
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn without_history_follows_retry_and_fragment_but_resets_after_cancel() {
+    let mut rig = fixture::SyntheticDictations::new();
+    let (original, target) = rig.begin_without_history(true);
+    rig.retry_preview(original, target, "重试结果");
+    let c = &mut rig.controller;
+    let receipt = c.gui_dictation_receipt().unwrap();
+    assert_ne!(receipt.generation, original);
+    assert_eq!(receipt.session, original);
+    assert!(c.gui_result_context().without_history);
+    assert!(!c.has_recent_dictations());
+    assert!(!c.has_latest_result());
+    c.visible_transcript = Some(VisibleTranscript::Incomplete(receipt.generation));
+    c.reject_start("synthetic rejection");
+    assert!(!c.has_latest_result());
+    assert_eq!(
+        c.copy_latest_with(|_| panic!("unexpected fragment copy"))
+            .error
+            .unwrap()
+            .code,
+        "not_found"
+    );
+    let (_, _) = rig.begin_without_history(false);
+    rig.controller.cancel();
+    rig.poll();
+    let (next, _) = rig.begin(true, false);
+    rig.finish(next, "恢复历史");
+    assert_eq!(rig.controller.list_recent_dictations(10).len(), 1);
+    assert!(!rig.controller.gui_result_context().without_history);
+}
+
 fn metadata(id: &str) -> RecentDictationMetadata {
     RecentDictationMetadata {
         id: id.to_owned(),
