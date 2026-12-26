@@ -817,12 +817,13 @@ impl Page {
 
     #[cfg(any(test, debug_assertions))]
     pub(super) fn refresh(&self, s: Snapshot<'_>) {
-        self.refresh_with_traces(s, |_| None);
+        self.refresh_with_traces(s, false, |_| None);
     }
 
     pub(super) fn refresh_with_traces(
         &self,
         s: Snapshot<'_>,
+        failed_preview: bool,
         trace_id: impl Fn(u64) -> Option<TraceId>,
     ) {
         let attempt = s.attempt.map(|details| details.receipt);
@@ -875,6 +876,8 @@ impl Page {
             "暂无正文"
         } else if incomplete {
             "不完整 · 片段正文"
+        } else if failed_preview {
+            "失败预览（非最终文字）"
         } else if !is_final && s.activity.recording {
             "实时预览（非最终文字）"
         } else if !is_final {
@@ -904,7 +907,7 @@ impl Page {
             self.result.setAccessibilityLabel(Some(&ax_name));
         }
         self.edit.setEnabled(can_edit);
-        self.copy.setEnabled(is_final);
+        self.copy.setEnabled(is_final || failed_preview);
         let raw_visible =
             s.raw_available && (!has_text || (is_final && !incomplete && current_round));
         self.raw_original.setHidden(!raw_visible);
@@ -963,6 +966,7 @@ impl Page {
                 (true, true) => "复制上一轮副本",
                 (true, false) => "复制编辑副本",
                 (false, true) => "复制上一轮正文",
+                (false, false) if failed_preview => "复制失败预览",
                 (false, false) if recovering_writeback => "复制全文",
                 (false, false) => "复制当前正文",
             },
@@ -1133,26 +1137,26 @@ impl Page {
         }
     }
 
-    pub(super) fn copy(&self, write: impl FnOnce(&str) -> bool) -> Option<(u64, String)> {
-        let origin = self.origin.get().filter(|origin| origin.final_text)?;
-        if !self.copy.isEnabled() {
-            return None;
-        }
+    pub(super) fn copy(&self, write: impl FnOnce(TranscriptOrigin, &str) -> bool) {
+        let Some(origin) = self.origin.get().filter(|_| self.copy.isEnabled()) else {
+            return;
+        };
         let text = self.result.string().to_string();
         if text.trim().is_empty() {
             set_label(&self.feedback, "当前副本没有可复制的文字。");
-            return None;
+            return;
         }
-        if !write(&text) {
+        if !write(origin, &text) {
             set_label(&self.feedback, "复制失败，请选择文字后手动复制。");
-            return None;
+            return;
         }
-        let feedback = if self.editing.get() {
+        let feedback = if !origin.final_text {
+            "已复制失败预览，原输入框可能已有部分文字。"
+        } else if self.editing.get() {
             "副本已复制，原转写未改变。"
         } else {
             "原文已复制。"
         };
         set_label(&self.feedback, feedback);
-        Some((origin.generation, text))
     }
 }

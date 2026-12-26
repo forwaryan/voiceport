@@ -422,10 +422,21 @@ define_class!(
         }
         #[unsafe(method(copyDictationResult:))]
         fn copy_dictation_result(&self, _sender: Option<&AnyObject>) {
-            if let Some(page) = self.ivars().dictation_result.get()
-                && let Some((generation, text)) = page.copy(|text| self.copy_dictation_text(text))
-            {
-                self.with_controller(|c| c.record_final_copy(generation, &text));
+            if let Some(page) = self.ivars().dictation_result.get() {
+                self.with_controller(|c| {
+                    page.copy(|origin, text| {
+                        if !origin.final_text {
+                            return c.copy_failed_preview(origin.generation, text, |preview| {
+                                self.copy_dictation_text(preview)
+                            });
+                        }
+                        let copied = self.copy_dictation_text(text);
+                        if copied {
+                            c.record_final_copy(origin.generation, text);
+                        }
+                        copied
+                    });
+                });
             }
         }
         #[unsafe(method(requestAccessibility:))]
@@ -1350,6 +1361,7 @@ impl Delegate {
                                 .is_some_and(|r| r.generation == c.state.generation()),
                     },
                 },
+                c.failed_preview().is_some(),
                 |generation| c.trace_id(generation),
             );
         }
