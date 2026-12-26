@@ -88,12 +88,13 @@ fn main() {
             unsafe { from.setNextKeyView(Some(to)) };
         }
         assert_eq!(
-            keys[..9],
+            keys[..10],
             [
                 &***page.open_file,
                 &***page.recovery,
                 &***page.disclosure,
                 &***page.retry,
+                &***page.discard,
                 &***page.raw_original,
                 &***page.edit,
                 &***page.copy,
@@ -105,6 +106,7 @@ fn main() {
             page.disclosure.action(),
             Some(sel!(toggleDictationDiagnostics:))
         );
+        assert_eq!(page.discard.action(), Some(sel!(discardGuiRecording:)));
         assert_eq!(page.edit.action(), Some(sel!(editDictationCopy:)));
         assert_eq!(page.copy.action(), Some(sel!(copyDictationResult:)));
 
@@ -147,6 +149,7 @@ fn main() {
             can_toggle: true,
             can_cancel: false,
             can_retry: false,
+            can_discard: false,
             can_transcribe_fragment: false,
         };
         let attempt = ResultDetails {
@@ -520,6 +523,47 @@ fn main() {
             !retry_detail.contains("转写：50 ms"),
             "wrong-generation diagnostics were injected"
         );
+        let failed = GuiDictationReceipt {
+            transcription: TranscriptionState::Failed,
+            block_reason: Some(DictationBlockReason::TranscriptionFailed),
+            ..receipt.clone()
+        };
+        let failed_page = Snapshot {
+            attempt: Some(ResultDetails {
+                receipt: &failed,
+                ..attempt
+            }),
+            retained: None,
+            active_generation: 18,
+            origin: None,
+            original: "",
+            raw_available: false,
+            can_open_raw: false,
+            shortcut: "",
+            activity: Activity {
+                can_discard: true,
+                can_retry: true,
+                ..activity
+            },
+        };
+        page.refresh(failed_page);
+        assert_eq!(page.discard_generation(&page.discard), Some(18));
+        assert!(page.discard_generation(&page.retry).is_none());
+        assert!(page.guidance.frame().max().x <= page.discard.frame().origin.x);
+        page.refresh(Snapshot {
+            active_generation: 19,
+            ..failed_page
+        });
+        assert!(page.discard_generation(&page.discard).is_none());
+        page.show_discard_feedback("已取消重试，但无法确认录音已清除。");
+        assert!(view.subviews().iter().any(|child| {
+            child.downcast_ref::<NSTextField>().is_some_and(|label| {
+                label
+                    .stringValue()
+                    .to_string()
+                    .contains("无法确认录音已清除")
+            })
+        }));
         show(None, None, None, "");
         assert!(!page.copy.isEnabled() && !page.edit.isEnabled());
         assert!(!page.disclosure.isAccessibilityExpanded() && !page.disclosure.isEnabled());
