@@ -1848,7 +1848,14 @@ impl Controller {
                     self.app_rule_for_target(frontmost),
                     AppRuleSelection::Application { .. }
                 );
-                (frontmost, frontmost.filter(|_| matched))
+                let scoped = self.workflows.dictionary_enabled
+                    && Self::target_bundle_id(frontmost).is_some_and(|id| {
+                        self.workflows
+                            .rules
+                            .iter()
+                            .any(|rule| rule.bundle_id.as_deref() == Some(id))
+                    });
+                (frontmost, frontmost.filter(|_| matched || scoped))
             }
         };
         let mut original = crate::delivery::OriginalApplication::default();

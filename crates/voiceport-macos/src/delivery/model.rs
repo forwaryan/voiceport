@@ -196,7 +196,7 @@ pub struct ApplicationTarget {
     pub bundle: String,
 }
 
-pub(super) fn verify_application(
+pub(crate) fn verify_application(
     expected: Option<&ApplicationTarget>,
     pid: i32,
     bundle: &str,
