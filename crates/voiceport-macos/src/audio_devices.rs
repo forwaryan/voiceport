@@ -1772,6 +1772,128 @@ mod tests {
         assert_eq!(callbacks.load(Ordering::Relaxed), 1);
     }
 
+    // A distinct opening and ending, with a quiet gap and a changing pitch
+    // between them, make whole-block drops and repeated blocks observable.
+    fn comparison_sample(seconds: f64) -> f32 {
+        if (0.4..0.5).contains(&seconds) {
+            return 0.0;
+        }
+        let cycles = 320.0 * seconds + 480.0 * seconds * seconds;
+        (0.3 * (std::f64::consts::TAU * cycles).cos()) as f32
+    }
+
+    fn capture_comparison(rate: u32, channels: u32, block: u32) -> Vec<f32> {
+        use super::super::{InitialFrames, read_pcm, storage, tests};
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap().join(storage::NAMESPACE);
+        let recording = storage::Storage::at(root).create_recording().unwrap();
+        let (format, pcm) = tests::synthetic_buffer(rate.into(), channels, block);
+        let (sink, _events) = tests::diagnostic_sink(&recording, &format, 1);
+        // The diagnostic fixture normally stops at 48,000 frames. Exercise
+        // ordinary stop, including when the first block spans a full second.
+        sink.state.lock().unwrap().maximum_frames = u64::from(rate) * 2;
+        let gate = Arc::new(TapGate::default());
+        let first = InitialFrames {
+            first_frame: sink.first_frame.clone(),
+            tap: Arc::downgrade(&gate),
+        };
+        let consumer = sink.clone();
+        *gate.consumer.lock().unwrap() = Some(Box::new(move |buffer, publish| {
+            consumer.consume_pcm(buffer, true, publish);
+        }));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        gate.initial_deadline.set(deadline).unwrap();
+        let before = || deadline - Duration::from_millis(1);
+        unsafe { pcm.setFrameLength(0) };
+        gate.consume_at(&pcm, &format, || None, before);
+        assert!(!first.received());
+
+        for offset in (0..rate).step_by(block as usize) {
+            let len = block.min(rate - offset);
+            unsafe {
+                pcm.setFrameLength(len);
+                for channel in 0..channels as usize {
+                    let data = (*pcm.floatChannelData().add(channel)).as_ptr();
+                    for frame in 0..len {
+                        *data.add(frame as usize) =
+                            comparison_sample(f64::from(offset + frame) / f64::from(rate));
+                    }
+                }
+            }
+            gate.consume_at(&pcm, &format, || None, before);
+            assert_eq!(first.take(), offset == 0);
+            assert_eq!(sink.state.lock().unwrap().frames, u64::from(offset + len));
+        }
+        let (result, diagnostics) = sink.finish();
+        result.unwrap();
+        assert_eq!(diagnostics.observed_frames, Some(rate.into()));
+        assert_eq!(
+            diagnostics.callbacks,
+            Some(1 + u64::from(rate.div_ceil(block)))
+        );
+        assert!(diagnostics.timings.capture_first_frame.is_some());
+        recording.validate_finalized().unwrap();
+        super::super::validate_aac(recording.path()).unwrap();
+        let mut decoded = Vec::new();
+        read_pcm(recording.path(), |packet| {
+            assert_eq!(packet.channels, 1);
+            decoded.extend(packet.samples);
+            Ok(())
+        })
+        .unwrap();
+        decoded
+    }
+
+    #[test]
+    fn same_pcm_preserves_first_frame_and_continuity_across_tap_blocks() {
+        for (rate, channels) in [
+            (48_000, 1),
+            (44_100, 1),
+            (24_000, 1),
+            (16_000, 1),
+            (48_000, 2),
+        ] {
+            let whole = capture_comparison(rate, channels, rate);
+            let split = capture_comparison(rate, channels, 1024);
+            let expected = super::super::OUTPUT_RATE as usize;
+            assert_eq!(whole.len(), expected);
+            assert_eq!(split.len(), expected);
+            // Use 10 ms windows so a missing onset or tail cannot be hidden by
+            // a whole-recording average. AAC is lossy, so compare RMS errors.
+            let mut errors = Vec::new();
+            let mut max_delta = 0.0_f32;
+            for (index, (a, b)) in whole
+                .chunks_exact(240)
+                .zip(split.chunks_exact(240))
+                .enumerate()
+            {
+                let mut error = 0.0;
+                let mut delta = 0.0;
+                for (i, (&a, &b)) in a.iter().zip(b).enumerate() {
+                    let reference = comparison_sample((index * 240 + i) as f64 / expected as f64);
+                    error += (b - reference).powi(2);
+                    delta += (b - a).powi(2);
+                }
+                let rms = (error / 240.0).sqrt();
+                let difference = (delta / 240.0).sqrt();
+                assert!(
+                    rms < 0.08 && difference < 0.08,
+                    "{rate} Hz x {channels}, window {index}: RMS error {rms}, difference {difference}"
+                );
+                errors.push(rms);
+                max_delta = max_delta.max(difference);
+            }
+            eprintln!(
+                "{rate} Hz x {channels}: {} frames, RMS first={} last={} max={} max_delta={max_delta}",
+                split.len(),
+                errors[0],
+                errors.last().unwrap(),
+                errors.iter().copied().fold(0.0, f32::max)
+            );
+        }
+    }
+
     #[test]
     fn original_tap_does_not_deliver_pcm_at_or_after_its_deadline() {
         use std::sync::atomic::AtomicU32;

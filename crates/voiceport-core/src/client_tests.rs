@@ -187,17 +187,34 @@ async fn real_reqwest_sends_binary_multipart_safe_name_and_required_headers() {
 async fn same_real_client_has_no_cookie_persistence_or_implicit_language() {
     let fixture = Fixture::new();
     let (listener, endpoint) = listener().await;
+    // Compare the entire file part across requests, ignoring only the random
+    // multipart boundary. This binary fixture exercises several read buffers.
+    let bytes: Vec<u8> = (0..=255).cycle().take(12_345).collect();
+    std::fs::write(&fixture.audio, &bytes).unwrap();
+    // Match the frozen GUI/CLI profile test in controller/dictation_workflow_tests.rs.
+    const ORIGINAL: &str = "  北经的vp🙂\r\n第二行 ";
+    let response = serde_json::to_vec(&json!({"text": ORIGINAL})).unwrap();
     let server = tokio::spawn(async move {
         for _ in 0..2 {
             let (mut stream, _) = listener.accept().await.unwrap();
             let request = request(&mut stream).await;
             assert!(!request.headers.to_ascii_lowercase().contains("cookie:"));
-            assert!(!String::from_utf8_lossy(&request.body).contains("name=\"language\""));
+            let boundary = request
+                .headers
+                .lines()
+                .find_map(|line| line.split_once("boundary=").map(|(_, value)| value))
+                .unwrap();
+            let mut expected = format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"dictation.m4a\"\r\nContent-Type: audio/mp4\r\n\r\n"
+            ).into_bytes();
+            expected.extend_from_slice(&bytes);
+            expected.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+            assert_eq!(request.body, expected);
             respond(
                 &mut stream,
                 200,
                 "Set-Cookie: private-cookie=synthetic; Path=/\r\n",
-                br#"{"text":"ok"}"#,
+                &response,
             )
             .await;
         }
@@ -209,7 +226,7 @@ async fn same_real_client_has_no_cookie_persistence_or_implicit_language() {
                 .transcribe(&fixture.audio, None, &CancellationToken::new())
                 .await
                 .unwrap(),
-            "ok"
+            ORIGINAL
         );
     }
     server.await.unwrap();
