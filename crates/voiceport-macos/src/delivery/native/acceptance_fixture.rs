@@ -16,12 +16,14 @@ const OTHER_COMPOSER: i64 = 101;
 const PARAGRAPH: i64 = 102;
 const INLINE: i64 = 103;
 
+type SelectedReadHook = (usize, fn(&mut State));
+
 struct State {
     prefs: &'static Preferences,
     bundle: &'static str,
     range_error: Option<i32>,
     move_after_range: Option<TextRange>,
-    on_selected_read: Option<(usize, fn(&mut State))>,
+    on_selected_read: Option<SelectedReadHook>,
     input: Option<Rc<InputActivity>>,
     terminal_focus: Option<std::rc::Weak<terminal_focus::State>>,
     terminal_menu_focus: Option<(bool, Option<isize>)>,
