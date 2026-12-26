@@ -176,7 +176,11 @@ python3 -I scripts/macos_artifacts.py verify /absolute/attachments \
 
 只要持续收到新数据，下载就能在总时限内继续。TLS 握手被拒、HTTP 请求被拒、响应格式异常、正常关闭时内容截断、包大小不符、摘要或签名校验失败时均停止，不自动重试。每次点击最多产生两次下载尝试，只有完整下载并通过全部校验的包才能交给安装助手。
 
-应用检查固定 GitHub 仓库的正式发行。公开查询遇到限流或访问限制时，使用在常见固定位置找到的 GitHub CLI（`gh`）及其现有 GitHub 登录。私有发布需要已登录且有仓库权限的 `gh`。应用接受 `vX.Y.Z` 标签下明确上传的 `VoicePort-vX.Y.Z-macos-arm64.zip` 或签名发布脚本生成的 `VoicePort-macos-arm64.zip`，同一个发行只能有一个候选，且 GitHub 必须提供有效的资产 SHA-256。
+应用检查固定 GitHub 仓库的正式发行。公开查询和下载优先使用环境中的 `HTTPS_PROXY` 或 `ALL_PROXY`，也支持小写形式。没有这两项时，使用 macOS 手动配置的 HTTPS 代理。公开请求遵守 `NO_PROXY`。每次检查或下载开始时读取配置。应用不会把听写专用的 `VOICEPORT_HTTPS_PROXY` 用于更新。
+
+公开查询的连接上限为 10 秒，等待响应或新数据的上限为 20 秒。遇到临时连接故障或超时时，应用在同一次检查内用同一客户端重新请求一次。两次共用 60 秒，丢弃第一次收到的部分数据。TLS 或代理拒绝、HTTP 错误和解析失败不重试。CLI 和页面都只显示这次检查的最终结果，自动检查仍按原间隔安排。
+
+公开查询遇到限流或访问限制时，使用在常见固定位置找到的 GitHub CLI（`gh`）及其现有 GitHub 登录。使用系统代理时，仅向 `gh` 传递系统代理地址和 `NO_PROXY` 绕过规则。私有发布需要已登录且有仓库权限的 `gh`。应用接受 `vX.Y.Z` 标签下明确上传的 `VoicePort-vX.Y.Z-macos-arm64.zip` 或签名发布脚本生成的 `VoicePort-macos-arm64.zip`，同一个发行只能有一个候选，且 GitHub 必须提供有效的资产 SHA-256。
 
 系统 `/Applications/VoicePort.app` 也可检查版本，但必须手动安装。应用内安装只允许当前 OS 用户拥有的真实 `~/Applications/VoicePort.app`，不接受符号链接、其他用户可写的目录或自定义控制端点。主目录、`Applications`、应用包和私有暂存目录都要通过所有者、POSIX 模式和 macOS 扩展 ACL 检查。无 ACL 或仅有拒绝项的目录可通过 ACL 检查。存在授予项或无法读取 ACL 时，请按手动安装说明更新。下载后检查大小和 SHA-256，再验证包版本、构建号、系统兼容性和签名连续性。
 
