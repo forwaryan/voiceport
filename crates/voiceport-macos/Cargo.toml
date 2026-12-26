@@ -1,5 +1,6 @@
 [package]
 name = "voiceport-macos"
+links = "voiceport_macos"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

@@ -2,6 +2,9 @@ use std::{env, path::PathBuf, process::Command};
 
 fn main() {
     println!("cargo:rerun-if-changed=src/local_runtime");
+    println!("cargo:rustc-check-cfg=cfg(voiceport_swift)");
+    println!("cargo:rerun-if-env-changed=DEVELOPER_DIR");
+    println!("cargo:rerun-if-env-changed=SDKROOT");
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("macos") {
         return;
     }
@@ -77,4 +80,58 @@ fn main() {
     println!("cargo:rustc-link-search=native={}", out.display());
     println!("cargo:rustc-link-lib=static=voiceport_local");
     println!("cargo:rustc-link-lib=c++");
+    build_swift(&out, arch);
+}
+
+fn build_swift(out: &std::path::Path, arch: &str) {
+    let sdk = Command::new("/usr/bin/xcrun")
+        .arg("--show-sdk-version")
+        .output()
+        .expect("macOS SDK version");
+    assert!(sdk.status.success(), "cannot determine macOS SDK version");
+    let version = String::from_utf8(sdk.stdout).expect("macOS SDK version");
+    let major = version
+        .trim()
+        .split('.')
+        .next()
+        .unwrap()
+        .parse::<u32>()
+        .expect("macOS SDK major version");
+    if major < 26 {
+        return;
+    }
+    let object = out.join("translation.o");
+    assert!(
+        Command::new("/usr/bin/xcrun")
+            .args([
+                "swiftc",
+                "-parse-as-library",
+                "-emit-object",
+                "-swift-version",
+                "6",
+                "-target"
+            ])
+            .arg(format!("{arch}-apple-macosx13.0"))
+            // Swift's framework autolink must also reach binaries consuming our rlib.
+            // The deployment target predates Translation, so ld weak-links it there.
+            .args(["src/local_runtime/translation.swift", "-o"])
+            .arg(&object)
+            .status()
+            .expect("Swift compiler")
+            .success()
+    );
+    assert!(
+        Command::new("/usr/bin/ar")
+            .arg("rcs")
+            .arg(out.join("libvoiceport_swift.a"))
+            .arg(object)
+            .status()
+            .expect("ar")
+            .success()
+    );
+    println!("cargo:rustc-cfg=voiceport_swift");
+    println!("cargo:swift=1");
+    println!("cargo:rustc-link-lib=static=voiceport_swift");
+    println!("cargo:rustc-link-arg=-Wl,-weak_framework,Translation");
+    println!("cargo:rustc-link-arg=-Wl,-rpath,/usr/lib/swift");
 }

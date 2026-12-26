@@ -330,6 +330,8 @@ define_class!(
         }
         #[unsafe(method(startSelectionReplacement:))]
         fn start_selection_action(&self, _sender: &NSMenuItem) { self.start_selection(); }
+        #[unsafe(method(startSelectionTranslation:))]
+        fn start_translation_action(&self, _sender: &NSMenuItem) { self.start_translation(); }
         #[unsafe(method(selectionAction:))]
         fn selection_action(&self, sender: &NSButton) { self.handle_selection(sender); }
         #[unsafe(method(toggle:))]
@@ -803,6 +805,7 @@ impl Delegate {
                 sel!(startSelectionReplacement:),
                 "text.cursor",
             ),
+            ("选区翻译…", sel!(startSelectionTranslation:), "globe"),
             ("复制最近听写", sel!(copyText:), "doc.on.doc"),
         ] {
             let item = self.menu_item(title, action, "");
