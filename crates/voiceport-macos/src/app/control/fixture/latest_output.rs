@@ -229,6 +229,10 @@ pub(super) fn verify_persistent_menu(
             let receipt = fixture.call(PASTE, 1);
             fs::set_permissions(profile, fs::Permissions::from_mode(0o700)).unwrap();
             assert_eq!(receipt["error"]["code"], "storage_error");
+            assert_eq!(
+                fixture.call(&["status"], 0)["data"]["input"]["repaste"],
+                receipt["data"]
+            );
             assert_eq!(receipt["data"]["delivery"]["state"], "notSent");
             assert_eq!(editor.borrow().writes, 0);
             copy(false);

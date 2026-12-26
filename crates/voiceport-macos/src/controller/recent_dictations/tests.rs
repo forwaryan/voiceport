@@ -133,6 +133,7 @@ fn missing_database_blocks_repaste_before_capture_but_allows_retry_after_restore
         assert_eq!(response.error.unwrap().code, "storage_error");
         assert_eq!(response.data["delivery"]["state"], "notSent");
         assert_eq!(response.data["delivery"]["submittedOperations"], 0);
+        assert_eq!(controller.repaste_receipt().as_ref(), Some(&response.data));
     }
     let copied = c.copy_latest_with(|text| text == "可见终稿");
     assert_eq!(copied.data["possible_duplicate"], true);
@@ -147,6 +148,34 @@ fn missing_database_blocks_repaste_before_capture_but_allows_retry_after_restore
     peer.clear().unwrap();
     let cleared = c.repaste_latest_with(|_| panic!("removed entry reached input"));
     assert_eq!(cleared.error.unwrap().code, "storage_error");
+}
+
+#[test]
+fn restored_repaste_retains_not_sent_receipt_when_directory_is_read_only() {
+    use std::os::unix::fs::PermissionsExt;
+    let (profile, _peer, _id, _) = saved_visible_result();
+    let mut c = Controller::new();
+    c.recent_dictations =
+        RecentDictations::open(Store::for_sources(&profile.path().join("sources.json")).unwrap());
+    assert!(c.repaste_receipt().is_none());
+    let permissions = |mode| {
+        std::fs::set_permissions(profile.path(), std::fs::Permissions::from_mode(mode)).unwrap()
+    };
+    permissions(0o500);
+    let mut captured = false;
+    let response = c.repaste_latest_with(|_| {
+        captured = true;
+        Ok(())
+    });
+    permissions(0o700);
+    assert!(captured);
+    assert_eq!(response.error.unwrap().code, "storage_error");
+    assert!(response.data["generation"].is_null());
+    assert_eq!(response.data["delivery"]["state"], "notSent");
+    assert_eq!(response.data["delivery"]["submittedOperations"], 0);
+    assert_eq!(c.repaste_receipt().as_ref(), Some(&response.data));
+    let retry = c.repaste_latest_with(|_| Err("no target".into()));
+    assert_eq!(retry.error.unwrap().code, "paste_blocked");
 }
 
 #[test]

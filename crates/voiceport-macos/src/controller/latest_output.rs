@@ -16,6 +16,8 @@ pub(super) struct LatestOutput {
     generation: Option<u64>,
     history_id: Option<String>,
     repaste_reserved: bool,
+    // A storage failure can precede both a generation and a history ID.
+    has_repaste_receipt: bool,
     notice: Option<&'static str>,
 }
 
@@ -66,7 +68,7 @@ impl Controller {
 
     pub(crate) fn repaste_receipt(&self) -> Option<Value> {
         let output = &self.latest_output;
-        (output.generation.is_some() || output.history_id.is_some()).then(|| output.receipt())
+        output.has_repaste_receipt.then(|| output.receipt())
     }
 
     fn latest_feedback(&mut self, notice: &'static str, message: impl Into<String>) {
@@ -257,6 +259,7 @@ impl Controller {
         }
         let text = result.text.into_owned();
         let history_id = result.history_id.map(str::to_owned);
+        self.latest_output.has_repaste_receipt = true;
         self.latest_output.history_id = history_id.clone();
         self.latest_output.generation = generation;
         if let Err(message) = capture(&mut self.latest_output.delivery) {
@@ -281,6 +284,7 @@ impl Controller {
     }
 
     fn reject_repaste_storage(&mut self, generation: Option<u64>) -> Response {
+        self.latest_output.has_repaste_receipt = true;
         self.latest_output.delivery = Delivery::default();
         self.latest_output.generation = generation;
         self.latest_output.history_id = None;
