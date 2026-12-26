@@ -51,7 +51,7 @@ For subtitle export, pass `--format srt` to standalone `transcribe-local --outpu
 先用 `status --expect-bundle ABSOLUTE_APP` 核对 `data.readiness.instance`、`data.socket` 和 `data.pid`，再读 `app capabilities`。后续调用使用同一 `--socket`，用 `status --expect-bundle ABSOLUTE_APP --expect-pid PID` 复查。`mismatch` 也可能退出 0。PID 变化后，旧操作 ID 不能继续使用。
 
 - **文件转写**先用 `file sources` 和 `file plan` 核对来源、语言和去向。确认后运行 `file start ID --confirm`。用原提案 ID 或返回的任务 ID 读取 `file status`，其中 `working` 和 `cancelling` 表示处理阶段。`ready` 后可按需取文字或导出新文件。取消后继续读取原状态。任务失败或取消时，`file status` 仍可退出 0，而 `file result` 返回对应错误。图形界面可用 `app open files` 打开工作台，选择文件并确认去向。
-- **听写**先用 `sources destination ID` 核对来源及去向。录音和去向获得授权后才调用 `dictation start`。在 `status.data.operation` 与本次 ID 一致时，可读取打开麦克风、录音、转写或停止清理阶段。`dictation stop` 结束录音并提交转写，`dictation cancel` 请求取消。最终文字由 `dictation result` 显式读取。图形界面可用 `app open result` 打开听写页查看其本轮结果。
+- **听写**先用 `sources destination ID` 核对来源及去向。录音和去向获得授权后才调用 `dictation start`。在 `status.data.operation` 与本次 ID 一致时，可读取打开麦克风、录音、转写或停止清理阶段。`dictation stop` 结束录音并提交转写，`dictation cancel` 请求取消。最终文字由 `dictation result` 显式读取。结果超出单帧时，匹配版本的 CLI 和 App 会分块读取同一操作的完整结果，校验通过后一次输出。操作被替换或分块校验失败时返回错误。旧版本组合仍可能返回 `frame_too_large`。图形界面可用 `app open result` 打开听写页查看其本轮结果。
 
 使用 `voiceport skills get workflows` 获取随对应二进制分发的完整示例。仓库中的指南覆盖 [同实例检查](../skills/voiceport/references/workflows.md#connect-to-the-intended-app)、[文件操作](../skills/voiceport/references/workflows.md#transcribe-a-selected-file)、[听写](../skills/voiceport/references/workflows.md#explicit-recording)和[失败处理](../skills/voiceport/references/workflows.md#failure-handling)。
 
