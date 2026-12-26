@@ -65,6 +65,44 @@ fn text_processing_preserves_original_and_blocks_delivery_on_failure() {
     }
 }
 
+#[cfg(debug_assertions)]
+#[test]
+fn text_processing_without_history_preserves_manual_recovery_and_skips_history() {
+    use crate::controller::recent_dictations::fixture::SyntheticDictations;
+
+    let original = "原文。听写结束。";
+    for success in [true, false] {
+        let mut rig = SyntheticDictations::new();
+        rig.controller.workflows.output_rules.stop_phrase =
+            Some(crate::dictation_output::StopPhrase::Chinese);
+        let (generation, target) = rig.begin_without_history(false);
+        let c = &mut rig.controller;
+        let processed = if success {
+            Ok("整理结果。".into())
+        } else {
+            Err("服务不可用。".into())
+        };
+        complete_with_processing(c, generation, original, Some(processed));
+        assert!(c.gui_result_context.without_history);
+        assert_eq!(c.gui_result_context.text_issue.is_some(), !success);
+        assert_eq!(c.transcript, if success { "整理结果。" } else { original });
+        assert_eq!(c.raw_transcript.as_deref(), success.then_some(original));
+        assert!(c.has_unretrieved_dictation_text());
+        assert_eq!(c.has_unretrieved_raw_transcript(), success);
+        assert!(!c.has_latest_result());
+        assert!(!c.has_recent_dictations());
+        assert_eq!(target.borrow().writes, 0);
+        assert_eq!(
+            c.copy_latest_with(|_| unreachable!()).error.unwrap().code,
+            "not_found"
+        );
+        if success {
+            c.record_raw_copy(generation, original);
+            assert!(!c.has_unretrieved_raw_transcript());
+        }
+    }
+}
+
 #[test]
 fn text_processing_invalid_settings_block_gui_but_never_pinned_capture() {
     let mut c = Controller::new();

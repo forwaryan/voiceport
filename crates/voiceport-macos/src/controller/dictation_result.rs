@@ -9,6 +9,7 @@ use voiceport_control::{GuiDictationDiagnostics, GuiDictationReceipt};
 pub(crate) struct GuiResultContext {
     pub(crate) source: Option<String>,
     pub(crate) target: Option<String>,
+    pub(crate) without_history: bool,
     pub(super) app_rule: Option<String>,
     pub(super) app_local_title: Option<String>,
     pub(super) app_source_issue: Option<String>,

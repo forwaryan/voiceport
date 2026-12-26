@@ -16,6 +16,8 @@ pub(super) struct LatestOutput {
     generation: Option<u64>,
     history_id: Option<String>,
     repaste_reserved: bool,
+    // A storage failure can precede both a generation and a history ID.
+    has_repaste_receipt: bool,
     notice: Option<&'static str>,
 }
 
@@ -47,10 +49,20 @@ fn may_have_written(receipt: DeliveryReceipt) -> bool {
 }
 
 impl Controller {
+    fn visible_result_without_history(&self) -> bool {
+        self.visible_transcript.is_some()
+            && self
+                .retained_gui_result()
+                .map_or(self.gui_result_context.without_history, |result| {
+                    result.context.without_history
+                })
+    }
+
     pub(crate) fn has_latest_result(&self) -> bool {
-        self.incomplete_result().is_some()
-            || self.has_readable_history()
-            || self.latest_result().is_some()
+        !self.visible_result_without_history()
+            && (self.incomplete_result().is_some()
+                || self.has_readable_history()
+                || self.latest_result().is_some())
     }
 
     fn incomplete_result(&self) -> Option<u64> {
@@ -66,7 +78,7 @@ impl Controller {
 
     pub(crate) fn repaste_receipt(&self) -> Option<Value> {
         let output = &self.latest_output;
-        (output.generation.is_some() || output.history_id.is_some()).then(|| output.receipt())
+        output.has_repaste_receipt.then(|| output.receipt())
     }
 
     fn latest_feedback(&mut self, notice: &'static str, message: impl Into<String>) {
@@ -164,6 +176,9 @@ impl Controller {
     }
 
     pub(crate) fn copy_latest_with(&mut self, copy: impl FnOnce(&str) -> bool) -> Response {
+        if self.visible_result_without_history() {
+            return self.no_latest_result();
+        }
         if let Some(generation) = self.incomplete_result() {
             if !copy(&self.transcript) {
                 self.trace_copy(generation, CopyKind::Incomplete, Outcome::Failed);
@@ -195,7 +210,7 @@ impl Controller {
             return self.no_latest_result();
         };
         let generation = result.generation;
-        let possible_duplicate = result.possible_duplicate;
+        let write_risk = result.copy_risk(self);
         let current = generation.is_some_and(|g| self.is_current_final_text(g, &result.text));
         if !copy(&result.text) {
             if let Some(generation) = generation {
@@ -210,14 +225,17 @@ impl Controller {
         if let Some(generation) = generation {
             self.trace_copy(generation, CopyKind::Final, Outcome::Completed);
         }
-        if possible_duplicate {
-            self.latest_feedback("已复制 · 粘贴可能重复", format!("文字已复制。{DUPLICATE}"));
+        let mut data = json!({"generation":generation,"copied":true,"possible_duplicate":write_risk.is_some()});
+        if let Some(risk) = write_risk {
+            data["write_risk"] = json!(risk);
+            self.latest_feedback(
+                "已复制 · 粘贴可能重复",
+                format!("文字已复制。{}。{DUPLICATE}", risk.warning()),
+            );
         } else {
             self.latest_feedback("文字已复制", "最近听写已复制。");
         }
-        Response::ok(
-            json!({"generation":generation,"copied":true,"possible_duplicate":possible_duplicate}),
-        )
+        Response::ok(data)
     }
 
     pub(crate) fn repaste_latest(&mut self, target: ApplicationTarget) -> Response {
@@ -234,6 +252,9 @@ impl Controller {
                 "App is busy; wait for the current operation to settle.",
             );
         }
+        if self.visible_result_without_history() {
+            return self.no_latest_result();
+        }
         if self.incomplete_result().is_some() {
             self.latest_feedback("不完整 · 仅供查看或复制", "录音片段仅供查看或复制。");
             return Response::error(
@@ -241,15 +262,20 @@ impl Controller {
                 "Incomplete dictation can only be viewed or copied.",
             );
         }
-        let Some(result) = self.latest_result() else {
-            return self.no_latest_result();
+        let result = match self.try_latest_result() {
+            Ok(Some(result)) => result,
+            Ok(None) => return self.no_latest_result(),
+            Err(_) => return self.reject_repaste_storage(None),
         };
         let generation = result.generation;
-        if result.possible_duplicate {
-            return self.reject_duplicate_repaste(generation);
+        match result.checked_risk(self) {
+            Ok(Some(_)) => return self.reject_duplicate_repaste(generation),
+            Ok(None) => (),
+            Err(_) => return self.reject_repaste_storage(generation),
         }
         let text = result.text.into_owned();
         let history_id = result.history_id.map(str::to_owned);
+        self.latest_output.has_repaste_receipt = true;
         self.latest_output.history_id = history_id.clone();
         self.latest_output.generation = generation;
         if let Err(message) = capture(&mut self.latest_output.delivery) {
@@ -265,21 +291,29 @@ impl Controller {
                 }
                 Err(_) => {
                     self.latest_output.delivery.clear();
-                    self.latest_feedback(
-                        "未重贴 · 无法保存防重复状态",
-                        format!("无法保存最近听写的防重复状态。{COPY_MANUALLY}"),
-                    );
-                    let mut response = Response::error(
-                        "storage_error",
-                        "Could not secure the local history against duplicate pastes. Copy the result for manual paste.",
-                    );
-                    response.data = self.latest_output.receipt();
-                    return response;
+                    return self.reject_repaste_storage(generation);
                 }
             }
         }
         let message = self.latest_output.delivery.deliver(&text, true);
         self.repaste_feedback(message)
+    }
+
+    fn reject_repaste_storage(&mut self, generation: Option<u64>) -> Response {
+        self.latest_output.has_repaste_receipt = true;
+        self.latest_output.delivery = Delivery::default();
+        self.latest_output.generation = generation;
+        self.latest_output.history_id = None;
+        self.latest_feedback(
+            "未重贴 · 无法保存防重复状态",
+            format!("无法核对或保存最近听写的防重复状态。{COPY_MANUALLY}"),
+        );
+        let mut response = Response::error(
+            "storage_error",
+            "Could not verify or save duplicate protection for this dictation. Copy the result for manual paste.",
+        );
+        response.data = self.latest_output.receipt();
+        response
     }
 
     fn reject_duplicate_repaste(&mut self, generation: Option<u64>) -> Response {

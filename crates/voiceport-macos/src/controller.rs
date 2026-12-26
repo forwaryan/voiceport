@@ -357,6 +357,7 @@ impl InterruptedRecording {
 #[derive(Clone, Copy)]
 enum GuiStartOrigin<'a> {
     Frontmost,
+    FrontmostWithoutHistory,
     Shortcut(Option<&'a ApplicationTarget>),
     Menu {
         target: Option<&'a ApplicationTarget>,
@@ -385,7 +386,7 @@ impl GuiStartOrigin<'_> {
         match self {
             Self::Shortcut(_) => Origin::Shortcut,
             Self::Menu { .. } => Origin::Menu,
-            Self::Frontmost => Origin::Window,
+            Self::Frontmost | Self::FrontmostWithoutHistory => Origin::Window,
         }
     }
 }
@@ -1424,6 +1425,9 @@ impl Controller {
     pub fn start(&mut self) {
         self.start_gui(GuiStartOrigin::Frontmost);
     }
+    pub(crate) fn start_without_history(&mut self) {
+        self.start_gui(GuiStartOrigin::FrontmostWithoutHistory);
+    }
     pub(crate) fn start_from_shortcut(&mut self, target: Option<&ApplicationTarget>) {
         self.start_gui(GuiStartOrigin::Shortcut(target));
     }
@@ -1559,8 +1563,10 @@ impl Controller {
                 .map(|target| target.pid)
                 .or_else(|| frontmost.as_ref().map(|app| app.processIdentifier())),
         };
-        let panel_target = if matches!(start, GuiStartOrigin::Frontmost)
-            && self.workflows.needs_application_target()
+        let panel_target = if matches!(
+            start,
+            GuiStartOrigin::Frontmost | GuiStartOrigin::FrontmostWithoutHistory
+        ) && self.workflows.needs_application_target()
         {
             frontmost
                 .as_deref()
@@ -1876,7 +1882,7 @@ impl Controller {
             GuiStartOrigin::Shortcut(target) | GuiStartOrigin::Menu { target, .. } => {
                 (target, target)
             }
-            GuiStartOrigin::Frontmost => {
+            GuiStartOrigin::Frontmost | GuiStartOrigin::FrontmostWithoutHistory => {
                 let matched = matches!(
                     self.app_rule_for_target(frontmost),
                     AppRuleSelection::Application { .. }
@@ -1936,6 +1942,15 @@ impl Controller {
             .as_ref()
             .map(std::rc::Rc::downgrade)
             .unwrap_or_default();
+        // The accepted start has already discarded the preceding candidate. Skip
+        // history initialization entirely, including the in-memory latest result.
+        if matches!(start, GuiStartOrigin::FrontmostWithoutHistory) {
+            self.gui_result_context.without_history = true;
+            if let Some(source) = &mut self.gui_result_context.source {
+                source.push_str(" · 本轮不留历史");
+            }
+            return prepared;
+        }
         let focus = match start {
             GuiStartOrigin::Shortcut(None) | GuiStartOrigin::Menu { target: None, .. } => None,
             _ if self.automatic => original.history_focus,

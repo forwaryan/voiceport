@@ -162,6 +162,50 @@ impl SyntheticDictations {
         target: Option<&ApplicationTarget>,
         observed: Option<&ApplicationTarget>,
     ) -> (u64, Rc<RefCell<ReceiverState>>) {
+        let start = gui.then(|| {
+            target.map_or(GuiStartOrigin::Frontmost, |app| {
+                GuiStartOrigin::Shortcut(Some(app))
+            })
+        });
+        self.begin_with_origin(start, automatic, observed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn begin_without_history(
+        &mut self,
+        automatic: bool,
+    ) -> (u64, Rc<RefCell<ReceiverState>>) {
+        self.begin_with_origin(
+            Some(GuiStartOrigin::FrontmostWithoutHistory),
+            automatic,
+            None,
+        )
+    }
+
+    fn begin_with_origin(
+        &mut self,
+        start: Option<GuiStartOrigin<'_>>,
+        automatic: bool,
+        observed: Option<&ApplicationTarget>,
+    ) -> (u64, Rc<RefCell<ReceiverState>>) {
+        let (generation, receiver) = self.begin_capture(start, automatic, observed);
+        assert!(self.controller.state.transcribe());
+        self.controller.active = Some(ActiveJob {
+            text_receipt: None,
+            generation,
+            cancel: CancellationToken::new(),
+            custody: Custody::default(),
+            _recording: None,
+        });
+        (generation, receiver)
+    }
+
+    pub(super) fn begin_capture(
+        &mut self,
+        start: Option<GuiStartOrigin<'_>>,
+        automatic: bool,
+        observed: Option<&ApplicationTarget>,
+    ) -> (u64, Rc<RefCell<ReceiverState>>) {
         let receiver = Rc::new(RefCell::new(ReceiverState {
             snapshot: Snapshot {
                 text: "A|B".into(),
@@ -175,15 +219,12 @@ impl SyntheticDictations {
             failure: None,
         }));
         let controller = &mut self.controller;
-        let (generation, _) = if gui {
+        let (generation, _) = if let Some(start) = start {
             let safe = controller.recent_dictations.fixture_focus_safe.unwrap();
             let sample = |expected: Option<&ApplicationTarget>| {
                 let (pid, bundle) = observed.map_or((1, ""), |app| (app.pid, app.bundle.as_str()));
                 crate::delivery::HistoryFocus::checked(expected, pid, bundle, safe)
             };
-            let start = target.map_or(GuiStartOrigin::Frontmost, |app| {
-                GuiStartOrigin::Shortcut(Some(app))
-            });
             let previous = std::mem::replace(&mut controller.automatic, automatic);
             let prepared = controller.prepare_gui_start(
                 start,
@@ -220,15 +261,6 @@ impl SyntheticDictations {
             ))
             .unwrap();
         controller.poll_with_capture(|_| true, |_, _, _, _| Ok(false));
-        // Move the synthetic capture to finalization without opening a device or an audio file.
-        assert!(controller.state.transcribe());
-        controller.active = Some(ActiveJob {
-            text_receipt: None,
-            generation,
-            cancel: CancellationToken::new(),
-            custody: Custody::default(),
-            _recording: None,
-        });
         (generation, receiver)
     }
 
@@ -284,24 +316,7 @@ impl SyntheticDictations {
             .update_dictation_partial(original, "Synthetic preview".into());
         assert_eq!(target.borrow().writes, 1);
 
-        let folder = tempfile::tempdir().unwrap();
-        let storage = crate::storage::Storage::at(
-            folder
-                .path()
-                .canonicalize()
-                .unwrap()
-                .join(crate::storage::NAMESPACE),
-        );
-        self.controller.recording = Some(Arc::new(storage.create_recording().unwrap()));
-        self.completions
-            .send(Completion {
-                processed: None,
-                generation: original,
-                elapsed: None,
-                result: Err(Failure::from("synthetic ASR failure".to_owned())),
-            })
-            .unwrap();
-        self.poll();
+        self.fail_recording(original);
         assert_eq!(self.controller.state.phase, Phase::Failed);
         assert_eq!(
             self.controller
@@ -323,6 +338,27 @@ impl SyntheticDictations {
         self.controller.worker.as_mut().unwrap().jobs = original_sender;
         self.finish(generation, final_text);
         assert_eq!(target.borrow().writes, 1);
+    }
+
+    pub(super) fn fail_recording(&mut self, generation: u64) {
+        let folder = tempfile::tempdir().unwrap();
+        let storage = crate::storage::Storage::at(
+            folder
+                .path()
+                .canonicalize()
+                .unwrap()
+                .join(crate::storage::NAMESPACE),
+        );
+        self.controller.recording = Some(Arc::new(storage.create_recording().unwrap()));
+        self.completions
+            .send(Completion {
+                processed: None,
+                generation,
+                elapsed: None,
+                result: Err(Failure::from("synthetic ASR failure".to_owned())),
+            })
+            .unwrap();
+        self.poll();
     }
 
     pub(crate) fn finish_at(&mut self, generation: u64, text: &str, timestamp_ms: u64) {
@@ -693,6 +729,6 @@ fn update_protects_uncertain_unsaved_and_cleared_results() {
     assert!(c.has_unretrieved_dictation_text());
     replace_body("saved");
     assert!(!c.has_unretrieved_dictation_text());
-    store().clear().unwrap();
+    store().clear_with_visible(None).unwrap();
     assert!(c.has_unretrieved_dictation_text());
 }
