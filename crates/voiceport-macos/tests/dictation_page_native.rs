@@ -357,7 +357,9 @@ fn main() {
         assert!(page.copy.isEnabled() && !page.edit.isEnabled());
         assert_eq!(page.copy.title().to_string(), "复制失败预览");
         assert_eq!(
-            page.copy.accessibilityLabel().unwrap().to_string(),
+            NSAccessibility::accessibilityLabel(&*page.copy)
+                .unwrap()
+                .to_string(),
             "复制失败预览"
         );
         assert_eq!(
