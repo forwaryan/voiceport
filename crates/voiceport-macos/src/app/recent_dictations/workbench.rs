@@ -3312,6 +3312,11 @@ impl HistoryPage {
                 .setToolTip(Some(&NSString::from_str(&full_context)));
             controls.context.setHidden(false);
             let text = c.read_recent_dictation(&entry.id);
+            if let Some(risk) = c.history_write_risk(&entry.id) {
+                controls
+                    .feedback
+                    .setStringValue(&NSString::from_str(risk.caption(false)));
+            }
             controls
                 .text
                 .setString(&NSString::from_str(text.as_deref().unwrap_or(
@@ -3584,17 +3589,20 @@ impl HistoryPage {
             return None;
         }
         let selection = self.ivars().selection.borrow();
-        let (generation, text) = c.recent_dictation_for_copy(selection.as_deref()?)?;
+        let (generation, text, risk) = c.recent_dictation_for_copy(selection.as_deref()?)?;
         if self.ivars().copy_attempted.replace(true) {
             return None;
         }
         let copied = copy(&text);
         controls.copy.setEnabled(false);
-        controls.feedback.setStringValue(if copied {
-            ns_string!("已复制")
+        let feedback = if copied {
+            risk.map_or("已复制", |risk| risk.caption(true))
         } else {
-            ns_string!("未复制，请重新选择后重试")
-        });
+            "未复制，请重新选择后重试"
+        };
+        controls
+            .feedback
+            .setStringValue(&NSString::from_str(feedback));
         if self.has_focus(&controls.copy) {
             self.focus(&controls.text);
         }

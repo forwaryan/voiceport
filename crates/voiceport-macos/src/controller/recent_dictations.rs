@@ -134,6 +134,8 @@ struct Entry {
     #[serde(skip_serializing)]
     text: Option<String>,
     possible_duplicate: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    prior_write: Option<WriteRisk>,
     repasted: bool,
 }
 
@@ -345,8 +347,20 @@ impl RecentDictations {
     }
 
     fn clear(&mut self) -> io::Result<usize> {
+        let visible = self
+            .entries
+            .iter()
+            .find(|entry| entry.generation.is_some() && entry.generation == self.latest_visible);
         let removed = if let Some(store) = &self.store {
-            store.clear()?
+            let saved = visible.filter(|entry| entry.text.is_none());
+            let (removed, protected) =
+                store.clear_with_visible(saved.map(|entry| entry.metadata.id.as_str()))?;
+            if protected || visible.is_some_and(|entry| entry.text.is_some() && entry.repasted) {
+                self.repasted_visible = self.latest_visible;
+            } else if saved.is_some() {
+                self.repasted_visible = None;
+            }
+            removed
                 + self
                     .entries
                     .iter()
@@ -376,7 +390,7 @@ impl RecentDictations {
         &mut self,
         text: &str,
         receipt: &super::GuiDictationReceipt,
-        possible_duplicate: bool,
+        prior_write: Option<WriteRisk>,
         awaiting_delivery: bool,
         source: Option<&str>,
         recognition_ms: Option<u64>,
@@ -420,7 +434,8 @@ impl RecentDictations {
             recording_ms: candidate.recording_ms,
             recognition_ms,
             text,
-            possible_duplicate,
+            possible_duplicate: prior_write.is_some(),
+            prior_write,
             repasted: false,
         };
         let index = self
@@ -445,6 +460,35 @@ impl RecentDictations {
 }
 
 impl Entry {
+    fn original_risk(&self) -> Option<WriteRisk> {
+        self.prior_write
+            .or_else(|| {
+                WriteRisk::from_delivery(
+                    self.metadata.delivery,
+                    self.metadata.failure_stage.is_some(),
+                )
+            })
+            .or_else(|| {
+                self.possible_duplicate
+                    .then_some(WriteRisk::PossibleDuplicate)
+            })
+    }
+
+    fn write_risk(&self) -> Option<WriteRisk> {
+        self.original_risk()
+            .or_else(|| self.repasted.then_some(WriteRisk::PossibleDuplicate))
+    }
+
+    // A stored reservation can be released by another process after startup.
+    // Consult the database at action time, not the cached index flag.
+    fn local_write_risk(&self) -> Option<WriteRisk> {
+        if self.text.is_some() {
+            self.write_risk()
+        } else {
+            self.original_risk()
+        }
+    }
+
     fn order_key(&self) -> (u64, Option<CompletionOrder>) {
         (self.metadata.created_at_unix_ms, self.completion_order)
     }
@@ -606,9 +650,39 @@ impl Controller {
         previews
     }
 
-    pub(crate) fn recent_dictation_for_copy(&self, id: &str) -> Option<(Option<u64>, String)> {
+    fn checked_history_write_risk(&self, id: &str) -> io::Result<Option<WriteRisk>> {
+        let entry = self
+            .recent_dictation_entry(id)
+            .ok_or(io::ErrorKind::NotFound)?;
+        if entry.text.is_some() {
+            return Ok(entry.write_risk());
+        }
+        // Another process may have reserved or released this ID since load.
+        self.recent_dictations
+            .store
+            .as_ref()
+            .ok_or(io::ErrorKind::NotFound)?
+            .write_risk(id)
+    }
+
+    pub(crate) fn history_write_risk(&self, id: &str) -> Option<WriteRisk> {
+        self.checked_history_write_risk(id).unwrap_or_else(|_| {
+            self.recent_dictation_entry(id)
+                .and_then(Entry::write_risk)
+                .or(Some(WriteRisk::Uncertain))
+        })
+    }
+
+    pub(crate) fn recent_dictation_for_copy(
+        &self,
+        id: &str,
+    ) -> Option<(Option<u64>, String, Option<WriteRisk>)> {
         let entry = self.recent_dictation_entry(id)?;
-        Some((entry.generation, self.read_recent_dictation(id)?))
+        Some((
+            entry.generation,
+            self.read_recent_dictation(id)?,
+            self.history_write_risk(id),
+        ))
     }
 
     fn recent_dictation_entry(&self, id: &str) -> Option<&Entry> {
@@ -775,7 +849,7 @@ impl Controller {
             }
             return;
         }
-        let possible_duplicate = original_may_be_partial(&receipt);
+        let prior_write = original_write_risk(&receipt);
         // A late delivery check can still reject a sensitive target. Keep tentative
         // entries in memory until the original delivery settles.
         let awaiting_delivery = self.delivery.has_pending();
@@ -791,12 +865,13 @@ impl Controller {
             let settled_now = entry.awaiting_delivery && !awaiting_delivery;
             let metadata = &mut entry.metadata;
             let changed = entry.awaiting_delivery != awaiting_delivery
-                || entry.possible_duplicate != possible_duplicate
+                || entry.prior_write != prior_write
                 || metadata.delivery != receipt.delivery
                 || metadata.method != receipt.method
                 || metadata.failure_stage != receipt.failure_stage;
             entry.awaiting_delivery = awaiting_delivery;
-            entry.possible_duplicate = possible_duplicate;
+            entry.possible_duplicate = prior_write.is_some();
+            entry.prior_write = prior_write;
             metadata.delivery = receipt.delivery;
             metadata.method = receipt.method;
             metadata.failure_stage = receipt.failure_stage;
@@ -828,7 +903,7 @@ impl Controller {
             history.record(
                 &self.transcript,
                 &receipt,
-                possible_duplicate,
+                prior_write,
                 awaiting_delivery,
                 self.gui_result_context.source.as_deref(),
                 super::millis(self.gui_diagnostics.timings.transcription),
@@ -844,38 +919,94 @@ pub(super) struct LatestResult<'a> {
     pub generation: Option<u64>,
     pub history_id: Option<&'a str>,
     pub text: std::borrow::Cow<'a, str>,
-    pub possible_duplicate: bool,
+    pub write_risk: Option<WriteRisk>,
+}
+
+impl LatestResult<'_> {
+    pub(super) fn checked_risk(&self, controller: &Controller) -> io::Result<Option<WriteRisk>> {
+        match (self.write_risk, self.history_id) {
+            (None, Some(id)) => controller.checked_history_write_risk(id),
+            (risk, _) => Ok(risk),
+        }
+    }
+
+    pub(super) fn copy_risk(&self, controller: &Controller) -> Option<WriteRisk> {
+        self.write_risk.or_else(|| {
+            self.history_id
+                .and_then(|id| controller.history_write_risk(id))
+        })
+    }
 }
 
 fn sensitive(failure_stage: Option<&str>) -> bool {
     matches!(failure_stage, Some("secureInput" | "sensitive"))
 }
 
-fn original_may_be_partial(gui: &super::GuiDictationReceipt) -> bool {
-    let receipt = gui.delivery;
-    match receipt.state {
-        // A failed transcription can seal confirmed preview writes. A retry
-        // carries those counts, while its own final text was panel-only.
-        DeliveryState::Confirmed => {
-            gui.block_reason == Some(BlockReason::RetryPanelOnly)
-                && receipt.submitted_operations > 0
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum WriteRisk {
+    Partial,
+    Uncertain,
+    PossibleDuplicate,
+}
+
+impl WriteRisk {
+    fn from_delivery(receipt: DeliveryReceipt, failed: bool) -> Option<Self> {
+        use crate::writeback::WritebackOutcome;
+        match WritebackOutcome::settled(receipt, failed) {
+            WritebackOutcome::Partial => Some(Self::Partial),
+            WritebackOutcome::Uncertain if receipt.state != DeliveryState::Confirmed => {
+                Some(Self::Uncertain)
+            }
+            _ => None,
         }
-        DeliveryState::NotSent => false,
-        _ => {
-            receipt.submitted_operations > 0
-                || matches!(
-                    receipt.state,
-                    DeliveryState::AwaitingConfirmation
-                        | DeliveryState::Uncertain
-                        | DeliveryState::PartiallySent
-                        | DeliveryState::Submitted
-                )
+    }
+
+    pub(crate) fn caption(self, copied: bool) -> &'static str {
+        match (self, copied) {
+            (Self::Partial, false) => "已部分写入 · 请先检查",
+            (Self::Partial, true) => "已复制 · 已部分写入",
+            (Self::Uncertain, false) => "写入无法确认 · 请先检查",
+            (Self::Uncertain, true) => "已复制 · 写入无法确认",
+            (Self::PossibleDuplicate, false) => "粘贴可能重复 · 请先检查",
+            (Self::PossibleDuplicate, true) => "已复制 · 粘贴可能重复",
+        }
+    }
+
+    pub(crate) fn warning(self) -> &'static str {
+        match self {
+            Self::Partial => "已部分写入，请先检查输入框",
+            Self::Uncertain => "写入无法确认，请先检查输入框",
+            Self::PossibleDuplicate => "粘贴可能重复，请先检查输入框",
         }
     }
 }
 
+fn original_write_risk(gui: &super::GuiDictationReceipt) -> Option<WriteRisk> {
+    let receipt = gui.delivery;
+    // A confirmed preview belongs to the failed attempt. Only the retry
+    // produced a final text, and that text stayed in the panel.
+    if gui.block_reason == Some(BlockReason::RetryPanelOnly)
+        && receipt.state == DeliveryState::Confirmed
+        && receipt.submitted_operations > 0
+    {
+        return Some(
+            if receipt.submitted_operations == receipt.confirmed_operations {
+                WriteRisk::Partial
+            } else {
+                WriteRisk::Uncertain
+            },
+        );
+    }
+    WriteRisk::from_delivery(receipt, gui.failure_stage.is_some())
+}
+
 impl Controller {
     pub(super) fn latest_result(&self) -> Option<LatestResult<'_>> {
+        self.try_latest_result().ok().flatten()
+    }
+
+    pub(super) fn try_latest_result(&self) -> io::Result<Option<LatestResult<'_>>> {
         let history = &self.recent_dictations;
         if let Some(generation) = history.latest_visible
             && matches!(self.visible_transcript, Some(VisibleTranscript::Final(g)) if g == generation)
@@ -893,26 +1024,34 @@ impl Controller {
                 .entries
                 .iter()
                 .find(|entry| entry.generation == Some(generation));
-            return Some(LatestResult {
+            return Ok(Some(LatestResult {
                 generation: Some(generation),
                 history_id: entry.map(|entry| entry.metadata.id.as_str()),
                 text: std::borrow::Cow::Borrowed(&self.transcript),
-                possible_duplicate: history.repasted_visible == Some(generation)
-                    || original_may_be_partial(&receipt),
-            });
+                write_risk: original_write_risk(&receipt)
+                    .or_else(|| entry.and_then(Entry::local_write_risk))
+                    .or_else(|| {
+                        (entry.is_none() && history.repasted_visible == Some(generation))
+                            .then_some(WriteRisk::PossibleDuplicate)
+                    }),
+            }));
         }
-        history
+        let Some(entry) = history
             .entries
             .iter()
-            .find(|e| e.metadata.text_available)
-            .and_then(|entry| {
-                Some(LatestResult {
-                    generation: entry.generation,
-                    history_id: Some(entry.metadata.id.as_str()),
-                    text: std::borrow::Cow::Owned(self.read_recent_dictation(&entry.metadata.id)?),
-                    possible_duplicate: entry.possible_duplicate || entry.repasted,
-                })
-            })
+            .find(|entry| entry.metadata.text_available)
+        else {
+            return Ok(None);
+        };
+        let text = self
+            .read_recent_dictation(&entry.metadata.id)
+            .ok_or(io::ErrorKind::NotFound)?;
+        Ok(Some(LatestResult {
+            generation: entry.generation,
+            history_id: Some(entry.metadata.id.as_str()),
+            text: std::borrow::Cow::Owned(text),
+            write_risk: entry.local_write_risk(),
+        }))
     }
 
     /// Claim a persisted result before attempting a write to the input field.

@@ -524,7 +524,12 @@ impl Store {
         })
     }
 
+    #[cfg(test)]
     pub(super) fn clear(&self) -> io::Result<usize> {
+        self.clear_with_visible(None).map(|(removed, _)| removed)
+    }
+
+    pub(super) fn clear_with_visible(&self, visible: Option<&str>) -> io::Result<(usize, bool)> {
         let dir = self.open_directory()?;
         dir.try_lock()?;
         let legacy = if self.has_legacy() {
@@ -548,7 +553,7 @@ impl Store {
             Err(e) => return Err(e),
             Ok(_) => {}
         }
-        let removed = self.write_locked(&dir, |db| {
+        let result = self.write_locked(&dir, |db| {
             // A concurrent overview may still be finishing an index or body
             // read. Give COMMIT a short window to acquire its exclusive lock.
             // The dedicated connection closes on return, including rollback.
@@ -556,8 +561,13 @@ impl Store {
             db.run(LEGACY_SCHEMA, &[])?;
             db.run(c"DELETE FROM legacy_import", &[])?;
             db.run(c"UPDATE state SET clear_id=?", &[&new_id()])?;
+            // Observe the last reservation under the same lock as deletion.
+            // Missing or unreadable evidence cannot prove a safe second write.
+            let protected = visible.is_some_and(|id| {
+                stored_entry(db, id).map_or(true, |entry| entry.write_risk().is_some())
+            });
             db.run(c"DELETE FROM bodies", &[])?;
-            db.run(c"DELETE FROM entries", &[])
+            Ok((db.run(c"DELETE FROM entries", &[])?, protected))
         })?;
         // The committed clear fence also covers interruption before v1 removal.
         if let Some(file) = legacy {
@@ -569,23 +579,17 @@ impl Store {
             fs::remove_file(self.parent.join(LEGACY))?;
             dir.sync_all()?;
         }
-        Ok(removed)
+        Ok(result)
+    }
+
+    pub(super) fn write_risk(&self, id: &str) -> io::Result<Option<super::WriteRisk>> {
+        Ok(stored_entry(&self.database(false)?, id)?.write_risk())
     }
 
     pub(super) fn repaste(&self, id: &str, reserve: bool) -> io::Result<bool> {
         self.write(|db| {
-            let mut allowed = None;
-            db.query(
-                c"SELECT info, repasted FROM entries WHERE id=?",
-                &[id],
-                |info, repasted| {
-                    let entry: Entry =
-                        serde_json::from_str(info).map_err(|_| io::ErrorKind::InvalidData)?;
-                    allowed = Some(!reserve || (repasted == "0" && !entry.possible_duplicate));
-                    Ok(())
-                },
-            )?;
-            if !allowed.ok_or(io::ErrorKind::NotFound)? {
+            let entry = stored_entry(db, id)?;
+            if reserve && entry.write_risk().is_some() {
                 return Ok(false);
             }
             db.run(
@@ -595,6 +599,22 @@ impl Store {
             Ok(true)
         })
     }
+}
+
+fn stored_entry(db: &Database, id: &str) -> io::Result<Entry> {
+    let mut result = None;
+    db.query(
+        c"SELECT info, repasted FROM entries WHERE id=?",
+        &[id],
+        |info, repasted| {
+            let mut entry: Entry =
+                serde_json::from_str(info).map_err(|_| io::ErrorKind::InvalidData)?;
+            entry.repasted = repasted != "0";
+            result = Some(entry);
+            Ok(())
+        },
+    )?;
+    result.ok_or_else(|| io::ErrorKind::NotFound.into())
 }
 
 const LEGACY_SCHEMA: &std::ffi::CStr =
@@ -612,6 +632,7 @@ fn merge_legacy(db: &Database, entry: &Entry, replay: bool) -> io::Result<()> {
             if stored.metadata != entry.metadata
                 || stored.completion_order != entry.completion_order
                 || stored.possible_duplicate != entry.possible_duplicate
+                || stored.prior_write != entry.prior_write
             {
                 return Err(io::ErrorKind::InvalidData.into());
             }

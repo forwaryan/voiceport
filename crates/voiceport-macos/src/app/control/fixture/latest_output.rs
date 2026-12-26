@@ -214,10 +214,12 @@ pub(super) fn verify_persistent_menu(
         fixture.owner.copy_action(sel!(copyText:), None);
         assert_eq!(&*clipboard.borrow(), text);
         let copied = fixture.call(&["dictation", "copy-last"], 0);
-        assert_eq!(
-            copied["data"],
-            json!({"generation":null,"copied":true,"possible_duplicate":duplicate})
-        );
+        assert_eq!(copied["data"]["generation"], Value::Null);
+        assert_eq!(copied["data"]["copied"], true);
+        assert_eq!(copied["data"]["possible_duplicate"], duplicate);
+        if duplicate {
+            assert_eq!(copied["data"]["write_risk"], "possibleDuplicate");
+        }
     };
     match phase {
         "repaste-storage-fault" => {
@@ -227,6 +229,10 @@ pub(super) fn verify_persistent_menu(
             let receipt = fixture.call(PASTE, 1);
             fs::set_permissions(profile, fs::Permissions::from_mode(0o700)).unwrap();
             assert_eq!(receipt["error"]["code"], "storage_error");
+            assert_eq!(
+                fixture.call(&["status"], 0)["data"]["input"]["repaste"],
+                receipt["data"]
+            );
             assert_eq!(receipt["data"]["delivery"]["state"], "notSent");
             assert_eq!(editor.borrow().writes, 0);
             copy(false);
@@ -259,6 +265,7 @@ pub(super) fn verify_persistent_menu(
             if phase == "repaste-concurrent" {
                 copy(false);
                 run_peer();
+                copy(true);
             }
             shortcut();
             assert_eq!(
@@ -464,6 +471,16 @@ pub(super) fn verify(fixture: &Fixture<'_>, rig: &mut SyntheticDictations) {
         call(&["dictation", "copy-last"], 0)["data"]["possible_duplicate"],
         true
     );
+    let history = call(&["history", "list"], 0);
+    let id = history["data"]["entries"][0]["id"].as_str().unwrap();
+    assert_eq!(
+        call(&["history", "show", id], 0)["data"]["writeRisk"],
+        "uncertain"
+    );
+    assert_eq!(
+        call(&["dictation", "copy-last"], 0)["data"]["write_risk"],
+        "uncertain"
+    );
     assert_eq!(clipboard.borrow().as_str(), "Possibly written");
     assert_eq!(editor.borrow().writes, 2);
 
@@ -490,6 +507,15 @@ pub(super) fn verify(fixture: &Fixture<'_>, rig: &mut SyntheticDictations) {
     let history = call(&["history", "list"], 0);
     let entry = &history["data"]["entries"][0];
     assert_eq!(entry["delivery"]["state"], "notSent");
+    let id = entry["id"].as_str().unwrap();
+    assert_eq!(
+        call(&["history", "show", id], 0)["data"]["writeRisk"],
+        "partial"
+    );
+    assert_eq!(
+        call(&["dictation", "copy-last"], 0)["data"]["write_risk"],
+        "partial"
+    );
     assert_eq!(entry["applicationBundleId"], "com.example.VoicePortRetry");
     assert!(entry["source"].as_str().unwrap().contains("ChatGPT"));
     assert_eq!(

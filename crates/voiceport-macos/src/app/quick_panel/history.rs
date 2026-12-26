@@ -1,6 +1,6 @@
 //! A collapsed-by-default view of recent dictations.
 use super::*;
-use crate::controller::recent_dictations::{PREVIEW_ROWS, RecentDictationMetadata};
+use crate::controller::recent_dictations::{PREVIEW_ROWS, RecentDictationMetadata, WriteRisk};
 #[cfg(debug_assertions)]
 use voiceport_control::DeliveryState;
 
@@ -73,12 +73,12 @@ define_class!(
             let Some(owner) = self.ivars().load() else { return; };
             let Some(history) = owner.active_quick_history() else { return; };
             owner.with_controller(|c| {
-                if let Some((generation, text)) = history.claim_copy(sender, c) {
+                if let Some((generation, text, risk)) = history.claim_copy(sender, c) {
                     let copied = !Delivery::secure_input() && owner.copy_dictation_text(&text);
                     if copied && let Some(generation) = generation {
                         c.record_final_copy(generation, &text);
                     }
-                    history.show_copy_feedback(sender, copied);
+                    history.show_copy_feedback(sender, copied, risk);
                 }
             });
         }
@@ -307,11 +307,16 @@ impl History {
             .is_some_and(|detail| detail.id == id);
         self.remove_detail();
         if !selected {
-            *self.detail.borrow_mut() = Some(Detail::new(d, self, id, text.as_deref()));
+            let risk = c.history_write_risk(&id);
+            *self.detail.borrow_mut() = Some(Detail::new(d, self, id, text.as_deref(), risk));
         }
     }
 
-    fn claim_copy(&self, sender: &NSButton, c: &Controller) -> Option<(Option<u64>, String)> {
+    fn claim_copy(
+        &self,
+        sender: &NSButton,
+        c: &Controller,
+    ) -> Option<(Option<u64>, String, Option<WriteRisk>)> {
         let detail = self.detail.borrow();
         let detail = detail.as_ref()?;
         if !self.expanded.get()
@@ -332,7 +337,7 @@ impl History {
         Some(result)
     }
 
-    fn show_copy_feedback(&self, sender: &NSButton, copied: bool) {
+    fn show_copy_feedback(&self, sender: &NSButton, copied: bool, risk: Option<WriteRisk>) {
         let detail = self.detail.borrow();
         if let Some(detail) = detail
             .as_ref()
@@ -340,7 +345,7 @@ impl History {
         {
             detail.copy.setEnabled(false);
             let feedback = if copied {
-                "已复制"
+                risk.map_or("已复制", |risk| risk.caption(true))
             } else {
                 "未复制，请重新展开重试"
             };
@@ -353,7 +358,13 @@ impl History {
 }
 
 impl Detail {
-    fn new(d: &Delegate, history: &History, id: String, text: Option<&str>) -> Self {
+    fn new(
+        d: &Delegate,
+        history: &History,
+        id: String,
+        text: Option<&str>,
+        risk: Option<WriteRisk>,
+    ) -> Self {
         let mtm = d.mtm();
         let view = NSView::initWithFrame(NSView::alloc(mtm), rect(0., 0., WIDTH, DETAIL));
         history.view.addSubview(&view);
@@ -368,7 +379,11 @@ impl Detail {
         );
         copy.setAccessibilityLabel(Some(ns_string!("复制这条听写")));
         copy.setHidden(text.is_none());
-        let feedback = d.caption(&view, "", rect(101., 7., WIDTH - 121., 18.));
+        let feedback = d.caption(
+            &view,
+            risk.map_or("", |risk| risk.caption(false)),
+            rect(101., 7., WIDTH - 121., 18.),
+        );
         feedback
             .setAccessibilityIdentifier(Some(ns_string!("voiceport.quick.history.copy-feedback")));
         let scroll = NSScrollView::initWithFrame(

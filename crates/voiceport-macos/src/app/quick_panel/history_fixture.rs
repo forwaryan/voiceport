@@ -123,9 +123,9 @@ pub(in crate::app::quick_panel) fn run(
     assert_eq!(panel.scroll.bounds().size.height, 236.);
     let mut clipboard = Vec::new();
     for _ in 0..2 {
-        if let Some((_, text)) = history.claim_copy(&first_copy, &source.controller) {
+        if let Some((_, text, risk)) = history.claim_copy(&first_copy, &source.controller) {
             clipboard.push(text.to_owned());
-            history.show_copy_feedback(&first_copy, true);
+            history.show_copy_feedback(&first_copy, true, risk);
         }
     }
     assert_eq!(clipboard, ["第一段🙂"]);
