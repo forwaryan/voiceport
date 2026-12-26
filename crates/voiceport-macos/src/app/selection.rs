@@ -472,52 +472,6 @@ impl Delegate {
     }
 }
 
-#[cfg(test)]
-mod rewrite_tests {
-    use super::*;
-    use crate::{
-        controller::recent_dictations::fixture::{ReceiverState, SyntheticTarget},
-        delivery::model::{Snapshot, TextRange},
-    };
-    use std::rc::Rc;
-
-    #[test]
-    fn selection_rewrite_preview_requires_confirmation_and_rechecks_original() {
-        for changed in [false, true] {
-            let state = Rc::new(RefCell::new(ReceiverState {
-                snapshot: Snapshot {
-                    text: "左🙂周三开会右".into(),
-                    selection: TextRange {
-                        location: 3,
-                        length: 4,
-                    },
-                },
-                writes: 0,
-                confirm: true,
-                failure: None,
-            }));
-            let mut selection =
-                Selection::capture_target(Box::new(SyntheticTarget(state.clone()))).unwrap();
-            assert!(preview_rewrite(&mut selection, Ok("周三见".into())).is_ok());
-            assert!(selection.copy(|text| text == "周三见"));
-            assert_eq!(state.borrow().writes, 0);
-            assert!(preview_rewrite(&mut selection, Ok("迟到".into())).is_err());
-            if changed {
-                state.borrow_mut().snapshot.selection.location = 0;
-                assert!(selection.confirm().is_err());
-                assert!(selection.copy(|text| text == "周三见"));
-                assert_eq!(state.borrow().writes, 0);
-            } else {
-                selection.confirm().unwrap();
-                assert!(selection.poll().unwrap());
-                assert_eq!(state.borrow().snapshot.text, "左🙂周三见右");
-                assert_eq!(state.borrow().writes, 1);
-            }
-            assert!(selection.confirm().is_err());
-        }
-    }
-}
-
 #[cfg(debug_assertions)]
 pub(super) fn fixture(
     delegate: &Delegate,
@@ -595,4 +549,50 @@ pub(super) fn fixture(
     }
     assert_eq!(editor.borrow().snapshot.text, "左周五开会右");
     assert_eq!(editor.borrow().writes, 1);
+}
+
+#[cfg(test)]
+mod rewrite_tests {
+    use super::*;
+    use crate::{
+        controller::recent_dictations::fixture::{ReceiverState, SyntheticTarget},
+        delivery::model::{Snapshot, TextRange},
+    };
+    use std::rc::Rc;
+
+    #[test]
+    fn selection_rewrite_preview_requires_confirmation_and_rechecks_original() {
+        for changed in [false, true] {
+            let state = Rc::new(RefCell::new(ReceiverState {
+                snapshot: Snapshot {
+                    text: "左🙂周三开会右".into(),
+                    selection: TextRange {
+                        location: 3,
+                        length: 4,
+                    },
+                },
+                writes: 0,
+                confirm: true,
+                failure: None,
+            }));
+            let mut selection =
+                Selection::capture_target(Box::new(SyntheticTarget(state.clone()))).unwrap();
+            assert!(preview_rewrite(&mut selection, Ok("周三见".into())).is_ok());
+            assert!(selection.copy(|text| text == "周三见"));
+            assert_eq!(state.borrow().writes, 0);
+            assert!(preview_rewrite(&mut selection, Ok("迟到".into())).is_err());
+            if changed {
+                state.borrow_mut().snapshot.selection.location = 0;
+                assert!(selection.confirm().is_err());
+                assert!(selection.copy(|text| text == "周三见"));
+                assert_eq!(state.borrow().writes, 0);
+            } else {
+                selection.confirm().unwrap();
+                assert!(selection.poll().unwrap());
+                assert_eq!(state.borrow().snapshot.text, "左🙂周三见右");
+                assert_eq!(state.borrow().writes, 1);
+            }
+            assert!(selection.confirm().is_err());
+        }
+    }
 }
