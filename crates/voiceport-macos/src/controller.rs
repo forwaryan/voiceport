@@ -6674,6 +6674,19 @@ pub(crate) mod tests {
         Worker { jobs, results }
     }
 
+    #[test]
+    fn text_processing_pinned_local_trial_skips_gui_policy() {
+        let mut c = Controller::new();
+        c.text_processing = crate::text_processing::Policy::Invalid;
+        let generation =
+            c.start_pinned_with_permissions(local_source(), "zh".into(), false, || {
+                ("authorized", "authorized")
+            });
+        assert!(generation.is_some());
+        assert!(c.recorded_text_processing.is_none());
+        assert!(c.recorded_source.is_local());
+    }
+
     #[tokio::test]
     async fn text_processing_requires_successful_current_capture_receipt() {
         use std::{cell::Cell, future::Future, task::Poll};
