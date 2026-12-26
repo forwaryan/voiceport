@@ -21,6 +21,7 @@ struct State {
     bundle: &'static str,
     range_error: Option<i32>,
     move_after_range: Option<TextRange>,
+    on_selected_read: Option<(usize, fn(&mut State))>,
     input: Option<Rc<InputActivity>>,
     terminal_focus: Option<std::rc::Weak<terminal_focus::State>>,
     terminal_menu_focus: Option<(bool, Option<isize>)>,
@@ -86,6 +87,7 @@ impl Fixture {
                 bundle: ORCA,
                 range_error: None,
                 move_after_range: None,
+                on_selected_read: None,
                 input: None,
                 terminal_focus: None,
                 terminal_menu_focus: None,
@@ -581,7 +583,14 @@ pub(super) fn attribute(element: CFTypeRef, name: &str) -> Option<Result<OwnedCf
                 let Some(range) = model::byte_range(&state.text, state.selection) else {
                     return Some(Err(AX_NO_VALUE));
                 };
-                string(&state.text[range])
+                let selected = string(&state.text[range]);
+                if let Some((read, change)) = state.on_selected_read
+                    && read == state.body_reads
+                {
+                    state.on_selected_read = None;
+                    change(state);
+                }
+                selected
             }
             (COMPOSER | OTHER_COMPOSER, "AXValue") => {
                 state.body_reads += 1;

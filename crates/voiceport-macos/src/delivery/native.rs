@@ -1666,6 +1666,12 @@ fn selection_range(value: &OwnedCf) -> Result<TextRange, Failure> {
 }
 
 impl NativeTarget {
+    fn current_range(&self) -> Result<TextRange, Failure> {
+        let value =
+            attribute(self.element.0, "AXSelectedTextRange").map_err(|_| Failure::Selection)?;
+        selection_range(&value)
+    }
+
     // AX reads text and range independently. The caller must check that they
     // form a valid pair before using the snapshot for any write.
     fn raw_snapshot(&self) -> Result<Snapshot, Failure> {
@@ -1681,9 +1687,7 @@ impl NativeTarget {
             .ok()
             .and_then(|v| v.string(model::MAX_FIELD))
             .ok_or(Failure::Content)?;
-        let value =
-            attribute(self.element.0, "AXSelectedTextRange").map_err(|_| Failure::Selection)?;
-        let selection = selection_range(&value)?;
+        let selection = self.current_range()?;
         if let Some(pin) = self.shortcut() {
             pin.check_selection(selection)?;
         }
@@ -1779,6 +1783,15 @@ impl Target for NativeTarget {
         let value = CFString::new(replacement);
         if self.read().map_err(BeforeWrite)? != *expected {
             return Err(BeforeWrite(Failure::Ownership));
+        }
+        if self.selection_binding.is_some() {
+            // AXSelectedText can be identical at another offset. Recheck identity
+            // and the exact range after reading it, immediately before the setter.
+            self.validate().map_err(BeforeWrite)?;
+            let current = self.current_range().map_err(BeforeWrite)?;
+            if current != range {
+                return Err(BeforeWrite(Failure::Ownership));
+            }
         }
         set(self.element.0, attribute, value.as_CFTypeRef()).map_err(Uncertain)?;
         if let Some(pin) = self.shortcut() {

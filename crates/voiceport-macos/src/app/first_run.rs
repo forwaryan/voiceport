@@ -1413,6 +1413,7 @@ fn trial_fixture(delegate: &Delegate, panel: Panel, close_phase: Phase) {
     settled(Phase::Ready, Some(""));
 
     if close_phase == Phase::Recording {
+        delegate.with_controller(Controller::close_first_run_trial);
         selection::fixture(delegate, &asr, &until);
         let practice_delegate = Delegate::new(delegate.mtm());
         practice_delegate

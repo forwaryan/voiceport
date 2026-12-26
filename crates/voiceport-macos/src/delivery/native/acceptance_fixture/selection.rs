@@ -122,3 +122,52 @@ fn selection_preview_and_guarded_replace() {
         assert_eq!(fixture.readback().1, 0);
     }
 }
+
+#[test]
+fn selection_rechecks_focus_and_range_after_final_selected_text_read() {
+    for change in ["same text at another offset", "different focus"] {
+        let fixture = editor();
+        fixture.edit("左🙂周三开会周三开会右", RANGE);
+        let mut selection = preview();
+        STATE.with_borrow_mut(|slot| {
+            let state = slot.as_mut().unwrap();
+            // OwnedSpan checks ownership, then NativeTarget checks before and immediately at submission.
+            state.on_selected_read = Some((
+                state.body_reads + 3,
+                if change == "different focus" {
+                    |state| state.focus = OTHER_COMPOSER
+                } else {
+                    |state| {
+                        state.selection = TextRange {
+                            location: 7,
+                            length: 4,
+                        }
+                    }
+                },
+            ));
+        });
+        assert!(selection.confirm().is_err(), "{change}");
+        assert_eq!(fixture.readback().1, 0);
+        assert_eq!(fixture.readback().0, "左🙂周三开会周三开会右");
+        assert_eq!(selection.result(), Some("周五开会"));
+    }
+}
+
+#[test]
+fn selection_cannot_close_while_waiting_for_readback() {
+    let fixture = editor();
+    fixture.drop_post(1);
+    let mut selection = preview();
+    assert!(selection.can_close());
+    selection.confirm().unwrap();
+    assert!(!selection.can_close());
+    assert!(!selection.poll().unwrap());
+    assert!(!selection.can_close());
+    assert_eq!(selection.result(), Some("周五开会"));
+    fixture.change_focus();
+    assert!(selection.poll().is_err());
+    assert!(selection.can_close());
+    assert_eq!(selection.result(), Some("周五开会"));
+    assert_eq!(fixture.readback().1, 1);
+    assert_eq!(fixture.readback().0, ORIGINAL);
+}

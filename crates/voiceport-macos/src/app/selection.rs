@@ -91,15 +91,14 @@ impl Panel {
     }
 
     fn poll(&mut self, c: &mut Controller, now: Instant) -> bool {
-        if !c.state.accepts(self.generation) {
-            if !self.waiting && !self.writing && !self.confirm.isEnabled() {
+        if !self.writing && !c.state.accepts(self.generation) {
+            if !self.waiting && !self.confirm.isEnabled() {
                 return true;
             }
             self.waiting = false;
             self.stop.setEnabled(false);
             self.confirm.setEnabled(false);
             self.cancel.setTitle(ns_string!("关闭"));
-            self.writing = false;
             self.message("原会话已结束，无法继续替换。请检查原文。");
             return true;
         }
@@ -155,6 +154,7 @@ impl Panel {
 
     fn write_failed(&mut self) {
         self.writing = false;
+        self.cancel.setEnabled(true);
         self.message("无法确认原选区或替换结果。请检查原文，或复制预览。");
     }
 
@@ -165,7 +165,7 @@ impl Panel {
         copy: impl FnOnce(&str) -> bool,
     ) -> bool {
         if std::ptr::eq(sender, &*self.cancel) {
-            return false;
+            return !self.selection.can_close();
         }
         if !sender.isEnabled()
             || (!c.state.accepts(self.generation) && !std::ptr::eq(sender, &*self.copy))
@@ -184,6 +184,7 @@ impl Panel {
         } else if std::ptr::eq(sender, &*self.confirm) {
             self.confirm.setEnabled(false);
             self.cancel.setTitle(ns_string!("关闭"));
+            self.cancel.setEnabled(false);
             self.writing = true;
             self.message("正在核对原选区及替换结果…");
             if self.selection.confirm().is_err() {
@@ -279,7 +280,18 @@ impl Delegate {
         }
     }
 
+    pub(super) fn selection_write_pending(&self) -> bool {
+        self.ivars()
+            .selection
+            .borrow()
+            .as_ref()
+            .is_some_and(|panel| !panel.selection.can_close())
+    }
+
     pub(super) fn close_selection(&self) -> bool {
+        if self.selection_write_pending() {
+            return true;
+        }
         let Some(panel) = self.ivars().selection.borrow_mut().take() else {
             return false;
         };

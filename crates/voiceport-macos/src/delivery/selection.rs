@@ -88,6 +88,10 @@ impl Selection {
         self.span.update(text, true)
     }
 
+    pub(crate) fn can_close(&self) -> bool {
+        !self.span.has_pending()
+    }
+
     pub(crate) fn poll(&mut self) -> Result<bool, Failure> {
         self.span.poll()
     }
