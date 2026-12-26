@@ -88,7 +88,7 @@ define_class!(
         #[unsafe(method(chooseRuleApplication:))]
         fn choose_app(&self, _sender: &NSButton) {
             let state = self.ivars();
-            match self.choose_application() {
+            match state.owner.choose_application() {
                 Some(Ok(id)) => {
                     self.store_row();
                     let index = state.selected.get();
@@ -107,7 +107,7 @@ define_class!(
         #[unsafe(method(choosePreviewApplication:))]
         fn choose_preview_app(&self, _sender: &NSButton) {
             let field = &self.ivars().preview_id;
-            match self.choose_application() {
+            match self.ivars().owner.choose_application() {
                 Some(Ok(id)) => {
                     field.abortEditing();
                     field.setStringValue(&NSString::from_str(&id));
@@ -310,8 +310,10 @@ impl Editor {
         view.addSubview(&button);
         button
     }
+}
 
-    fn choose_application(&self) -> Option<Result<String, &'static str>> {
+impl Delegate {
+    pub(super) fn choose_application(&self) -> Option<Result<String, &'static str>> {
         let panel = NSOpenPanel::openPanel(self.mtm());
         panel.setCanChooseFiles(true);
         panel.setCanChooseDirectories(false);
@@ -320,7 +322,7 @@ impl Editor {
         panel.setPrompt(Some(ns_string!("选择应用")));
         #[allow(deprecated)]
         panel.setAllowedFileTypes(Some(&NSArray::from_slice(&[ns_string!("app")])));
-        if panel.runModal() != NSModalResponseOK || self.ivars().owner.ivars().quitting.get() {
+        if panel.runModal() != NSModalResponseOK || self.ivars().quitting.get() {
             return None;
         }
         Some(
@@ -333,7 +335,9 @@ impl Editor {
                 .ok_or(CHOOSE_ERROR),
         )
     }
+}
 
+impl Editor {
     fn preview_selected_id(&self) {
         let state = self.ivars();
         let value = state

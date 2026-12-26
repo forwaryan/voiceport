@@ -19,6 +19,32 @@ fn csv_preserves_allowed_characters_and_legacy_editor_text() {
 }
 
 #[test]
+fn scoped_csv_roundtrip_and_merge_keep_distinct_application_groups() {
+    let current = parse_rules("café → global\n[com.example.Chat]\ncafé → local").unwrap();
+    let incoming = parse_csv("input,output,bundle_id\ncafe\u{301},other,com.example.Editor\ncafé,skip,com.example.Chat\nword, global ,\n").unwrap();
+    let plan = ImportPlan::new(&current, incoming, DictionaryImportMode::Merge).unwrap();
+    assert_eq!(plan.skipped_duplicates, 1);
+    assert_eq!(plan.rules.len(), 4);
+    assert_eq!(
+        plan.rules[2].bundle_id.as_deref(),
+        Some("com.example.Editor")
+    );
+    assert_eq!(plan.rules[3].bundle_id, None);
+    assert_eq!(
+        parse_editor(&format_editor(&plan.rules)).unwrap(),
+        plan.rules
+    );
+    assert_eq!(parse_csv(&format_csv(&plan.rules)).unwrap(), plan.rules);
+    for row in [
+        "term,result",
+        "term,result,invalid id",
+        "term,result,com.example.App,extra",
+    ] {
+        assert!(parse_csv(&format!("{SCOPED_HEADER}\n{row}")).is_err());
+    }
+}
+
+#[test]
 fn csv_rejects_malformed_rows_and_disallowed_characters() {
     for row in [
         "word",
@@ -72,6 +98,7 @@ fn exchange_round_trips_at_rule_limits_and_rejects_over_limit_merges() {
         .map(|index| Rule {
             input: format!("{}{:03}", "🦀".repeat(125), index),
             output: "🦀".repeat(512),
+            bundle_id: None,
         })
         .collect();
     let csv = format_csv(&rules);

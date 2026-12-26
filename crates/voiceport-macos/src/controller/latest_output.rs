@@ -106,6 +106,34 @@ impl Controller {
             && self.copied_raw_generation != Some(self.raw_transcript_generation())
     }
 
+    /// Only the failed attempt that produced the visible preview may copy it.
+    pub(crate) fn failed_preview(&self) -> Option<(u64, &str)> {
+        let Some(VisibleTranscript::Preview(generation)) = self.visible_transcript else {
+            return None;
+        };
+        let receipt = self.gui_receipt.as_ref()?;
+        (self.state.phase == super::Phase::Failed
+            && self.state.accepts(generation)
+            && receipt.generation == generation
+            && receipt.transcription == super::TranscriptionState::Failed
+            && receipt.block_reason == Some(super::BlockReason::TranscriptionFailed)
+            && !self.transcript.trim().is_empty())
+        .then_some((generation, self.transcript.as_str()))
+    }
+
+    pub(crate) fn copy_failed_preview(
+        &mut self,
+        generation: u64,
+        displayed: &str,
+        write: impl FnOnce(&str) -> bool,
+    ) -> bool {
+        if self.failed_preview() != Some((generation, displayed)) || !write(displayed) {
+            return false;
+        }
+        self.record_manual_copy(super::CopyRoute::DictationPage);
+        true
+    }
+
     pub(crate) fn record_final_copy(&mut self, generation: u64, copied: &str) {
         if self.is_current_final_text(generation, copied) {
             self.copied_final_generation = Some(generation);
