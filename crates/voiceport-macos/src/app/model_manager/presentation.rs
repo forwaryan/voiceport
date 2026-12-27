@@ -370,7 +370,7 @@ pub(super) fn build(manager: &Manager, owner: &Delegate) {
     let title = owner.label(
         &view,
         "语音模型",
-        rect(60., height - 48., width - 290., 28.),
+        rect(60., height - 48., width - 412., 28.),
         20.,
     );
     title.setFont(Some(&NSFont::systemFontOfSize_weight(20., unsafe {
@@ -383,6 +383,13 @@ pub(super) fn build(manager: &Manager, owner: &Delegate) {
         12.,
     );
     caption.setTextColor(Some(&NSColor::secondaryLabelColor()));
+    let references = manager.button(
+        &view,
+        "推荐模型 · 仅供参考…",
+        sel!(modelReferences:),
+        rect(width - 344., height - 50., 164., 32.),
+    );
+    references.setAccessibilityIdentifier(Some(ns_string!("voiceport.models.references")));
     let sources = manager.button(
         &view,
         "管理转写来源…",
@@ -390,6 +397,15 @@ pub(super) fn build(manager: &Manager, owner: &Delegate) {
         rect(width - 172., height - 50., 148., 32.),
     );
     sources.setAccessibilityIdentifier(Some(ns_string!("voiceport.models.open-sources")));
+    #[cfg(debug_assertions)]
+    if owner.ivars().source_defaults_fixture.get().is_some() {
+        assert_eq!(references.action(), Some(sel!(modelReferences:)));
+        assert!(references.frame().size.width >= references.intrinsicContentSize().width);
+        assert!(title.frame().origin.x + title.frame().size.width <= references.frame().origin.x);
+        assert!(
+            references.frame().origin.x + references.frame().size.width <= sources.frame().origin.x
+        );
+    }
     manager.ivars().open_sources.set(sources).ok();
     owner.icon(
         &view,
