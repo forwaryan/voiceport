@@ -3060,9 +3060,15 @@ impl Controller {
             self.recording = lease;
             self.submit_input(Some(incoming));
         }
+        let whisper_tiny = matches!(
+            &self.recorded_source,
+            SessionSource::Local(model) if model.kind == crate::local_models::ModelKind::Whisper
+        );
         if self.state.phase == Phase::Recording {
             self.message = if self.delivery.uses_clipboard() {
                 crate::delivery::PASTE_RECORDING
+            } else if whisper_tiny {
+                "正在录音；长录音后台识别，停止后出字。"
             } else {
                 "正在录音；结束后转写。"
             }
@@ -3071,6 +3077,8 @@ impl Controller {
         }
         self.preview_status = if self.recorded_source.streaming() {
             "Paraformer 本地流式识别（模型在后台载入）"
+        } else if whisper_tiny {
+            "Whisper Tiny 长录音后台识别；停止后出字"
         } else if self.recorded_source.is_local() {
             "Whisper Tiny 本地离线识别；停止后出字"
         } else if preview {
@@ -6922,6 +6930,38 @@ pub(crate) mod tests {
             joiner: None,
         })
     }
+    #[test]
+    fn recording_status_distinguishes_whisper_tiny_from_streaming_and_other_offline_models() {
+        use crate::local_models::ModelKind;
+        for (kind, expected) in [
+            (
+                ModelKind::Whisper,
+                "Whisper Tiny 长录音后台识别；停止后出字",
+            ),
+            (
+                ModelKind::Paraformer,
+                "Paraformer 本地流式识别（模型在后台载入）",
+            ),
+            (
+                ModelKind::WhisperTurbo,
+                "Whisper Tiny 本地离线识别；停止后出字",
+            ),
+        ] {
+            let mut c = Controller::new();
+            let SessionSource::Local(mut model) = local_source() else {
+                unreachable!();
+            };
+            model.kind = kind;
+            let (generation, speech) = c
+                .prepare_start(SessionSource::Local(model), "zh".into(), false)
+                .unwrap();
+            assert!(!speech);
+            c.capture_started(generation, false, None, None);
+            assert_eq!(c.preview_status, expected);
+            assert_eq!(c.message.contains("后台识别"), kind == ModelKind::Whisper);
+        }
+    }
+
     #[test]
     fn unsupported_model_language_is_rejected_before_recording_preparation() {
         let mut c = Controller::new();
