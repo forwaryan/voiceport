@@ -1,7 +1,7 @@
 //! The interactive view and export share a renderer that accepts aggregates only.
 use super::*;
 use crate::controller::recent_dictations::overview::{Overview, OverviewTask};
-use objc2::{AnyThread, Message};
+use objc2::{AnyThread, Message, rc::Weak};
 use objc2_foundation::{NSData, NSDictionary};
 use std::io::Write;
 
@@ -12,7 +12,7 @@ const LEFT: f64 = 38.;
 const TOP: f64 = 170.;
 
 struct State {
-    summary: Box<Overview>,
+    summary: RefCell<Option<Overview>>,
     selected: Cell<usize>,
 }
 
@@ -25,7 +25,9 @@ define_class!(
     impl Review {
         #[unsafe(method(drawRect:))]
         fn draw(&self, _dirty: NSRect) {
-            render(&self.ivars().summary, Some(self.ivars().selected.get()));
+            if let Some(summary) = self.ivars().summary.borrow().as_ref() {
+                render(summary, Some(self.ivars().selected.get()));
+            }
         }
 
         #[unsafe(method(acceptsFirstResponder))]
@@ -36,9 +38,10 @@ define_class!(
             let point = self.convertPoint_fromView(event.locationInWindow(), None);
             let x = (point.x - LEFT) / STEP;
             let y = (HEIGHT - point.y - TOP) / STEP;
-            if x >= 0. && (0. ..7.).contains(&y) {
+            let summary = self.ivars().summary.borrow();
+            if let Some(summary) = summary.as_ref() && (0. ..21.).contains(&x) && (0. ..7.).contains(&y) {
                 let slot = x as usize * 7 + y as usize;
-                if let Some(index) = slot.checked_sub(self.ivars().summary.days[0].weekday) {
+                if let Some(index) = slot.checked_sub(summary.days[0].weekday) {
                     self.select(index);
                 }
             }
@@ -62,11 +65,10 @@ define_class!(
 );
 
 impl Review {
-    fn build(mtm: MainThreadMarker, summary: Overview) -> Retained<Self> {
-        let last = summary.days.len() - 1;
+    fn build(mtm: MainThreadMarker) -> Retained<Self> {
         let view = Self::alloc(mtm).set_ivars(State {
-            summary: Box::new(summary),
-            selected: Cell::new(last),
+            summary: RefCell::new(None),
+            selected: Cell::new(0),
         });
         let view: Retained<Self> =
             unsafe { msg_send![super(view), initWithFrame: rect(0.,0., WIDTH, HEIGHT)] };
@@ -82,18 +84,36 @@ impl Review {
         view.addTrackingArea(&area);
         view.setAccessibilityElement(true);
         view.setAccessibilityRole(Some(unsafe { NSAccessibilityGroupRole }));
-        view.setAccessibilityLabel(Some(&NSString::from_str(
-            &metrics(&view.ivars().summary).join("，"),
-        )));
         view.setAccessibilityHelp(Some(ns_string!(
             "方向键查看每日字数，左右切换周，上下切换天"
         )));
-        view.select(last);
+        view.setAccessibilityIdentifier(Some(ns_string!("voiceport.workbench.overview.chart")));
         view
     }
 
+    fn display(&self, summary: Option<Overview>) {
+        let label = summary
+            .as_ref()
+            .map(|s| NSString::from_str(&metrics(s).join("，")));
+        let last = summary.as_ref().map(|s| s.days.len() - 1);
+        self.ivars().summary.replace(summary);
+        self.setAccessibilityLabel(label.as_deref());
+        self.setHidden(last.is_none());
+        if let Some(last) = last {
+            self.select(last);
+        } else {
+            self.setAccessibilityValueDescription(None);
+        }
+    }
+
     fn select(&self, index: usize) {
-        if let Some(day) = self.ivars().summary.days.get(index) {
+        if let Some(day) = self
+            .ivars()
+            .summary
+            .borrow()
+            .as_ref()
+            .and_then(|s| s.days.get(index))
+        {
             self.ivars().selected.set(index);
             self.setAccessibilityValueDescription(Some(&NSString::from_str(&day_label(day))));
             self.setNeedsDisplay(true);
@@ -320,7 +340,16 @@ fn png(summary: &Overview) -> Option<Retained<NSData>> {
     }
 }
 
-fn daily_list(owner: &Delegate, s: &Overview) {
+fn daily_rows(s: &Overview) -> String {
+    s.days
+        .iter()
+        .rev()
+        .map(day_label)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn daily_list(owner: &Delegate, rows: &str) {
     let mtm = owner.mtm();
     let scroll = NSScrollView::initWithFrame(NSScrollView::alloc(mtm), rect(0., 0., 320., 260.));
     scroll.setHasVerticalScroller(true);
@@ -332,14 +361,7 @@ fn daily_list(owner: &Delegate, s: &Overview) {
     list.setRichText(false);
     list.setVerticallyResizable(true);
     list.setFont(Some(&NSFont::systemFontOfSize(13.)));
-    let rows = s
-        .days
-        .iter()
-        .rev()
-        .map(day_label)
-        .collect::<Vec<_>>()
-        .join("\n");
-    list.setString(&NSString::from_str(&rows));
+    list.setString(&NSString::from_str(rows));
     scroll.setDocumentView(Some(&list));
     let alert = owner.workflow_alert(
         "每日明细",
@@ -350,119 +372,237 @@ fn daily_list(owner: &Delegate, s: &Overview) {
     alert.runModal();
 }
 
-fn load(owner: &Delegate) -> Option<std::io::Result<Overview>> {
-    let task = match OverviewTask::start(owner.ivars().controller.borrow().as_ref()?) {
-        Ok(task) => task,
-        Err(error) => return Some(Err(error)),
-    };
-    let alert = owner.workflow_alert("正在统计听写", "正在读取本机历史。", &["取消"]);
-    let result = std::rc::Rc::new(RefCell::new(None));
-    let output = result.clone();
-    let owner = owner.retain();
-    let window = alert.window();
-    let tick = block2::RcBlock::new(move |_: std::ptr::NonNull<NSTimer>| {
-        let app = NSApplication::sharedApplication(owner.mtm());
-        if app.modalWindow().as_deref() != Some(&*window) {
-            return;
-        }
-        let Ok(slot) = owner.ivars().controller.try_borrow() else {
-            return;
-        };
-        let Some(c) = slot.as_ref().filter(|_| !owner.ivars().quitting.get()) else {
-            app.stopModalWithCode(NSModalResponseCancel);
-            return;
-        };
-        if let Some(value) = task.poll(c) {
-            output.replace(Some(value));
-            app.stopModalWithCode(NSModalResponseOK);
-        }
-    });
-    let timer = unsafe { NSTimer::timerWithTimeInterval_repeats_block(0.02, true, &tick) };
-    unsafe { NSRunLoop::currentRunLoop().addTimer_forMode(&timer, NSModalPanelRunLoopMode) };
-    let action = alert.runModal();
-    timer.invalidate();
-    if action == NSModalResponseOK {
-        result.take()
-    } else {
-        None
-    }
+pub(in crate::app) struct PageState {
+    owner: Weak<Delegate>,
+    revision: Cell<Option<u64>>,
+    task: RefCell<Option<OverviewTask>>,
+    chart: Retained<Review>,
+    status: Retained<NSTextField>,
+    reload: Retained<NSButton>,
+    daily: Retained<NSButton>,
+    share: Retained<NSButton>,
 }
 
-pub(super) fn show(owner: &Delegate) {
-    let mtm = owner.mtm();
-    let Some(result) = load(owner) else {
-        return;
-    };
-    if result
-        .as_ref()
-        .is_err_and(|error| error.kind() == std::io::ErrorKind::Interrupted)
-    {
-        owner
-            .workflow_alert("历史已更新", "请重新打开听写回顾。", &["好"])
-            .runModal();
-        return;
+define_class!(
+    #[unsafe(super = NSView)]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = PageState]
+    pub(in crate::app) struct Page;
+
+    impl Page {
+        #[unsafe(method(viewDidHide))]
+        fn view_did_hide(&self) {
+            let _: () = unsafe { msg_send![super(self), viewDidHide] };
+            self.clear_display();
+        }
+
+        #[unsafe(method(viewDidUnhide))]
+        fn view_did_unhide(&self) {
+            let _: () = unsafe { msg_send![super(self), viewDidUnhide] };
+            self.refresh_from_owner();
+        }
+
+        #[unsafe(method(toggleOverviewScan:))]
+        fn toggle_scan(&self, sender: &NSButton) {
+            let iv = self.ivars();
+            if !std::ptr::eq(sender, &*iv.reload) || sender.isHidden() { return; }
+            if iv.task.take().is_some() {
+                self.show_status("已取消统计。", false);
+            } else {
+                iv.revision.set(None);
+                self.refresh_from_owner();
+            }
+        }
+
+        #[unsafe(method(showOverviewDays:))]
+        fn show_days(&self, sender: &NSButton) {
+            let iv = self.ivars();
+            if let Some(owner) = iv.owner.load() && std::ptr::eq(sender, &*iv.daily) && self.is_current(&owner) {
+                let rows = iv.chart.ivars().summary.borrow().as_ref().map(daily_rows);
+                if let Some(rows) = rows { daily_list(&owner, &rows); }
+            }
+        }
+
+        #[unsafe(method(previewOverview:))]
+        fn preview(&self, sender: &NSButton) {
+            let iv = self.ivars();
+            if let Some(owner) = iv.owner.load() && std::ptr::eq(sender, &*iv.share) && self.is_current(&owner) {
+                let data = iv.chart.ivars().summary.borrow().as_ref().and_then(png);
+                self.share(owner, data);
+            }
+        }
     }
-    let Ok(summary) = result else {
-        owner
-            .workflow_alert("无法读取听写回顾", "请检查本机历史后重试。", &["好"])
-            .runModal();
-        return;
-    };
-    let view = Review::build(mtm, summary);
-    loop {
-        let alert = owner.workflow_alert(
-            "听写回顾",
-            "全部已保存的听写，按完成日期统计。",
-            &["关闭", "分享预览…", "每日明细"],
-        );
-        alert.setAccessoryView(Some(&view));
-        alert.layout();
-        alert.window().setInitialFirstResponder(Some(&view));
-        let action = alert.runModal();
-        alert.setAccessoryView(None);
-        if owner.ivars().quitting.get() {
+);
+
+impl Page {
+    pub(in crate::app) fn build(owner: &Delegate, frame: NSRect) -> Retained<Self> {
+        let mtm = owner.mtm();
+        let button = |title: &str, x, width| {
+            let button = unsafe {
+                NSButton::buttonWithTitle_target_action(&NSString::from_str(title), None, None, mtm)
+            };
+            button.setFrame(rect(x, 8., width, 32.));
+            button
+        };
+        let page = Self::alloc(mtm).set_ivars(PageState {
+            owner: Weak::from_retained(&owner.retain()),
+            revision: Cell::new(None),
+            task: RefCell::new(None),
+            chart: Review::build(mtm),
+            status: NSTextField::labelWithString(ns_string!(""), mtm),
+            reload: button("重试", 232., 108.),
+            daily: button("每日明细", 326., 108.),
+            share: button("分享预览…", 438., 116.),
+        });
+        let page: Retained<Self> = unsafe { msg_send![super(page), initWithFrame: frame] };
+        let iv = page.ivars();
+        iv.chart
+            .setFrameOrigin(NSPoint::new((frame.size.width - WIDTH) / 2., 48.));
+        iv.status
+            .setFrame(rect(18., 218., frame.size.width - 36., 24.));
+        iv.status.setAlignment(NSTextAlignment::Center);
+        iv.status.setFont(Some(&NSFont::systemFontOfSize(15.)));
+        page.addSubview(&iv.chart);
+        page.addSubview(&iv.status);
+        for (button, action, id) in [
+            (&iv.reload, sel!(toggleOverviewScan:), "reload"),
+            (&iv.daily, sel!(showOverviewDays:), "daily"),
+            (&iv.share, sel!(previewOverview:), "share"),
+        ] {
+            unsafe {
+                button.setTarget(Some(&*page));
+                button.setAction(Some(action));
+            }
+            button.setAccessibilityIdentifier(Some(&NSString::from_str(&format!(
+                "voiceport.workbench.overview.{id}"
+            ))));
+            page.addSubview(button);
+        }
+        page.clear_display();
+        page
+    }
+
+    pub(in crate::app) fn key_views(&self) -> [&NSView; 4] {
+        let iv = self.ivars();
+        [&iv.chart, &iv.daily, &iv.share, &iv.reload]
+    }
+
+    pub(in crate::app) fn clear_display(&self) {
+        let iv = self.ivars();
+        iv.task.take();
+        iv.revision.set(None);
+        self.show_status("", false);
+        iv.reload.setHidden(true);
+    }
+
+    fn show_status(&self, message: &str, loading: bool) {
+        let iv = self.ivars();
+        iv.chart.display(None);
+        iv.daily.setHidden(true);
+        iv.share.setHidden(true);
+        iv.status.setStringValue(&NSString::from_str(message));
+        iv.status.setHidden(message.is_empty());
+        iv.reload.setTitle(if loading {
+            ns_string!("取消统计")
+        } else {
+            ns_string!("重试")
+        });
+        iv.reload.setHidden(false);
+    }
+
+    fn refresh_from_owner(&self) {
+        if let Some(owner) = self.ivars().owner.load()
+            && let Ok(slot) = owner.ivars().controller.try_borrow()
+            && let Some(c) = slot.as_ref()
+        {
+            self.refresh(c);
+        }
+    }
+
+    pub(in crate::app) fn refresh(&self, c: &Controller) {
+        if self.isHiddenOrHasHiddenAncestor() {
             return;
         }
-        match action {
-            value if value == NSAlertSecondButtonReturn => break,
-            value if value == NSAlertThirdButtonReturn => daily_list(owner, &view.ivars().summary),
-            _ => return,
+        let iv = self.ivars();
+        if iv.owner.load().is_none_or(|o| o.ivars().quitting.get()) {
+            self.clear_display();
+            return;
+        }
+        if iv.revision.replace(Some(c.history_revision())) != Some(c.history_revision()) {
+            iv.task.take();
+            self.show_status("正在统计本机听写…", true);
+            match OverviewTask::start(c) {
+                Ok(task) => {
+                    iv.task.replace(Some(task));
+                }
+                Err(_) => self.show_status("无法读取听写回顾，请检查本机历史。", false),
+            }
+            return;
+        }
+        let result = iv.task.borrow().as_ref().and_then(|task| task.poll(c));
+        if let Some(result) = result {
+            iv.task.take();
+            match result {
+                Ok(summary) => {
+                    iv.status.setHidden(true);
+                    iv.reload.setHidden(true);
+                    iv.chart.display(Some(summary));
+                    iv.daily.setHidden(false);
+                    iv.share.setHidden(false);
+                }
+                Err(_) => self.show_status("无法读取听写回顾，请检查本机历史。", false),
+            }
         }
     }
-    let Some(data) = png(&view.ivars().summary) else {
-        owner
-            .workflow_alert("无法生成图片", "请重试。", &["好"])
-            .runModal();
-        return;
-    };
-    let Some(image) = NSImage::initWithData(NSImage::alloc(), &data) else {
-        return;
-    };
-    let preview = NSImageView::initWithFrame(NSImageView::alloc(mtm), view.bounds());
-    preview.setImage(Some(&image));
-    let alert = owner.workflow_alert(
-        "分享预览",
-        "图片仅含汇总数据。导出后可自行分享。",
-        &["取消", "导出 PNG…"],
-    );
-    alert.setAccessoryView(Some(&preview));
-    if alert.runModal() != NSAlertSecondButtonReturn || owner.ivars().quitting.get() {
-        return;
+
+    fn is_current(&self, owner: &Delegate) -> bool {
+        !self.isHiddenOrHasHiddenAncestor()
+            && !owner.ivars().quitting.get()
+            && !self.ivars().chart.isHidden()
+            && owner.ivars().controller.try_borrow().is_ok_and(|slot| {
+                slot.as_ref()
+                    .is_some_and(|c| self.ivars().revision.get() == Some(c.history_revision()))
+            })
     }
-    let panel = NSSavePanel::savePanel(mtm);
-    panel.setNameFieldStringValue(ns_string!("VoicePort-听写回顾.png"));
-    panel.setMessage(Some(ns_string!("请选择新文件名。")));
-    if panel.runModal() != NSModalResponseOK || owner.ivars().quitting.get() {
-        return;
-    }
-    let result = panel.URL().and_then(|url| url.path()).and_then(|path| {
-        let mut file = std::fs::File::create_new(path.to_string()).ok()?;
-        file.write_all(&data.to_vec()).ok()
-    });
-    if result.is_none() {
-        owner
-            .workflow_alert("导出失败", "请检查文件名和写入权限后重试。", &["好"])
-            .runModal();
+
+    fn share(&self, owner: Retained<Delegate>, data: Option<Retained<NSData>>) {
+        let mtm = owner.mtm();
+        let Some(data) = data else {
+            owner
+                .workflow_alert("无法生成图片", "请重试。", &["好"])
+                .runModal();
+            return;
+        };
+        let Some(image) = NSImage::initWithData(NSImage::alloc(), &data) else {
+            return;
+        };
+        let preview =
+            NSImageView::initWithFrame(NSImageView::alloc(mtm), rect(0., 0., WIDTH, HEIGHT));
+        preview.setImage(Some(&image));
+        let alert = owner.workflow_alert(
+            "分享预览",
+            "图片仅含汇总数据。导出后可自行分享。",
+            &["取消", "导出 PNG…"],
+        );
+        alert.setAccessoryView(Some(&preview));
+        if alert.runModal() != NSAlertSecondButtonReturn || !self.is_current(&owner) {
+            return;
+        }
+        let panel = NSSavePanel::savePanel(mtm);
+        panel.setNameFieldStringValue(ns_string!("VoicePort-听写回顾.png"));
+        panel.setMessage(Some(ns_string!("请选择新文件名。")));
+        if panel.runModal() != NSModalResponseOK || !self.is_current(&owner) {
+            return;
+        }
+        let result = panel.URL().and_then(|url| url.path()).and_then(|path| {
+            let mut file = std::fs::File::create_new(path.to_string()).ok()?;
+            file.write_all(&data.to_vec()).ok()
+        });
+        if result.is_none() {
+            owner
+                .workflow_alert("导出失败", "请检查文件名和写入权限后重试。", &["好"])
+                .runModal();
+        }
     }
 }
 
@@ -498,7 +638,8 @@ pub(super) fn verify(mtm: MainThreadMarker, output: &std::path::Path) {
     assert_eq!(summary.entries, 28);
     assert_eq!(summary.recording_ms, Some(280_000));
     assert_eq!(summary.mean_recognition_ms, Some(800.));
-    let view = Review::build(mtm, summary);
+    let view = Review::build(mtm);
+    view.display(Some(summary));
     let window = unsafe {
         NSWindow::initWithContentRect_styleMask_backing_defer(
             NSWindow::alloc(mtm),
@@ -527,7 +668,7 @@ pub(super) fn verify(mtm: MainThreadMarker, output: &std::path::Path) {
     assert_eq!(view.ivars().selected.get(), 0);
     view.select(140);
     assert_eq!(view.ivars().selected.get(), 0);
-    let data = png(&view.ivars().summary).unwrap();
+    let data = png(view.ivars().summary.borrow().as_ref().unwrap()).unwrap();
     let image = NSBitmapImageRep::initWithData(NSBitmapImageRep::alloc(), &data).unwrap();
     assert_eq!(image.pixelsWide(), WIDTH as isize * 2);
     assert_eq!(image.pixelsHigh(), HEIGHT as isize * 2);
