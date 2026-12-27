@@ -180,7 +180,7 @@ fn description(kind: ModelKind) -> &'static str {
         ModelKind::GgufSenseVoice | ModelKind::GgufWhisper => "只读使用 Orca 原件，无需下载。",
         ModelKind::SenseVoice => "自动识别中日韩英粤，停止后转写。",
         ModelKind::WhisperTurbo => "覆盖多种语言，支持粤语。",
-        ModelKind::Whisper => "下载量小，停止后转写。",
+        ModelKind::Whisper => "长录音后台识别，停止后出字。",
         ModelKind::Paraformer => "中英双语，边说边显示文字。",
         ModelKind::ParakeetTdtV3 => "欧洲多语言识别，录音结束后转写。",
         ModelKind::ParakeetTdtV2 => "英语识别，录音结束后转写。",
@@ -615,6 +615,30 @@ pub(super) fn build(manager: &Manager, owner: &Delegate) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn whisper_tiny_describes_background_recognition_without_live_preview() {
+        assert_eq!(
+            description(ModelKind::Whisper),
+            "长录音后台识别，停止后出字。"
+        );
+        assert_eq!(
+            description(ModelKind::GgufWhisper),
+            "只读使用 Orca 原件，无需下载。"
+        );
+        assert_eq!(
+            description(ModelKind::WhisperTurbo),
+            "覆盖多种语言，支持粤语。"
+        );
+        assert!(!ModelKind::Whisper.streaming());
+        assert!(ModelKind::Paraformer.streaming());
+        let tiny = MODELS
+            .iter()
+            .find(|d| d.kind == ModelKind::Whisper)
+            .unwrap();
+        assert!(tiny.description.contains("后台识别"));
+        assert!(tiny.description.contains("停止后出字"));
+    }
 
     #[test]
     fn gguf_model_actions_have_unique_stable_identifiers() {
