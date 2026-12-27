@@ -687,10 +687,13 @@ fn run_control(mtm: MainThreadMarker, cli: &Path, updates_only: bool) {
     assert!(matches!(listener.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock));
     let server = thread::spawn(move || loopback(listener, requests, finished));
     fixture.lose_start_reply(&proposal);
-    let canonical = fixture.wait_for(&proposal, "ready")["data"]["operation"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    let ready = fixture.wait_for(&proposal, "ready");
+    // This fixture binds the control server without the App's operations journal.
+    assert_eq!(ready["data"]["trace_write_failed"], true);
+    let canonical = ready["data"]["operation"].as_str().unwrap().to_owned();
+    let by_job = call(&["file", "status", &canonical], 0);
+    assert_eq!(by_job["data"]["trace_id"], ready["data"]["trace_id"]);
+    assert_eq!(by_job["data"]["trace_write_failed"], true);
     assert_ne!(canonical, proposal);
     assert_eq!(
         call(&["file", "start", &proposal, "--confirm"], 0)["data"]["operation"],
@@ -719,10 +722,24 @@ fn run_control(mtm: MainThreadMarker, cli: &Path, updates_only: bool) {
         "--format",
         "markdown",
     ];
-    assert_eq!(call(&export, 0)["data"]["exported"], true);
+    let trace_id = call(&["file", "status", &canonical], 0)["data"]["trace_id"].clone();
+    assert!(trace_id.is_string());
+    let saved = call(&export, 0);
+    assert_eq!(saved["data"]["exported"], true);
+    assert_eq!(saved["data"]["trace_id"], trace_id);
     let markdown = fs::read_to_string(&output).unwrap();
     assert!(markdown.contains(FILE_TEXT));
-    assert_eq!(call(&export, 1)["status"], "error");
+    let mut alias = export;
+    alias[2] = &proposal;
+    let collision = call(&alias, 1);
+    assert_eq!(collision["status"], "error");
+    assert_eq!(collision["error"]["code"], "export_error");
+    assert_eq!(collision["data"]["trace_id"], trace_id);
+    let mut missing = export;
+    missing[2] = &invalidated;
+    let unknown = call(&missing, 6);
+    assert_eq!(unknown["error"]["code"], "not_found");
+    assert!(unknown["data"].get("trace_id").is_none());
     assert_eq!(fs::read_to_string(output).unwrap(), markdown);
     let cancel = fixture.plan(&audio[0]);
     assert_eq!(

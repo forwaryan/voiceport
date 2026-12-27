@@ -8,6 +8,7 @@ use voiceport_control::{GuiDictationDiagnostics, GuiDictationReceipt};
 #[derive(Default)]
 pub(crate) struct GuiResultContext {
     pub(crate) source: Option<String>,
+    pub(super) source_id: String,
     pub(crate) target: Option<String>,
     pub(crate) without_history: bool,
     pub(super) app_rule: Option<String>,
@@ -102,6 +103,7 @@ impl GuiResultContext {
         };
         Self {
             source: Some(format!("{title} · {language} · {destination}")),
+            source_id: source_id.to_owned(),
             app_local_title: app_local.then(|| title.to_owned()),
             ..Self::default()
         }
