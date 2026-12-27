@@ -178,6 +178,28 @@ fn updates_keep_their_ids_under_contention_and_rotate_separately() {
 }
 
 #[test]
+fn legacy_transcription_failure_remains_unknown_and_private_fields_are_not_replayed() {
+    let (dir, socket) = scope();
+    let journal = Journal::for_socket_in(&socket, &diagnostics(&dir));
+    let attempt = Trace::new(1, Some(journal.clone()));
+    let mut row = serde_json::json!({
+        "schema": 1, "attempt": attempt.id(), "generation": 1,
+        "elapsed_ms": 5015, "event": "transcription", "state": "failed",
+        "reason": "transcription_failed", "duration_ms": 5015,
+        "message": "synthetic-private-url"
+    });
+    journal.append(&row).unwrap();
+    row["failure"] = serde_json::json!({"source": "synthetic-private-url", "stage":"request", "reason":"timeout"});
+    journal.append(row).unwrap();
+    let report = journal.query(attempt.id()).unwrap();
+    assert_eq!(report.events.len(), 1);
+    let exported = serde_json::to_value(report).unwrap();
+    assert!(exported["events"][0].get("failure").is_none());
+    assert_eq!(exported["events"][0]["reason"], "transcription_failed");
+    assert!(!exported.to_string().contains("synthetic-private-url"));
+}
+
+#[test]
 fn stop_and_overlay_diagnostics_preserve_schema_one_and_operation_history() {
     use crate::trace::{Outcome, OverlayHideReason};
     let (dir, socket) = scope();
