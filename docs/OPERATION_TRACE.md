@@ -12,6 +12,8 @@ macOS 的普通听写在 Controller 接受快捷键、快捷面板或工作台�
 
 工作台侧栏「系统 → 诊断记录」列出本机留存的最近 Trace：时间、Trace ID、操作类型/阶段、结果或失败原因、目标/路由。可切换「全部记录 / 仅错误」，选中后复制 Trace ID 或打开日志位置；超过 200 条时仅显示最近 200 条并提示完整记录在日志目录。支持该入口的版本也可用 `voiceport app open diagnostics` 直达。页面只读取与离线 CLI 相同的固定字段，不显示正文、剪贴板或输入框内容。
 
+文件转写失败后，因没有转写结果而导出失败时，诊断记录保留先前失败的阶段和原因。若只留存了导出事件，摘要显示导出失败。用同一 Trace ID 查询 `data.events` 可查看留存的 `export` 事件及其 `invalid_state` 原因。
+
 ```bash
 voiceport --json dictation trace TRACE_ID
 voiceport --json --socket /absolute/path/control.sock dictation trace TRACE_ID
