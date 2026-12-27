@@ -10,6 +10,7 @@ pub(super) struct Timing {
     pub(super) write_blocked: Option<u128>,
     pub(super) request_complete: Option<u128>,
     pub(super) first_stdout: Option<u128>,
+    pub(super) first_stderr: Option<u128>,
     pub(super) stdout_eof: Option<u128>,
     pub(super) stderr_eof: Option<u128>,
     pub(super) exit_ok: Option<u128>,
@@ -62,6 +63,10 @@ impl Timing {
 }
 
 fn manifest(script: &str) -> Manifest {
+    // CI already has a running interpreter. The macOS /usr/bin/python3 shim
+    // otherwise selects a developer tool after the host's deadline starts.
+    let executable = std::env::var_os("VOICEPORT_TEST_PLUGIN_PYTHON")
+        .map_or_else(|| "/usr/bin/python3".into(), std::path::PathBuf::from);
     Manifest {
         schema_version: 1,
         protocol_version: 1,
@@ -77,7 +82,7 @@ fn manifest(script: &str) -> Manifest {
         },
         fields: vec![],
         program: Some(Program {
-            executable: "/usr/bin/python3".into(),
+            executable,
             args: vec!["-I".into(), "-c".into(), script.into()],
         }),
     }
@@ -200,13 +205,15 @@ fn timing_distinguishes_slow_initialization_from_a_blocked_request() {
 
 #[test]
 fn jsonl_audio_config_and_environment_are_real() {
-    let script = r#"import json,sys,os,base64,struct
+    let script = r#"import sys
+sys.stderr.write('fixture-started');sys.stderr.flush()
+import json,os,base64,struct
 r=json.loads(sys.stdin.readline(8000001))
 assert r['protocol_version']==1 and r['plugin_id']=='example.synthetic'
 assert r['config']=={'api_key':'synthetic-only'} and r['language']=='en'
 w=base64.b64decode(r['audio']['base64'],validate=True)
 assert w[:4]==b'RIFF' and struct.unpack('<I',w[24:28])[0]==16000
-assert not any(k in os.environ for k in ['HOME','CODEX_HOME','OPENAI_API_KEY','HTTPS_PROXY','ORCA_TERMINAL_HANDLE'])
+assert not any(k in os.environ for k in ['HOME','CODEX_HOME','OPENAI_API_KEY','HTTPS_PROXY','ORCA_TERMINAL_HANDLE','VOICEPORT_TEST_PLUGIN_PYTHON'])
 print(json.dumps({'protocol_version':1,'event':'final','text':'synthetic transport only'}))"#;
     let (result, timing) = timed(|| {
         execute(
@@ -220,22 +227,47 @@ print(json.dumps({'protocol_version':1,'event':'final','text':'synthetic transpo
     });
     let category = timing.category(&result);
     assert!(
-        result.is_ok_and(|value| value == "synthetic transport only"),
+        result.is_ok_and(|value| value == "synthetic transport only")
+            && timing.first_stderr.is_some(),
         "category={category} elapsed_ms={timing:?}"
     );
 }
 #[test]
 fn errors_and_output_limits_do_not_leak_stderr() {
-    for script in [
-        "import sys;sys.stdin.read();sys.stderr.write('synthetic-secret');sys.exit(2)",
-        "import sys;sys.stdin.read();print('bad json')",
-        "import sys;sys.stdin.read();print('{\"protocol_version\":2,\"event\":\"final\",\"text\":\"x\"}')",
-        "import sys;sys.stdin.read();print('{\"protocol_version\":1,\"event\":\"error\",\"code\":\"failed\"}')",
-        "import sys;sys.stdin.read();print('x'*1000001)",
-        "import sys;sys.stdin.read();sys.stderr.write('x'*65537)",
-        "import sys;sys.stdin.read();print('{}\\n{}')",
+    for (script, expected) in [
+        (
+            "import sys;sys.stdin.read();sys.stderr.write('synthetic-secret');sys.exit(2)",
+            "进程退出失败",
+        ),
+        (
+            "import sys;sys.stdin.read();print('bad json')",
+            "JSONL 无效",
+        ),
+        (
+            "import sys;sys.stdin.read();print('{\"protocol_version\":2,\"event\":\"final\",\"text\":\"x\"}')",
+            "协议版本不受支持",
+        ),
+        (
+            "import sys;sys.stdin.read();print('{\"protocol_version\":1,\"event\":\"error\",\"code\":\"failed\"}')",
+            "插件报告转写失败",
+        ),
+        (
+            "import sys;sys.stdin.read();print('x'*1000001)",
+            "stdout 或 JSONL 行超过大小限制",
+        ),
+        (
+            "import sys;sys.stdin.read();sys.stderr.write('x'*65537)",
+            "stderr 超过大小限制",
+        ),
+        ("import sys;sys.stdin.read();print('{}\\n{}')", "恰好一行"),
     ] {
-        let error = run(script).unwrap_err();
+        let (result, timing) = timed(|| run(script));
+        let category = timing.category(&result);
+        let error = result.expect_err("invalid response must fail");
+        assert!(
+            error.message.contains(expected) && error.cleanup.is_none(),
+            "expected={expected} category={category} elapsed_ms={timing:?}"
+        );
         assert!(!error.message.contains("synthetic-secret"));
     }
 }
@@ -324,7 +356,9 @@ fn qq_errors_explain_recovery_without_exposing_raw_codes() {
 
 #[test]
 fn qq_missing_bridge_error_survives_real_owned_plugin_execution() {
-    let script = r#"import json,sys
+    let script = r#"import sys
+sys.stderr.write('fixture-started');sys.stderr.flush()
+import json
 r=json.loads(sys.stdin.readline())
 assert r['plugin_id']=='qq.smartptt'
 sys.stderr.write('synthetic-private-stderr')
@@ -346,6 +380,7 @@ print(json.dumps({'protocol_version':1,'event':'error','code':'bridge_unavailabl
     let category = timing.category(&result);
     if category == "response_error" {
         assert!(timing.request_complete.is_some() && timing.first_stdout.is_some());
+        assert!(timing.first_stderr.is_some());
         assert!(timing.stdout_eof.is_some() && timing.stderr_eof.is_some());
         assert!(timing.exit_ok <= timing.parse && timing.parse <= timing.cleanup_start);
         assert!(timing.cleanup_start <= timing.cleanup_end && timing.cleanup_end.is_some());
