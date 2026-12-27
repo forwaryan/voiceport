@@ -715,15 +715,7 @@ fn execute_in(
             if !out_eof {
                 match stdout.read(&mut buffer) {
                     Ok(0) => out_eof = true,
-                    Ok(n) => {
-                        if output.len() + n > MAX_RESPONSE {
-                            return Err(Failure::plugin(
-                                "插件 stdout 或 JSONL 行超过大小限制，请检查插件输出。",
-                                Reason::InvalidResponse,
-                            ));
-                        }
-                        output.extend_from_slice(&buffer[..n]);
-                    }
+                    Ok(n) => append_stdout(&mut output, &buffer[..n])?,
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
                     Err(_) => return Err("无法读取插件响应。".into()),
                 }
@@ -780,6 +772,17 @@ fn execute_in(
     }
     result
 }
+fn append_stdout(output: &mut Vec<u8>, chunk: &[u8]) -> Result<(), Failure> {
+    if output.len() + chunk.len() > MAX_RESPONSE {
+        return Err(Failure::plugin(
+            "插件 stdout 或 JSONL 行超过大小限制，请检查插件输出。",
+            Reason::InvalidResponse,
+        ));
+    }
+    output.extend_from_slice(chunk);
+    Ok(())
+}
+
 fn parse(
     bytes: &[u8],
     config: &BTreeMap<String, String>,

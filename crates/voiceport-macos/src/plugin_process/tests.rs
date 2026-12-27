@@ -124,6 +124,7 @@ fn errors_and_output_limits_do_not_leak_stderr() {
         "import sys;sys.stdin.read();print('bad json')",
         "import sys;sys.stdin.read();print('{\"protocol_version\":2,\"event\":\"final\",\"text\":\"x\"}')",
         "import sys;sys.stdin.read();print('{\"protocol_version\":1,\"event\":\"error\",\"code\":\"failed\"}')",
+        "import sys;sys.stdin.read();print('x'*1000001)",
         "import sys;sys.stdin.read();sys.stderr.write('x'*65537)",
         "import sys;sys.stdin.read();print('{}\\n{}')",
     ] {
@@ -133,7 +134,11 @@ fn errors_and_output_limits_do_not_leak_stderr() {
 }
 #[test]
 fn oversized_jsonl_stdout_is_an_invalid_response_before_parsing() {
-    let error = run("import sys;sys.stdin.read();sys.stdout.write('x'*1000001)").unwrap_err();
+    let mut output = vec![b'x'; MAX_RESPONSE - 1];
+    append_stdout(&mut output, b"x").unwrap();
+    assert_eq!(output.len(), 1_000_000);
+    let error = append_stdout(&mut output, b"y").unwrap_err();
+    assert_eq!(output.len(), 1_000_000);
     assert!(error.message.contains("超过大小限制"));
     assert_eq!(
         error.evidence,
