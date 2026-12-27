@@ -72,6 +72,7 @@ pub fn isolated_shortcut_regression(mtm: MainThreadMarker) {
     {
         space_stop::isolated_regression(mtm);
         workbench::isolated_regression(mtm);
+        failed_retry::isolated_regression(mtm);
         diagnostics::isolated_regression(mtm);
         source_page::fixture::native(mtm);
         microphone::fixture::native(mtm);

@@ -45,7 +45,7 @@ pub(crate) struct Choice {
     pub(crate) title: String,
     pub(crate) source: SessionSource,
     pub(crate) language: String,
-    id: String,
+    pub(crate) id: String,
     generation: u64,
     recording: Weak<Recording>,
 }
@@ -181,15 +181,14 @@ impl Controller {
     }
 }
 
-#[cfg(test)]
-mod tests {
+#[cfg(debug_assertions)]
+pub(crate) mod fixture {
     use super::*;
-    use crate::local_models::{
-        Entry, Model, ModelKind, PARAFORMER, SENSEVOICE, WHISPER, WHISPER_TURBO,
-    };
+    use crate::local_models::{Entry, Model, ModelKind, WHISPER, title};
+    use crate::plugins::{HTTP, Source, Store};
     use recent_dictations::fixture::{SyntheticDictations, fail_preview};
 
-    fn local(kind: ModelKind) -> SessionSource {
+    pub(super) fn local(kind: ModelKind) -> SessionSource {
         SessionSource::Local(Model {
             managed: false,
             kind,
@@ -202,7 +201,7 @@ mod tests {
         })
     }
 
-    fn pending() -> (tempfile::TempDir, SyntheticDictations, u64, Receiver<Job>) {
+    pub(super) fn pending() -> (tempfile::TempDir, SyntheticDictations, u64, Receiver<Job>) {
         let mut rig = SyntheticDictations::new();
         let (generation, _) = rig.begin_without_history(false);
         let folder = tempfile::tempdir().unwrap();
@@ -243,6 +242,80 @@ mod tests {
         ];
         (folder, rig, generation, queue)
     }
+
+    pub(crate) struct Collision {
+        pub(crate) controller: Controller,
+        pub(crate) generation: u64,
+        queue: Receiver<Job>,
+        _folder: tempfile::TempDir,
+    }
+
+    impl Collision {
+        pub(crate) fn assert_no_job(&self) {
+            assert!(matches!(self.queue.try_recv(), Err(TryRecvError::Empty)));
+        }
+    }
+
+    pub(crate) fn collision() -> Collision {
+        let (folder, mut rig, generation, queue) = pending();
+        let c = &mut rig.controller;
+        let manifest = Store::default().plugin(HTTP).unwrap();
+        let name = title(WHISPER);
+        let custom = SessionSource::Plugin(Box::new(crate::plugin_runtime::Snapshot {
+            source: Source {
+                id: "custom".into(),
+                name: name.into(),
+                plugin_id: manifest.id.clone(),
+                plugin_version: manifest.version.clone(),
+                enabled: true,
+                config: [(
+                    "endpoint".into(),
+                    "https://example.invalid/path?key=synthetic".into(),
+                )]
+                .into(),
+                credential_refs: Default::default(),
+            },
+            manifest,
+            secrets: None,
+        }));
+        c.catalog.entries = vec![
+            Entry {
+                id: CHATGPT.into(),
+                title: title(CHATGPT).into(),
+                detail: String::new(),
+                source: Ok(SessionSource::ChatGpt),
+            },
+            Entry {
+                id: WHISPER.into(),
+                title: name.into(),
+                detail: String::new(),
+                source: Ok(local(ModelKind::Whisper)),
+            },
+            Entry {
+                id: "custom".into(),
+                title: name.into(),
+                detail: String::new(),
+                source: Ok(custom),
+            },
+        ];
+        c.fallback =
+            crate::fallback::Policy::load(&serde_json::to_string(&[WHISPER]).unwrap()).unwrap();
+        fail_preview(&mut rig, generation);
+        Collision {
+            controller: rig.controller,
+            generation,
+            queue,
+            _folder: folder,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fixture::{local, pending};
+    use super::*;
+    use crate::local_models::{Entry, ModelKind, PARAFORMER, SENSEVOICE, WHISPER, WHISPER_TURBO};
+    use recent_dictations::fixture::{SyntheticDictations, fail_preview};
 
     fn failed() -> (tempfile::TempDir, SyntheticDictations, u64, Receiver<Job>) {
         let (folder, mut rig, generation, queue) = pending();
