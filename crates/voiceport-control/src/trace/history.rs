@@ -84,7 +84,9 @@ pub fn dictation(records: &[Record]) -> Vec<Entry> {
                     CaptureEvent::Released => {
                         // A capture fault is recorded before the lane release.
                         // Release only proves cleanup; it must not hide the fault.
-                        if !(entry.failed && entry.stage == "capture_failure") {
+                        if !(entry.failed
+                            && matches!(entry.stage, "capture_failure" | "capture_sealed"))
+                        {
                             entry.stage = "capture_released";
                             entry.outcome = "released";
                             entry.failed = false;
@@ -130,6 +132,16 @@ fn apply_dictation_event(entry: &mut Entry, event: Event) {
             entry.failed = false;
             entry.reason = None;
         }
+        // A failed seal and a skipped transcription describe the same opening fault.
+        Event::CaptureSealed {
+            outcome: Outcome::Failed,
+            ..
+        }
+        | Event::Transcription {
+            state: TranscriptionState::NotStarted,
+            reason: Some(DictationBlockReason::CaptureFailed),
+            ..
+        } if entry.stage == "capture_failure" => {}
         Event::CaptureSealed { outcome, .. } => {
             entry.stage = "capture_sealed";
             entry.outcome = outcome_name(outcome);
