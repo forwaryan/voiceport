@@ -137,6 +137,7 @@ fn query_any_trace(
             "trace_id": id,
             "kind": "update",
             "start_retained": report.start_retained,
+            "download_ids": report.download_ids,
             "install_ids": report.install_ids,
             "events": report.events,
         })),

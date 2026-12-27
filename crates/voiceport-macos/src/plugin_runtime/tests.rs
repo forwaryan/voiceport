@@ -424,6 +424,43 @@ async fn no_key_and_auto_language_are_omitted_and_empty_text_is_valid() {
     server.finish().await;
 }
 #[tokio::test]
+async fn http_failure_uses_only_transport_observations_and_status() {
+    let cases = [
+        ("401 Unauthorized", Reason::Authentication, Some(401)),
+        ("503 Unavailable", Reason::Http, Some(503)),
+        ("200 OK", Reason::InvalidResponse, None),
+    ];
+    for (status, reason, http_status) in cases {
+        let server = serve(response(status, b"synthetic-private-body"), Duration::ZERO);
+        let error = http(
+            &config(server.endpoint.clone()),
+            sample(),
+            "",
+            &CancellationToken::new(),
+            Duration::from_secs(2),
+            Duration::from_secs(1),
+        )
+        .await
+        .unwrap_err();
+        let evidence = error.evidence.unwrap();
+        assert_eq!(evidence.source, TraceSource::HttpPlugin);
+        assert_eq!(evidence.stage, Stage::Response);
+        assert_eq!(evidence.reason, reason);
+        assert_eq!(evidence.http_status, http_status);
+        let rendered = format!("{error:?} {}", serde_json::to_string(&evidence).unwrap());
+        for private in [
+            "synthetic-private-body",
+            "synthetic-independent-key",
+            &server.endpoint,
+        ] {
+            assert!(!rendered.contains(private));
+        }
+        server.request();
+        server.finish().await;
+    }
+}
+
+#[tokio::test]
 async fn malformed_oversize_failure_and_redirect_are_bounded() {
     for bytes in [
         response("200 OK", b"[]"),
@@ -436,7 +473,7 @@ async fn malformed_oversize_failure_and_redirect_are_bounded() {
     ] {
         let server = serve(bytes, Duration::ZERO);
         let error = http(&config(server.endpoint.clone()), sample(), "", &CancellationToken::new(), Duration::from_secs(2), Duration::from_secs(1)).await.unwrap_err();
-        assert!(!error.contains("synthetic-independent-key"));
+        assert!(!error.message.contains("synthetic-independent-key"));
         server.request();
         server.finish().await;
     }
@@ -457,7 +494,7 @@ async fn redirect_status_is_not_followed() {
     )
     .await
     .unwrap_err();
-    assert!(error.contains("HTTP 302"), "{error}");
+    assert!(error.message.contains("HTTP 302"), "{error}");
     server.request();
     server.finish().await;
 }
@@ -499,7 +536,7 @@ async fn undeclared_response_size_accepts_exact_limit_and_rejects_one_more_byte(
         if size == MAX_RESPONSE {
             assert_eq!(result.unwrap(), text);
         } else {
-            assert_eq!(result.unwrap_err(), "转写响应超过大小限制。");
+            assert_eq!(result.unwrap_err().message, "转写响应超过大小限制。");
         }
         eprintln!("undeclared response: {size} body bytes, {sent} wire bytes, joined fixture");
     }
@@ -540,8 +577,17 @@ async fn timeout_and_cancel_drop_network_operation() {
         );
         let error = result.unwrap_err();
         assert!(now.elapsed() < Duration::from_secs(1));
+        if !cancel_case {
+            let evidence = error.evidence.unwrap();
+            assert_eq!(
+                (evidence.stage, evidence.reason),
+                (Stage::Request, Reason::Timeout)
+            );
+        }
         assert!(
-            error.contains(if cancel_case { "取消" } else { "超时" }),
+            error
+                .message
+                .contains(if cancel_case { "取消" } else { "超时" }),
             "{error}"
         );
         server.request();
@@ -567,6 +613,7 @@ async fn fixture_cleanup_handles_no_request_partial_upload_and_assertion_failure
         )
         .await
         .unwrap_err()
+        .message
         .contains("取消")
     );
     drop(server);
@@ -754,7 +801,7 @@ async fn cloud_base_configuration_reaches_production_multipart_with_expanded_lan
             Duration::from_secs(1),
         )
         .await;
-        assert_eq!(result.unwrap_err(), "语言代码无效。");
+        assert_eq!(result.unwrap_err().message, "语言代码无效。");
         assert!(!server.received.load(Ordering::SeqCst));
     }
     drop(server);

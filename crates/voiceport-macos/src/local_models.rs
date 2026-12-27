@@ -548,7 +548,10 @@ fn description(id: &str) -> &'static str {
         }
         CHATGPT => "系统设备端预览；停止后上传至 ChatGPT 完成转写。",
         PARAFORMER => "中英双语边说边出字；停止后在本地完成，无需联网。语言提示不限制双语识别。",
-        WHISPER | WHISPER_TURBO => {
+        WHISPER => {
+            "长听写在录音中分段识别，停止后一次出字；支持自动检测或选择受支持语言，无实时预览；无需联网。"
+        }
+        WHISPER_TURBO => {
             "停止后在本地分段转写；支持自动检测或选择受支持语言，无实时预览；无需联网。"
         }
         SENSEVOICE => {
