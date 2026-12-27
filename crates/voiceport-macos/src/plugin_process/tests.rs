@@ -10,6 +10,8 @@ pub(super) struct Timing {
     pub(super) write_blocked: Option<u128>,
     pub(super) request_complete: Option<u128>,
     pub(super) first_stdout: Option<u128>,
+    pub(super) stdout_bytes: usize,
+    pub(super) waits_after_stdout: usize,
     pub(super) first_stderr: Option<u128>,
     pub(super) stdout_eof: Option<u128>,
     pub(super) stderr_eof: Option<u128>,
@@ -29,6 +31,24 @@ pub(super) fn mark(start: Instant, field: impl FnOnce(&mut Timing) -> &mut Optio
     TIMING.with_borrow_mut(|slot| {
         if let Some(timing) = slot {
             field(timing).get_or_insert_with(|| start.elapsed().as_millis());
+        }
+    });
+}
+
+pub(super) fn record_stdout(bytes: usize) {
+    TIMING.with_borrow_mut(|slot| {
+        if let Some(timing) = slot {
+            timing.stdout_bytes += bytes;
+        }
+    });
+}
+
+pub(super) fn record_wait(previous_size: usize) {
+    TIMING.with_borrow_mut(|slot| {
+        if let Some(timing) = slot
+            && timing.stdout_bytes > previous_size
+        {
+            timing.waits_after_stdout += 1;
         }
     });
 }
@@ -268,6 +288,11 @@ fn errors_and_output_limits_do_not_leak_stderr() {
             error.message.contains(expected) && error.cleanup.is_none(),
             "expected={expected} category={category} elapsed_ms={timing:?}"
         );
+        if expected == "stdout 或 JSONL 行超过大小限制" {
+            assert!(timing.stdout_bytes > MAX_RESPONSE, "{timing:?}");
+            assert_eq!(timing.waits_after_stdout, 0, "{timing:?}");
+            assert!(timing.parse.is_none());
+        }
         assert!(!error.message.contains("synthetic-secret"));
     }
 }
