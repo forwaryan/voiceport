@@ -113,6 +113,7 @@ These actions use the eligible result still visible in the App, with a fallback 
 - `microphone status` shows `permission`, `preferred_uid`, and nullable `active_route`, distinct from the preference. `microphone test-start --confirm` requires explicit approval and an existing microphone grant. It returns `data.test.operation` for the ten-second RAM-only measurement. `data.test.running` identifies active CLI work and `data.test.device_in_test` includes any App level test. `microphone test-stop OPERATION` addresses only the matching accepted CLI test.
 - `data.test.detail` belongs to `data.test.operation` and is `null` when that operation's status is unavailable. `data.test.trace_id` and `observed_trace_id` identify the corresponding operation trace. `data.test.observed_operation` identifies the last GUI or CLI level test, with its `observed_detail`, `startup_revalidated`, and nullable `fault` (`stage`, `reason`). The revalidation result remains available after the observed test ends. Use `microphone status` to sample these observations without starting or stopping the test.
 - `microphone open` opens the same native settings and level meter. Level testing uses microphone samples solely to measure input and performs no transcription, persistence, or upload.
+- `trace_write_failed` and `observed_trace_write_failed` follow those IDs respectively. A value of `true` indicates a missing journal or a failed write. Both the ID and flag are `null` when that operation is no longer available.
 
 ## Local models
 
