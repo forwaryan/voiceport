@@ -675,7 +675,12 @@ pub(super) fn assert_layout(delegate: &Delegate, page: &NSView) -> Retained<NSSc
     assert_eq!(identifier(source_link), "voiceport.settings.source.open");
     let panel = iv.fallback_panel.get().unwrap();
     let fallback = &panel.popup;
-    let section = fallback.superview().unwrap();
+    let section = sections
+        .iter()
+        .find(|view| identifier(view) == "voiceport.settings.sources")
+        .unwrap();
+    assert!(fallback.isDescendantOf(&section));
+    assert!(panel.summary.isDescendantOf(&section));
     assert_eq!(
         panel.summary.frame().max().x,
         section.bounds().max().x - 16.
