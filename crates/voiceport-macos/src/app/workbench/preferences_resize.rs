@@ -8,12 +8,13 @@ define_class!(
     struct FocusOnResize;
 
     impl FocusOnResize {
-        #[unsafe(method(resizeSubviewsWithOldSize:))]
-        fn resize_subviews(&self, old_size: NSSize) {
-            let _: () = unsafe { msg_send![super(self), resizeSubviewsWithOldSize: old_size] };
+        #[unsafe(method(resizeWithOldSuperviewSize:))]
+        fn resize_with_superview(&self, old_size: NSSize) {
+            let _: () = unsafe { msg_send![super(self), resizeWithOldSuperviewSize: old_size] };
             if let Some(window) = self.window() {
                 let sidebar = window.initialFirstResponder().unwrap();
-                window.makeFirstResponder(Some(&sidebar));
+                let accepted = window.makeFirstResponder(Some(&sidebar));
+                println!("preferences_resize: child autoresize, sidebar accepted={accepted}");
             }
         }
     }
