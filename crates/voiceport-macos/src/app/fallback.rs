@@ -4,7 +4,10 @@ use crate::{
     local_models,
     model_library::ALL_MODELS,
 };
+use std::time::{Duration, Instant};
 use voiceport_core::language;
+
+const GGUF_INTERVAL: Duration = Duration::from_secs(2);
 
 fn key() -> &'static NSString {
     ns_string!("dictationFallbackModelsV1")
@@ -36,6 +39,8 @@ struct Snapshot {
     language: String,
     checking: bool,
     failed: bool,
+    gguf: Vec<(&'static str, Status)>,
+    next_check: Instant,
 }
 
 impl Snapshot {
@@ -48,7 +53,31 @@ impl Snapshot {
             && self.failed == c.catalog_refresh_failed()
     }
 
-    fn new(c: &Controller) -> Self {
+    fn gguf_status(c: &Controller) -> Vec<(&'static str, Status)> {
+        ALL_MODELS
+            .iter()
+            .filter(|model| model.kind.gguf())
+            .map(|model| {
+                (
+                    model.id,
+                    Policy::status(&c.catalog, model.id, &c.source_id, &c.language),
+                )
+            })
+            .collect()
+    }
+
+    fn needs_refresh(&mut self, c: &Controller, now: Instant) -> bool {
+        if !self.matches(c) {
+            return true;
+        }
+        if self.checking || self.failed || now < self.next_check {
+            return false;
+        }
+        self.next_check = now + GGUF_INTERVAL;
+        self.gguf != Self::gguf_status(c)
+    }
+
+    fn new(c: &Controller, now: Instant) -> Self {
         Self {
             order: c.fallback.clone(),
             revision: c.catalog_revision,
@@ -56,6 +85,12 @@ impl Snapshot {
             language: c.language.clone(),
             checking: c.discovering(),
             failed: c.catalog_refresh_failed(),
+            gguf: if c.discovering() || c.catalog_refresh_failed() {
+                Vec::new()
+            } else {
+                Self::gguf_status(c)
+            },
+            next_check: now + GGUF_INTERVAL,
         }
     }
 }
@@ -81,13 +116,14 @@ impl Panel {
 
     fn refresh(&self, c: &Controller, idle: bool) {
         let enabled = idle && !c.discovering() && !c.catalog_refresh_failed();
-        if !self
+        let now = Instant::now();
+        let refresh = self
             .snapshot
-            .borrow()
-            .as_ref()
-            .is_some_and(|s| s.matches(c))
-        {
-            let snapshot = Snapshot::new(c);
+            .borrow_mut()
+            .as_mut()
+            .is_none_or(|s| s.needs_refresh(c, now));
+        if refresh {
+            let snapshot = Snapshot::new(c, now);
             let selected = self.selected();
             let order = c.fallback.order();
             let active = if snapshot.checking || snapshot.failed {
@@ -242,7 +278,9 @@ impl Delegate {
     }
 
     pub(super) fn refresh_fallback_panel(&self, c: &Controller, idle: bool) {
-        if let Some(panel) = self.ivars().fallback_panel.get() {
+        if let Some(panel) = self.ivars().fallback_panel.get()
+            && !panel.popup.isHiddenOrHasHiddenAncestor()
+        {
             panel.refresh(c, idle);
         }
     }
@@ -313,4 +351,33 @@ fn backup_order_round_trips_through_controller_preferences() {
     let c = Delegate::load_controller_preferences(defaults);
     assert!(c.fallback.order().is_empty());
     assert_eq!(c.source_id, CHATGPT);
+}
+
+#[cfg(all(test, debug_assertions, target_arch = "aarch64"))]
+#[test]
+fn gguf_disappearance_invalidates_the_preview_without_a_catalog_revision() {
+    let fixture = crate::local_runtime::gguf::fixture::Fixture::new();
+    let mut c = Controller::new();
+    let entry = fixture.entry();
+    let id = entry.id.clone();
+    c.catalog.entries.push(entry);
+    c.fallback = Policy::load(&serde_json::to_string(&[&id]).unwrap()).unwrap();
+    let start = Instant::now();
+    let mut snapshot = Snapshot::new(&c, start);
+    assert_eq!(
+        c.fallback.candidates(&c.catalog, &c.source_id, &c.language),
+        [id.as_str()]
+    );
+    let moved = fixture.root.path().join("moved");
+    std::fs::rename(&fixture.model.encoder, &moved).unwrap();
+    assert!(!snapshot.needs_refresh(&c, start + Duration::from_millis(100)));
+    assert!(snapshot.needs_refresh(&c, start + GGUF_INTERVAL));
+    let mut snapshot = Snapshot::new(&c, start + GGUF_INTERVAL);
+    assert!(
+        c.fallback
+            .candidates(&c.catalog, &c.source_id, &c.language)
+            .is_empty()
+    );
+    assert_eq!(c.fallback.order(), [id]);
+    assert!(!snapshot.needs_refresh(&c, start + GGUF_INTERVAL * 2));
 }
