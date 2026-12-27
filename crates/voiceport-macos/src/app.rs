@@ -28,6 +28,7 @@ mod control_probes;
 mod diagnostics;
 mod dictation_page;
 mod dictation_workflows;
+mod fallback;
 mod file_transcription;
 mod interrupted_dictation;
 #[cfg(debug_assertions)]
@@ -137,6 +138,7 @@ struct Ivars {
     language_feedback: OnceCell<Retained<NSTextField>>,
     legacy_language_invalid: Cell<bool>,
     source_current: OnceCell<Retained<NSTextField>>,
+    fallback_panel: OnceCell<fallback::Panel>,
     preference_source_labels: RefCell<source_page::SourceLabels>,
     open_sources: OnceCell<Retained<NSButton>>,
     manage_models: OnceCell<Retained<NSButton>>,
@@ -525,6 +527,14 @@ define_class!(
         fn microphone_settings_action(&self, _sender: Option<&AnyObject>) {
             self.show_workbench_page(workbench::Page::Device);
         }
+        #[unsafe(method(selectFallbackModel:))]
+        fn select_fallback_model(&self, _sender: Option<&AnyObject>) { self.refresh(); }
+        #[unsafe(method(toggleFallbackModel:))]
+        fn toggle_fallback_model(&self, _sender: Option<&AnyObject>) { self.edit_fallback(None); }
+        #[unsafe(method(moveFallbackUp:))]
+        fn move_fallback_up(&self, _sender: Option<&AnyObject>) { self.edit_fallback(Some(crate::fallback::Edit::Up)); }
+        #[unsafe(method(moveFallbackDown:))]
+        fn move_fallback_down(&self, _sender: Option<&AnyObject>) { self.edit_fallback(Some(crate::fallback::Edit::Down)); }
         #[unsafe(method(manageModels:))]
         fn manage_models_action(&self, _sender: Option<&AnyObject>) {
             let existing = self.ivars().model_manager.borrow().clone();
@@ -949,6 +959,7 @@ impl Delegate {
             .map(|s| s.to_string())
             .unwrap_or_else(|| crate::local_models::CHATGPT.into());
         dictation_workflows::load(&mut controller, defaults);
+        fallback::load(&mut controller, defaults);
         controller
     }
 
@@ -1200,6 +1211,7 @@ impl Delegate {
         self.build_settings_page(&settings);
         let iv = self.ivars();
         let slots = iv.settings_input_slots.get().expect("settings input slots");
+        let fallback = iv.fallback_panel.get().expect("fallback panel");
         let self_check = slots.self_check.subviews().firstObject().unwrap();
         let input_device = slots.input_device.subviews().firstObject().unwrap();
         shell.mount(
@@ -1222,6 +1234,10 @@ impl Delegate {
                 iv.app_rules_settings.get().unwrap(),
                 iv.open_sources.get().unwrap(),
                 iv.manage_models.get().unwrap(),
+                &fallback.popup,
+                &fallback.toggle,
+                &fallback.up,
+                &fallback.down,
             ],
         );
         let history = iv
@@ -1376,6 +1392,7 @@ impl Delegate {
             button.setEnabled((idle && !c.discovering()) || self.ivars().managing_models.get());
         }
         self.refresh_source_preference(c);
+        self.refresh_fallback_panel(c, idle);
         if let Some(page) = self.ivars().dictation_result.get() {
             let release_notice = c.audio_release_notice();
             let capture_stage = c.capture_stage();

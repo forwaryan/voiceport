@@ -95,7 +95,7 @@ impl Delegate {
                 Self::build_output_preferences,
             ),
             (
-                106.,
+                216.,
                 "来源与模型",
                 ns_string!("voiceport.settings.sources"),
                 Self::build_source_preferences,
@@ -510,7 +510,7 @@ impl Delegate {
         let current = self.label(
             section,
             "当前来源：正在读取…",
-            rect(16., 42., width - 32., 22.),
+            rect(16., 152., width - 32., 22.),
             13.,
         );
         current.setAutoresizingMask(Resize::ViewWidthSizable);
@@ -521,12 +521,20 @@ impl Delegate {
         if let Some(c) = self.ivars().controller.borrow().as_ref() {
             self.refresh_source_preference(c);
         }
-        let sources = self.button(section, "打开转写来源…", sel!(showSources:), 16., 8., 132.);
+        let sources = self.button(
+            section,
+            "打开转写来源…",
+            sel!(showSources:),
+            16.,
+            118.,
+            132.,
+        );
         sources.setAccessibilityIdentifier(Some(ns_string!("voiceport.settings.source.open")));
         let _ = self.ivars().open_sources.set(sources);
-        let models = self.button(section, "语音模型…", sel!(manageModels:), 154., 8., 100.);
+        let models = self.button(section, "语音模型…", sel!(manageModels:), 154., 118., 100.);
         models.setAccessibilityIdentifier(Some(ns_string!("voiceport.models.open")));
         let _ = self.ivars().manage_models.set(models);
+        self.build_fallback_panel(section);
     }
 
     pub(super) fn refresh_source_preference(&self, c: &Controller) {
@@ -665,6 +673,9 @@ pub(super) fn assert_layout(delegate: &Delegate, page: &NSView) -> Retained<NSSc
     let source_link = iv.open_sources.get().unwrap();
     assert_eq!(source_link.action(), Some(sel!(showSources:)));
     assert_eq!(identifier(source_link), "voiceport.settings.source.open");
+    let fallback = &iv.fallback_panel.get().unwrap().popup;
+    assert_eq!(identifier(fallback), "voiceport.settings.fallback.models");
+    assert_eq!(fallback.action(), Some(sel!(selectFallbackModel:)));
     let slots = iv.settings_input_slots.get().unwrap();
     assert_row_spacing(&[
         iv.prepare_permissions.get().unwrap(),
