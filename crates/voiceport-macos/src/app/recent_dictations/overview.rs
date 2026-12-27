@@ -779,7 +779,16 @@ impl Page {
                 .runModal();
             return;
         };
-        let Some(image) = NSImage::initWithData(NSImage::alloc(), &data) else {
+        let Some(image) =
+            NSImage::initWithData(NSImage::alloc(), &data).filter(|image| image.isValid())
+        else {
+            owner
+                .workflow_alert(
+                    "无法预览图片",
+                    "图片解码失败，请重新打开分享预览。",
+                    &["关闭"],
+                )
+                .runModal();
             return;
         };
         let preview =
