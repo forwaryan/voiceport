@@ -82,7 +82,11 @@ impl Control {
             sample,
             result: None,
         });
-        Response::ok(json!({"operation":id,"state":phase(c.state.phase),"delivery":"none"}))
+        let mut data = json!({"operation":id,"state":phase(c.state.phase),"delivery":"none"});
+        if !sample && let Some(capture) = c.audio_capture_status() {
+            data["capture_attempt"] = json!(capture.attempt);
+        }
+        Response::ok(data)
     }
 }
 struct Operation {
@@ -209,6 +213,10 @@ impl Operation {
                     ),
             );
             response.data = json!({"operation":self.id,"state":"failed","retry_available":self.retry_available(c),"fragment_available":self.fragment_plan(c).is_some(),"incomplete":c.fragment_generation(self.generation),"delivery":"none"});
+            if let Some(failure) = c.transcription_failure(self.generation) {
+                response.data["transcription_failure"] = json!(failure);
+                response.data["trace_id"] = json!(c.trace_id(self.generation));
+            }
             if let Some(capture) = capture {
                 // Only store immutable fault details on the result. Live lane
                 // ownership may change after settlement; consult `status`.
@@ -1384,6 +1392,7 @@ mod operation_tests {
                     c.state.phase,
                 );
                 assert!(response.data.get("operation").is_none());
+                assert!(response.data.get("capture_attempt").is_none());
                 assert!(response.data.get("text").is_none());
                 if previous_operation {
                     let old = control.operation.as_ref().unwrap();
@@ -1411,6 +1420,11 @@ mod operation_tests {
             let failure = op.result(c);
             assert_eq!(failure.error.unwrap().code, "plugin_error");
             assert_eq!(failure.data["retry_available"], true);
+            assert_eq!(failure.data["trace_id"], json!(c.trace_id(generation)));
+            assert_eq!(
+                failure.data["transcription_failure"],
+                json!({"source":"on_device", "stage":"recognition", "reason":"local"})
+            );
             assert!(
                 !serde_json::to_string(&failure.data)
                     .unwrap()

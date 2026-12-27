@@ -24,6 +24,7 @@ fn dictation_history_keeps_latest_stage_and_fixed_reason() {
     trace.record(Event::Transcription {
         state: TranscriptionState::Completed,
         reason: None,
+        failure: None,
         duration_ms: Some(12),
     });
     trace.record(Event::ResultReady {

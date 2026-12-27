@@ -37,6 +37,31 @@ fn dictation_trace_exports_typed_records_without_a_running_app() {
     let socket = scope.path().join("control.sock");
     let trace = Trace::new(8, Some(Journal::for_socket(&socket)));
     trace.trigger(Origin::Shortcut, true);
+    use voiceport_control::trace::{
+        TranscriptionFailure, TranscriptionReason, TranscriptionSource, TranscriptionStage,
+    };
+    use voiceport_control::{DictationBlockReason, TranscriptionState};
+    let failed = Trace::new(7, Some(Journal::for_socket(&socket)));
+    failed.record(Event::Transcription {
+        state: TranscriptionState::Failed,
+        reason: Some(DictationBlockReason::TranscriptionFailed),
+        failure: Some(TranscriptionFailure {
+            source: TranscriptionSource::HttpPlugin,
+            stage: TranscriptionStage::Response,
+            reason: TranscriptionReason::Http,
+            http_status: Some(503),
+        }),
+        duration_ms: Some(5015),
+    });
+    let failed_id = failed.id().to_string();
+    drop(failed);
+    let result = query(&socket, &failed_id, 0);
+    assert_eq!(
+        result["data"]["events"][0]["failure"],
+        serde_json::json!({
+            "source": "http_plugin", "stage": "response", "reason": "http", "http_status": 503
+        })
+    );
     trace.record(Event::Delivery {
         observation: DeliveryObservation {
             receipt: DeliveryReceipt {
@@ -66,7 +91,7 @@ fn dictation_trace_exports_typed_records_without_a_running_app() {
     assert!(!trace.write_failed());
     let journal = Journal::for_socket(&socket);
     let persisted = fs::read_to_string(journal.current_path()).unwrap();
-    assert_eq!(persisted.lines().count(), 2);
+    assert_eq!(persisted.lines().count(), 3);
     for line in persisted.lines() {
         let _: voiceport_control::trace::Record = serde_json::from_str(line).unwrap();
     }
