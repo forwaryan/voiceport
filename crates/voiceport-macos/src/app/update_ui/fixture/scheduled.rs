@@ -72,7 +72,10 @@ pub(super) fn verify(mtm: MainThreadMarker) {
     pending.send(Ok(release(NEWER, true))).unwrap();
     owner.wait_for_fixture_update(UpdateViewPhase::Available);
     owner.prepare_context_menu();
-    assert_eq!(prompt.title().to_string(), "发现新版 v9000.1.0 · 下载并重启");
+    assert_eq!(
+        prompt.title().to_string(),
+        "发现新版 v9000.1.0 · 下载并重启"
+    );
     assert!(prompt.isEnabled() && !prompt.isHidden());
     assert!(downloads.try_recv().is_err());
 
