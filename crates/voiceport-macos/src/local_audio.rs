@@ -193,9 +193,11 @@ impl Transcript {
         self.committed = self.current(text);
     }
 }
+pub(crate) const OFFLINE_SEGMENT_SAMPLES: usize = 30 * RATE;
+
 pub fn quiet_split(samples: &[f32]) -> usize {
-    let limit = (30 * RATE).min(samples.len());
-    if limit < 30 * RATE {
+    let limit = OFFLINE_SEGMENT_SAMPLES.min(samples.len());
+    if limit < OFFLINE_SEGMENT_SAMPLES {
         return limit;
     }
     let window = RATE / 10;

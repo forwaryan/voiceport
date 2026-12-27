@@ -44,6 +44,59 @@ pub(super) fn capture(panel: &QuickPanel, window: &NSWindow, dir: &Path, file: &
     visual::capture_view(window, &panel.scroll, &dir.join(file))
 }
 
+pub(in crate::app) fn verify_preferences_shortcut(mtm: MainThreadMarker) {
+    use workbench::Page;
+
+    let app = NSApplication::sharedApplication(mtm);
+    let previous_policy = app.activationPolicy();
+    app.setActivationPolicy(NSApplicationActivationPolicy::Prohibited);
+    assert_eq!(
+        app.activationPolicy(),
+        NSApplicationActivationPolicy::Prohibited
+    );
+
+    let owner = Delegate::new(mtm);
+    let menu = owner.application_menu(test_build::application_name());
+    let settings = menu.itemWithTitle(ns_string!("设置…")).unwrap();
+    assert_eq!(settings.action(), Some(sel!(showPreferences:)));
+    owner.build_context_menu();
+    let context = owner.ivars().context_menu.get().unwrap();
+    let open = context
+        .itemWithTitle(ns_string!("打开结果与设置…"))
+        .unwrap();
+    assert_eq!(open.action(), Some(sel!(showWindow:)));
+    let panel = owner.build_quick_panel();
+    assert_eq!(panel.open.action(), Some(sel!(showWindow:)));
+    let window = owner.prepare_workbench(None);
+    let shell = owner.ivars().workbench.get().unwrap();
+    let comma = NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
+        NSEventType::KeyDown, NSPoint::ZERO, NSEventModifierFlags::Command, 1., window.windowNumber(), None,
+        ns_string!(","), ns_string!(","), false, 43,
+    ).unwrap();
+
+    for page in [
+        Page::Result,
+        Page::History,
+        Page::Overview,
+        Page::Files,
+        Page::Sources,
+        Page::Device,
+        Page::Settings,
+        Page::Updates,
+        Page::Diagnostics,
+    ] {
+        shell.select(page);
+        context.performActionForItemAtIndex(context.indexOfItem(&open));
+        assert_eq!(shell.selected_page(), Some(page));
+        unsafe { panel.open.performClick(None) };
+        assert_eq!(shell.selected_page(), Some(page));
+        assert!(menu.performKeyEquivalent(&comma));
+        assert_eq!(shell.selected_page(), Some(Page::Settings), "from {page:?}");
+    }
+    assert!(!window.isVisible());
+    app.setActivationPolicy(previous_policy);
+}
+
 pub(in crate::app) fn run(
     mtm: MainThreadMarker,
     output: &Path,
@@ -207,10 +260,11 @@ pub(in crate::app) fn run(
     for index in 0..40 {
         let mut entry = template.clone();
         entry.id = format!("fixture-{index}");
-        entry.title = if index == 39 {
-            long.clone()
-        } else {
-            format!("来源 {index:02}")
+        entry.title = match index {
+            0 => "Café".into(),
+            1 | 2 => "Cafe\u{301}".into(),
+            39 => long.clone(),
+            _ => format!("来源 {index:02}"),
         };
         if index == 1 {
             entry.source = Err("找不到合成目录中的模型文件".into());
@@ -279,9 +333,25 @@ pub(in crate::app) fn run(
     let long_menu = SourceMenu::new(&panel, &d, &c);
     let items = long_menu.menu.itemArray().to_vec();
     assert_eq!(items.len(), 41);
-    assert_eq!(items[0].state(), status_overlay::checked(true));
+    for (index, item) in items.iter().enumerate() {
+        assert_eq!(item.state(), status_overlay::checked(index == 0));
+    }
+    assert_eq!(items[0].title().to_string(), long);
+    assert_eq!(
+        items[40].title().to_string(),
+        format!("{long} · fixture-39")
+    );
+    assert_eq!(items[1].title().to_string(), "Café");
+    assert_eq!(
+        items[2].title().to_string(),
+        "Cafe\u{301} · fixture-1 · 找不到合成目录中的模型文件"
+    );
     assert!(!items[2].isEnabled());
-    assert_eq!(items[40].title().to_string(), long);
+    assert_eq!(items[3].title().to_string(), "Cafe\u{301} · fixture-2");
+    long_menu.choose(&items[2]);
+    assert!(long_menu.chosen.take().is_none());
+    long_menu.choose(&items[3]);
+    assert_eq!(long_menu.chosen.take().as_deref(), Some("fixture-2"));
     long_menu.choose(&items[40]);
     assert_eq!(long_menu.chosen.take().as_deref(), Some("fixture-39"));
     let (_, start) = primary(&panel);
@@ -320,6 +390,10 @@ pub(in crate::app) fn run(
     let items = updated.menu.itemArray().to_vec();
     assert_eq!(items.len(), 40);
     assert_eq!(items[3].title().to_string(), "合成来源更新");
+    updated.choose(&long_menu.menu.itemArray().objectAtIndex(40));
+    assert!(updated.chosen.take().is_none());
+    updated.choose(&items[39]);
+    assert_eq!(updated.chosen.take().as_deref(), Some("fixture-39"));
     assert_eq!(
         window.firstResponder().as_deref(),
         Some(&****panel.disclosure)

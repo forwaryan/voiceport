@@ -75,6 +75,7 @@ pub fn isolated_shortcut_regression(mtm: MainThreadMarker) {
         microphone::fixture::native(mtm);
         dictation_workflows::isolated_dictionary_preview(mtm);
         menu_surface::isolated_recovery_regression(mtm);
+        quick_panel::fixture::verify_preferences_shortcut(mtm);
     }
 }
 
@@ -902,8 +903,15 @@ impl Delegate {
 
         let main_menu = NSMenu::new(mtm);
         let application_item = NSMenuItem::new(mtm);
+        application_item.setSubmenu(Some(&self.application_menu(name)));
+        main_menu.addItem(&application_item);
+        NSApplication::sharedApplication(mtm).setMainMenu(Some(&main_menu));
+    }
+
+    fn application_menu(&self, name: &str) -> Retained<NSMenu> {
+        let mtm = self.mtm();
         let application_menu = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str(name));
-        application_menu.addItem(&self.menu_item("结果与设置…", sel!(showWindow:), ","));
+        application_menu.addItem(&self.menu_item("设置…", sel!(showPreferences:), ","));
         application_menu.addItem(&self.menu_item(
             "转写音频文件…",
             sel!(chooseFileTranscription:),
@@ -911,9 +919,7 @@ impl Delegate {
         ));
         application_menu.addItem(&NSMenuItem::separatorItem(mtm));
         application_menu.addItem(&self.menu_item(&format!("退出 {name}"), sel!(terminate:), "q"));
-        application_item.setSubmenu(Some(&application_menu));
-        main_menu.addItem(&application_item);
-        NSApplication::sharedApplication(mtm).setMainMenu(Some(&main_menu));
+        application_menu
     }
     fn update_status_icon(&self, button: &NSStatusBarButton, appearance: StatusAppearance) {
         if self.ivars().status_appearance.get() == Some(appearance) {

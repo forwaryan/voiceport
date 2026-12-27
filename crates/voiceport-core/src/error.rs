@@ -35,7 +35,9 @@ impl fmt::Display for Error {
             }
             Self::AudioTooLarge => "录音超过 20 MB，请缩短录音后重试。",
             Self::InvalidLanguage => "语言请留空自动识别，或使用 zh、en、zh-CN 等语言代码。",
-            Self::Service(401) => "登录已失效（401）。请在 Codex 中重新登录后重试。",
+            Self::Service(401) => {
+                "转写服务未通过认证（HTTP 401）。请检查 Codex 登录状态，必要时重新登录。"
+            }
             Self::Service(403) => "账号或服务拒绝了转写（403），请确认账号有权使用听写。",
             Self::Service(429) => "转写暂时受限（429）。请稍后手动重试；当前接口用量规则未知。",
             Self::Service(status) => {
