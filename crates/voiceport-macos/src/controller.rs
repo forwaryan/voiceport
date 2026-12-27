@@ -1341,6 +1341,7 @@ impl Controller {
                 TraceEvent::Transcription {
                     state: transcription,
                     reason,
+                    failure: None,
                     duration_ms: millis(self.gui_diagnostics.timings.transcription),
                 },
             );
