@@ -57,7 +57,23 @@ define_class!(
                         entry.failed.then(NSColor::systemRedColor),
                         false,
                     ),
-                    _ => (target_label(entry.target), None, false),
+                    _ => (
+                        entry.transcription_failure.map_or_else(
+                            || target_label(entry.target),
+                            |failure| {
+                                use voiceport_control::trace::TranscriptionSource::*;
+                                match failure.source {
+                                    Chatgpt => "ChatGPT",
+                                    HttpPlugin => "HTTP 插件",
+                                    JsonlPlugin => "外部程序",
+                                    OnDevice => "本机模型",
+                                }
+                                .into()
+                            },
+                        ),
+                        None,
+                        false,
+                    ),
                 };
                 let cell = NSTableCellView::initWithFrame(
                     NSTableCellView::alloc(self.mtm()),
@@ -782,10 +798,42 @@ fn stage_label(entry: &Entry) -> String {
         "finished" => "结束",
         _ => entry.stage,
     };
+    if let Some(failure) = entry.transcription_failure {
+        use voiceport_control::trace::TranscriptionStage::*;
+        let phase = match failure.stage {
+            Dispatch => "派发",
+            Preparation => "准备",
+            Authentication => "认证",
+            Connect => "连接",
+            Request => "请求",
+            Response => "响应",
+            Recognition => "识别",
+            Plugin => "插件",
+            Cleanup => "清理",
+        };
+        return format!("听写 · 转写{phase}");
+    }
     format!("{kind} · {stage}")
 }
 
 fn result_label(entry: &Entry) -> String {
+    if let Some(failure) = entry.transcription_failure {
+        use voiceport_control::trace::TranscriptionReason::*;
+        let reason = match failure.reason {
+            Connection => "网络连接失败",
+            Timeout => "超时",
+            Transport => "通信中断",
+            Http => "服务错误",
+            Authentication => "认证或权限失败",
+            InvalidResponse => "响应无效",
+            Local => "本机处理失败",
+            Unknown => "原因未明",
+        };
+        return match failure.http_status {
+            Some(status) => format!("{reason} · HTTP {status}"),
+            None => reason.into(),
+        };
+    }
     let outcome = match entry.outcome {
         "completed" => "完成",
         "failed" => "失败",
@@ -1451,6 +1499,7 @@ pub(in crate::app) fn isolated_regression(mtm: MainThreadMarker) {
         failed,
         reason: failed.then_some("first_frame"),
         target: None,
+        transcription_failure: None,
     };
     let (a, b, c, d) = (
         entry(1, 300, false),
@@ -1653,7 +1702,31 @@ mod tests {
             failed,
             reason: failed.then_some("network"),
             target: None,
+            transcription_failure: None,
         }
+    }
+
+    #[test]
+    fn retained_transcription_failure_displays_the_observation() {
+        use voiceport_control::trace::{
+            TranscriptionFailure, TranscriptionReason, TranscriptionSource, TranscriptionStage,
+        };
+        let mut row = sample_entry(
+            "dictation",
+            "dictation",
+            "recovery_available",
+            "retained",
+            true,
+            None,
+        );
+        row.transcription_failure = Some(TranscriptionFailure {
+            source: TranscriptionSource::HttpPlugin,
+            stage: TranscriptionStage::Response,
+            reason: TranscriptionReason::Authentication,
+            http_status: Some(403),
+        });
+        assert_eq!(stage_label(&row), "听写 · 转写响应");
+        assert_eq!(result_label(&row), "认证或权限失败 · HTTP 403");
     }
 
     #[test]
@@ -1708,6 +1781,7 @@ mod tests {
             failed,
             reason,
             target: None,
+            transcription_failure: None,
         }
     }
 

@@ -1,7 +1,9 @@
 //! Bind each trace to the generation which owns the evidence. GUI results and
 //! workers keep their identity when a new attempt starts.
 use std::collections::VecDeque;
-use voiceport_control::trace::{DeliveryObservation, Event, Journal, Origin, Trace};
+use voiceport_control::trace::{
+    DeliveryObservation, Event, Journal, Origin, Trace, TranscriptionFailure,
+};
 
 const RECENT_ATTEMPTS: usize = 256;
 
@@ -14,6 +16,7 @@ pub(super) struct GuiTraces {
 struct Attempt {
     trace: Trace,
     delivery: Option<(DeliveryObservation, bool)>,
+    transcription_failure: Option<TranscriptionFailure>,
 }
 
 impl GuiTraces {
@@ -37,13 +40,14 @@ impl GuiTraces {
         }
     }
 
-    fn add(&mut self, trace: Trace) {
+    pub(super) fn add(&mut self, trace: Trace) {
         if self.attempts.len() == RECENT_ATTEMPTS {
             self.attempts.pop_front();
         }
         self.attempts.push_back(Attempt {
             trace,
             delivery: None,
+            transcription_failure: None,
         });
     }
 
@@ -57,6 +61,36 @@ impl GuiTraces {
         if let Some(trace) = self.get(generation) {
             trace.record(event);
         }
+    }
+
+    pub(super) fn record_failure(
+        &mut self,
+        generation: u64,
+        failure: TranscriptionFailure,
+        duration_ms: Option<u64>,
+    ) {
+        if let Some(attempt) = self
+            .attempts
+            .iter_mut()
+            .rev()
+            .find(|attempt| attempt.trace.generation() == generation)
+            && attempt.transcription_failure.is_none()
+        {
+            attempt.transcription_failure = Some(failure);
+            attempt.trace.record(Event::Transcription {
+                state: voiceport_control::TranscriptionState::Failed,
+                reason: Some(voiceport_control::DictationBlockReason::TranscriptionFailed),
+                failure: Some(failure),
+                duration_ms,
+            });
+        }
+    }
+    pub(super) fn failure(&self, generation: u64) -> Option<TranscriptionFailure> {
+        self.attempts
+            .iter()
+            .rev()
+            .find(|attempt| attempt.trace.generation() == generation)?
+            .transcription_failure
     }
 
     pub(super) fn observe_delivery(

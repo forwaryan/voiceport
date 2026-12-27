@@ -333,6 +333,28 @@ async fn empty_malformed_and_empty_text_responses_follow_baseline() {
 }
 
 #[tokio::test]
+async fn detailed_failure_distinguishes_invalid_credentials_from_connection_refusal() {
+    let fixture = Fixture::new();
+    let (listener, endpoint) = listener().await;
+    let client = fixture.client(&endpoint);
+    drop(listener);
+    let cancel = CancellationToken::new();
+    assert_eq!(
+        client
+            .transcribe_detailed(&fixture.audio, None, &cancel)
+            .await,
+        Err(RequestFailure::Connect(Error::Network))
+    );
+    std::fs::write(&fixture.auth, "synthetic-secret").unwrap();
+    assert_eq!(
+        client
+            .transcribe_detailed(&fixture.audio, None, &cancel)
+            .await,
+        Err(RequestFailure::Preparation(Error::InvalidCredentials))
+    );
+}
+
+#[tokio::test]
 async fn network_disconnect_is_redacted_and_does_not_repeat_post() {
     let fixture = Fixture::new();
     let (listener, endpoint) = listener().await;
@@ -349,10 +371,10 @@ async fn network_disconnect_is_redacted_and_does_not_repeat_post() {
     assert_eq!(
         fixture
             .client(&endpoint)
-            .transcribe(&fixture.audio, None, &CancellationToken::new())
+            .transcribe_detailed(&fixture.audio, None, &CancellationToken::new())
             .await
             .unwrap_err(),
-        Error::Network
+        RequestFailure::Request(Error::Network)
     );
     server.await.unwrap();
 }
@@ -376,10 +398,10 @@ async fn reqwest_total_timeout_bounds_waiting_for_headers() {
     .unwrap();
     assert_eq!(
         client
-            .transcribe(&fixture.audio, None, &CancellationToken::new())
+            .transcribe_detailed(&fixture.audio, None, &CancellationToken::new())
             .await
             .unwrap_err(),
-        Error::TimedOut
+        RequestFailure::Request(Error::TimedOut)
     );
     let _ = release.send(());
     server.await.unwrap();
@@ -408,10 +430,10 @@ async fn reqwest_read_timeout_bounds_a_stalled_response_body() {
     .unwrap();
     assert_eq!(
         client
-            .transcribe(&fixture.audio, None, &CancellationToken::new())
+            .transcribe_detailed(&fixture.audio, None, &CancellationToken::new())
             .await
             .unwrap_err(),
-        Error::TimedOut
+        RequestFailure::Response(Error::TimedOut)
     );
     let _ = release.send(());
     server.await.unwrap();

@@ -9,7 +9,7 @@ mod error;
 pub mod language;
 pub mod test_build;
 
-pub use client::TranscriptionClient;
+pub use client::{RequestFailure, TranscriptionClient};
 pub use error::{Error, Result};
 pub use tokio_util::sync::CancellationToken;
 

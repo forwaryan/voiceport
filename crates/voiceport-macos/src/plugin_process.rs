@@ -18,7 +18,11 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use voiceport_core::CancellationToken;
+use voiceport_control::trace::{
+    TranscriptionFailure, TranscriptionReason as Reason, TranscriptionSource as TraceSource,
+    TranscriptionStage as Stage,
+};
+use voiceport_core::{CancellationToken, Error, RequestFailure};
 const MAX_INPUT: usize = 8_000_000;
 const MAX_STDERR: usize = 65_536;
 const CONFIRMATION_BUDGET: Duration = Duration::from_millis(100);
@@ -47,8 +51,99 @@ impl std::fmt::Debug for Custody {
 #[derive(Debug)]
 pub(crate) struct Failure {
     pub message: String,
+    pub evidence: Option<TranscriptionFailure>,
     pub cleanup: Option<Custody>,
 }
+impl Failure {
+    pub(crate) fn classified(
+        message: impl Into<String>,
+        source: TraceSource,
+        stage: Stage,
+        reason: Reason,
+    ) -> Self {
+        Self {
+            message: message.into(),
+            evidence: Some(TranscriptionFailure {
+                source,
+                stage,
+                reason,
+                http_status: None,
+            }),
+            cleanup: None,
+        }
+    }
+
+    pub(crate) fn request(source: TraceSource, failure: RequestFailure) -> Self {
+        let error = failure.error();
+        let stage = match failure {
+            RequestFailure::Preparation(_) => Stage::Preparation,
+            RequestFailure::Connect(_) => Stage::Connect,
+            RequestFailure::Request(_) => Stage::Request,
+            RequestFailure::Response(_) => Stage::Response,
+        };
+        let (reason, message) = match error {
+            Error::Network if stage == Stage::Connect => (
+                Reason::Connection,
+                "转写网络连接失败，请检查网络及代理设置后手动重试。".into(),
+            ),
+            Error::Network if stage == Stage::Preparation => (
+                Reason::Local,
+                "无法准备转写请求，请检查本机网络及代理配置。".into(),
+            ),
+            Error::Network => (
+                Reason::Transport,
+                "转写通信中断，请检查网络和服务状态后手动重试。".into(),
+            ),
+            Error::TimedOut => (
+                Reason::Timeout,
+                "转写请求超时，请检查网络和服务状态后手动重试。".into(),
+            ),
+            Error::SignInRequired | Error::InvalidCredentials | Error::ExpiredCredentials => {
+                return Self::classified(
+                    error.to_string(),
+                    source,
+                    Stage::Authentication,
+                    Reason::Authentication,
+                );
+            }
+            Error::Service(status) => {
+                let auth = matches!(status, 401 | 403);
+                let message = if source == TraceSource::HttpPlugin && auth {
+                    format!("转写服务拒绝访问（HTTP {status}），请检查来源密钥和账号权限。")
+                } else if source == TraceSource::HttpPlugin {
+                    format!("转写服务返回 HTTP {status}，请检查服务状态和来源配置后重试。")
+                } else {
+                    error.to_string()
+                };
+                return Self {
+                    message,
+                    evidence: Some(TranscriptionFailure {
+                        source,
+                        stage,
+                        reason: if auth {
+                            Reason::Authentication
+                        } else {
+                            Reason::Http
+                        },
+                        http_status: Some(status),
+                    }),
+                    cleanup: None,
+                };
+            }
+            Error::InvalidResponse => (Reason::InvalidResponse, error.to_string()),
+            Error::InvalidAudio | Error::AudioTooLarge | Error::InvalidLanguage => {
+                (Reason::Local, error.to_string())
+            }
+            Error::Cancelled | Error::EmptyTranscript => return error.to_string().into(),
+        };
+        Self::classified(message, source, stage, reason)
+    }
+
+    fn plugin(message: impl Into<String>, reason: Reason) -> Self {
+        Self::classified(message, TraceSource::JsonlPlugin, Stage::Plugin, reason)
+    }
+}
+
 impl std::fmt::Display for Failure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.message)?;
@@ -62,6 +157,7 @@ impl From<String> for Failure {
     fn from(message: String) -> Self {
         Self {
             message,
+            evidence: None,
             cleanup: None,
         }
     }
@@ -599,7 +695,10 @@ fn execute_in(
         loop {
             check(cancel)?;
             if started.elapsed() >= timeout {
-                return Err("插件转写超时。".into());
+                return Err(Failure::plugin(
+                    "插件转写超时，请检查插件服务状态后手动重试。",
+                    Reason::Timeout,
+                ));
             }
             if let Some(pipe) = stdin.as_mut() {
                 match pipe.write(&input[written..]) {
@@ -649,7 +748,13 @@ fn execute_in(
                 if written != input.len() {
                     return Err("插件未接收完整请求。".into());
                 }
-                return parse(&output, config, &manifest.id);
+                return parse(&output, config, &manifest.id).map_err(|error| {
+                    if error.evidence.is_some() {
+                        error
+                    } else {
+                        Failure::plugin(error.message, Reason::InvalidResponse)
+                    }
+                });
             }
             std::thread::sleep(Duration::from_millis(5));
         }
@@ -658,24 +763,25 @@ fn execute_in(
     let original = result
         .as_ref()
         .err()
-        .cloned()
+        .map(|error| error.message.clone())
         .unwrap_or_else(|| "插件已响应，但转写尚未完成。".into());
     custody.remember_failure(&original);
     let cleanup = custody.finish_initial();
     drop(guard); // No second attempt after either success or failure.
     if cleanup.is_err() {
-        return Err(Failure {
-            message: original,
-            cleanup: Some(custody.clone()),
-        });
+        let mut failure = result
+            .err()
+            .unwrap_or_else(|| Failure::plugin(original, Reason::Unknown));
+        failure.cleanup = Some(custody.clone());
+        return Err(failure);
     }
-    result.map_err(Failure::from)
+    result
 }
 fn parse(
     bytes: &[u8],
     config: &BTreeMap<String, String>,
     plugin_id: &str,
-) -> Result<String, String> {
+) -> Result<String, Failure> {
     if !bytes.ends_with(b"\n") || bytes[..bytes.len().saturating_sub(1)].contains(&b'\n') {
         return Err("插件须返回恰好一行以换行结束的 final/error JSON。".into());
     }
@@ -741,7 +847,13 @@ fn parse(
                 ) => "QQ 未能完成转写；请检查 QQ 的正常登录、网络及桥接状态。",
                 _ => "插件报告转写失败；请检查服务或适配器配置。",
             };
-            Err(message.into())
+            let reason = match (plugin_id, result.code.as_deref()) {
+                ("qq.smartptt", Some("timeout" | "qq_smartptt_timeout")) => Reason::Timeout,
+                ("qq.smartptt", Some("unauthorized")) => Reason::Authentication,
+                ("qq.smartptt", Some("encoding_failed")) => Reason::Local,
+                _ => Reason::Unknown,
+            };
+            Err(Failure::plugin(message, reason))
         }
         _ => Err("插件必须返回受支持的 final/error 事件。".into()),
     }
