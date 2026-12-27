@@ -6,6 +6,7 @@ mod result_recovery;
 
 pub(in crate::app) fn isolated_regression(mtm: MainThreadMarker) {
     let _application = NSApplication::sharedApplication(mtm);
+    crate::app::recent_dictations::overview::verify(mtm, None);
     for language in [Language::Chinese, Language::English] {
         let (window, workbench) = Workbench::build(mtm, language);
         let sidebar = workbench.sidebar();
@@ -222,6 +223,7 @@ pub(in crate::app) fn isolated_regression(mtm: MainThreadMarker) {
             scroll.reflectScrolledClipView(&clip);
             assert_eq!(scroll.documentVisibleRect().origin.y, bottom);
             assert_visible(controls.open_sources.get().unwrap());
+            assert_visible(&controls.fallback_panel.get().unwrap().popup);
             assert!(scroll.documentVisibleRect().max().y >= doc.bounds().max().y);
         };
         scroll_to_bottom();

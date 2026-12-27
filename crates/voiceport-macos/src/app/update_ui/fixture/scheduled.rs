@@ -72,7 +72,10 @@ pub(super) fn verify(mtm: MainThreadMarker) {
     pending.send(Ok(release(NEWER, true))).unwrap();
     owner.wait_for_fixture_update(UpdateViewPhase::Available);
     owner.prepare_context_menu();
-    assert_eq!(prompt.title().to_string(), "发现新版 v9000.1.0 · 更新");
+    assert_eq!(
+        prompt.title().to_string(),
+        "发现新版 v9000.1.0 · 下载并重启"
+    );
     assert!(prompt.isEnabled() && !prompt.isHidden());
     assert!(downloads.try_recv().is_err());
 
@@ -160,7 +163,10 @@ pub(super) fn verify(mtm: MainThreadMarker) {
     iv.context_menu_visible.set(true);
     menu.performActionForItemAtIndex(menu.indexOfItem(prompt));
     let staged = downloads.recv_timeout(WAIT).unwrap();
-    assert!(owner.update_view_snapshot().auto_install);
+    let downloading = owner.update_view_snapshot();
+    assert_eq!(downloading.phase, UpdateViewPhase::Connecting);
+    assert!(downloading.trace_id.is_some());
+    assert!(downloading.auto_install);
     assert!(prompt.isHidden());
     owner.install_offered_update(prompt);
     assert!(downloads.try_recv().is_err());
@@ -174,7 +180,10 @@ pub(super) fn verify(mtm: MainThreadMarker) {
     assert_eq!(iv.update.borrow().fixture_handoffs, Some(0));
     owner.cancel_auto_install();
     owner.update_tick_at(click_time);
-    assert!(!owner.update_view_snapshot().auto_install);
+    let retained = owner.update_view_snapshot();
+    assert_eq!(retained.phase, UpdateViewPhase::Ready);
+    assert_eq!(retained.trace_id, downloading.trace_id);
+    assert!(!retained.auto_install);
     assert_eq!(iv.update.borrow().fixture_handoffs, Some(0));
     iv.window.get().unwrap().close();
     println!(

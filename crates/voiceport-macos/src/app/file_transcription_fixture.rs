@@ -621,6 +621,7 @@ pub fn isolated_file_transcription_regression(mtm: MainThreadMarker) {
         start_control,
         cancel,
         files,
+        name,
         result,
         text,
         markdown,
@@ -628,6 +629,7 @@ pub fn isolated_file_transcription_regression(mtm: MainThreadMarker) {
         batch_export,
     ] = page.key_views();
     assert!(choose.isDescendantOf(&view) && source.isDescendantOf(&view));
+    assert!(name.isDescendantOf(&view) && name.isHidden());
     assert!(files.isDescendantOf(&view) && files.isHiddenOrHasHiddenAncestor());
     assert!(batch_export.isDescendantOf(&view) && batch_export.isHidden());
     assert!(!page.save_batch.isEnabled());
@@ -722,9 +724,11 @@ pub fn isolated_file_transcription_regression(mtm: MainThreadMarker) {
     assert_eq!(CALLS.load(Ordering::SeqCst), 1);
     assert!(!txt.exists() && !md.exists());
     assert_eq!(
-        page.result_caption.stringValue().to_string(),
-        "synthetic input.wav · 仅在此页显示"
+        page.result_caption.string().to_string(),
+        "synthetic input.wav"
     );
+    assert_eq!(page.result_heading.stringValue().to_string(), "转写结果");
+    assert_eq!(page.result_status.stringValue().to_string(), "仅在此页显示");
     let save = |path: &Path, button: &NSButton| {
         page.fixture.borrow_mut().as_mut().unwrap().save = Some(url(path));
         assert!(unsafe {
@@ -761,19 +765,27 @@ pub fn isolated_file_transcription_regression(mtm: MainThreadMarker) {
     assert_eq!(page.result.string().to_string(), TEXT);
     assert!(page.notice.stringValue().to_string().contains("无法保存"));
 
-    let next_input = folder.path().join("next synthetic.wav");
+    let next_name = format!("{}-next.wav", "shared-prefix-".repeat(8));
+    let next_input = folder.path().join(&next_name);
     fs::write(&next_input, &audio).unwrap();
     let item = drop_item(&url(&next_input));
     assert!(area.accept_drop(Some(&NSArray::from_slice(&[&*item]))));
     assert!(page.start.isEnabled());
-    assert_eq!(
-        page.file_label.stringValue().to_string(),
-        "next synthetic.wav"
-    );
+    assert_eq!(page.file_label.stringValue().to_string(), next_name);
     assert_eq!(page.activity.stringValue().to_string(), "待转写");
+    assert_eq!(page.result_heading.stringValue().to_string(), "上次结果");
+    assert_eq!(page.result_status.stringValue().to_string(), "仅在此页显示");
+    assert_eq!(page.result.string().to_string(), TEXT);
     assert_eq!(
-        page.result_caption.stringValue().to_string(),
-        "synthetic input.wav · 仅在此页显示"
+        page.export_operation().as_deref(),
+        Some(first_operation.as_str())
+    );
+    let previous = folder.path().join("previous.txt");
+    save(&previous, &page.save_text);
+    assert_eq!(fs::read_to_string(previous).unwrap(), TEXT);
+    assert_eq!(
+        page.result_caption.string().to_string(),
+        "synthetic input.wav"
     );
     assert!(
         !page
@@ -788,9 +800,18 @@ pub fn isolated_file_transcription_regression(mtm: MainThreadMarker) {
     start();
     assert_ne!(first_operation, operation_id(page));
     assert_eq!(CALLS.load(Ordering::SeqCst), 2);
+    assert_eq!(page.result_heading.stringValue().to_string(), "转写结果");
+    assert_eq!(page.result_caption.string().to_string(), next_name);
+
+    assert!(page.result_status.frame().max().x < page.result_caption.frame().min().x);
+    assert!(page.result_caption.frame().max().x <= view.bounds().max().x);
+    assert!(
+        page.result_status.cell().unwrap().cellSize().width
+            <= page.result_status.frame().size.width
+    );
     assert_eq!(
-        page.result_caption.stringValue().to_string(),
-        "next synthetic.wav · 仅在此页显示"
+        page.result_caption.toolTip().as_deref(),
+        Some(&*page.result_caption.string())
     );
 
     let choose_url = |input: &NSURL| {
@@ -807,6 +828,9 @@ pub fn isolated_file_transcription_regression(mtm: MainThreadMarker) {
     assert_eq!(page.start.title().to_string(), "同意发送并重试");
     assert!(page.start.isEnabled());
     assert!(!page.save_text.isEnabled() && page.result.string().is_empty());
+    assert!(page.result_caption.isHidden() && !page.result_caption.isAccessibilityElement());
+    assert!(page.result_caption.toolTip().is_none());
+    assert_eq!(page.result_status.stringValue().to_string(), RESULT_HINT);
     assert_eq!(CALLS.load(Ordering::SeqCst), 3);
 
     owner.with_controller(|c| c.file_jobs.use_test_transcriber(transcribe));
@@ -814,8 +838,8 @@ pub fn isolated_file_transcription_regression(mtm: MainThreadMarker) {
     assert_ne!(failed, operation_id(page));
     assert_eq!(CALLS.load(Ordering::SeqCst), 4);
     assert_eq!(
-        page.result_caption.stringValue().to_string(),
-        "synthetic input.wav · 仅在此页显示"
+        page.result_caption.string().to_string(),
+        "synthetic input.wav"
     );
     assert!(page.notice.stringValue().is_empty());
 
@@ -840,6 +864,9 @@ pub fn isolated_file_transcription_regression(mtm: MainThreadMarker) {
     assert!(page.start.isEnabled());
     assert!(page.notice.stringValue().to_string().contains("无法撤回"));
     assert!(!page.save_text.isEnabled() && page.result.string().is_empty());
+    assert!(page.result_caption.isHidden() && !page.result_caption.isAccessibilityElement());
+    assert!(page.result_caption.toolTip().is_none());
+    assert_eq!(page.result_status.stringValue().to_string(), RESULT_HINT);
 
     owner.with_controller(|c| c.file_jobs.use_test_transcriber(transcribe));
     let corrupt_input = folder.path().join("corrupt.wav");
@@ -918,7 +945,12 @@ fn external_source(app: &NSApplication, input: &Path) {
     println!("PASS external program starts only after single-file confirmation");
 }
 
-fn batch_queue_layout(app: &NSApplication, page: &Page, output: Option<&Path>) {
+fn batch_queue_layout(
+    app: &NSApplication,
+    page: &Page,
+    output: Option<&Path>,
+    rows: [(isize, &str); 2],
+) {
     use objc2_foundation::NSDictionary;
     let policy = NSApplicationActivationPolicy::Prohibited;
     app.setActivationPolicy(policy);
@@ -938,12 +970,12 @@ fn batch_queue_layout(app: &NSApplication, page: &Page, output: Option<&Path>) {
     let queue: &NSView = &page.queue;
     let queue_responder: &NSResponder = queue;
     let result: &NSResponder = &page.result;
-    assert_eq!(page.queue.selectedRow(), 1);
+    assert_eq!(page.queue.selectedRow(), rows[1].0);
     assert!(window.makeFirstResponder(Some(queue_responder)));
-    for (key, code, row, text) in [
-        (ns_string!("\u{f700}"), 126, 0, "row 1"),
-        (ns_string!("\u{f701}"), 125, 1, "完整解码"),
-    ] {
+    for ((key, code), (row, text)) in [(ns_string!("\u{f700}"), 126), (ns_string!("\u{f701}"), 125)]
+        .into_iter()
+        .zip(rows)
+    {
         let event = NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
             NSEventType::KeyDown, NSPoint::ZERO, NSEventModifierFlags::Function | NSEventModifierFlags::NumericPad,
             0., window.windowNumber(), None, key, key, false, code,
@@ -951,8 +983,60 @@ fn batch_queue_layout(app: &NSApplication, page: &Page, output: Option<&Path>) {
         page.queue.keyDown(&event);
         assert_eq!(page.queue.selectedRow(), row);
         assert!(page.result.string().to_string().contains(text));
+        let field = &*page.result_caption;
+        let cell = page
+            .queue
+            .viewAtColumn_row_makeIfNecessary(0, row, true)
+            .unwrap();
+        let cell = cell.downcast::<NSTableCellView>().unwrap();
+        let expected = unsafe { cell.textField() }.unwrap().stringValue();
+        assert_eq!(field.string(), expected);
+        assert_eq!(field.toolTip().as_deref(), Some(&*expected));
+        let container = unsafe { field.textContainer() }.unwrap();
+        assert_eq!(
+            container.lineBreakMode(),
+            NSLineBreakMode::ByTruncatingMiddle
+        );
+        assert_eq!(container.maximumNumberOfLines(), 1);
+        assert!(field.isSelectable() && !field.isEditable());
+        assert_eq!(
+            field.accessibilityRole().as_deref(),
+            Some(unsafe { NSAccessibilityStaticTextRole })
+        );
+        assert_eq!(
+            field.accessibilityLabel().as_deref(),
+            Some(ns_string!("结果文件名"))
+        );
+        let value = NSAccessibility::accessibilityValue(field).unwrap();
+        assert_eq!(value.downcast::<NSString>().unwrap(), expected);
+        let view: &objc2::runtime::AnyObject = field;
+        assert!(
+            unsafe { NSAccessibilityUnignoredChildrenForOnlyChild(view) }
+                .iter()
+                .any(|child| std::ptr::eq(&*child, view))
+        );
+        if expected.to_string().starts_with("shared-prefix-") {
+            let layout = unsafe { field.layoutManager() }.unwrap();
+            layout.ensureLayoutForTextContainer(&container);
+            let point = |index| layout.locationForGlyphAtIndex(index);
+            let last = layout.numberOfGlyphs() - 1;
+            assert_eq!(point(20).x, point(55).x, "middle glyphs are elided");
+            assert!(point(0).x < point(20).x && point(55).x < point(last - 4).x);
+            assert!(point(last).x < field.bounds().size.width);
+            assert_eq!(point(0).y, point(last).y);
+        }
         assert_eq!(window.firstResponder().as_deref(), Some(queue_responder));
     }
+    window.selectNextKeyView(None);
+    assert_eq!(
+        window.firstResponder().as_deref(),
+        Some(&*page.result_caption as &NSResponder)
+    );
+    let value = NSAccessibility::accessibilityValue(&*page.result_caption).unwrap();
+    assert_eq!(
+        value.downcast::<NSString>().unwrap(),
+        page.result_caption.string()
+    );
     window.selectNextKeyView(None);
     assert_eq!(window.firstResponder().as_deref(), Some(result));
     for pair in page.key_views().windows(2) {
@@ -961,9 +1045,14 @@ fn batch_queue_layout(app: &NSApplication, page: &Page, output: Option<&Path>) {
     let full_keyboard = app.isFullKeyboardAccessEnabled();
     if full_keyboard {
         window.selectNextKeyView(None);
+        let next = if page.save_text.isEnabled() {
+            &page.save_text
+        } else {
+            &page.save_batch
+        };
         assert_eq!(
             window.firstResponder().as_deref(),
-            Some(&*page.save_batch as &NSResponder)
+            Some(&**next as &NSResponder)
         );
     }
     println!("PASS queue arrows and Tab to result; full keyboard access={full_keyboard}");
@@ -1003,6 +1092,17 @@ fn batch_queue_layout(app: &NSApplication, page: &Page, output: Option<&Path>) {
         assert!(page.save_markdown.frame().max().x < page.save_srt.frame().origin.x);
         assert!(page.save_srt.frame().max().x < button.frame().origin.x);
         assert!(page.queue_scroll.frame().max().x < page.result_scroll.frame().origin.x);
+        let field = page.result_caption.frame();
+        assert!(page.result_status.isHidden());
+        assert!(page.result_heading.frame().max().x < field.min().x);
+        assert!(page.result_scroll.frame().max().y < field.min().y);
+        assert!(field.max().x <= page.view.bounds().max().x);
+        assert!(field.max().y <= page.view.bounds().max().y);
+        assert!(field.size.width >= 188.);
+        let in_window =
+            root.convertRect_fromView(page.result_caption.bounds(), Some(&page.result_caption));
+        assert!(in_window.min().x >= 0. && in_window.min().y >= 0.);
+        assert!(in_window.max().x <= bounds.max().x && in_window.max().y <= bounds.max().y);
         assert!(page.queue_scroll.frame().size.height > 120.);
         let status_column = page.queue.rectOfColumn(1);
         let clip_width = page.queue_scroll.contentSize().width;
@@ -1267,7 +1367,12 @@ fn local_batch(app: &NSApplication, owner: &Delegate, folder: &Path) {
     );
     assert_eq!(*CALLS.lock().unwrap(), [1, 3]);
     let screenshots = std::env::var_os("VOICEPORT_FILE_FIXTURE_SCREENSHOTS");
-    batch_queue_layout(app, page, screenshots.as_deref().map(Path::new));
+    batch_queue_layout(
+        app,
+        page,
+        screenshots.as_deref().map(Path::new),
+        [(0, "row 1"), (1, "完整解码")],
+    );
     let exports = folder.join("batch-exports");
     fs::create_dir(&exports).unwrap();
     let previous = exports.join("batch-same.txt");
@@ -1507,9 +1612,15 @@ fn local_batch(app: &NSApplication, owner: &Delegate, folder: &Path) {
     );
 
     CALLS.lock().unwrap().clear();
+    let long_name = |marker| format!("{}-{marker}.wav", "shared-prefix-".repeat(8));
     let mut full_queue: Vec<_> = (5..18)
         .map(|marker| {
-            let path = folder.join(format!("recording-{marker}.wav"));
+            let name = if marker <= 6 {
+                long_name(marker)
+            } else {
+                format!("recording-{marker}.wav")
+            };
+            let path = folder.join(name);
             let mut audio = crate::plugin_runtime::sample();
             *audio.last_mut().unwrap() = marker;
             fs::write(&path, audio).unwrap();
@@ -1558,7 +1669,8 @@ fn local_batch(app: &NSApplication, owner: &Delegate, folder: &Path) {
     assert!(page.notice.stringValue().to_string().contains("16"));
     assert_eq!(page.queue.selectedRow(), 15);
     assert_eq!(cell(0, 0), "181-seconds.wav");
-    assert_eq!(cell(15, 0), "recording-5.wav");
+    assert_eq!(cell(15, 0), long_name(5));
+    assert_eq!(cell(14, 0), long_name(6));
     act(&page.start);
     settle();
     assert_eq!(*CALLS.lock().unwrap(), (5..18).rev().collect::<Vec<_>>());
@@ -1569,6 +1681,15 @@ fn local_batch(app: &NSApplication, owner: &Delegate, folder: &Path) {
         page.file_label.stringValue().to_string(),
         "已完成 13 · 失败 3 · 剩余 0"
     );
+    batch_queue_layout(app, page, None, [(14, "row 6"), (15, "row 5")]);
+    for (row, marker) in [(15, 5), (14, 6)] {
+        select(row);
+        assert_eq!(page.result_caption.string().to_string(), long_name(marker));
+        let path = folder.join(format!("selected-{marker}.txt"));
+        page.fixture.borrow_mut().as_mut().unwrap().save = Some(url(&path));
+        act(&page.save_text);
+        assert_eq!(fs::read_to_string(path).unwrap(), format!("row {marker}"));
+    }
     for (row, error) in [(0, "180 秒"), (1, "20 MB"), (2, "完整解码")] {
         select(row);
         assert_eq!(title(row as isize), "失败");
