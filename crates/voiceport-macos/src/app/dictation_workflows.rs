@@ -309,6 +309,25 @@ pub(super) fn isolated_dictionary_preview(mtm: MainThreadMarker) {
     fields.rules.setString(ns_string!("无分隔规则"));
     unsafe { button.performClick(None) };
     assert!(fields.result.string().to_string().contains("检查草稿规则"));
+
+    let name = "合成场景";
+    assert!(!owner.confirm_preset_deletion(name, |alert| {
+        assert_eq!(alert.informativeText().to_string(), name);
+        let buttons = alert.buttons();
+        let cancel = buttons.objectAtIndex(0);
+        let delete = buttons.objectAtIndex(1);
+        assert_eq!(cancel.title().to_string(), "取消");
+        assert_eq!(delete.title().to_string(), "删除");
+        assert_eq!(cancel.keyEquivalent().to_string(), "\u{1b}");
+        assert!(delete.keyEquivalent().to_string().is_empty());
+        let default = alert.window().defaultButtonCell().unwrap();
+        assert!(std::ptr::eq::<NSCell>(&*cancel.cell().unwrap(), &*default));
+        NSAlertFirstButtonReturn
+    }));
+    assert!(!owner.confirm_preset_deletion(name, |_| NSModalResponseCancel));
+    assert!(owner.confirm_preset_deletion(name, |_| NSAlertSecondButtonReturn));
+    owner.ivars().quitting.set(true);
+    assert!(!owner.confirm_preset_deletion(name, |_| NSAlertSecondButtonReturn));
 }
 
 impl Delegate {
@@ -757,11 +776,7 @@ impl Delegate {
                 continue;
             }
             if response == NSAlertThirdButtonReturn
-                && self
-                    .workflow_alert("删除听写场景", &preset.name, &["删除", "取消"])
-                    .runModal()
-                    == NSAlertFirstButtonReturn
-                && !self.ivars().quitting.get()
+                && self.confirm_preset_deletion(&preset.name, NSAlert::runModal)
             {
                 let mut preferences = preferences;
                 preferences.remove_preset(selection);
@@ -769,6 +784,27 @@ impl Delegate {
             }
             return Ok(());
         }
+    }
+
+    fn confirm_preset_deletion(
+        &self,
+        name: &str,
+        confirm: impl FnOnce(&NSAlert) -> NSModalResponse,
+    ) -> bool {
+        let alert = self.workflow_alert("删除听写场景", name, &["取消", "删除"]);
+        let buttons = alert.buttons();
+        let cancel = buttons.objectAtIndex(0);
+        buttons.objectAtIndex(1).setKeyEquivalent(ns_string!(""));
+        // The workflow alert assigns Escape to Cancel. Route Return through the window.
+        alert.layout();
+        let Some(cell) = cancel
+            .cell()
+            .and_then(|cell| cell.downcast::<NSButtonCell>().ok())
+        else {
+            return false;
+        };
+        alert.window().setDefaultButtonCell(Some(&cell));
+        confirm(&alert) == NSAlertSecondButtonReturn && !self.ivars().quitting.get()
     }
 
     fn create_preset(&self, mut preferences: Workflows) -> Result<(), String> {
