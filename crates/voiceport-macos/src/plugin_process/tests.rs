@@ -1,5 +1,66 @@
 use super::*;
 use crate::plugins::*;
+// Test-only process observations: no arguments, request/response bytes, paths,
+// stderr, process IDs or arbitrary error strings can enter the timing report.
+#[derive(Default, Debug)]
+pub(super) struct Timing {
+    pub(super) spawned: Option<u128>,
+    pub(super) pipes_ready: Option<u128>,
+    pub(super) first_write: Option<u128>,
+    pub(super) write_blocked: Option<u128>,
+    pub(super) request_complete: Option<u128>,
+    pub(super) first_stdout: Option<u128>,
+    pub(super) stdout_eof: Option<u128>,
+    pub(super) stderr_eof: Option<u128>,
+    pub(super) exit_ok: Option<u128>,
+    pub(super) exit_failed: Option<u128>,
+    pub(super) parse: Option<u128>,
+    pub(super) timeout: Option<u128>,
+    pub(super) cleanup_start: Option<u128>,
+    pub(super) cleanup_end: Option<u128>,
+}
+
+thread_local! {
+    static TIMING: std::cell::RefCell<Option<Timing>> = const { std::cell::RefCell::new(None) };
+}
+
+pub(super) fn mark(start: Instant, field: impl FnOnce(&mut Timing) -> &mut Option<u128>) {
+    TIMING.with_borrow_mut(|slot| {
+        if let Some(timing) = slot {
+            field(timing).get_or_insert_with(|| start.elapsed().as_millis());
+        }
+    });
+}
+
+fn timed(run: impl FnOnce() -> Result<String, Failure>) -> (Result<String, Failure>, Timing) {
+    TIMING.with_borrow_mut(|slot| *slot = Some(Timing::default()));
+    let result = run();
+    let timing = TIMING.with_borrow_mut(|slot| slot.take().unwrap());
+    (result, timing)
+}
+
+impl Timing {
+    fn category(&self, result: &Result<String, Failure>) -> &'static str {
+        if result.as_ref().is_err_and(|error| error.cleanup.is_some()) {
+            "cleanup_pending"
+        } else if self.timeout.is_some() {
+            "timeout"
+        } else if self.spawned.is_none() {
+            "preparation_or_spawn"
+        } else if self.exit_failed.is_some() {
+            "nonzero_exit"
+        } else if self.parse.is_some() {
+            if result.is_ok() {
+                "final"
+            } else {
+                "response_error"
+            }
+        } else {
+            "process_or_pipe"
+        }
+    }
+}
+
 fn manifest(script: &str) -> Manifest {
     Manifest {
         schema_version: 1,
@@ -95,6 +156,49 @@ fn qq_smartptt_live_owned_process() {
 }
 
 #[test]
+fn timing_distinguishes_slow_initialization_from_a_blocked_request() {
+    // Delay the parent at the observed spawn boundary, before any pipe work.
+    // The second adapter never consumes stdin. A large request fills the pipe.
+    for slow_start in [true, false] {
+        let plugin = manifest("import time;time.sleep(10)");
+        let wav = vec![0; crate::plugin_runtime::MAX_WAV];
+        let (result, timing) = timed(|| {
+            execute_observed(
+                &plugin,
+                &BTreeMap::new(),
+                &wav,
+                "en",
+                &CancellationToken::new(),
+                Duration::from_secs(3),
+                |_| {
+                    if slow_start {
+                        std::thread::sleep(Duration::from_secs(3));
+                    }
+                },
+            )
+        });
+        let category = timing.category(&result);
+        assert_eq!(category, "timeout", "elapsed_ms={timing:?}");
+        assert!(timing.spawned <= timing.pipes_ready && timing.pipes_ready <= timing.timeout);
+        assert!(
+            timing.timeout <= timing.cleanup_start && timing.cleanup_start <= timing.cleanup_end
+        );
+        assert!(timing.cleanup_end.is_some());
+        assert!(timing.request_complete.is_none() && timing.parse.is_none());
+        assert_eq!(
+            timing.first_write.is_none(),
+            slow_start,
+            "elapsed_ms={timing:?}"
+        );
+        assert_eq!(
+            timing.write_blocked.is_none(),
+            slow_start,
+            "elapsed_ms={timing:?}"
+        );
+    }
+}
+
+#[test]
 fn jsonl_audio_config_and_environment_are_real() {
     let script = r#"import json,sys,os,base64,struct
 r=json.loads(sys.stdin.readline(8000001))
@@ -104,17 +208,20 @@ w=base64.b64decode(r['audio']['base64'],validate=True)
 assert w[:4]==b'RIFF' and struct.unpack('<I',w[24:28])[0]==16000
 assert not any(k in os.environ for k in ['HOME','CODEX_HOME','OPENAI_API_KEY','HTTPS_PROXY','ORCA_TERMINAL_HANDLE'])
 print(json.dumps({'protocol_version':1,'event':'final','text':'synthetic transport only'}))"#;
-    assert_eq!(
+    let (result, timing) = timed(|| {
         execute(
             &manifest(script),
             &BTreeMap::from([("api_key".into(), "synthetic-only".into())]),
             &crate::plugin_runtime::sample(),
             "en",
             &CancellationToken::new(),
-            Duration::from_secs(3)
+            Duration::from_secs(3),
         )
-        .unwrap(),
-        "synthetic transport only"
+    });
+    let category = timing.category(&result);
+    assert!(
+        result.is_ok_and(|value| value == "synthetic transport only"),
+        "category={category} elapsed_ms={timing:?}"
     );
 }
 #[test]
@@ -225,20 +332,43 @@ print(json.dumps({'protocol_version':1,'event':'error','code':'bridge_unavailabl
     let mut plugin = manifest(script);
     plugin.id = "qq.smartptt".into();
     let custody = Custody::default();
-    let error = execute_owned(
-        &plugin,
-        &BTreeMap::new(),
-        &crate::plugin_runtime::sample(),
-        "zh",
-        &CancellationToken::new(),
-        Duration::from_secs(3),
-        &custody,
-    )
-    .unwrap_err();
-    assert!(error.message.contains("普通 QQ 不会自动提供桥接"));
-    assert!(!error.message.contains("synthetic-private"));
-    assert!(error.cleanup.is_none());
-    assert!(!custody.unresolved());
+    let (result, timing) = timed(|| {
+        execute_owned(
+            &plugin,
+            &BTreeMap::new(),
+            &crate::plugin_runtime::sample(),
+            "zh",
+            &CancellationToken::new(),
+            Duration::from_secs(3),
+            &custody,
+        )
+    });
+    let category = timing.category(&result);
+    if category == "response_error" {
+        assert!(timing.request_complete.is_some() && timing.first_stdout.is_some());
+        assert!(timing.stdout_eof.is_some() && timing.stderr_eof.is_some());
+        assert!(timing.exit_ok <= timing.parse && timing.parse <= timing.cleanup_start);
+        assert!(timing.cleanup_start <= timing.cleanup_end && timing.cleanup_end.is_some());
+    }
+    let Err(error) = result else {
+        panic!("category={category} elapsed_ms={timing:?}");
+    };
+    assert!(
+        error.message.contains("普通 QQ 不会自动提供桥接"),
+        "category={category} elapsed_ms={timing:?}"
+    );
+    assert!(
+        !error.message.contains("synthetic-private"),
+        "category={category} elapsed_ms={timing:?}"
+    );
+    assert!(
+        error.cleanup.is_none(),
+        "category={category} elapsed_ms={timing:?}"
+    );
+    assert!(
+        !custody.unresolved(),
+        "category={category} elapsed_ms={timing:?}"
+    );
 }
 
 fn group_members(pgid: i32) -> Result<Vec<i32>, String> {
