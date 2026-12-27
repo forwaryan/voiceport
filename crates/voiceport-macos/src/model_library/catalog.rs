@@ -57,7 +57,7 @@ pub static ALL_MODELS: &[Definition] = &[
         directory: "whisper-tiny",
         name: "Whisper Tiny",
         languages: "99 种语言 · 不含粤语",
-        description: "下载较小；停止录音后在本机分段转写。",
+        description: "下载较小；长录音在本机后台识别，停止后出字。",
         recommendation: "轻量体验",
         kind: ModelKind::Whisper,
         assets: &[
