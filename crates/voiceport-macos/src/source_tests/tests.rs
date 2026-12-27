@@ -858,7 +858,6 @@ fn operations_trace_records_batch_counts_without_source_text() {
             route: operations::Route::MissingSource,
             outcome: Outcome::Failed,
             reason: Some(Reason::SourceMissing),
-            ..
         }
     )));
     assert!(report.events.iter().any(|row| matches!(
@@ -868,7 +867,6 @@ fn operations_trace_records_batch_counts_without_source_text() {
             route: operations::Route::LocalSource,
             outcome: Outcome::Completed,
             reason: None,
-            ..
         }
     )));
     let finished = report.events.last().unwrap();
@@ -993,7 +991,6 @@ fn operations_trace_marks_worker_panic_with_fixed_reason() {
             route: operations::Route::LocalSource,
             outcome: Outcome::Failed,
             reason: Some(Reason::ThreadPanicked),
-            ..
         }
     )));
     assert!(matches!(
