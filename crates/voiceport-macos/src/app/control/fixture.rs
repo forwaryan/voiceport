@@ -719,10 +719,24 @@ fn run_control(mtm: MainThreadMarker, cli: &Path, updates_only: bool) {
         "--format",
         "markdown",
     ];
-    assert_eq!(call(&export, 0)["data"]["exported"], true);
+    let trace_id = call(&["file", "status", &canonical], 0)["data"]["trace_id"].clone();
+    assert!(trace_id.is_string());
+    let saved = call(&export, 0);
+    assert_eq!(saved["data"]["exported"], true);
+    assert_eq!(saved["data"]["trace_id"], trace_id);
     let markdown = fs::read_to_string(&output).unwrap();
     assert!(markdown.contains(FILE_TEXT));
-    assert_eq!(call(&export, 1)["status"], "error");
+    let mut alias = export;
+    alias[2] = &proposal;
+    let collision = call(&alias, 1);
+    assert_eq!(collision["status"], "error");
+    assert_eq!(collision["error"]["code"], "export_error");
+    assert_eq!(collision["data"]["trace_id"], trace_id);
+    let mut missing = export;
+    missing[2] = &invalidated;
+    let unknown = call(&missing, 6);
+    assert_eq!(unknown["error"]["code"], "not_found");
+    assert!(unknown["data"].get("trace_id").is_none());
     assert_eq!(fs::read_to_string(output).unwrap(), markdown);
     let cancel = fixture.plan(&audio[0]);
     assert_eq!(

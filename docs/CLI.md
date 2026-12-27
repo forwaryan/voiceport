@@ -48,6 +48,8 @@ For subtitle export, pass `--format srt` to standalone `transcribe-local --outpu
 
 ## 同一实例的文件转写与听写
 
+`file export` 找到任务并执行导出后，成功或失败的 JSON 回复都带有 `data.trace_id`。用 `trace` 查询同一任务的 `export` 事件，核对结果和失败原因。
+
 先用 `status --expect-bundle ABSOLUTE_APP` 核对 `data.readiness.instance`、`data.socket` 和 `data.pid`，再读 `app capabilities`。后续调用使用同一 `--socket`，用 `status --expect-bundle ABSOLUTE_APP --expect-pid PID` 复查。`mismatch` 也可能退出 0。PID 变化后，旧操作 ID 不能继续使用。
 
 - **文件转写**先用 `file sources` 和 `file plan` 核对来源、语言和去向。确认后运行 `file start ID --confirm`。用原提案 ID 或返回的任务 ID 读取 `file status`，其中 `working` 和 `cancelling` 表示处理阶段。`ready` 后可按需取文字或导出新文件。取消后继续读取原状态。任务失败或取消时，`file status` 仍可退出 0，而 `file result` 返回对应错误。图形界面可用 `app open files` 打开工作台，选择文件并确认去向。
