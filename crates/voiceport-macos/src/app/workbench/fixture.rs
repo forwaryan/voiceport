@@ -6,6 +6,7 @@ mod result_recovery;
 
 pub(in crate::app) fn isolated_regression(mtm: MainThreadMarker) {
     let _application = NSApplication::sharedApplication(mtm);
+    crate::app::recent_dictations::overview::verify(mtm, None);
     for language in [Language::Chinese, Language::English] {
         let (window, workbench) = Workbench::build(mtm, language);
         let sidebar = workbench.sidebar();

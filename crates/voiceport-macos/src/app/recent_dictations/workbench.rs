@@ -7,7 +7,7 @@ use objc2::{
     rc::Weak,
     runtime::{AnyObject, ProtocolObject},
 };
-use objc2_foundation::{NSDictionary, NSNotification, NSNotificationCenter};
+use objc2_foundation::{NSDictionary, NSNotification, NSNotificationCenter, NSRange};
 use std::ptr::NonNull;
 use unicode_segmentation::UnicodeSegmentation;
 use voiceport_control::HistoryDelivery;
@@ -22,9 +22,13 @@ const LIST_TOP_INSET: f64 = 102.;
 const LIST_BOTTOM_INSET: f64 = 16.;
 const DETAIL_BODY_Y: f64 = 16.;
 const DETAIL_BODY_HEIGHT: f64 = 66.;
+const EXPANDED_BODY_HEIGHT: f64 = 116.;
+const METADATA_HEIGHT: f64 = 60.;
+const DETAIL_FIELD_GAP: f64 = 4.;
+const METADATA_Y: f64 = DETAIL_BODY_Y + EXPANDED_BODY_HEIGHT + DETAIL_FIELD_GAP;
+const EXPANDED_HEADER_Y: f64 = METADATA_Y + METADATA_HEIGHT + DETAIL_FIELD_GAP;
 const DETAIL_HEADER_Y: f64 = 86.;
 const DETAIL_HEADER_HEIGHT: f64 = 30.;
-const DETAIL_PANEL_HEIGHT: f64 = DETAIL_HEADER_Y + DETAIL_HEADER_HEIGHT - DETAIL_BODY_Y;
 const DETAIL_GAP: f64 = 8.;
 const ALL_APPLICATIONS: &str = "所有应用";
 const UNKNOWN_APPLICATION: &str = "应用未知";
@@ -203,6 +207,14 @@ fn application_search_matches(query: &str, title: &str, subtitle: Option<&str>) 
     let query = query.to_lowercase();
     title.to_lowercase().contains(&query)
         || subtitle.is_some_and(|subtitle| subtitle.to_lowercase().contains(&query))
+}
+
+fn detail_header_y(expanded: bool) -> f64 {
+    if expanded {
+        EXPANDED_HEADER_Y
+    } else {
+        DETAIL_HEADER_Y
+    }
 }
 
 fn context_text(application: &str, source: &str, font: &NSFont, width: f64) -> String {
@@ -997,9 +1009,104 @@ struct DeliveryRow {
 #[cfg(debug_assertions)]
 mod fixture;
 #[cfg(debug_assertions)]
-pub(in crate::app) use fixture::{
-    capture_pages, run as run_fixture, verify_restored_history, verify_search_recovery,
-};
+pub(in crate::app) use fixture::{capture_pages, verify_restored_history, verify_search_recovery};
+
+#[cfg(debug_assertions)]
+pub(in crate::app) fn run_fixture(mtm: MainThreadMarker, output: &std::path::Path) {
+    verify_expanded_detail(mtm);
+    fixture::run(mtm, output);
+}
+
+#[cfg(debug_assertions)]
+fn verify_expanded_detail(mtm: MainThreadMarker) {
+    use crate::controller::recent_dictations::fixture::SyntheticDictations;
+
+    let owner = Delegate::new(mtm);
+    let mut source = SyntheticDictations::new();
+    let (first, _) = source.begin(true, false);
+    source.finish(first, "另一条");
+    let bundle = format!("com.example.{}", "LongName".repeat(20));
+    let (second, _) = source.begin_in_application(&bundle, false);
+    let body = "第一行🙂\n后续内容\n".repeat(50);
+    source.finish(second, &body);
+    let frame = rect(0., 0., 516., 408.);
+    let page = HistoryPage::build(&owner, frame);
+    let window = unsafe {
+        NSWindow::initWithContentRect_styleMask_backing_defer(
+            NSWindow::alloc(mtm),
+            frame,
+            NSWindowStyleMask::Titled,
+            NSBackingStoreType::Buffered,
+            false,
+        )
+    };
+    unsafe { window.setReleasedWhenClosed(false) };
+    window.setContentView(Some(&page));
+    let keys = page.key_views();
+    window.setAutorecalculatesKeyViewLoop(false);
+    for (from, to) in keys.iter().zip(keys.iter().cycle().skip(1)) {
+        unsafe { from.setNextKeyView(Some(to)) };
+    }
+    let c = &source.controller;
+    page.refresh(c);
+    let controls = page.controls();
+    page.select_row(c, &controls.rows[0]);
+    let compact = controls.list.frame();
+    assert_eq!(controls.detail.frame().size.height, DETAIL_BODY_HEIGHT);
+    assert!(controls.context.stringValue().to_string().contains('…'));
+    let full_context = controls.context.toolTip().unwrap().to_string();
+    assert!(full_context.contains(&bundle));
+    assert!(controls.metadata.isHidden());
+    assert_eq!(
+        unsafe { controls.copy.nextKeyView() }.as_deref(),
+        Some(&***controls.expand)
+    );
+    assert!(window.makeFirstResponder(Some(&controls.expand)));
+    let selection = NSRange::new(0, 3);
+    controls.text.setSelectedRange(selection);
+    assert!(
+        page.copy_with(c, &controls.copy, |value| value == body)
+            .is_some()
+    );
+    unsafe { controls.expand.performClick(None) };
+    assert!(controls.expand.isAccessibilityExpanded());
+    assert!(!controls.metadata.isHidden() && controls.context.isHidden());
+    assert_eq!(controls.metadata_text.string().to_string(), full_context);
+    assert_eq!(controls.text.string().to_string(), body);
+    assert_eq!(NSText::selectedRange(&controls.text), selection);
+    assert!(controls.detail.frame().size.height > DETAIL_BODY_HEIGHT);
+    assert!(controls.list.frame().size.height >= ROW_PITCH);
+    assert!(controls.list.frame().origin.y >= controls.expand.frame().max().y + DETAIL_GAP);
+    assert!(controls.rows[0].isAccessibilityExpanded());
+    page.refresh(c);
+    assert!(!controls.copy.isEnabled());
+    assert!(
+        page.copy_with(c, &controls.copy, |_| unreachable!())
+            .is_none()
+    );
+    unsafe { controls.expand.performClick(None) };
+    assert_eq!(controls.list.frame(), compact);
+    assert!(controls.metadata.isHidden() && !controls.context.isHidden());
+    assert_eq!(NSText::selectedRange(&controls.text), selection);
+    unsafe { controls.expand.performClick(None) };
+    page.select_row(c, &controls.rows[1]);
+    assert!(controls.metadata.isHidden() && !controls.expand.isAccessibilityExpanded());
+    assert_eq!(controls.text.string().to_string(), "另一条");
+    assert!(
+        !controls
+            .metadata_text
+            .string()
+            .to_string()
+            .contains(&bundle)
+    );
+    assert!(controls.copy.isEnabled());
+    unsafe { controls.expand.performClick(None) };
+    page.clear_display();
+    assert!(controls.expand.isHidden() && controls.metadata.isHidden());
+    assert!(controls.text.string().is_empty() && controls.metadata_text.string().is_empty());
+    assert!(controls.context.toolTip().is_none());
+    println!("workbench recent dictations: expanded metadata, selection, copy guard and cleanup");
+}
 
 struct Controls {
     previous: Retained<NSButton>,
@@ -1030,6 +1137,9 @@ struct Controls {
     row_previews: [Retained<PassThroughLabel>; PAGE_SIZE],
     row_metas: [Retained<PassThroughLabel>; PAGE_SIZE],
     context: Retained<NSTextField>,
+    expand: Retained<NSButton>,
+    metadata: Retained<NSScrollView>,
+    metadata_text: Retained<NSTextView>,
     detail: Retained<NSScrollView>,
     text: Retained<NSTextView>,
     copy: Retained<NSButton>,
@@ -1256,6 +1366,23 @@ define_class!(
                 && let Some(c) = slot.as_ref()
             {
                 self.select_row(c, sender);
+            }
+        }
+
+        #[unsafe(method(toggleWorkbenchDictationDetail:))]
+        fn toggle_detail(&self, sender: &NSButton) {
+            let controls = self.controls();
+            if !std::ptr::eq(&*controls.expand, sender) || sender.isHidden()
+                || self.action_owner().is_none() { return; }
+            if self.ivars().open_panel.get().is_some() {
+                self.show_filter_panel(None);
+            }
+            self.set_detail_expanded(controls.metadata.isHidden());
+            self.layout_rows();
+            if let Some(row) = controls.rows.iter().find(|row| {
+                !row.isHidden() && row.state() == NSControlStateValueOn
+            }) {
+                self.reveal_row(row);
             }
         }
 
@@ -1602,7 +1729,7 @@ impl HistoryPage {
         let context = owner.caption(
             &page,
             "",
-            rect(16., DETAIL_HEADER_Y, width - 272., DETAIL_HEADER_HEIGHT),
+            rect(16., DETAIL_HEADER_Y, width - 364., DETAIL_HEADER_HEIGHT),
         );
         context.setAutoresizingMask(wide | NSAutoresizingMaskOptions::ViewMaxYMargin);
         context.setMaximumNumberOfLines(2);
@@ -1612,35 +1739,29 @@ impl HistoryPage {
             cell.setTruncatesLastVisibleLine(true);
         }
         context.setHidden(true);
-        let detail = NSScrollView::initWithFrame(
-            NSScrollView::alloc(mtm),
-            rect(16., DETAIL_BODY_Y, width - 32., DETAIL_BODY_HEIGHT),
+        let expand = page.button(
+            "展开详情",
+            sel!(toggleWorkbenchDictationDetail:),
+            "expand-detail",
+            rect(width - 340., 88., 90., 26.),
         );
-        detail.setAutoresizingMask(wide | NSAutoresizingMaskOptions::ViewMaxYMargin);
-        detail.setHasVerticalScroller(true);
-        detail.setAutohidesScrollers(true);
-        detail.setBorderType(NSBorderType::BezelBorder);
-        let text = crate::app::manual_copy::ManualCopyText::view(
-            mtm,
+        expand.setAutoresizingMask(
+            NSAutoresizingMaskOptions::ViewMinXMargin | NSAutoresizingMaskOptions::ViewMaxYMargin,
+        );
+        expand.setAccessibilityExpanded(false);
+        expand.setHidden(true);
+        let (detail, text) = page.detail_text(
             owner,
-            voiceport_control::trace::operations::CopyRoute::RecentDictation,
-            rect(0., 0., detail.contentSize().width, DETAIL_BODY_HEIGHT),
+            rect(16., DETAIL_BODY_Y, width - 32., DETAIL_BODY_HEIGHT),
+            13.,
+            ns_string!("这条听写的正文"),
         );
-        text.setAutoresizingMask(wide);
-        text.setEditable(false);
-        text.setSelectable(true);
-        text.setRichText(false);
-        text.setVerticallyResizable(true);
-        text.setHorizontallyResizable(false);
-        if let Some(container) = unsafe { text.textContainer() } {
-            container.setWidthTracksTextView(true);
-        }
-        text.setFont(Some(&NSFont::systemFontOfSize(13.)));
-        text.setTextColor(Some(&NSColor::textColor()));
-        text.setAccessibilityLabel(Some(ns_string!("这条听写的正文")));
-        detail.setDocumentView(Some(&text));
-        page.addSubview(&detail);
-        detail.setHidden(true);
+        let (metadata, metadata_text) = page.detail_text(
+            owner,
+            rect(16., METADATA_Y, width - 32., METADATA_HEIGHT),
+            11.,
+            ns_string!("完整应用和实际来源"),
+        );
         let copy = page.button(
             "复制",
             sel!(copyWorkbenchDictation:),
@@ -1846,6 +1967,9 @@ impl HistoryPage {
             row_previews,
             row_metas,
             context,
+            expand,
+            metadata,
+            metadata_text,
             detail,
             text,
             copy,
@@ -1880,7 +2004,12 @@ impl HistoryPage {
             &controls.delivery_chip,
         ];
         views.extend(controls.rows.iter().map(|row| &****row));
-        views.extend([&*controls.text as &NSView, &controls.copy]);
+        views.extend([
+            &*controls.text as &NSView,
+            &controls.copy,
+            &controls.expand,
+            &controls.metadata_text,
+        ]);
         views.push(&controls.panel_search);
         views.extend(
             controls
@@ -1934,6 +2063,81 @@ impl HistoryPage {
         button
     }
 
+    fn detail_text(
+        &self,
+        owner: &Delegate,
+        frame: NSRect,
+        font_size: f64,
+        label: &NSString,
+    ) -> (Retained<NSScrollView>, Retained<NSTextView>) {
+        let mtm = self.mtm();
+        let wide = NSAutoresizingMaskOptions::ViewWidthSizable;
+        let detail = NSScrollView::initWithFrame(NSScrollView::alloc(mtm), frame);
+        detail.setAutoresizingMask(wide | NSAutoresizingMaskOptions::ViewMaxYMargin);
+        detail.setHasVerticalScroller(true);
+        detail.setAutohidesScrollers(true);
+        detail.setBorderType(NSBorderType::BezelBorder);
+        let text = crate::app::manual_copy::ManualCopyText::view(
+            mtm,
+            owner,
+            voiceport_control::trace::operations::CopyRoute::RecentDictation,
+            rect(0., 0., detail.contentSize().width, frame.size.height),
+        );
+        text.setAutoresizingMask(wide);
+        text.setEditable(false);
+        text.setSelectable(true);
+        text.setRichText(false);
+        text.setVerticallyResizable(true);
+        text.setHorizontallyResizable(false);
+        if let Some(container) = unsafe { text.textContainer() } {
+            container.setWidthTracksTextView(true);
+        }
+        text.setFont(Some(&NSFont::systemFontOfSize(font_size)));
+        text.setTextColor(Some(&NSColor::textColor()));
+        text.setAccessibilityLabel(Some(label));
+        detail.setDocumentView(Some(&text));
+        self.addSubview(&detail);
+        detail.setHidden(true);
+        (detail, text)
+    }
+
+    fn set_detail_expanded(&self, expanded: bool) {
+        let controls = self.controls();
+        let title = if expanded {
+            ns_string!("收起详情")
+        } else {
+            ns_string!("展开详情")
+        };
+        controls
+            .context
+            .setHidden(expanded || controls.detail.isHidden());
+        controls.metadata.setHidden(!expanded);
+        controls.expand.setTitle(title);
+        controls.expand.setAccessibilityExpanded(expanded);
+        let mut body = controls.detail.frame();
+        body.size.height = if expanded {
+            EXPANDED_BODY_HEIGHT
+        } else {
+            DETAIL_BODY_HEIGHT
+        };
+        let header_y = detail_header_y(expanded);
+        if controls.detail.frame() != body {
+            controls.detail.setFrame(body);
+        }
+        for view in [
+            &*controls.context as &NSView,
+            &controls.expand,
+            &controls.copy,
+            &controls.feedback,
+        ] {
+            let mut frame = view.frame();
+            frame.origin.y = header_y + (DETAIL_HEADER_HEIGHT - frame.size.height) / 2.;
+            if view.frame() != frame {
+                view.setFrame(frame);
+            }
+        }
+    }
+
     fn layout_rows(&self) {
         let controls = self.controls();
         let bounds = self.bounds().size;
@@ -1941,7 +2145,8 @@ impl HistoryPage {
         let height = if controls.detail.isHidden() {
             bounds.height - top_inset - LIST_BOTTOM_INSET
         } else {
-            bounds.height - top_inset - LIST_BOTTOM_INSET - DETAIL_PANEL_HEIGHT - DETAIL_GAP
+            let header_y = detail_header_y(!controls.metadata.isHidden());
+            bounds.height - top_inset - header_y - DETAIL_HEADER_HEIGHT - DETAIL_GAP
         };
         let frame = rect(
             16.,
@@ -3265,9 +3470,6 @@ impl HistoryPage {
             }
         }
         let Some(index) = index else {
-            if self.has_focus(&controls.text) || self.has_focus(&controls.copy) {
-                self.focus_search_or_window();
-            }
             selection.take();
             self.hide_detail();
             return;
@@ -3289,10 +3491,11 @@ impl HistoryPage {
                 width,
             ));
             controls.context.setStringValue(&context);
-            controls
-                .context
-                .setToolTip(Some(&NSString::from_str(&full_context)));
+            let full_context = NSString::from_str(&full_context);
+            controls.context.setToolTip(Some(&full_context));
+            controls.metadata_text.setString(&full_context);
             controls.context.setHidden(false);
+            controls.expand.setHidden(false);
             let text = c.read_recent_dictation(&entry.id);
             if let Some(risk) = c.history_write_risk(&entry.id) {
                 controls
@@ -3309,6 +3512,11 @@ impl HistoryPage {
                     },
                 )));
             controls.detail.setHidden(false);
+            for view in [&controls.text, &controls.metadata_text] {
+                let start = NSRange::new(0, 0);
+                view.setSelectedRange(start);
+                view.scrollRangeToVisible(start);
+            }
             controls.copy.setHidden(text.is_none());
             self.layout_rows();
         }
@@ -3520,11 +3728,20 @@ impl HistoryPage {
         if controls.detail.isHidden() {
             return;
         }
+        if self.has_focus(&controls.text)
+            || self.has_focus(&controls.copy)
+            || self.has_focus(&controls.expand)
+            || self.has_focus(&controls.metadata_text)
+        {
+            self.focus_search_or_window();
+        }
         controls.text.setString(ns_string!(""));
         controls.context.setStringValue(ns_string!(""));
         controls.context.setToolTip(None);
-        controls.context.setHidden(true);
+        controls.metadata_text.setString(ns_string!(""));
+        controls.expand.setHidden(true);
         controls.detail.setHidden(true);
+        self.set_detail_expanded(false);
         controls.copy.setHidden(true);
         controls.feedback.setStringValue(ns_string!(""));
         self.layout_rows();
@@ -3550,10 +3767,13 @@ impl HistoryPage {
         *self.ivars().selection.borrow_mut() = (!reselect).then(|| id.clone());
         self.refresh_selection(c, &entries);
         if let Some(index) = index {
-            let row = &controls.rows[index];
-            row.scrollRectToVisible(row.bounds());
-            self.sync_scroll_hover();
+            self.reveal_row(&controls.rows[index]);
         }
+    }
+
+    fn reveal_row(&self, row: &NSButton) {
+        row.scrollRectToVisible(row.bounds());
+        self.sync_scroll_hover();
     }
 
     fn copy_with(
@@ -3756,6 +3976,13 @@ mod tests {
         assert_eq!(collapsed, "第一行 第二段 尾");
         let width = attributed_width("第一行…", &attrs) + 0.5;
         assert_eq!(fit_preview(&collapsed, &font, width), "第一行…");
+    }
+
+    #[test]
+    fn expanded_detail_leaves_a_visible_row_with_filters_at_minimum_height() {
+        let available = 408. - FILTERED_LIST_TOP_INSET - DETAIL_GAP - DETAIL_HEADER_HEIGHT;
+        assert!(available - detail_header_y(true) >= ROW_PITCH);
+        assert_eq!(detail_header_y(false), 86.);
     }
 
     #[test]

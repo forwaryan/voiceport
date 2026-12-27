@@ -14,6 +14,7 @@ pub(crate) struct GuiResultContext {
     pub(super) app_local_title: Option<String>,
     pub(super) app_source_issue: Option<String>,
     pub(crate) text_issue: Option<String>,
+    pub(super) transcription_issue: Option<(&'static str, String)>,
     pub(super) failed_app_binding: Option<FailedAppBinding>,
 }
 
@@ -39,6 +40,17 @@ pub(super) struct FailedAppModel {
 pub(super) enum FailedAppPreparation {
     Preflight,
     Stage(Model, Option<AppModelInputs>),
+}
+
+impl SessionSource {
+    pub(super) fn trace_source(&self) -> voiceport_control::trace::TranscriptionSource {
+        use voiceport_control::trace::TranscriptionSource;
+        match self {
+            Self::ChatGpt => TranscriptionSource::Chatgpt,
+            Self::Local(_) => TranscriptionSource::OnDevice,
+            Self::Plugin(plugin) => plugin.trace_source(),
+        }
+    }
 }
 
 impl GuiResultContext {
