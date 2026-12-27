@@ -321,7 +321,8 @@ pub(super) fn isolated_dictionary_preview(mtm: MainThreadMarker) {
         assert_eq!(cancel.keyEquivalent().to_string(), "\u{1b}");
         assert!(delete.keyEquivalent().to_string().is_empty());
         let default = alert.window().defaultButtonCell().unwrap();
-        assert!(std::ptr::eq::<NSCell>(&*cancel.cell().unwrap(), &*default));
+        let cell = cancel.cell().unwrap().downcast::<NSButtonCell>().unwrap();
+        assert!(std::ptr::eq(&*cell, &*default));
         NSAlertFirstButtonReturn
     }));
     assert!(!owner.confirm_preset_deletion(name, |_| NSModalResponseCancel));
