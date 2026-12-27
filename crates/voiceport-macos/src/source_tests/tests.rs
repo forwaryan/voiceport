@@ -524,6 +524,7 @@ fn unknown_cleanup_blocks_admission_stops_queue_and_only_explicit_checks_observe
         let fixture = PendingChild::in_custody(custody.clone());
         fixture_tx.send(fixture).unwrap();
         Err(Failure {
+            evidence: None,
             message: "synthetic failure".into(),
             cleanup: Some(custody.clone()),
         })
@@ -638,6 +639,7 @@ fn failure_cleanup_owner_is_retained_even_when_distinct_or_already_resolved() {
         let cleanup = child.custody.clone();
         fixture_tx.send(child).unwrap();
         Err(Failure {
+            evidence: None,
             message: "distinct owner".into(),
             cleanup: Some(cleanup),
         })
@@ -654,6 +656,7 @@ fn failure_cleanup_owner_is_retained_even_when_distinct_or_already_resolved() {
 
     let mut tests = SourceTests::with_executor(BUDGET, |_, _, _, _| {
         Err(Failure {
+            evidence: None,
             message: "explicit cleanup marker".into(),
             cleanup: Some(Custody::default()),
         })

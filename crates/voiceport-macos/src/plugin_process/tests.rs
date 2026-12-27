@@ -240,6 +240,45 @@ fn errors_and_output_limits_do_not_leak_stderr() {
     }
 }
 #[test]
+fn oversized_jsonl_stdout_is_an_invalid_response_before_parsing() {
+    let mut output = vec![b'x'; MAX_RESPONSE - 1];
+    append_stdout(&mut output, b"x").unwrap();
+    assert_eq!(output.len(), 1_000_000);
+    let error = append_stdout(&mut output, b"y").unwrap_err();
+    assert_eq!(output.len(), 1_000_000);
+    assert!(error.message.contains("超过大小限制"));
+    assert_eq!(
+        error.evidence,
+        Some(TranscriptionFailure {
+            source: TraceSource::JsonlPlugin,
+            stage: Stage::Plugin,
+            reason: Reason::InvalidResponse,
+            http_status: None,
+        })
+    );
+    assert!(error.cleanup.is_none());
+}
+
+#[test]
+fn only_known_bridge_codes_refine_plugin_failures() {
+    for (plugin, code, reason) in [
+        ("qq.smartptt", "timeout", Reason::Timeout),
+        ("qq.smartptt", "unauthorized", Reason::Authentication),
+        ("qq.smartptt", "encoding_failed", Reason::Local),
+        ("qq.smartptt", "bridge_disconnected", Reason::Unknown),
+        ("example.synthetic", "timeout", Reason::Unknown),
+        ("example.synthetic", "synthetic-private", Reason::Unknown),
+    ] {
+        let bytes = format!("{{\"protocol_version\":1,\"event\":\"error\",\"code\":\"{code}\"}}\n");
+        let error = parse(bytes.as_bytes(), &BTreeMap::new(), plugin).unwrap_err();
+        let evidence = error.evidence.unwrap();
+        assert_eq!(evidence.source, TraceSource::JsonlPlugin);
+        assert_eq!(evidence.reason, reason);
+        assert!(!format!("{error:?}").contains("synthetic-private"));
+    }
+}
+
+#[test]
 fn qq_errors_explain_recovery_without_exposing_raw_codes() {
     let cases = [
         ("bridge_unavailable", "未运行或连接地址已失效"),
@@ -260,9 +299,13 @@ fn qq_errors_explain_recovery_without_exposing_raw_codes() {
     ];
     for (code, expected) in cases {
         let bytes = format!("{{\"protocol_version\":1,\"event\":\"error\",\"code\":\"{code}\"}}\n");
-        let message = parse(bytes.as_bytes(), &BTreeMap::new(), "qq.smartptt").unwrap_err();
+        let message = parse(bytes.as_bytes(), &BTreeMap::new(), "qq.smartptt")
+            .unwrap_err()
+            .message;
         assert!(message.contains(expected), "{code}: {message}");
-        let other = parse(bytes.as_bytes(), &BTreeMap::new(), "example.synthetic").unwrap_err();
+        let other = parse(bytes.as_bytes(), &BTreeMap::new(), "example.synthetic")
+            .unwrap_err()
+            .message;
         assert_eq!(other, "插件报告转写失败；请检查服务或适配器配置。");
     }
     for code in [
@@ -271,7 +314,9 @@ fn qq_errors_explain_recovery_without_exposing_raw_codes() {
         "unauthorized=synthetic-secret",
     ] {
         let bytes = format!("{{\"protocol_version\":1,\"event\":\"error\",\"code\":\"{code}\"}}\n");
-        let message = parse(bytes.as_bytes(), &BTreeMap::new(), "qq.smartptt").unwrap_err();
+        let message = parse(bytes.as_bytes(), &BTreeMap::new(), "qq.smartptt")
+            .unwrap_err()
+            .message;
         assert_eq!(message, "插件报告转写失败；请检查服务或适配器配置。");
         assert!(!message.contains("synthetic-secret"));
     }
