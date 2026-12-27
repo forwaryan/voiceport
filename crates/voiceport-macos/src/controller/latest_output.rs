@@ -132,7 +132,11 @@ impl Controller {
         if self.failed_preview() != Some((generation, displayed)) || !write(displayed) {
             return false;
         }
-        self.record_manual_copy(super::CopyRoute::DictationPage);
+        super::operations::Trace::copy(
+            self.operation_journal.clone(),
+            super::CopyRoute::DictationPage,
+            self.trace_id(generation),
+        );
         true
     }
 

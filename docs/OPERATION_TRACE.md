@@ -4,6 +4,8 @@ macOS 的普通听写在 Controller 接受快捷键、快捷面板或工作台�
 
 文件转写、转写来源测试、麦克风电平测试、手工选择正文复制和 Windows 桌面听写/托盘使用各自独立的随机 Trace ID，写入同一实例诊断目录下的 `operations.jsonl`。`file status` 的 `data.trace_id`、`sources probe-result` 的 `data.trace_id`、`microphone status` 的 `data.test.trace_id` / `observed_trace_id` 给出对应 ID；Windows 适配器通过 `Actions::trace_id()` 提供最近一次听写 Trace ID。记录仍只包含固定操作、阶段、结果、原因、路由、计数和关联 ID。
 
+在听写结果页成功复制失败预览后，查询该次 `manual_copy` 的 `copy` 事件。`source` 是原听写 Trace ID，用它查询转写失败的阶段和原因。手工选择正文的复制事件可能没有 `source`。
+
 ## 查看和导出
 
 在工作台的「听写结果」展开「投递详情」，选中 `Trace ID` 后按 `⌘C`。若新一轮失败而界面仍显示上一轮正文，查看与要排查的那一轮对应的详情。这里还显示已有的原位确认、失败阶段和操作提示。
