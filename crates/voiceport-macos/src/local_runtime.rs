@@ -17,6 +17,8 @@ use voiceport_core::CancellationToken;
 mod app_engine;
 #[path = "local_runtime/gguf.rs"]
 pub(crate) mod gguf;
+#[path = "local_runtime/live_whisper.rs"]
+mod live_whisper;
 #[cfg(all(test, debug_assertions, target_arch = "aarch64"))]
 pub(crate) use app_engine::write_fixture_weights;
 pub(crate) use app_engine::{AppModelAssets, AppModelFailure, AppModelInputs, stage_app_model};
@@ -374,14 +376,24 @@ fn offline_transcript(
         check_cancel(cancel)?;
         let count = quiet_split(&samples[offset..]);
         let segment = &samples[offset..offset + count];
-        if segment.iter().any(|s| s.abs() > 0.0001) {
-            let text = decode(segment, offset)?;
-            check_cancel(cancel)?;
-            transcript.commit(&text);
-        }
+        decode_segment(&mut transcript, segment, cancel, || decode(segment, offset))?;
         offset += count;
     }
     Ok(transcript)
+}
+
+fn decode_segment(
+    transcript: &mut Transcript,
+    segment: &[f32],
+    cancel: &CancellationToken,
+    decode: impl FnOnce() -> Result<String, String>,
+) -> Result<(), String> {
+    if segment.iter().any(|s| s.abs() > 0.0001) {
+        let text = decode()?;
+        check_cancel(cancel)?;
+        transcript.commit(&text);
+    }
+    Ok(())
 }
 
 struct Session {
@@ -577,42 +589,43 @@ pub fn transcribe_live(
     language: &str,
     incoming: Incoming,
     cancel: &CancellationToken,
-    partial: impl FnMut(String),
-) -> Result<String, String> {
-    receive_live(
-        &mut Session::new(model, language, cancel)?,
-        incoming,
-        cancel,
-        partial,
-    )
-}
-
-fn receive_live(
-    session: &mut Session,
-    incoming: Incoming,
-    cancel: &CancellationToken,
     mut partial: impl FnMut(String),
 ) -> Result<String, String> {
+    let result = if matches!(model.kind, ModelKind::Whisper) {
+        live_whisper::recognize(&incoming, cancel, || {
+            let native = Native::open(model, language, false)?;
+            Ok(move |samples: &[f32]| Ok(native.offline(samples)?.text()?.to_owned()))
+        })
+    } else {
+        let mut session = Session::new(model, language, cancel)?;
+        receive_packets(&incoming, cancel, |packet| {
+            session.push(packet, cancel, &mut partial)
+        })?;
+        session.finish(cancel, &mut partial)
+    };
+    result.map_err(|error| match error {
+        FileError::NoSpeech if !incoming.retry_recording => "未检测到可转写的声音。".into(),
+        FileError::NoText if !incoming.retry_recording => "本地模型未识别出文字。".into(),
+        error => error.into_message(),
+    })
+}
+
+fn receive_packets(
+    incoming: &Incoming,
+    cancel: &CancellationToken,
+    mut consume: impl FnMut(Packet) -> Result<(), String>,
+) -> Result<(), String> {
     loop {
         check_cancel(cancel)?;
         incoming.check()?;
         match incoming.receiver.recv_timeout(Duration::from_millis(50)) {
-            Ok(packet) => session.push(packet, cancel, &mut partial)?,
+            Ok(packet) => consume(packet)?,
             Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) => {
-                incoming.completed()?;
-                break;
-            }
+            Err(RecvTimeoutError::Disconnected) => return incoming.completed(),
         }
     }
-    session
-        .finish(cancel, &mut partial)
-        .map_err(|error| match error {
-            FileError::NoSpeech if !incoming.retry_recording => "未检测到可转写的声音。".into(),
-            FileError::NoText if !incoming.retry_recording => "本地模型未识别出文字。".into(),
-            error => error.into_message(),
-        })
 }
+
 pub fn transcribe_file(
     model: &Model,
     language: &str,
@@ -800,6 +813,24 @@ mod tests {
         assert_eq!(
             transcribe_file(&model, "en", &wave, &cancel, |_| {}).unwrap(),
             "synthetic offline"
+        );
+        let (input, incoming) = crate::local_audio::channel();
+        for _ in 0..62 {
+            input
+                .send(Packet {
+                    rate: RATE as f64,
+                    channels: 1,
+                    samples: vec![0.25; 8000],
+                })
+                .unwrap();
+        }
+        input.finish();
+        assert_eq!(
+            transcribe_live(&model, "en", incoming, &cancel, |_| {
+                panic!("Whisper Tiny must never publish a partial transcript")
+            })
+            .unwrap(),
+            "synthetic offline synthetic offline"
         );
         let mut batch = BatchRecognizer::open(&model, "en", &cancel, true).unwrap();
         let first = batch.transcribe(&wave, &cancel).unwrap();
