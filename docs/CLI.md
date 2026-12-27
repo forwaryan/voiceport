@@ -79,6 +79,8 @@ voiceport --json sources probe-cancel OPERATION
 
 `OPERATION` 使用实际返回的 ID；隔离实例的每条命令均携带同一个 `--socket`。`sources probe --all --language en --accept-upload` 串行测试全部目录项，需已授权所有目的地；不可用项只记失败，不执行。报告返回逐来源固定状态码、样例执行耗时和完成时间，不返回样例识别文字或原始错误正文。退出 0 表示报告已读取，完成且全部通过须检查 `state:"completed"` 与 `all_passed:true`。静音测试不代表识别准确率。
 
+用报告的 `data.trace_id` 查询 Trace，按 `data.results[].probe_index` 对照本批各来源的阶段和原因。[批量来源测试定位](OPERATION_TRACE.md#批量来源测试定位)
+
 取消和清理未确认时仍保持 busy，不能启动新任务或正常退出；只读轮询不触发新的清理观察。再次显式取消只检查一次，不能自动反复调用。独立操作 ID 不接管 GUI 测试；旧 `sources test` 与 `dictation result/cancel` 的插件样例协议继续兼容。新操作需要同样包含这些命令的 App，旧 App 会返回 `invalid_request`，应显式启动匹配版本后再使用。
 
 仓库开发者比较两个版本的合成听写时，使用 `python3 -I scripts/performance_compare.py --help` 和[性能基线操作指南](PERFORMANCE_BASELINE.md#生成-pr-对照-markdown)。这是本地开发入口，不是安装版 `voiceport` 的录音或来源探测命令。

@@ -4,6 +4,12 @@ macOS 的普通听写在 Controller 接受快捷键、快捷面板或工作台�
 
 文件转写、转写来源测试、麦克风电平测试、手工选择正文复制和 Windows 桌面听写/托盘使用各自独立的随机 Trace ID，写入同一实例诊断目录下的 `operations.jsonl`。`file status` 的 `data.trace_id`、`sources probe-result` 的 `data.trace_id`、`microphone status` 的 `data.test.trace_id` / `observed_trace_id` 给出对应 ID；Windows 适配器通过 `Actions::trace_id()` 提供最近一次听写 Trace ID。记录仍只包含固定操作、阶段、结果、原因、路由、计数和关联 ID。
 
+## 批量来源测试定位
+
+从 `voiceport --json sources probe-result OPERATION` 取 `data.trace_id` 和失败行的 `data.results[].probe_index`。用同一实例执行 `voiceport --json trace TRACE_ID`，在 `data.events` 按该序号找 `probe` 的 `outcome` 和 `reason`，再看对应的 `probing`、`cancelling`、`cleanup_pending` 阶段。序号按本次请求顺序从 1 开始，单项测试为 1。每批重新编号，旧日志缺字段时关联未知。
+
+例如三项合成测试中，第二项缺少配置，第一项探测失败，第三项工作线程异常。日记按写入顺序记录 `2, 1, 1, 3, 3`，其中第 2 项先记 `source_missing`，第 1 和 3 项各有一条 `probing` 和一条结果，原因分别为 `probe_failed` 和 `thread_panicked`。取消时，排队项也可能先于正在执行的项结算。只用本批报告对照序号，避免按当前目录或事件顺序推断来源。日记只记录序号，不写入来源 ID 或名称。
+
 ## 查看和导出
 
 在工作台的「听写结果」展开「投递详情」，选中 `Trace ID` 后按 `⌘C`。若新一轮失败而界面仍显示上一轮正文，查看与要排查的那一轮对应的详情。这里还显示已有的原位确认、失败阶段和操作提示。
