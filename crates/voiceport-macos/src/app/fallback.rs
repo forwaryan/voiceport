@@ -100,7 +100,7 @@ pub(super) struct Panel {
     pub(super) toggle: Retained<NSButton>,
     pub(super) up: Retained<NSButton>,
     pub(super) down: Retained<NSButton>,
-    summary: Retained<NSTextField>,
+    pub(super) summary: Retained<NSTextField>,
     snapshot: RefCell<Option<Snapshot>>,
     ids: RefCell<Vec<String>>,
     addable: RefCell<Vec<bool>>,
@@ -218,6 +218,7 @@ impl Delegate {
         label.setAccessibilityElement(true);
         let summary = self.caption(section, "正在读取…", rect(144., 85., width - 160., 22.));
         summary.setAccessibilityElement(true);
+        summary.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
         summary.setAccessibilityIdentifier(Some(ns_string!("voiceport.settings.fallback.summary")));
         let info = self.caption(
             section,
@@ -225,6 +226,7 @@ impl Delegate {
             rect(16., 60., width - 32., 22.),
         );
         info.setAccessibilityElement(true);
+        info.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
         let popup = self.popup(
             section,
             &[],

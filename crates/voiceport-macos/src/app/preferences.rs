@@ -673,7 +673,14 @@ pub(super) fn assert_layout(delegate: &Delegate, page: &NSView) -> Retained<NSSc
     let source_link = iv.open_sources.get().unwrap();
     assert_eq!(source_link.action(), Some(sel!(showSources:)));
     assert_eq!(identifier(source_link), "voiceport.settings.source.open");
-    let fallback = &iv.fallback_panel.get().unwrap().popup;
+    let panel = iv.fallback_panel.get().unwrap();
+    let fallback = &panel.popup;
+    let section = fallback.superview().unwrap();
+    assert_eq!(
+        panel.summary.frame().max().x,
+        section.bounds().max().x - 16.
+    );
+    assert_row_spacing(&[fallback, &panel.toggle, &panel.up, &panel.down]);
     assert_eq!(identifier(fallback), "voiceport.settings.fallback.models");
     assert_eq!(fallback.action(), Some(sel!(selectFallbackModel:)));
     let slots = iv.settings_input_slots.get().unwrap();
