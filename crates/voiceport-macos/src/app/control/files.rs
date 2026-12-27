@@ -115,12 +115,16 @@ impl FileControl {
                 if locked || c.busy() {
                     return super::busy();
                 }
-                match c.file_jobs.export(id, &path, format) {
+                let mut reply = match c.file_jobs.export(id, &path, format) {
                     Ok(()) => Response::ok(
                         json!({"operation":id,"exported":true,"format":format.extension(),"delivery":"none"}),
                     ),
                     Err(e) => error_response(&e),
+                };
+                if let Ok(status) = c.file_jobs.status(id) {
+                    reply.data["trace_id"] = json!(status.trace_id);
                 }
+                reply
             }
             FileRequest::Plan { .. } => {
                 unreachable!("The bounded background worker opens the file")
