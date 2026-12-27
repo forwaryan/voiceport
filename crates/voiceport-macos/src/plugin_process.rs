@@ -757,6 +757,8 @@ fn execute_in(
                         tests::mark(started, |t| &mut t.stderr_eof);
                     }
                     Ok(n) => {
+                        #[cfg(test)]
+                        tests::mark(started, |t| &mut t.first_stderr);
                         errors += n;
                         if errors > MAX_STDERR {
                             return Err("插件 stderr 超过大小限制。".into());
