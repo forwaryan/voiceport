@@ -15,6 +15,18 @@ pub struct GuiDictationReceipt {
     pub block_reason: Option<DictationBlockReason>,
 }
 
+impl GuiDictationReceipt {
+    /// A whole-recording retry requires a settled transcription failure with no writes.
+    /// The caller must also check the recording lease and any visible preview.
+    pub fn allows_failed_retry(&self) -> bool {
+        self.transcription == TranscriptionState::Failed
+            && self.block_reason == Some(DictationBlockReason::TranscriptionFailed)
+            && self.delivery.state == DeliveryState::NotSent
+            && self.delivery.submitted_operations == 0
+            && self.delivery.confirmed_operations == 0
+    }
+}
+
 /// Diagnostics for the same GUI session and attempt as the delivery receipt.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GuiDictationDiagnostics {

@@ -36,6 +36,8 @@ use latest_output::LatestOutput;
 #[path = "controller/operation_trace.rs"]
 mod operation_trace;
 use operation_trace::GuiTraces;
+#[path = "controller/failed_retry.rs"]
+pub(crate) mod failed_retry;
 
 use std::sync::Mutex;
 use std::{
@@ -450,6 +452,7 @@ pub struct Controller {
     pub(crate) file_jobs: crate::file_transcription::Jobs,
     discovery: Option<Receiver<Catalog>>,
     catalog_refresh_failed: bool,
+    failed_retry: Option<failed_retry::Retention>,
     recorded_source: SessionSource,
     recorded_app_assets: Option<Arc<AppModelAssets>>,
     partial: PartialSlot,
@@ -649,6 +652,7 @@ impl Controller {
             workflows: Workflows::default(),
             text_processing: Default::default(),
             recorded_text_processing: None,
+            failed_retry: None,
             recorded_output: Arc::default(),
             recorded_menu: None,
             message: "聚焦输入框，按快捷键开始听写。".into(),
@@ -1103,6 +1107,7 @@ impl Controller {
         );
     }
     fn discard_recording(&mut self) {
+        self.failed_retry = None;
         self.playback.stop();
         self.recording = None;
         self.recorded_app_assets = None;
@@ -1348,6 +1353,10 @@ impl Controller {
                 && self.state.retry_available
                 && self.recording.is_some()
             {
+                if self.interrupted_recording.is_none() {
+                    self.failed_retry
+                        .get_or_insert_with(failed_retry::Retention::new);
+                }
                 self.gui_traces.record(
                     generation,
                     TraceEvent::RecoveryAvailable {
@@ -1412,7 +1421,7 @@ impl Controller {
     }
     fn mark_start_rejected(&mut self, message: &str) {
         self.playback.stop();
-        if self.interrupted_recording.take().is_some() {
+        if self.interrupted_recording.take().is_some() || self.failed_retry.is_some() {
             self.discard_recording();
         }
         self.state.phase = Phase::Failed;
@@ -2433,6 +2442,10 @@ impl Controller {
             && self.recording.is_some()
             && self.state.phase == Phase::Failed
             && self.state.retry_available
+            && self
+                .failed_retry
+                .as_ref()
+                .is_none_or(|window| !window.expired())
             && self.interrupted_recording.is_none()
     }
 
@@ -2529,12 +2542,8 @@ impl Controller {
     }
 
     pub(crate) fn gui_retry_offer(&self) -> Option<(u64, &SessionSource, &str)> {
-        let receipt = self.gui_receipt.as_ref()?;
-        (self.state.accepts(receipt.generation) && self.can_retry_recording()).then_some((
-            receipt.generation,
-            &self.recorded_source,
-            &self.recorded_language,
-        ))
+        let (generation, _) = self.gui_failed_recording()?;
+        Some((generation, &self.recorded_source, &self.recorded_language))
     }
 
     pub(crate) fn gui_fragment_retained(&self) -> bool {
@@ -3378,6 +3387,7 @@ impl Controller {
             Option<crate::local_audio::Input>,
         ) -> Result<Option<bool>, String>,
     ) {
+        self.poll_failed_retry();
         let mut playback = std::mem::take(&mut self.playback);
         playback.poll(self.gui_failed_recording());
         self.playback = playback;

@@ -30,6 +30,7 @@ pub(super) struct Activity<'a> {
     pub(super) can_toggle: bool,
     pub(super) can_cancel: bool,
     pub(super) can_retry: bool,
+    pub(super) retry_kept: bool,
     pub(super) can_discard: bool,
     pub(super) playing: bool,
     pub(super) playback_failed: bool,
@@ -427,6 +428,7 @@ pub(super) struct Page {
     pub(super) retry: Retained<NSButton>,
     pub(super) discard: Retained<NSButton>,
     pub(super) playback: Retained<NSButton>,
+    retry_generation: Cell<Option<u64>>,
     discard_generation: Cell<Option<u64>>,
     origin: Cell<Option<TranscriptOrigin>>,
     original: RefCell<String>,
@@ -740,6 +742,7 @@ impl Page {
             retry,
             discard,
             playback,
+            retry_generation: Cell::new(None),
             discard_generation: Cell::new(None),
             origin: Cell::new(None),
             original: RefCell::new(String::new()),
@@ -835,8 +838,10 @@ impl Page {
             "不完整 · 仅供查看或复制。原输入框可能已有实时文字。"
         } else if let Some(detail) = source_issue {
             detail
+        } else if self.retry.isEnabled() && s.activity.retry_kept {
+            "本轮已保留，重试失败不会续期。"
         } else if self.retry.isEnabled() {
-            "可用本轮保留的录音重试转写。"
+            "录音暂存 1 分钟，保留后可选模型重试。"
         } else {
             next_step(attempt)
         };
@@ -1083,13 +1088,24 @@ impl Page {
         let fragment = s.activity.can_transcribe_fragment;
         let can_retry = s.activity.can_retry
             && attempt.is_some_and(|r| r.generation == s.active_generation && retry_allowed(r));
-        let available = fragment || can_retry;
+        let complete = can_retry
+            && attempt.is_some_and(|r| {
+                r.allows_failed_retry()
+                    && !s.origin.is_some_and(|origin| {
+                        origin.generation == r.generation && !origin.final_text
+                    })
+            });
+        let available = fragment || complete;
+        self.retry_generation
+            .set(available.then_some(s.active_generation));
         set_title(
             &self.retry,
             if fragment {
                 "转写片段"
+            } else if s.activity.retry_kept {
+                "选模型重试…"
             } else {
-                "重试本轮转写"
+                "保留并重试…"
             },
         );
         let discard = attempt.filter(|r| {
@@ -1124,6 +1140,13 @@ impl Page {
             };
             self.guidance.setFrameSize(size);
         }
+    }
+
+    pub(super) fn retry_generation(&self, sender: &NSButton) -> Option<u64> {
+        if !std::ptr::eq(sender, &*self.retry) || self.retry.isHidden() || !self.retry.isEnabled() {
+            return None;
+        }
+        self.retry_generation.get()
     }
 
     pub(super) fn playback_generation(&self, sender: &NSButton) -> Option<u64> {

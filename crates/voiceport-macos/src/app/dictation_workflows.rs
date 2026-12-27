@@ -343,7 +343,7 @@ impl Delegate {
                 Policy::Invalid => "设置无效，请重新选择",
                 _ => "仅本机规则",
             };
-            let detail = format!("当前：{mode}。转写来源单独选择。\n\n启用后，每次普通听写（含本机转写与手动重试）会先按设置去掉原文末尾的一个结束词。正文非空时，将全部正文和整理指令发送到 OpenAI 的 {ENDPOINT}，使用 {MODEL}，可能产生费用。整理后再应用本机词典、首尾修剪和换行规则。整理失败时保留原文，停止自动输入。\n\n选择仅本机规则后停止发送文字，保留已存密钥。音频仍按转写来源处理。");
+            let detail = format!("当前：{mode}。转写来源单独选择。\n\n启用后，每次普通听写（含本机转写）会先按设置去掉原文末尾的一个结束词。正文非空时，将全部正文和整理指令发送到 OpenAI 的 {ENDPOINT}，使用 {MODEL}，可能产生费用。整理后再应用本机词典、首尾修剪和换行规则。整理失败时保留原文，停止自动输入。听写结果页选模型重试时仅显示识别原文。\n\n选择仅本机规则后停止发送文字，保留已存密钥。音频仍按转写来源处理。");
             let alert = self.workflow_alert("文字处理", &detail, &["仅本机规则", "同意发送并启用 OpenAI", "取消"]);
             let key = NSSecureTextField::initWithFrame(NSSecureTextField::alloc(self.mtm()), rect(0., 0., 410., 24.));
             let hint = if current.reference().is_some() { "留空使用已存的文字密钥，输入新密钥可替换" } else { "输入 OpenAI API 密钥，保存在钥匙串" };
