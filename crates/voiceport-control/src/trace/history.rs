@@ -259,8 +259,13 @@ fn apply_operation_event(entry: &mut Entry, event: &OperationEvent) {
             outcome,
             stage,
             reason,
+            counts,
             ..
         } => {
+            // The last probe may have passed even when the batch failed.
+            if entry.operation == "source_test" && counts.is_some_and(|c| c.total > 1) {
+                entry.target = None;
+            }
             entry.stage = stage.map(OperationStage::as_str).unwrap_or("finished");
             entry.outcome = operation_outcome(*outcome);
             entry.failed = matches!(

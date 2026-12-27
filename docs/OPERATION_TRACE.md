@@ -24,6 +24,8 @@ voiceport --json trace TRACE_ID
 
 App 退出后可以继续查询。`not_found`（退出 6）表示这个实例的留存中找不到 ID。`busy`（退出 4）表示读回时日记正被写入，稍后可重查。权限或文件异常返回 `trace_unavailable`。`trigger_retained: false` 表示当前记录未包含 `triggered`，例如 GUI 起点已轮转，或本轮通过独立 CLI 采集 ID 查询。中断、写入失败和轮转均可能造成缺项。
 
+来源测试结束后，诊断记录的「目标 / 路由」只在单来源测试中显示对应路由。多来源批次的最后一项可能成功，即使整批失败。用同一 Trace ID 查询 `probe` 事件，逐项核对 `route`、`outcome` 和 `reason`。
+
 ## 用证据定位
 
 1. 保存这次 Trace ID 和选择的实例，用同一 ID 读回事件。按 `generation` 看各次尝试，优先找第一条带失败/超时观测的阶段。保留后续事件。采集失败可能先报告超时，随后才观察到同一轮录音槽释放；打开或启动准备超时会先记录故障，再立即记录同一轮释放，顺序始终是 `failure`（`lane_held=true`）在前、`released`（`lane_held=false`）在后，旧线程迟到返回不会漏记或改写。
