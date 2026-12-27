@@ -214,6 +214,9 @@ pub struct Report {
     pub trace_id: TraceId,
     pub start_retained: bool,
     pub events: Vec<Record>,
+    /// Downloads explicitly linked by check_id or retry_of, in journal order.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub download_ids: Vec<TraceId>,
     /// Retained manual installations in journal order. Query each ID separately.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub install_ids: Vec<TraceId>,
@@ -255,26 +258,37 @@ impl Journal {
     }
 
     pub fn query(&self, id: TraceId) -> Result<Report, Response> {
-        // One locked scan of the two batches. The download can rotate out
-        // while a later manual installation still has its explicit link.
+        // A linked start can survive rotation of the source trace.
         let mut events = self.0.rows(|r: &Record| {
             r.schema == SCHEMA
                 && (r.trace_id == id
-                    || matches!(r.event,
-                Event::InstallStarted { download_id: Some(source), .. } if source == id))
+                    || match r.event {
+                        Event::DownloadStarted {
+                            check_id, retry_of, ..
+                        } => check_id == Some(id) || retry_of == Some(id),
+                        Event::InstallStarted { download_id, .. } => download_id == Some(id),
+                        _ => false,
+                    })
         })?;
+        let mut download_ids = Vec::new();
         let mut install_ids = Vec::new();
         events.retain(|row| {
             if row.trace_id == id {
                 return true;
             }
-            if !install_ids.contains(&row.trace_id) {
-                install_ids.push(row.trace_id);
+            let linked = match row.event {
+                Event::DownloadStarted { .. } => &mut download_ids,
+                Event::InstallStarted { .. } => &mut install_ids,
+                _ => return false,
+            };
+            if !linked.contains(&row.trace_id) {
+                linked.push(row.trace_id);
             }
             false
         });
         Ok(Report {
             trace_id: id,
+            download_ids,
             install_ids,
             start_retained: events.iter().any(|r| {
                 matches!(

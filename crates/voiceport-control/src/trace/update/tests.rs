@@ -372,6 +372,43 @@ fn worker_enqueues_while_the_ui_writer_is_occupied() {
 }
 
 #[test]
+fn retained_download_links_follow_only_explicit_check_and_retry_ids() {
+    let (_dir, journal) = instance();
+    let check = Trace::start(Some(journal.clone()), Origin::CliCheck, "1.0.0");
+    let start = |check_id, retry_of| {
+        Trace::download(Some(journal.clone()), "1.0.0", "1.1.0", check_id, retry_of)
+    };
+    let first = start(Some(check.id()), None);
+    let unrelated = start(None, None);
+    let retry = start(Some(check.id()), Some(first.id()));
+    let report = journal.query(check.id()).unwrap();
+    assert_eq!(report.download_ids, [first.id(), retry.id()]);
+    assert_eq!(report.events.len(), 1);
+    assert_eq!(
+        journal.query(first.id()).unwrap().download_ids,
+        [retry.id()]
+    );
+    assert!(
+        journal
+            .query(unrelated.id())
+            .unwrap()
+            .download_ids
+            .is_empty()
+    );
+    assert!(journal.query(retry.id()).unwrap().download_ids.is_empty());
+
+    let path = journal.current_path();
+    let raw = fs::read_to_string(path).unwrap();
+    let retained = raw.lines().skip(1).collect::<Vec<_>>().join("\n");
+    fs::write(path, format!("{retained}\n{retained}\n")).unwrap();
+    let partial = journal.query(check.id()).unwrap();
+    assert!(!partial.start_retained && partial.events.is_empty());
+    assert_eq!(partial.download_ids, [first.id(), retry.id()]);
+    let (_dir, other) = instance();
+    assert_eq!(other.query(check.id()).unwrap_err().exit_code(), 6);
+}
+
+#[test]
 fn only_explicit_retained_install_links_survive_rotation_or_missing_rows() {
     let (_dir, journal) = instance();
     let (_other_dir, other) = instance();
