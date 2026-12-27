@@ -153,6 +153,7 @@ fn main() {
             recording: false,
             can_toggle: true,
             can_cancel: false,
+            retry_kept: false,
             can_retry: false,
             can_discard: false,
             playing: false,
@@ -549,10 +550,46 @@ fn main() {
             shortcut: "",
             activity: Activity {
                 can_discard: true,
+                retry_kept: false,
                 can_retry: true,
                 ..activity
             },
         };
+        page.refresh(failed_page);
+        assert!(page.retry_generation(&page.retry).is_none());
+        let no_writes = GuiDictationReceipt {
+            delivery: DeliveryReceipt::default(),
+            ..failed.clone()
+        };
+        let retryable = Snapshot {
+            attempt: Some(ResultDetails {
+                receipt: &no_writes,
+                ..attempt
+            }),
+            ..failed_page
+        };
+        page.refresh(retryable);
+        assert_eq!(page.retry_generation(&page.retry), Some(18));
+        assert_eq!(page.retry.title().to_string(), "保留并重试…");
+        assert!(page.retry_generation(&page.playback).is_none());
+        page.refresh(Snapshot {
+            activity: Activity {
+                retry_kept: true,
+                ..retryable.activity
+            },
+            ..retryable
+        });
+        assert_eq!(page.retry.title().to_string(), "选模型重试…");
+        page.refresh(Snapshot {
+            origin: Some(TranscriptOrigin {
+                generation: 18,
+                final_text: false,
+                incomplete: false,
+            }),
+            original: "preview",
+            ..retryable
+        });
+        assert!(page.retry_generation(&page.retry).is_none());
         page.refresh(failed_page);
         assert_eq!(page.discard_generation(&page.discard), Some(18));
         assert!(page.discard_generation(&page.retry).is_none());

@@ -2,7 +2,7 @@
 use crate::plugins::{Adapter, Manifest, Source, validate_endpoint};
 use std::net::IpAddr;
 
-const RETRY: &str = "转写失败且录音可用时，VoicePort 会在本机保留这段录音供手动重试。重试仍使用录音开始时的原来源与配置，可能再次向该目的地交付音频。成功、取消或正常退出时，VoicePort 会尝试清理本机录音。远端服务和外部程序按自己的规则处理音频。VoicePort 无法确认对方是否保留或何时删除。";
+const RETRY: &str = "听写结果页会短暂保留失败录音。完整失败时可主动保留并选择转写来源，确认去向后重试。命令行重试使用录音开始时的原来源与配置。成功、到期、取消或正常退出时，VoicePort 会尝试清理本机录音。远端服务和外部程序按自己的规则处理音频。VoicePort 无法确认对方是否保留或何时删除。";
 
 pub(in crate::app) enum Destination {
     OnDevice,
