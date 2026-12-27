@@ -251,8 +251,15 @@ struct Controls {
     open: Retained<NSButton>,
 }
 
+#[derive(Clone, Copy)]
+enum FeedbackScope {
+    Page,
+    Selection(Option<TraceId>),
+}
+
 pub(super) struct PageIvars {
     owner: Weak<Delegate>,
+    feedback_scope: Cell<FeedbackScope>,
     controls: OnceCell<Controls>,
     entries: RefCell<Vec<Entry>>,
     errors_only: Cell<bool>,
@@ -293,7 +300,9 @@ define_class!(
             let Some(owner) = self.ivars().owner.load() else {
                 return;
             };
-            let Some(trace_id) = self.controls().table.selected_trace() else {
+            let selected = self.controls().table.selected_trace();
+            self.ivars().feedback_scope.set(FeedbackScope::Selection(selected));
+            let Some(trace_id) = selected else {
                 self.set_feedback("请先选择一条 Trace 记录");
                 return;
             };
@@ -307,6 +316,7 @@ define_class!(
 
         #[unsafe(method(openDiagnosticLogs:))]
         fn open_action(&self, _sender: Option<&AnyObject>) {
+            self.ivars().feedback_scope.set(FeedbackScope::Page);
             let Some(directory) = diagnostics_directory() else {
                 self.set_feedback("无法确定本地日志目录");
                 return;
@@ -342,6 +352,7 @@ impl Page {
         let mtm = owner.mtm();
         let page = Self::alloc(mtm).set_ivars(PageIvars {
             owner: Weak::from_retained(&owner.retain()),
+            feedback_scope: Cell::new(FeedbackScope::Page),
             controls: OnceCell::new(),
             entries: RefCell::new(Vec::new()),
             errors_only: Cell::new(false),
@@ -586,9 +597,14 @@ impl Page {
 
     fn update_selection(&self) {
         if let Some(controls) = self.ivars().controls.get() {
-            controls
-                .copy
-                .setEnabled(controls.table.selected_trace().is_some());
+            let selected = controls.table.selected_trace();
+            controls.copy.setEnabled(selected.is_some());
+            if let FeedbackScope::Selection(previous) = self.ivars().feedback_scope.get()
+                && previous != selected
+            {
+                self.ivars().feedback_scope.set(FeedbackScope::Page);
+                self.set_feedback("");
+            }
         }
     }
 
@@ -1341,6 +1357,7 @@ pub(in crate::app) fn fixture_verify(owner: &Delegate, socket: &std::path::Path)
     assert_eq!(selected(), Some(b));
     assert_eq!(controls.table.selectedRow(), row_of(b) as isize);
     assert!(copy_enabled());
+    assert_eq!(feedback(), "已复制 Trace ID");
 
     // Errors-only filter keeps a surviving selection and drops removed ones.
     controls.filter.selectItemAtIndex(1);
@@ -1356,12 +1373,16 @@ pub(in crate::app) fn fixture_verify(owner: &Delegate, socket: &std::path::Path)
         .table
         .selectRowIndexes_byExtendingSelection(&NSIndexSet::indexSetWithIndex(row_of(d)), false);
     assert_eq!(selected(), Some(d));
+    assert_eq!(feedback(), "");
+    unsafe { controls.copy.performClick(None) };
+    assert_eq!(feedback(), "已复制 Trace ID");
     controls.filter.selectItemAtIndex(1);
     page.apply_filter(true);
     assert_eq!(controls.table.numberOfRows(), 2);
     assert_eq!(selected(), None);
     assert_eq!(controls.table.selectedRow(), -1);
     assert!(!copy_enabled());
+    assert_eq!(feedback(), "");
     let app = NSApplication::sharedApplication(page.mtm());
     assert!(unsafe {
         app.sendAction_to_from(
@@ -1377,6 +1398,7 @@ pub(in crate::app) fn fixture_verify(owner: &Delegate, socket: &std::path::Path)
         .table
         .selectRowIndexes_byExtendingSelection(&NSIndexSet::indexSetWithIndex(row_of(b)), false);
     assert_eq!(selected(), Some(b));
+    assert_eq!(feedback(), "");
 
     // Open directory resolves the same instance directory without launching Finder.
     assert!(controls.open.isEnabled());
@@ -1414,6 +1436,23 @@ pub(in crate::app) fn fixture_verify(owner: &Delegate, socket: &std::path::Path)
 pub(in crate::app) fn isolated_regression(mtm: MainThreadMarker) {
     let _application = NSApplication::sharedApplication(mtm);
     let owner = crate::app::Delegate::new(mtm);
+    let copy_succeeds = std::rc::Rc::new(Cell::new(true));
+    let result = copy_succeeds.clone();
+    let copied = std::rc::Rc::new(RefCell::new(Vec::new()));
+    let writes = copied.clone();
+    assert!(
+        owner
+            .ivars()
+            .latest_output_fixture
+            .set(latest_output::Fixture {
+                copy: Box::new(move |text| {
+                    writes.borrow_mut().push(text.to_owned());
+                    result.get()
+                }),
+                capture: Box::new(|_, _| unreachable!()),
+            })
+            .is_ok()
+    );
     let bounds = rect(0., 0., 540., 392.);
     let page = Page::build(&owner, bounds);
     let page_ptr = &*page as *const Page as *const AnyObject;
@@ -1465,6 +1504,8 @@ pub(in crate::app) fn isolated_regression(mtm: MainThreadMarker) {
     };
     let table = &page.controls().table;
     let reloads = || table.ivars().reloads.get();
+    let feedback = || page.controls().feedback.stringValue().to_string();
+    let copy = || unsafe { page.controls().copy.performClick(None) };
 
     set_entries(vec![a.clone(), b.clone(), c.clone()]);
     assert_eq!(table.numberOfRows(), 3);
@@ -1477,8 +1518,12 @@ pub(in crate::app) fn isolated_regression(mtm: MainThreadMarker) {
     assert_eq!(table.selected_trace(), Some(b.trace_id));
     assert!(page.controls().copy.isEnabled());
 
+    copy();
+    assert_eq!(feedback(), "已复制 Trace ID");
+
     // A periodic refresh with identical rows must not reload or clear selection.
     page.render();
+    assert_eq!(feedback(), "已复制 Trace ID");
     assert_eq!(reloads(), 1);
     assert_eq!(table.selectedRow(), 1);
     assert_eq!(table.selected_trace(), Some(b.trace_id));
@@ -1490,6 +1535,7 @@ pub(in crate::app) fn isolated_regression(mtm: MainThreadMarker) {
     assert_eq!(table.selectedRow(), 2);
     assert_eq!(table.selected_trace(), Some(b.trace_id));
     assert!(page.controls().copy.isEnabled());
+    assert_eq!(feedback(), "已复制 Trace ID");
 
     // Switching to errors only keeps a surviving selection and drops removed ones.
     page.controls().filter.selectItemAtIndex(1);
@@ -1502,18 +1548,38 @@ pub(in crate::app) fn isolated_regression(mtm: MainThreadMarker) {
     page.apply_filter(false);
     assert_eq!(table.selectedRow(), 2);
     assert_eq!(table.selected_trace(), Some(b.trace_id));
+    assert_eq!(feedback(), "已复制 Trace ID");
 
     table.selectRowIndexes_byExtendingSelection(&NSIndexSet::indexSetWithIndex(0), false);
     assert_eq!(table.selected_trace(), Some(d.trace_id));
     assert!(page.controls().copy.isEnabled());
+    assert_eq!(feedback(), "");
+    copy();
+    assert_eq!(feedback(), "已复制 Trace ID");
     page.controls().filter.selectItemAtIndex(1);
     page.apply_filter(true);
     assert_eq!(table.numberOfRows(), 1);
     assert_eq!(table.selectedRow(), -1);
     assert!(!page.controls().copy.isEnabled());
+    assert_eq!(
+        &*copied.borrow(),
+        &[b.trace_id.to_string(), d.trace_id.to_string()]
+    );
+    assert_eq!(feedback(), "");
 
     page.controls().filter.selectItemAtIndex(0);
     page.apply_filter(false);
+    table.selectRowIndexes_byExtendingSelection(&NSIndexSet::indexSetWithIndex(0), false);
+    assert_eq!(feedback(), "");
+    copy();
+    assert_eq!(feedback(), "已复制 Trace ID");
+    copy_succeeds.set(false);
+    copy();
+    assert_eq!(feedback(), "复制失败，请手动选择 Trace ID");
+    unsafe { table.deselectAll(None) };
+    assert_eq!(table.selected_trace(), None);
+    assert_eq!(feedback(), "");
+    assert!(!page.controls().copy.isEnabled());
     // Many rows show the vertical scroller; the columns must follow every
     // visible-content width change, including scroller style switches.
     let many: Vec<Entry> = (0..120)
