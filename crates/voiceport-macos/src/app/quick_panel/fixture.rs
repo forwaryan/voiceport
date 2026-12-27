@@ -207,10 +207,11 @@ pub(in crate::app) fn run(
     for index in 0..40 {
         let mut entry = template.clone();
         entry.id = format!("fixture-{index}");
-        entry.title = if index == 39 {
-            long.clone()
-        } else {
-            format!("来源 {index:02}")
+        entry.title = match index {
+            0 => "Café".into(),
+            1 | 2 => "Cafe\u{301}".into(),
+            39 => long.clone(),
+            _ => format!("来源 {index:02}"),
         };
         if index == 1 {
             entry.source = Err("找不到合成目录中的模型文件".into());
@@ -279,9 +280,25 @@ pub(in crate::app) fn run(
     let long_menu = SourceMenu::new(&panel, &d, &c);
     let items = long_menu.menu.itemArray().to_vec();
     assert_eq!(items.len(), 41);
-    assert_eq!(items[0].state(), status_overlay::checked(true));
+    for (index, item) in items.iter().enumerate() {
+        assert_eq!(item.state(), status_overlay::checked(index == 0));
+    }
+    assert_eq!(items[0].title().to_string(), long);
+    assert_eq!(
+        items[40].title().to_string(),
+        format!("{long} · fixture-39")
+    );
+    assert_eq!(items[1].title().to_string(), "Café");
+    assert_eq!(
+        items[2].title().to_string(),
+        "Cafe\u{301} · fixture-1 · 找不到合成目录中的模型文件"
+    );
     assert!(!items[2].isEnabled());
-    assert_eq!(items[40].title().to_string(), long);
+    assert_eq!(items[3].title().to_string(), "Cafe\u{301} · fixture-2");
+    long_menu.choose(&items[2]);
+    assert!(long_menu.chosen.take().is_none());
+    long_menu.choose(&items[3]);
+    assert_eq!(long_menu.chosen.take().as_deref(), Some("fixture-2"));
     long_menu.choose(&items[40]);
     assert_eq!(long_menu.chosen.take().as_deref(), Some("fixture-39"));
     let (_, start) = primary(&panel);
@@ -320,6 +337,10 @@ pub(in crate::app) fn run(
     let items = updated.menu.itemArray().to_vec();
     assert_eq!(items.len(), 40);
     assert_eq!(items[3].title().to_string(), "合成来源更新");
+    updated.choose(&long_menu.menu.itemArray().objectAtIndex(40));
+    assert!(updated.chosen.take().is_none());
+    updated.choose(&items[39]);
+    assert_eq!(updated.chosen.take().as_deref(), Some("fixture-39"));
     assert_eq!(
         window.firstResponder().as_deref(),
         Some(&****panel.disclosure)
