@@ -105,20 +105,40 @@ impl Controller {
             window.until = Instant::now() + Duration::from_secs(300);
         }
         self.playback.stop();
-        self.catalog.entries.iter().filter_map(|entry| {
-            let source = entry.current().ok()?;
-            if matches!(source, SessionSource::Local(model) if !model.kind.supports_language(&self.recorded_language)) {
-                return None;
-            }
-            Some(Choice {
-                title: entry.title.clone(),
-                source: source.clone(),
-                language: self.recorded_language.clone(),
-                id: entry.id.clone(),
-                generation,
-                recording: recording.clone(),
+        let preferred = self.fallback.candidates(
+            &self.catalog,
+            &self.gui_result_context.source_id,
+            &self.recorded_language,
+        );
+        let mut choices: Vec<_> = self
+            .catalog
+            .entries
+            .iter()
+            .filter_map(|entry| {
+                let source = entry.current().ok()?;
+                if let SessionSource::Local(model) = source
+                    && !model.kind.supports_language(&self.recorded_language)
+                {
+                    return None;
+                }
+                Some(Choice {
+                    title: entry.title.clone(),
+                    source: source.clone(),
+                    language: self.recorded_language.clone(),
+                    id: entry.id.clone(),
+                    generation,
+                    recording: recording.clone(),
+                })
             })
-        }).collect()
+            .collect();
+        // Stable sorting keeps all other choices, including the last source, in catalog order.
+        choices.sort_by_key(|choice| {
+            preferred
+                .iter()
+                .position(|id| *id == choice.id)
+                .unwrap_or(usize::MAX)
+        });
+        choices
     }
 
     pub(crate) fn retry_choice(&mut self, choice: Choice) -> bool {
@@ -164,8 +184,23 @@ impl Controller {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::local_models::{Entry, Model, ModelKind};
+    use crate::local_models::{
+        Entry, Model, ModelKind, PARAFORMER, SENSEVOICE, WHISPER, WHISPER_TURBO,
+    };
     use recent_dictations::fixture::{SyntheticDictations, fail_preview};
+
+    fn local(kind: ModelKind) -> SessionSource {
+        SessionSource::Local(Model {
+            managed: false,
+            kind,
+            directory: "/fixture".into(),
+            runtime: "/fixture".into(),
+            encoder: "/fixture".into(),
+            decoder: "/fixture".into(),
+            tokens: "/fixture".into(),
+            joiner: None,
+        })
+    }
 
     fn pending() -> (tempfile::TempDir, SyntheticDictations, u64, Receiver<Job>) {
         let mut rig = SyntheticDictations::new();
@@ -186,18 +221,6 @@ mod tests {
         let c = &mut rig.controller;
         let (jobs, queue) = mpsc::sync_channel(1);
         c.worker.as_mut().unwrap().jobs = jobs;
-        let local = |kind| {
-            SessionSource::Local(Model {
-                managed: false,
-                kind,
-                directory: "/fixture".into(),
-                runtime: "/fixture".into(),
-                encoder: "/fixture".into(),
-                decoder: "/fixture".into(),
-                tokens: "/fixture".into(),
-                joiner: None,
-            })
-        };
         c.catalog.entries = vec![
             Entry {
                 id: "local".into(),
@@ -225,6 +248,135 @@ mod tests {
         let (folder, mut rig, generation, queue) = pending();
         fail_preview(&mut rig, generation);
         (folder, rig, generation, queue)
+    }
+
+    fn scene_failure() -> (tempfile::TempDir, SyntheticDictations, u64, Receiver<Job>) {
+        let (folder, mut rig, generation, queue) = pending();
+        let c = &mut rig.controller;
+        c.catalog.entries[0].id = PARAFORMER.into();
+        for (id, kind) in [
+            (WHISPER, ModelKind::Whisper),
+            (SENSEVOICE, ModelKind::SenseVoice),
+            (WHISPER_TURBO, ModelKind::WhisperTurbo),
+        ] {
+            c.catalog.entries.push(Entry {
+                id: id.into(),
+                title: id.into(),
+                detail: String::new(),
+                source: Ok(local(kind)),
+            });
+        }
+        c.source_id = WHISPER.into();
+        c.recorded_language = "ja".into();
+        c.recorded_source = c.catalog.snapshot(SENSEVOICE).unwrap();
+        c.gui_result_context = GuiResultContext::at_start(
+            &c.recorded_source,
+            &c.recorded_language,
+            &c.catalog,
+            SENSEVOICE,
+            true,
+        );
+        c.fallback = crate::fallback::Policy::load(
+            &serde_json::to_string(&[PARAFORMER, SENSEVOICE, WHISPER_TURBO, WHISPER]).unwrap(),
+        )
+        .unwrap();
+        fail_preview(&mut rig, generation);
+        rig.controller.language = "en".into();
+        (folder, rig, generation, queue)
+    }
+
+    fn ids(choices: &[Choice]) -> Vec<&str> {
+        choices.iter().map(|choice| choice.id.as_str()).collect()
+    }
+
+    #[test]
+    fn empty_order_keeps_catalog_order_and_missing_models_recover_their_rank() {
+        let (_folder, mut rig, generation, queue) = scene_failure();
+        let c = &mut rig.controller;
+        let policy = std::mem::take(&mut c.fallback);
+        assert_eq!(
+            ids(&c.retry_choices(generation)),
+            ["cloud", WHISPER, SENSEVOICE, WHISPER_TURBO]
+        );
+        c.fallback = policy;
+        let mut choices = c.retry_choices(generation);
+        assert_eq!(ids(&choices), [WHISPER_TURBO, WHISPER, "cloud", SENSEVOICE]);
+        let stale = choices.remove(0);
+        let index = c
+            .catalog
+            .entries
+            .iter()
+            .position(|e| e.id == WHISPER_TURBO)
+            .unwrap();
+        let saved = std::mem::replace(&mut c.catalog.entries[index].source, Err("missing".into()));
+        assert!(!c.retry_choice(stale));
+        assert_eq!(
+            ids(&c.retry_choices(generation)),
+            [WHISPER, "cloud", SENSEVOICE]
+        );
+        c.catalog.entries[index].source = saved;
+        assert_eq!(
+            ids(&c.retry_choices(generation)),
+            [WHISPER_TURBO, WHISPER, "cloud", SENSEVOICE]
+        );
+        assert!(queue.try_recv().is_err());
+    }
+
+    #[test]
+    fn successive_failures_rank_against_each_attempt_and_cli_restores_the_scene() {
+        let (_folder, mut rig, mut generation, queue) = scene_failure();
+        let original = rig.controller.recorded_source.clone();
+        for (expected, selected) in [
+            ([WHISPER_TURBO, WHISPER, "cloud", SENSEVOICE], WHISPER_TURBO),
+            ([SENSEVOICE, WHISPER, "cloud", WHISPER_TURBO], WHISPER),
+        ] {
+            let c = &mut rig.controller;
+            let choices = c.retry_choices(generation);
+            assert_eq!(ids(&choices), expected);
+            assert!(queue.try_recv().is_err());
+            let choice = choices
+                .into_iter()
+                .find(|choice| choice.id == selected)
+                .unwrap();
+            assert!(c.retry_choice(choice));
+            let job = queue.try_recv().unwrap();
+            assert_eq!(job.language, "ja");
+            assert_eq!(c.gui_result_context.source_id, selected);
+            assert_eq!(c.recorded_source, original);
+            generation = job.generation;
+            drop(job);
+            fail_preview(&mut rig, generation);
+        }
+        let c = &mut rig.controller;
+        assert_eq!(
+            ids(&c.retry_choices(generation)),
+            [SENSEVOICE, WHISPER_TURBO, "cloud", WHISPER]
+        );
+        assert_eq!(c.gui_retry_offer().unwrap(), (generation, &original, "ja"));
+        c.retry();
+        let job = queue.try_recv().unwrap();
+        assert_eq!(job.source, original);
+        assert_eq!(job.language, "ja");
+        assert_eq!(c.gui_result_context.source_id, SENSEVOICE);
+        assert_eq!(c.source_id, WHISPER);
+        assert_eq!(c.language, "en");
+        assert!(c.selected_retry_source().is_none());
+    }
+
+    #[test]
+    fn cancelling_the_picker_revokes_staged_choices_without_starting_a_job() {
+        let (_folder, mut rig, generation, queue) = scene_failure();
+        let c = &mut rig.controller;
+        let choice = c.retry_choices(generation).remove(0);
+        let path = c.recording.as_ref().unwrap().path().to_owned();
+        assert!(
+            c.discard_gui_recording(generation, &choice.recording)
+                .is_some()
+        );
+        assert!(!path.exists());
+        assert!(!c.retry_choice(choice));
+        assert!(c.retry_choices(generation).is_empty());
+        assert!(queue.try_recv().is_err());
     }
 
     #[test]
@@ -370,7 +522,7 @@ mod tests {
     #[test]
     fn expiry_revokes_staged_choices_and_releases_the_lease_without_extending_on_failure() {
         for keep in [false, true] {
-            let (_folder, mut rig, generation, queue) = failed();
+            let (_folder, mut rig, generation, queue) = scene_failure();
             let c = &mut rig.controller;
             let path = c.recording.as_ref().unwrap().path().to_owned();
             let initial = c.failed_retry.as_ref().unwrap().until;

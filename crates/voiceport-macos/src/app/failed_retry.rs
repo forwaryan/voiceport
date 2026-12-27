@@ -131,9 +131,12 @@ impl Delegate {
 fn external_retry_requires_the_actual_destination_without_disclosing_secrets() {
     use crate::plugins::{HTTP, Source, Store};
     let plugin = Store::default().plugin(HTTP).unwrap();
-    let (chat, action) = confirmation(&SessionSource::ChatGpt, "ChatGPT", "zh").unwrap();
-    assert_eq!(action, "同意发送并重试");
-    assert!(chat.contains("远端服务 · ChatGPT"));
+    for language in ["zh", "ja"] {
+        let (chat, action) = confirmation(&SessionSource::ChatGpt, "ChatGPT", language).unwrap();
+        assert_eq!(action, "同意发送并重试");
+        assert!(chat.contains("远端服务 · ChatGPT"));
+        assert!(chat.contains(language));
+    }
     for endpoint in [
         "https://example.invalid/path?key=synthetic",
         "http://127.0.0.1:8/path?key=synthetic",
