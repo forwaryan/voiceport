@@ -83,7 +83,7 @@ fn gguf_originals_decode_queued_audio_and_app_file() {
             cancel: cancel.clone(),
             custody: Custody::default(),
         }
-        .execute(|| Input::open(&wav), run_source)
+        .execute(&mut Stage::Preparing, || Input::open(&wav), run_source)
         .unwrap();
         assert!(file.text.to_lowercase().contains("quick brown fox"));
         assert!(file.text.to_lowercase().contains("lazy dog"));
@@ -174,7 +174,9 @@ fn gguf_removed_after_selection_fails_single_batch_and_app_without_text() {
     };
     for run in [run_source as Transcriber, run_local_batch_source] {
         assert_eq!(
-            work().execute(|| Input::open(&selected), run).unwrap_err(),
+            work()
+                .execute(&mut Stage::Preparing, || Input::open(&selected), run)
+                .unwrap_err(),
             error
         );
     }
@@ -189,6 +191,7 @@ fn gguf_removed_after_selection_fails_single_batch_and_app_without_text() {
         );
     }
     let result = work().execute(
+        &mut Stage::Preparing,
         || Input::open(&selected),
         |_, _, token, _| {
             token.cancel();
@@ -762,6 +765,36 @@ fn operations_trace_records_file_failure_ready_export_without_text() {
         report.events.last().unwrap().event,
         operations::Event::Finished {
             outcome: operations::Outcome::Failed,
+            stage: Some(Stage::Transcribing),
+            reason: Some(operations::Reason::InvalidAudio),
+            ..
+        }
+    ));
+
+    // Same reason, but the adapter must never run for a malformed header.
+    fs::write(&path, b"PRIVATE invalid header").unwrap();
+    jobs.use_test_transcriber(unexpected);
+    let bad_header = start(&mut jobs);
+    wait(&mut jobs);
+    let report = journal.query(bad_header.trace_id).unwrap();
+    assert!(matches!(
+        report.events.last().unwrap().event,
+        operations::Event::Finished {
+            outcome: operations::Outcome::Failed,
+            stage: Some(Stage::Preparing),
+            reason: Some(operations::Reason::InvalidAudio),
+            ..
+        }
+    ));
+    fs::write(&path, b"RIFF\x04\x00\x00\x00WAVE").unwrap();
+    let bad_pcm = start(&mut jobs);
+    wait(&mut jobs);
+    let report = journal.query(bad_pcm.trace_id).unwrap();
+    assert!(matches!(
+        report.events.last().unwrap().event,
+        operations::Event::Finished {
+            outcome: operations::Outcome::Failed,
+            stage: Some(Stage::CheckingInput),
             reason: Some(operations::Reason::InvalidAudio),
             ..
         }
@@ -806,6 +839,7 @@ fn operations_trace_marks_file_worker_panic_with_fixed_reason() {
         report.events.last().unwrap().event,
         operations::Event::Finished {
             outcome: Outcome::Failed,
+            stage: Some(Stage::Transcribing),
             reason: Some(Reason::ThreadPanicked),
             ..
         }

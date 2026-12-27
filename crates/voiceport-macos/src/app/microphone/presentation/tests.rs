@@ -736,3 +736,52 @@ fn level_test_records_trace_id_and_fixed_stages_without_device_text() {
     assert!(!saved.contains("fixture-1") && !saved.contains("Synthetic"));
     asr.assert_no_job();
 }
+
+#[test]
+fn level_test_write_failure_tracks_only_the_observed_operation() {
+    use voiceport_control::trace::operations::Journal;
+
+    let (_root, mut c, _, asr) = rig();
+    let scope = tempfile::Builder::new()
+        .permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700))
+        .tempdir_in("/private/tmp")
+        .unwrap();
+    let root = scope.path();
+    let journal = Journal::for_socket_in(&root.join("control.sock"), &root.join("diagnostics"));
+    c.bind_operation_journal(journal.clone());
+    assert_eq!(c.microphone_test_trace_write_failed(None), None);
+    c.start_microphone_test();
+    let first = c.last_microphone_test_id().unwrap().to_owned();
+    until(|| {
+        c.poll();
+        c.microphone_test_measuring()
+    });
+    assert_eq!(
+        c.microphone_test_trace_write_failed(Some(&first)),
+        Some(false)
+    );
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(journal.lock_path())
+        .unwrap();
+    lock.try_lock().unwrap();
+    c.stop_microphone_test();
+    until(|| !c.audio_input_busy());
+    drop(lock);
+    assert_eq!(
+        c.microphone_test_trace_write_failed(Some(&first)),
+        Some(true)
+    );
+    c.start_microphone_test();
+    let second = c.last_microphone_test_id().unwrap().to_owned();
+    assert_ne!(first, second);
+    assert_eq!(c.microphone_test_trace_write_failed(Some(&first)), None);
+    assert_eq!(
+        c.microphone_test_trace_write_failed(Some(&second)),
+        Some(false)
+    );
+    c.stop_microphone_test();
+    until(|| !c.audio_input_busy());
+    asr.assert_no_job();
+}

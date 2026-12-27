@@ -20,11 +20,15 @@ voiceport --json trace TRACE_ID
 
 不区分操作类型时使用 `voiceport --json trace TRACE_ID`。macOS 依次查找操作、听写和更新日记，返回 `data.kind`（`operations`、`dictation` 或 `update`）、`data.start_retained`（听写同时保留原 `trigger_retained`）与 `data.events`。Windows 桌面查询默认实例的 `operations.jsonl`。`dictation trace` 和 `app update trace` 保持各自原有字段。
 
+文件转写失败时，用 `file status` 返回的 `data.trace_id` 查询同一次操作，结合 `finished` 事件的 `stage` 和 `reason` 定位失败。`preparing` 表示打开文件或准备快照（含文件头检查），`checking_input` 表示校验或转换音频，`transcribing` 表示调用转写来源或检查返回结果。三处都可能报告 `invalid_audio`。旧记录或工作线程未报告阶段时，缺失的 `stage` 表示阶段未知。
+
 用创建该 Trace 的实例 socket。`--json` 输出标准 CLI JSON 响应，按需重定向即可留存机器可读的副本。`data.events` 以本机日记写入顺序返回。`elapsed_ms` 是同一 Trace 内的单调时间，`triggered.unix_ms` 是收到触发时的 Unix 毫秒。不同线程写入的顺序可能与观察时间略有交错。`duration_ms` 只在现有计时能测到这一阶段时出现有效值。读回成功表示查询完成，听写与投递结果各看自己的事件。
 
 App 退出后可以继续查询。`not_found`（退出 6）表示这个实例的留存中找不到 ID。`busy`（退出 4）表示读回时日记正被写入，稍后可重查。权限或文件异常返回 `trace_unavailable`。`trigger_retained: false` 表示当前记录未包含 `triggered`，例如 GUI 起点已轮转，或本轮通过独立 CLI 采集 ID 查询。中断、写入失败和轮转均可能造成缺项。
 
 ## 用证据定位
+
+在听写结果页成功复制失败预览后，查询该次 `manual_copy` 的 `copy` 事件。`source` 是原听写 Trace ID，用它查询转写失败的阶段和原因。手工选择正文的复制事件可能没有 `source`。
 
 1. 保存这次 Trace ID 和选择的实例，用同一 ID 读回事件。按 `generation` 看各次尝试，优先找第一条带失败/超时观测的阶段。保留后续事件。采集失败可能先报告超时，随后才观察到同一轮录音槽释放；打开或启动准备超时会先记录故障，再立即记录同一轮释放，顺序始终是 `failure`（`lane_held=true`）在前、`released`（`lane_held=false`）在后，旧线程迟到返回不会漏记或改写。
 2. `failure`、`released` 是录音故障诊断的原有观测。`opening`、`input_node`、`starting` 和 `first_frame` 区分打开、准备及首帧问题。`capture_sealed` 记录结束结果以及当时实际取得的摘要。普通取消可以只有 `outcome=cancelled`、`summary.signal=unknown`、回调/帧数与 `first_frame_ms` 为 `null`，即使实时电平已经出现。声音检查仍按麦克风页的指引操作。[录音诊断](MICROPHONE.md)
@@ -47,7 +51,7 @@ App 退出后可以继续查询。`not_found`（退出 6）表示这个实例的
 
 - 同一代次的 `failure` 指向 `input_node/timeout`，`capture_sealed` 的首帧与帧数字段为空，且没有 `capture_started`，可定位到开麦准备超时，本轮未接纳首帧。随后的 `released` 记录共享录音槽何时让出。系统调用是否返回、为何超时仍待现场证据。
 - `stop_requested.source` 记录控制器接受停止请求的入口：`shortcut_release`（按住模式，系统松键事件和按键状态补偿共用此值）、`shortcut_toggle`、`space`、`menu`、`ui_toggle`（普通窗口或菜单的共用切换动作）、`control`、`limit`、`capture_error` 或 `transcription_worker`。`unknown` 表示入口未细分，旧 schema 1 无 `source` 的记录也按 `unknown` 读回。`triggered.origin` 只说明开始入口。开麦时收到停止可能走取消，尚未发出的请求不会记录；有停止请求不代表用户原本就想在此刻停止。
-- 对 `dictation start` 发起的听写，在录音中从同一实例的 `status.data.audio_capture.attempt` 保存采集 ID。正常的 `dictation stop` 在该 ID 下记录 `stop_requested.source=control`，封存时用同一代次写入 `capture_sealed`；CLI 的操作 ID 用于 `stop` 和 `result`，不是 Trace ID。开麦准备中执行 `stop` 仍走取消，不记作正常停录。
+- `dictation start` 成功回执的 `data.capture_attempt` 是本轮采集 ID，与同一实例本轮录音中的 `status.data.audio_capture.attempt` 一致。旧版启动回执缺少该字段时可在录音中查 `status`。启动成功仅表示已接受请求，尚未写入事件时查询可能返回 `not_found`。正常的 `dictation stop` 在该 ID 下记录 `stop_requested.source=control`，封存时用同一代次写入 `capture_sealed`；CLI 的操作 ID 用于 `stop` 和 `result`，不是 Trace ID。开麦准备中执行 `stop` 仍走取消，不记作正常停录。
 - `overlay_hidden` 只在本轮已呈现的浮层被程序撤下时记录一次，随后若重新呈现，再隐藏时才产生新事件。`reason` 是 `disabled`、`no_stage`（状态投影不再提供浮层）、`focus_unavailable`、`focus_guard`（包括因原焦点失配而撤下状态投影）或 `no_placement`。旧版也可能把投影侧焦点保护记为 `no_stage`。`recording` 表示撤下时控制器是否仍在录音阶段，不能证明此刻已收到音频。结合后续停止和封存证据判读。系统遮盖、会话换轮和退出清理不在此事件的覆盖范围。此事件不改变采集、转写或诊断历史的状态。
 - `clipboard_target_captured` 记录本轮通过兼容粘贴目标捕获时的绑定。`binding=field` 表示已绑定具体控件，兼容粘贴仍以提交次数为回执。`binding=window_only` 表示只绑定原窗口，此时 `missing_focus_ax_status` 保留无值、不支持属性或未实现的 AX 状态码。`wechat` 只记录应用是否命中内置微信规则。此事件不包含应用或窗口标识、读到的选区、正文或剪贴板，也不改变诊断历史的终态。停录时复核已绑定的兼容目标失败会在 `delivery` 中记录 `check=pre_write` 及实际守卫。
 
