@@ -156,6 +156,49 @@ fn qq_smartptt_live_owned_process() {
 }
 
 #[test]
+fn timing_distinguishes_slow_initialization_from_a_blocked_request() {
+    // Delay the parent at the observed spawn boundary, before any pipe work.
+    // The second adapter never consumes stdin. A large request fills the pipe.
+    for slow_start in [true, false] {
+        let plugin = manifest("import time;time.sleep(10)");
+        let wav = vec![0; crate::plugin_runtime::MAX_WAV];
+        let (result, timing) = timed(|| {
+            execute_observed(
+                &plugin,
+                &BTreeMap::new(),
+                &wav,
+                "en",
+                &CancellationToken::new(),
+                Duration::from_secs(3),
+                |_| {
+                    if slow_start {
+                        std::thread::sleep(Duration::from_secs(3));
+                    }
+                },
+            )
+        });
+        let category = timing.category(&result);
+        assert_eq!(category, "timeout", "elapsed_ms={timing:?}");
+        assert!(timing.spawned <= timing.pipes_ready && timing.pipes_ready <= timing.timeout);
+        assert!(
+            timing.timeout <= timing.cleanup_start && timing.cleanup_start <= timing.cleanup_end
+        );
+        assert!(timing.cleanup_end.is_some());
+        assert!(timing.request_complete.is_none() && timing.parse.is_none());
+        assert_eq!(
+            timing.first_write.is_none(),
+            slow_start,
+            "elapsed_ms={timing:?}"
+        );
+        assert_eq!(
+            timing.write_blocked.is_none(),
+            slow_start,
+            "elapsed_ms={timing:?}"
+        );
+    }
+}
+
+#[test]
 fn jsonl_audio_config_and_environment_are_real() {
     let script = r#"import json,sys,os,base64,struct
 r=json.loads(sys.stdin.readline(8000001))
@@ -256,6 +299,12 @@ print(json.dumps({'protocol_version':1,'event':'error','code':'bridge_unavailabl
         )
     });
     let category = timing.category(&result);
+    if category == "response_error" {
+        assert!(timing.request_complete.is_some() && timing.first_stdout.is_some());
+        assert!(timing.stdout_eof.is_some() && timing.stderr_eof.is_some());
+        assert!(timing.exit_ok <= timing.parse && timing.parse <= timing.cleanup_start);
+        assert!(timing.cleanup_start <= timing.cleanup_end && timing.cleanup_end.is_some());
+    }
     let Err(error) = result else {
         panic!("category={category} elapsed_ms={timing:?}");
     };

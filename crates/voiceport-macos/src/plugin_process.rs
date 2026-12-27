@@ -602,9 +602,12 @@ fn execute_in(
         let mut buffer = [0; 8192];
         loop {
             check(cancel)?;
-            if started.elapsed() >= timeout {
-                #[cfg(test)]
+            let timed_out = started.elapsed() >= timeout;
+            #[cfg(test)]
+            if timed_out {
                 tests::mark(started, |t| &mut t.timeout);
+            }
+            if timed_out {
                 return Err("插件转写超时。".into());
             }
             if let Some(pipe) = stdin.as_mut() {
@@ -629,15 +632,20 @@ fn execute_in(
             }
             // At most one chunk per pipe per iteration; noisy plugins cannot starve cancellation.
             if !out_eof {
-                match stdout.read(&mut buffer) {
-                    Ok(0) => {
-                        out_eof = true;
-                        #[cfg(test)]
-                        tests::mark(started, |t| &mut t.stdout_eof);
-                    }
+                let read = stdout.read(&mut buffer);
+                #[cfg(test)]
+                if let Ok(n) = read {
+                    tests::mark(started, |t| {
+                        if n == 0 {
+                            &mut t.stdout_eof
+                        } else {
+                            &mut t.first_stdout
+                        }
+                    });
+                }
+                match read {
+                    Ok(0) => out_eof = true,
                     Ok(n) => {
-                        #[cfg(test)]
-                        tests::mark(started, |t| &mut t.first_stdout);
                         if output.len() + n > MAX_RESPONSE {
                             return Err("插件 stdout 或 JSONL 行超过大小限制。".into());
                         }
@@ -675,6 +683,10 @@ fn execute_in(
                     }
                 });
             }
+            #[cfg(test)]
+            if exited == Some(true) && out_eof && err_eof && written == input.len() {
+                tests::mark(started, |t| &mut t.parse);
+            }
             if let Some(success) = exited
                 && out_eof
                 && err_eof
@@ -685,8 +697,6 @@ fn execute_in(
                 if written != input.len() {
                     return Err("插件未接收完整请求。".into());
                 }
-                #[cfg(test)]
-                tests::mark(started, |t| &mut t.parse);
                 return parse(&output, config, &manifest.id);
             }
             std::thread::sleep(Duration::from_millis(5));
