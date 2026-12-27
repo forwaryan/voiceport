@@ -2376,6 +2376,8 @@ pub fn isolated_audio_start_regression(
     assert_eq!(test["running"], false);
     assert_eq!(test["operation"], operation);
     assert_eq!(test["observed_operation"], operation);
+    assert_eq!(test["trace_write_failed"], false);
+    assert_eq!(test["observed_trace_write_failed"], false);
     assert_eq!(test["detail"], "电平测试已停止。");
     assert_eq!(test["observed_detail"], test["detail"]);
     released(&fixture);
@@ -2394,6 +2396,8 @@ pub fn isolated_audio_start_regression(
     let observed = test["observed_operation"].as_str().unwrap();
     assert_eq!(test["operation"], operation);
     assert_ne!(observed, operation);
+    assert!(test["trace_write_failed"].is_null());
+    assert_eq!(test["observed_trace_write_failed"], false);
     assert!(test["detail"].is_null());
     assert!(test["observed_detail"].is_string());
     assert_eq!(test["device_in_test"], false);
