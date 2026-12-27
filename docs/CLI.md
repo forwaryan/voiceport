@@ -81,6 +81,8 @@ voiceport --json sources probe-cancel OPERATION
 
 取消和清理未确认时仍保持 busy，不能启动新任务或正常退出；只读轮询不触发新的清理观察。再次显式取消只检查一次，不能自动反复调用。独立操作 ID 不接管 GUI 测试；旧 `sources test` 与 `dictation result/cancel` 的插件样例协议继续兼容。新操作需要同样包含这些命令的 App，旧 App 会返回 `invalid_request`，应显式启动匹配版本后再使用。
 
+`sources probe` 和 `sources probe-result` 的 `data.trace_write_failed` 为 `true` 时，当前批次的 Trace 未绑定日记或至少一次写入失败。此时按 `data.trace_id` 查询可能缺少事件或返回 `not_found`。来源测试结果仍看 `all_passed` 和各行状态。
+
 仓库开发者比较两个版本的合成听写时，使用 `python3 -I scripts/performance_compare.py --help` 和[性能基线操作指南](PERFORMANCE_BASELINE.md#生成-pr-对照-markdown)。这是本地开发入口，不是安装版 `voiceport` 的录音或来源探测命令。
 
 ## GUI 听写失败或没有文字
