@@ -194,6 +194,40 @@ define_class!(
     }
 );
 
+define_class!(
+    #[unsafe(super = NSView)]
+    #[thread_kind = MainThreadOnly]
+    struct PageHost;
+
+    impl PageHost {
+        #[unsafe(method(resizeSubviewsWithOldSize:))]
+        fn resize_subviews(&self, old_size: NSSize) {
+            // Preserve a visible focus target, not one the user already scrolled away from.
+            let focused = self
+                .window()
+                .and_then(|window| window.firstResponder())
+                .and_then(|responder| responder.downcast::<NSView>().ok())
+                .filter(|view| view.isDescendantOf(self) && !view.isHiddenOrHasHiddenAncestor())
+                .filter(|view| {
+                    let Some(scroll) = view.enclosingScrollView() else {
+                        return false;
+                    };
+                    let Some(document) = scroll.documentView() else {
+                        return false;
+                    };
+                    objc2_foundation::NSContainsRect(
+                        scroll.documentVisibleRect(),
+                        view.convertRect_toView(view.bounds(), Some(&document)),
+                    )
+                });
+            let _: () = unsafe { msg_send![super(self), resizeSubviewsWithOldSize: old_size] };
+            if let Some(view) = focused {
+                super::preferences::reveal_focused_control(&view);
+            }
+        }
+    }
+);
+
 struct MountedPage {
     view: Retained<NSView>,
     key_views: Vec<Retained<NSView>>,
@@ -291,10 +325,10 @@ impl Workbench {
         window.setAutorecalculatesKeyViewLoop(false);
         let root = window.contentView().expect("native workbench content view");
 
-        let host = NSView::initWithFrame(
-            NSView::alloc(mtm),
-            rect(SIDEBAR_WIDTH + 1., 0., WIDTH - SIDEBAR_WIDTH - 1., HEIGHT),
-        );
+        let frame = rect(SIDEBAR_WIDTH + 1., 0., WIDTH - SIDEBAR_WIDTH - 1., HEIGHT);
+        let host: Retained<PageHost> =
+            unsafe { msg_send![PageHost::alloc(mtm), initWithFrame: frame] };
+        let host = host.into_super();
         host.setAutoresizingMask(
             NSAutoresizingMaskOptions::ViewWidthSizable
                 | NSAutoresizingMaskOptions::ViewHeightSizable,

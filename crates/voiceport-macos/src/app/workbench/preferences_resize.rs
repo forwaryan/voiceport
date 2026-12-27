@@ -38,5 +38,14 @@ pub(super) fn verify(mtm: MainThreadMarker) {
     let small = NSSize::new(788., 440.);
     window.setContentSize(small);
     assert_focused_and_visible(small);
+
+    // Scrolling away from the focused button must not trigger another reveal.
+    let clip = scroll.contentView();
+    clip.scrollToPoint(objc2_foundation::NSPoint::ZERO);
+    scroll.reflectScrolledClipView(&clip);
+    root.layoutSubtreeIfNeeded();
+    assert_eq!(scroll.documentVisibleRect().origin.y, 0.);
+    assert_eq!(window.firstResponder().as_deref(), Some(responder));
+    println!("preferences_resize: manual scroll to top retained");
     window.close();
 }
