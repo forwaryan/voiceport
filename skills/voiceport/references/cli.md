@@ -199,6 +199,8 @@ voiceport --json transcribe-local ./intro.wav ./closing.mp3 --model orca:whisper
 - `file result OPERATION` explicitly reads `text` and `empty` when ready. For a failed or cancelled job, it returns a nonzero exit with `error.code` and the job data. While working or cancelling it can return exit 0 with state and no text. `file cancel OPERATION` cancels the matching CLI proposal or job. Wait for `cancelled` to confirm release. When a job has already settled, cancel returns its existing state. These file operations preserve the current dictation, recent history, and selected source.
 - `file export OPERATION --output ABSOLUTE_PATH [--format text|markdown|srt]` exports a ready result to a new file. Match the extension to the requested format (`.txt`, `.md`, or `.srt`). The reply has `data.exported:true` and `data.format` with the extension. SRT requires **Whisper Tiny (`orca:whisper-tiny`) with sherpa-onnx 2.0.1 on Apple Silicon macOS**. Other sources return `unsupported_format`. If the cues are invalid or do not cover the full transcript, SRT returns `missing_timestamps`; the ordinary result, TXT, and Markdown remain available. An existing output path is preserved. For a lost export reply, inspect the exact output file before deciding whether to write again.
 
+When `file export` reaches a retained job, both success and failure replies include `data.trace_id`. Query it with `trace` and inspect the `export` events for the outcome and reason.
+
 ## JSON and exits
 
 Automation commands with `--json` produce exactly one stdout object:
