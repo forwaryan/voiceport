@@ -417,7 +417,16 @@ impl DayTable {
                 );
                 cell.setIdentifier(Some(&id));
                 let label = NSTextField::labelWithString(ns_string!(""), self.mtm());
-                label.setFrame(rect(10., 3., column.width() - 20., 20.));
+                // Match AppKit’s header text edges rather than guessing a theme-dependent inset.
+                let bounds = rect(0., 0., column.width(), 26.);
+                let title = column.headerCell().titleRectForBounds(bounds);
+                let inset = if count {
+                    bounds.max().x - title.max().x
+                } else {
+                    title.min().x
+                };
+                let inset = inset.clamp(0., 12.);
+                label.setFrame(rect(inset, 3., column.width() - 2. * inset, 20.));
                 label.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
                 label.setFont(Some(&NSFont::monospacedDigitSystemFontOfSize_weight(
                     13.,
@@ -490,7 +499,7 @@ impl DayTable {
             table.setDelegate(Some(ProtocolObject::from_ref(&*table)));
         }
         scroll.setDocumentView(Some(&table));
-        table.sizeLastColumnToFit();
+        table.sizeToFit();
         table
     }
 }
@@ -641,6 +650,11 @@ impl Page {
         let iv = self.ivars();
         iv.chart.setHidden(visible);
         iv.detail.setHidden(!visible);
+        iv.daily.setKeyEquivalent(if visible {
+            ns_string!("\u{1b}")
+        } else {
+            ns_string!("")
+        });
         iv.daily.setTitle(if visible {
             ns_string!("返回")
         } else {
@@ -648,6 +662,18 @@ impl Page {
         });
         let target: &NSView = if visible {
             let table = self.table();
+            let has_missing = iv
+                .chart
+                .ivars()
+                .summary
+                .borrow()
+                .as_ref()
+                .is_some_and(|s| s.days.iter().any(|day| day.missing_text > 0));
+            let notes = table
+                .tableColumnWithIdentifier(ns_string!("missing"))
+                .unwrap();
+            notes.setHidden(!has_missing);
+            table.sizeToFit();
             table.reloadData();
             table.selectRowIndexes_byExtendingSelection(&NSIndexSet::indexSetWithIndex(0), false);
             table.scrollRowToVisible(0);
@@ -671,6 +697,7 @@ impl Page {
     fn show_status(&self, message: &str, loading: bool) {
         let iv = self.ivars();
         iv.detail.setHidden(true);
+        iv.daily.setKeyEquivalent(ns_string!(""));
         iv.daily.setTitle(ns_string!("每日明细"));
         iv.chart.display(None);
         self.table().reloadData();
@@ -786,7 +813,7 @@ impl Page {
 }
 
 #[cfg(debug_assertions)]
-pub(super) fn verify(mtm: MainThreadMarker, output: &std::path::Path) {
+pub(in crate::app) fn verify(mtm: MainThreadMarker, output: Option<&std::path::Path>) {
     use crate::controller::recent_dictations::fixture::{
         SyntheticDictations, open_private_history,
     };
@@ -916,16 +943,23 @@ pub(super) fn verify(mtm: MainThreadMarker, output: &std::path::Path) {
                     && control.max().y <= page.bounds().max().y
             );
         }
-        crate::app::quick_panel::fixture::capture_view(
-            window,
-            &content,
-            &output.join(format!("overview-{name}.png")),
-        );
+        if let Some(output) = output {
+            crate::app::quick_panel::fixture::capture_view(
+                window,
+                &content,
+                &output.join(format!("overview-{name}.png")),
+            );
+        }
     }
     let key = |code, character: &str| {
         let chars = NSString::from_str(character);
+        let flags = if code == 48 || code == 53 {
+            NSEventModifierFlags::empty()
+        } else {
+            NSEventModifierFlags::Function
+        };
         let event = NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
-            NSEventType::KeyDown, NSPoint::ZERO, NSEventModifierFlags::Function, 0., window.windowNumber(), None, &chars, &chars, false, code,
+            NSEventType::KeyDown, NSPoint::ZERO, flags, 0., window.windowNumber(), None, &chars, &chars, false, code,
         ).unwrap();
         window.sendEvent(&event);
         view.ivars().selected.get()
@@ -960,6 +994,10 @@ pub(super) fn verify(mtm: MainThreadMarker, output: &std::path::Path) {
         window.firstResponder().as_deref(),
         Some(table as &NSResponder)
     );
+    let notes = table
+        .tableColumnWithIdentifier(ns_string!("missing"))
+        .unwrap();
+    assert!(notes.isHidden());
     let scroll = table.enclosingScrollView().unwrap();
     let initial_style = scroll.scrollerStyle();
     for style in [NSScrollerStyle::Legacy, NSScrollerStyle::Overlay] {
@@ -988,6 +1026,13 @@ pub(super) fn verify(mtm: MainThreadMarker, output: &std::path::Path) {
         let content = window.contentView().unwrap();
         content.layoutSubtreeIfNeeded();
         assert!(scroll.documentVisibleRect().size.width >= table.frame().size.width - 0.5);
+        let cols = table.tableColumns();
+        let width = cols
+            .iter()
+            .filter(|c| !c.isHidden())
+            .map(|c| c.width())
+            .sum::<f64>();
+        assert!((width - scroll.contentSize().width).abs() < 0.5);
         assert_eq!(cell(1, 0).alignment(), NSTextAlignment::Right);
         assert_eq!(cell(1, 0).stringValue().to_string(), "4 字");
         assert_eq!(cell(1, 1).stringValue().to_string(), "0 字");
@@ -997,17 +1042,26 @@ pub(super) fn verify(mtm: MainThreadMarker, output: &std::path::Path) {
                 .to_string(),
             "字数，0 字"
         );
-        crate::app::quick_panel::fixture::capture_view(
-            window,
-            &content,
-            &output.join(format!("overview-days-{name}.png")),
-        );
+        if let Some(output) = output {
+            crate::app::quick_panel::fixture::capture_view(
+                window,
+                &content,
+                &output.join(format!("overview-days-{name}.png")),
+            );
+        }
     }
     key(125, "\u{f701}");
     assert_eq!(table.selectedRow(), 1);
     key(126, "\u{f700}");
     assert_eq!(table.selectedRow(), 0);
-    table.scrollRowToVisible(139);
+    for row in 1..140 {
+        key(125, "\u{f701}");
+        assert_eq!(table.selectedRow(), row);
+        scroll.layoutSubtreeIfNeeded();
+        let visible = scroll.documentVisibleRect();
+        let frame = table.rectOfRow(row);
+        assert!(frame.min().y >= visible.min().y && frame.max().y <= visible.max().y);
+    }
     assert!(scroll.documentVisibleRect().origin.y > 0.);
     let days = view.ivars().summary.borrow();
     for (row, day) in days.as_ref().unwrap().days.iter().rev().enumerate() {
@@ -1019,8 +1073,12 @@ pub(super) fn verify(mtm: MainThreadMarker, output: &std::path::Path) {
     }
     drop(days);
     view.ivars().summary.borrow_mut().as_mut().unwrap().days[0].missing_text = 2;
-    table.reloadData();
+    page.show_days(true);
+    assert!(!notes.isHidden());
+    table.scrollRowToVisible(139);
     assert_eq!(cell(2, 139).stringValue().to_string(), "2 条缺正文");
+    assert_eq!(cell(1, 139).stringValue().to_string(), "0 字");
+    assert_eq!(cell(2, 138).stringValue().to_string(), "");
     view.ivars().summary.borrow_mut().as_mut().unwrap().days[0].missing_text = 0;
     key(53, "\u{1b}");
     assert!(!view.isHidden() && iv.detail.isHidden());
@@ -1031,6 +1089,32 @@ pub(super) fn verify(mtm: MainThreadMarker, output: &std::path::Path) {
     );
     unsafe { iv.daily.performClick(None) };
     assert_eq!(scroll.documentVisibleRect().origin.y, top);
+    assert!(notes.isHidden());
+    assert_eq!(
+        unsafe { table.nextKeyView() }.as_deref(),
+        Some(&*iv.daily as &NSView)
+    );
+    for (index, button) in [&iv.daily, &iv.share].into_iter().enumerate() {
+        if NSApplication::sharedApplication(mtm).isFullKeyboardAccessEnabled() {
+            for _ in 0..=index {
+                key(48, "\t");
+            }
+        } else {
+            assert!(window.makeFirstResponder(Some(&**button)));
+        }
+        assert_eq!(
+            window.firstResponder().as_deref(),
+            Some(&**button as &NSResponder)
+        );
+        key(53, "\u{1b}");
+        assert!(!view.isHidden() && iv.detail.isHidden());
+        assert_eq!(
+            window.firstResponder().as_deref(),
+            Some(&**view as &NSResponder)
+        );
+        assert_eq!(iv.daily.keyEquivalent().to_string(), "");
+        unsafe { iv.daily.performClick(None) };
+    }
     unsafe { iv.daily.performClick(None) };
     assert!(!view.isHidden() && iv.detail.isHidden());
     unsafe { iv.daily.performClick(None) };
@@ -1046,7 +1130,7 @@ pub(super) fn verify(mtm: MainThreadMarker, output: &std::path::Path) {
     let image = NSBitmapImageRep::initWithData(NSBitmapImageRep::alloc(), &data).unwrap();
     assert_eq!(image.pixelsWide(), WIDTH as isize * 2);
     assert_eq!(image.pixelsHigh(), HEIGHT as isize * 2);
-    let path = output.join("overview-export.png");
+    let path = output.unwrap_or(profile.path()).join("overview-export.png");
     write_png(&path, &data).unwrap();
     assert_eq!(
         write_png(&path, &data).unwrap_err().kind(),
