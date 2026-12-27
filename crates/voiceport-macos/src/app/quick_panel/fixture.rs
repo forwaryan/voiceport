@@ -44,6 +44,59 @@ pub(super) fn capture(panel: &QuickPanel, window: &NSWindow, dir: &Path, file: &
     visual::capture_view(window, &panel.scroll, &dir.join(file))
 }
 
+pub(in crate::app) fn verify_preferences_shortcut(mtm: MainThreadMarker) {
+    use workbench::Page;
+
+    let app = NSApplication::sharedApplication(mtm);
+    let previous_policy = app.activationPolicy();
+    app.setActivationPolicy(NSApplicationActivationPolicy::Prohibited);
+    assert_eq!(
+        app.activationPolicy(),
+        NSApplicationActivationPolicy::Prohibited
+    );
+
+    let owner = Delegate::new(mtm);
+    let menu = owner.application_menu(test_build::application_name());
+    let settings = menu.itemWithTitle(ns_string!("设置…")).unwrap();
+    assert_eq!(settings.action(), Some(sel!(showPreferences:)));
+    owner.build_context_menu();
+    let context = owner.ivars().context_menu.get().unwrap();
+    let open = context
+        .itemWithTitle(ns_string!("打开结果与设置…"))
+        .unwrap();
+    assert_eq!(open.action(), Some(sel!(showWindow:)));
+    let panel = owner.build_quick_panel();
+    assert_eq!(panel.open.action(), Some(sel!(showWindow:)));
+    let window = owner.prepare_workbench(None);
+    let shell = owner.ivars().workbench.get().unwrap();
+    let comma = NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
+        NSEventType::KeyDown, NSPoint::ZERO, NSEventModifierFlags::Command, 1., window.windowNumber(), None,
+        ns_string!(","), ns_string!(","), false, 43,
+    ).unwrap();
+
+    for page in [
+        Page::Result,
+        Page::History,
+        Page::Overview,
+        Page::Files,
+        Page::Sources,
+        Page::Device,
+        Page::Settings,
+        Page::Updates,
+        Page::Diagnostics,
+    ] {
+        shell.select(page);
+        context.performActionForItemAtIndex(context.indexOfItem(&open));
+        assert_eq!(shell.selected_page(), Some(page));
+        unsafe { panel.open.performClick(None) };
+        assert_eq!(shell.selected_page(), Some(page));
+        assert!(menu.performKeyEquivalent(&comma));
+        assert_eq!(shell.selected_page(), Some(Page::Settings), "from {page:?}");
+    }
+    assert!(!window.isVisible());
+    app.setActivationPolicy(previous_policy);
+}
+
 pub(in crate::app) fn run(
     mtm: MainThreadMarker,
     output: &Path,

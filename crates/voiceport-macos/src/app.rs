@@ -75,6 +75,7 @@ pub fn isolated_shortcut_regression(mtm: MainThreadMarker) {
         microphone::fixture::native(mtm);
         dictation_workflows::isolated_dictionary_preview(mtm);
         menu_surface::isolated_recovery_regression(mtm);
+        quick_panel::fixture::verify_preferences_shortcut(mtm);
     }
 }
 
