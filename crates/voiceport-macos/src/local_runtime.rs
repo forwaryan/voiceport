@@ -589,25 +589,43 @@ pub fn transcribe_live(
     language: &str,
     incoming: Incoming,
     cancel: &CancellationToken,
+    partial: impl FnMut(String),
+) -> Result<String, String> {
+    if !matches!(model.kind, ModelKind::Whisper) {
+        return receive_live(
+            &mut Session::new(model, language, cancel)?,
+            incoming,
+            cancel,
+            partial,
+        );
+    }
+    live_whisper::recognize(&incoming, cancel, || {
+        let native = Native::open(model, language, false)?;
+        Ok(move |samples: &[f32]| Ok(native.offline(samples)?.text()?.to_owned()))
+    })
+    .map_err(|error| live_error(error, &incoming))
+}
+
+fn receive_live(
+    session: &mut Session,
+    incoming: Incoming,
+    cancel: &CancellationToken,
     mut partial: impl FnMut(String),
 ) -> Result<String, String> {
-    let result = if matches!(model.kind, ModelKind::Whisper) {
-        live_whisper::recognize(&incoming, cancel, || {
-            let native = Native::open(model, language, false)?;
-            Ok(move |samples: &[f32]| Ok(native.offline(samples)?.text()?.to_owned()))
-        })
-    } else {
-        let mut session = Session::new(model, language, cancel)?;
-        receive_packets(&incoming, cancel, |packet| {
-            session.push(packet, cancel, &mut partial)
-        })?;
-        session.finish(cancel, &mut partial)
-    };
-    result.map_err(|error| match error {
+    receive_packets(&incoming, cancel, |packet| {
+        session.push(packet, cancel, &mut partial)
+    })?;
+    session
+        .finish(cancel, &mut partial)
+        .map_err(|error| live_error(error, &incoming))
+}
+
+fn live_error(error: FileError, incoming: &Incoming) -> String {
+    match error {
         FileError::NoSpeech if !incoming.retry_recording => "未检测到可转写的声音。".into(),
         FileError::NoText if !incoming.retry_recording => "本地模型未识别出文字。".into(),
         error => error.into_message(),
-    })
+    }
 }
 
 fn receive_packets(
