@@ -113,6 +113,8 @@ pub(crate) struct Error {
     pub message: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub target: Option<Box<Target>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trace_id: Option<TraceId>,
 }
 
 impl Error {
@@ -121,6 +123,15 @@ impl Error {
             code,
             message,
             target: None,
+            trace_id: None,
+        }
+    }
+
+    fn worker_start_failed(trace: &operations::Trace) -> Self {
+        trace.finished(Outcome::Failed, None, Some(Reason::ThreadStartFailed), None);
+        Self {
+            trace_id: Some(trace.id()),
+            ..TRANSCRIPTION
         }
     }
 }
@@ -833,6 +844,8 @@ pub(crate) struct Jobs {
     journal: Option<operations::Journal>,
     #[cfg(any(test, debug_assertions))]
     transcriber: Option<Transcriber>,
+    #[cfg(test)]
+    pub(crate) fail_next_worker_start: bool,
 }
 
 impl Jobs {
@@ -942,6 +955,10 @@ impl Jobs {
         };
         #[cfg(any(test, debug_assertions))]
         let transcriber = self.transcriber.unwrap_or(transcriber);
+        #[cfg(test)]
+        if std::mem::take(&mut self.fail_next_worker_start) {
+            return Err(Error::worker_start_failed(&trace));
+        }
         let worker_trace = trace.clone();
         let spawned = std::thread::Builder::new()
             .name("voiceport-file-transcription".into())
@@ -981,8 +998,7 @@ impl Jobs {
                 let _ = sender.send((generation, (result, panicked, Some(stage))));
             });
         if spawned.is_err() {
-            trace.finished(Outcome::Failed, None, Some(Reason::ThreadStartFailed), None);
-            return Err(TRANSCRIPTION);
+            return Err(Error::worker_start_failed(&trace));
         }
         self.generation = generation;
         self.active = Some(Active {
