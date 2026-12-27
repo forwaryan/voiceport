@@ -12,7 +12,8 @@ const LEFT: f64 = 38.;
 const TOP: f64 = 170.;
 
 struct State {
-    summary: RefCell<Option<Overview>>,
+    // Overview contains a u128. Keep the Objective-C ivar pointer-aligned.
+    summary: RefCell<Option<Box<Overview>>>,
     selected: Cell<usize>,
 }
 
@@ -96,7 +97,7 @@ impl Review {
             .as_ref()
             .map(|s| NSString::from_str(&metrics(s).join("，")));
         let last = summary.as_ref().map(|s| s.days.len() - 1);
-        self.ivars().summary.replace(summary);
+        self.ivars().summary.replace(summary.map(Box::new));
         self.setAccessibilityLabel(label.as_deref());
         self.setHidden(last.is_none());
         if let Some(last) = last {
@@ -189,8 +190,10 @@ fn box_at(x: f64, top: f64, w: f64, h: f64, corner: f64, fill: &NSColor) -> Reta
 }
 
 fn render(s: &Overview, selected: Option<usize>) {
-    NSColor::windowBackgroundColor().setFill();
-    NSBezierPath::fillRect(rect(0., 0., WIDTH, HEIGHT));
+    if selected.is_none() {
+        NSColor::windowBackgroundColor().setFill();
+        NSBezierPath::fillRect(rect(0., 0., WIDTH, HEIGHT));
+    }
     text(14., 10., "VoicePort  ·  听写回顾", 16., true);
     text(
         320.,
@@ -340,6 +343,10 @@ fn png(summary: &Overview) -> Option<Retained<NSData>> {
     }
 }
 
+fn write_png(path: &std::path::Path, data: &NSData) -> std::io::Result<()> {
+    std::fs::File::create_new(path)?.write_all(&data.to_vec())
+}
+
 fn daily_rows(s: &Overview) -> String {
     s.days
         .iter()
@@ -418,7 +425,7 @@ define_class!(
         fn show_days(&self, sender: &NSButton) {
             let iv = self.ivars();
             if let Some(owner) = iv.owner.load() && std::ptr::eq(sender, &*iv.daily) && self.is_current(&owner) {
-                let rows = iv.chart.ivars().summary.borrow().as_ref().map(daily_rows);
+                let rows = iv.chart.ivars().summary.borrow().as_deref().map(daily_rows);
                 if let Some(rows) = rows { daily_list(&owner, &rows); }
             }
         }
@@ -427,7 +434,7 @@ define_class!(
         fn preview(&self, sender: &NSButton) {
             let iv = self.ivars();
             if let Some(owner) = iv.owner.load() && std::ptr::eq(sender, &*iv.share) && self.is_current(&owner) {
-                let data = iv.chart.ivars().summary.borrow().as_ref().and_then(png);
+                let data = iv.chart.ivars().summary.borrow().as_deref().and_then(png);
                 self.share(owner, data);
             }
         }
@@ -441,6 +448,8 @@ impl Page {
             let button = unsafe {
                 NSButton::buttonWithTitle_target_action(&NSString::from_str(title), None, None, mtm)
             };
+            button.setBezelStyle(NSBezelStyle::Push);
+            button.setContentTintColor(Some(&NSColor::labelColor()));
             button.setFrame(rect(x, 8., width, 32.));
             button
         };
@@ -528,7 +537,8 @@ impl Page {
             self.clear_display();
             return;
         }
-        if iv.revision.replace(Some(c.history_revision())) != Some(c.history_revision()) {
+        let revision = c.history_revision();
+        if iv.revision.replace(Some(revision)) != Some(revision) {
             iv.task.take();
             self.show_status("正在统计本机听写…", true);
             match OverviewTask::start(c) {
@@ -567,6 +577,8 @@ impl Page {
 
     fn share(&self, owner: Retained<Delegate>, data: Option<Retained<NSData>>) {
         let mtm = owner.mtm();
+        let revision = self.ivars().revision.get();
+        let still_current = || self.ivars().revision.get() == revision && self.is_current(&owner);
         let Some(data) = data else {
             owner
                 .workflow_alert("无法生成图片", "请重试。", &["好"])
@@ -585,19 +597,19 @@ impl Page {
             &["取消", "导出 PNG…"],
         );
         alert.setAccessoryView(Some(&preview));
-        if alert.runModal() != NSAlertSecondButtonReturn || !self.is_current(&owner) {
+        if alert.runModal() != NSAlertSecondButtonReturn || !still_current() {
             return;
         }
         let panel = NSSavePanel::savePanel(mtm);
         panel.setNameFieldStringValue(ns_string!("VoicePort-听写回顾.png"));
         panel.setMessage(Some(ns_string!("请选择新文件名。")));
-        if panel.runModal() != NSModalResponseOK || !self.is_current(&owner) {
+        if panel.runModal() != NSModalResponseOK || !still_current() {
             return;
         }
-        let result = panel.URL().and_then(|url| url.path()).and_then(|path| {
-            let mut file = std::fs::File::create_new(path.to_string()).ok()?;
-            file.write_all(&data.to_vec()).ok()
-        });
+        let result = panel
+            .URL()
+            .and_then(|url| url.path())
+            .and_then(|path| write_png(std::path::Path::new(&path.to_string()), &data).ok());
         if result.is_none() {
             owner
                 .workflow_alert("导出失败", "请检查文件名和写入权限后重试。", &["好"])
@@ -617,6 +629,74 @@ pub(super) fn verify(mtm: MainThreadMarker, output: &std::path::Path) {
     open_private_history(&mut rig.controller, &profile.path().join("sources.json"));
     rig.set_focus_safe(true);
     let now = SystemTime::UNIX_EPOCH.elapsed().unwrap();
+    use crate::app::workbench::Page as Route;
+    let owner = Delegate::new(mtm);
+    let window = owner.prepare_workbench(Some(Route::History));
+    let shell = owner.ivars().workbench.get().unwrap();
+    let page = owner.ivars().overview_page.get().unwrap();
+    let iv = page.ivars();
+    let view = &iv.chart;
+    let sidebar = window
+        .initialFirstResponder()
+        .unwrap()
+        .downcast::<NSTableView>()
+        .unwrap();
+    let show = || {
+        sidebar.selectRowIndexes_byExtendingSelection(
+            &objc2_foundation::NSIndexSet::indexSetWithIndex(3),
+            false,
+        );
+        assert_eq!(shell.selected_page(), Some(Route::Overview));
+        assert!(!page.isHidden());
+    };
+    let wait = || {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while iv.task.borrow().is_some() {
+            page.refresh_from_owner();
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(page.is_current(&owner));
+    };
+    let (g, _) = rig.begin_in_application("com.example.Private", false);
+    rig.finish(g, "旧记录");
+    owner
+        .ivars()
+        .controller
+        .replace(Some(std::mem::take(&mut rig.controller)));
+    show();
+    assert!(iv.task.borrow().is_some() && iv.share.isHidden());
+    unsafe { iv.reload.performClick(None) };
+    assert!(iv.task.borrow().is_none() && view.isHidden());
+    page.refresh_from_owner();
+    assert!(iv.task.borrow().is_none());
+    unsafe { iv.reload.performClick(None) };
+    wait();
+    {
+        let summary = view.ivars().summary.borrow();
+        let s = summary.as_ref().unwrap();
+        assert_eq!(metrics(s), ["3 字", "暂无数据", "暂无数据", "暂无数据"]);
+        assert_eq!(s.mean_recognition_ms, None);
+    }
+    let clear = || {
+        owner
+            .ivars()
+            .controller
+            .borrow_mut()
+            .as_mut()
+            .unwrap()
+            .clear_recent_dictations()
+            .unwrap();
+        assert!(!page.is_current(&owner));
+        page.refresh_from_owner();
+        assert!(view.isHidden() && iv.share.isHidden() && iv.daily.isHidden());
+        wait();
+        assert_eq!(view.ivars().summary.borrow().as_ref().unwrap().entries, 0);
+    };
+    clear();
+    shell.select(Route::History);
+    assert!(view.ivars().summary.borrow().is_none());
+    rig.controller = owner.ivars().controller.take().unwrap();
     for i in 0..28 {
         rig.set_completion_time(now - Duration::from_secs(i * 3 * 86400));
         let (g, _) = rig.begin_in_application("com.example.Private", false);
@@ -626,56 +706,110 @@ pub(super) fn verify(mtm: MainThreadMarker, output: &std::path::Path) {
             Some(Duration::from_millis(800)),
         );
     }
-    let task = OverviewTask::start(&rig.controller).unwrap();
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    let summary = loop {
-        if let Some(result) = task.poll(&rig.controller) {
-            break result.unwrap();
-        }
-        assert!(std::time::Instant::now() < deadline);
-        std::thread::sleep(Duration::from_millis(1));
-    };
-    assert_eq!(summary.entries, 28);
-    assert_eq!(summary.recording_ms, Some(280_000));
-    assert_eq!(summary.mean_recognition_ms, Some(800.));
-    let view = Review::build(mtm);
-    view.display(Some(summary));
-    let window = unsafe {
-        NSWindow::initWithContentRect_styleMask_backing_defer(
-            NSWindow::alloc(mtm),
-            view.bounds(),
-            NSWindowStyleMask::Borderless,
-            NSBackingStoreType::Buffered,
-            false,
-        )
-    };
-    unsafe { window.setReleasedWhenClosed(false) };
-    window.setContentView(Some(&view));
-    for (name, theme) in unsafe {
+    owner
+        .ivars()
+        .controller
+        .replace(Some(std::mem::take(&mut rig.controller)));
+    show();
+    shell.select(Route::Files);
+    assert!(iv.task.borrow().is_none());
+    show();
+    wait();
+    assert_eq!(
+        unsafe { sidebar.nextKeyView() }.as_deref(),
+        Some(&**view as &NSView)
+    );
+    assert_eq!(
+        unsafe { view.nextKeyView() }.as_deref(),
+        Some(&*iv.daily as &NSView)
+    );
+    assert_eq!(
+        unsafe { iv.daily.nextKeyView() }.as_deref(),
+        Some(&*iv.share as &NSView)
+    );
+    assert!(window.makeFirstResponder(Some(&**view as &NSView)));
+    assert!(!iv.daily.isHidden() && !iv.share.isHidden());
+    assert!(iv.daily.frame().max().x < iv.share.frame().min().x);
+    for (name, theme, size) in unsafe {
         [
-            ("light", NSAppearanceNameAqua),
-            ("dark", NSAppearanceNameDarkAqua),
+            ("light", NSAppearanceNameAqua, window.contentMinSize()),
+            ("dark", NSAppearanceNameDarkAqua, NSSize::new(1030., 680.)),
         ]
     } {
+        window.setContentSize(size);
         window.setAppearance(NSAppearance::appearanceNamed(theme).as_deref());
+        let content = window.contentView().unwrap();
+        assert_eq!(page.bounds(), shell.page_bounds());
+        for control in [view.frame(), iv.daily.frame(), iv.share.frame()] {
+            assert!(control.min().x >= 0. && control.min().y >= 0.);
+            assert!(
+                control.max().x <= page.bounds().max().x
+                    && control.max().y <= page.bounds().max().y
+            );
+        }
         crate::app::quick_panel::fixture::capture_view(
-            &window,
-            &view,
+            window,
+            &content,
             &output.join(format!("overview-{name}.png")),
         );
     }
+    let key = |code, character: &str| {
+        let chars = NSString::from_str(character);
+        let event = NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
+            NSEventType::KeyDown, NSPoint::ZERO, NSEventModifierFlags::Function, 0., window.windowNumber(), None, &chars, &chars, false, code,
+        ).unwrap();
+        window.sendEvent(&event);
+        view.ivars().selected.get()
+    };
+    let slot = view.ivars().summary.borrow().as_ref().unwrap().days[0].weekday;
+    let point = view.convertPoint_toView(
+        NSPoint::new(LEFT + STEP / 2., HEIGHT - TOP - (slot as f64 + 0.5) * STEP),
+        None,
+    );
+    let event = NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
+        NSEventType::LeftMouseDown, point, NSEventModifierFlags::empty(), 0., window.windowNumber(), None, 0, 1, 1.,
+    ).unwrap();
+    view.mouseDown(&event);
+    assert_eq!(view.ivars().selected.get(), 0);
+    view.select(139);
+    assert_eq!(key(123, "\u{f702}"), 132);
+    assert_eq!(key(126, "\u{f700}"), 131);
+    assert_eq!(key(125, "\u{f701}"), 132);
+    assert_eq!(key(124, "\u{f703}"), 139);
     view.select(0);
     assert_eq!(view.ivars().selected.get(), 0);
     view.select(140);
     assert_eq!(view.ivars().selected.get(), 0);
-    let data = png(view.ivars().summary.borrow().as_ref().unwrap()).unwrap();
+    let data = {
+        let summary = view.ivars().summary.borrow();
+        let s = summary.as_ref().unwrap();
+        assert_eq!(s.entries, 28);
+        assert_eq!(s.recording_ms, Some(280_000));
+        assert_eq!(s.mean_recognition_ms, Some(800.));
+        let rows = daily_rows(s);
+        assert_eq!(rows.lines().count(), 140);
+        assert_eq!(
+            rows.lines().next().unwrap(),
+            day_label(s.days.last().unwrap())
+        );
+        assert!(!rows.contains("合成测试"));
+        png(s).unwrap()
+    };
     let image = NSBitmapImageRep::initWithData(NSBitmapImageRep::alloc(), &data).unwrap();
     assert_eq!(image.pixelsWide(), WIDTH as isize * 2);
     assert_eq!(image.pixelsHigh(), HEIGHT as isize * 2);
-    std::fs::File::create_new(output.join("overview-export.png"))
-        .unwrap()
-        .write_all(&data.to_vec())
-        .unwrap();
+    let path = output.join("overview-export.png");
+    write_png(&path, &data).unwrap();
+    assert_eq!(
+        write_png(&path, &data).unwrap_err().kind(),
+        std::io::ErrorKind::AlreadyExists
+    );
+    assert_eq!(std::fs::read(path).unwrap(), data.to_vec());
+    clear();
     assert!(!window.isVisible() && !window.isKeyWindow());
     window.close();
+    assert!(view.ivars().summary.borrow().is_none());
+    println!(
+        "PASS workbench overview: navigation, cancel, retry, missing timing, clear, daily rows and exclusive PNG export"
+    );
 }
