@@ -2399,7 +2399,9 @@ pub fn isolated_audio_start_regression(
     prepare();
     let first = backend.counts();
     let (resume, entered) = backend.block_next_samples();
-    fixture.owner.with_controller(|c| c.start_microphone_test());
+    fixture.owner.with_controller(|c| {
+        c.start_microphone_test();
+    });
     until(|| entered.try_recv().is_ok());
     let pending = fixture.call(&["microphone", "status"], 0);
     let test = &pending["data"]["test"];

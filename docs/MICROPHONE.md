@@ -51,6 +51,8 @@
 
 `voiceport --json microphone status` 的 `data.test.operation` 标识 CLI 操作，`detail` 对应该操作，只有仍保留其状态时才有值；`data.test.trace_id` 与 `observed_trace_id` 是对应操作 Trace ID，可用 `voiceport --json trace TRACE_ID` 读回打开、接入、检查输入、复核和结束原因，记录只含固定阶段、原因、计数与 ID，不含设备名称或 UID。`observed_operation` 标识最近一次面板或 CLI 电平测试，`observed_detail` 是该次测试的提示或电平，`startup_revalidated` 表示接入后是否复核并恢复了同一引擎，结束后仍可查询。该次测试的 `fault` 为 `null` 或含固定 `stage` 和 `reason` 的对象，阶段包括打开 `opening`、接入 `admitting` 和接入后检查 `checking_input`。面板发起的测试从面板停止。
 
+`microphone test-start --confirm` 进入测试后若启动失败并返回 `device_error`，用该回执的 `data.trace_id` 查询本次 Trace。工作线程未能启动时可见 `opening` 和 `start_failed`。上一轮的 `observed_trace_id` 可能仍指向旧测试。权限、确认或忙碌检查在分配 Trace 之前拒绝时没有本次 ID。
+
 ## 断连恢复
 
 开始时找不到指定设备、无法读取设备列表或指定设备打不开时，会尝试经独立查询确认的系统输入。回退只影响这一次，不改写偏好。录音中，VoicePort 保留当前仍正常工作的输入；插入新设备不会打断本轮。当前输入因拔出、合盖或系统音频重新配置而失效时，本轮最多恢复一次：先关闭旧输入，再按指定 UID 和系统输入的顺序重新选路。替代输入打开到接纳采样期间，如果系统再次重新配置音频，可以在本次恢复时限内重开同一设备一次。打开替代输入后，VoicePort 会复核实际设备和当前麦克风权限。跟随系统输入时也会复核默认设备。替代输入打开期间权限被撤销或所选默认设备已经变化，本轮会停止，不会进行最终转写。恢复成功后沿用本轮的计时与转写设置；设备断开期间可能漏掉一小段声音。下一轮仍以保存的偏好重新选择。

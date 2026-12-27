@@ -390,9 +390,14 @@ impl Delegate {
                         "Allow VoicePort microphone access in the first-run panel before testing.",
                     );
                 }
-                c.start_microphone_test();
+                let Some(trace_id) = c.start_microphone_test() else {
+                    return busy();
+                };
                 let Some(operation) = c.microphone_test_id() else {
-                    return err("device_error", "Could not start the microphone level test.");
+                    let mut response =
+                        err("device_error", "Could not start the microphone level test.");
+                    response.data = json!({"trace_id": trace_id});
+                    return response;
                 };
                 control.microphone_operation = Some(operation.into());
                 microphone_status(c, Some(operation))
