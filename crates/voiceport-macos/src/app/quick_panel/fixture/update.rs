@@ -29,6 +29,7 @@ impl dictation_page::Page {
                 recording: false,
                 can_toggle: false,
                 can_cancel: false,
+                retry_kept: false,
                 can_retry: false,
                 can_discard: false,
                 playing: false,

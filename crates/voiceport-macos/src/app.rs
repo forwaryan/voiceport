@@ -28,6 +28,7 @@ mod control_probes;
 mod diagnostics;
 mod dictation_page;
 mod dictation_workflows;
+mod failed_retry;
 mod fallback;
 mod file_transcription;
 mod interrupted_dictation;
@@ -361,14 +362,17 @@ define_class!(
             self.refresh();
         }
         #[unsafe(method(retry:))]
-        fn retry_action(&self, _sender: Option<&AnyObject>) {
-            if self.settings_locked() { return; }
+        fn retry_action(&self, sender: &NSButton) {
+            if self.settings_locked() || self.ivars().quitting.get() { return; }
+            let Some(page) = self.ivars().dictation_result.get() else { return; };
+            let Some(generation) = page.retry_generation(sender) else { return; };
             let mut fragment = None;
             self.with_controller(|c| {
-                fragment = interrupted_dictation::FragmentPlan::read_gui(c);
-                if fragment.is_none() { c.retry(); }
+                fragment = interrupted_dictation::FragmentPlan::read_gui(c)
+                    .filter(|plan| plan.generation == generation);
             });
             if let Some(plan) = fragment { self.confirm_interrupted_dictation(plan); }
+            else { self.choose_failed_retry(generation); }
             self.refresh();
         }
         #[unsafe(method(toggleFailedRecordingPlayback:))]
@@ -1500,11 +1504,10 @@ impl Delegate {
                         can_discard: !self.settings_locked()
                             && !self.ivars().quitting.get()
                             && c.gui_failed_recording().is_some(),
+                        retry_kept: c.retry_kept(),
                         can_retry: !self.settings_locked()
-                            && c.can_retry_recording()
-                            && receipt
-                                .as_ref()
-                                .is_some_and(|r| r.generation == c.state.generation()),
+                            && !self.ivars().quitting.get()
+                            && c.gui_failed_recording().is_some(),
                     },
                 },
                 c.failed_preview().is_some(),
