@@ -693,6 +693,57 @@ fn local_language_capability_matches_the_real_model_and_has_no_upload_gate() {
 }
 
 #[test]
+fn file_status_tracks_late_export_write_failure_only_for_the_matching_job() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let scope = tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir_in("/private/tmp")
+        .unwrap();
+    let root = scope.path();
+    let journal =
+        operations::Journal::for_socket_in(&root.join("control.sock"), &root.join("diagnostics"));
+    let path = wav(root);
+    let mut jobs = Jobs::default();
+    jobs.bind_operations(journal.clone());
+    jobs.use_test_transcriber(|_, _, _, _| Ok(FileTranscript::plain("PRIVATE transcript")));
+    let start = |jobs: &mut Jobs| {
+        let plan = Plan::resolve(&Catalog::pending(CHATGPT), CHATGPT, "").unwrap();
+        let job = jobs.start(Input::open(&path).unwrap(), plan, true).unwrap();
+        let (status, trace) = jobs.status_with_trace(&job.operation).unwrap();
+        assert_eq!(status.trace_id, trace.id());
+        assert!(!trace.write_failed());
+        wait(jobs);
+        job.operation
+    };
+    let first = start(&mut jobs);
+    let second = start(&mut jobs);
+    let lock = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(journal.lock_path())
+        .unwrap();
+    lock.try_lock().unwrap();
+    jobs.export(&first, &root.join("result.txt"), ExportFormat::Text)
+        .unwrap();
+    drop(lock);
+    let (status, trace) = jobs.status_with_trace(&first).unwrap();
+    assert_eq!(status.state, State::Ready);
+    assert_eq!(status.trace_id, trace.id());
+    assert!(trace.write_failed());
+    let report = journal.query(trace.id()).unwrap();
+    assert!(
+        !report
+            .events
+            .iter()
+            .any(|row| matches!(row.event, operations::Event::Export { .. }))
+    );
+    let (status, trace) = jobs.status_with_trace(&second).unwrap();
+    assert_eq!(status.trace_id, trace.id());
+    assert!(!trace.write_failed());
+}
+
+#[test]
 fn operations_trace_records_file_failure_ready_export_without_text() {
     use std::os::unix::fs::PermissionsExt;
     let scope = tempfile::Builder::new()
