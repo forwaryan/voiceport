@@ -28,6 +28,7 @@ pub(super) enum Page {
     #[default]
     Result,
     History,
+    Overview,
     Files,
     Sources,
     Device,
@@ -67,6 +68,7 @@ impl Page {
         match self {
             Self::Result => language.text("听写结果", "Dictation Result"),
             Self::History => language.text("最近听写", "Recent Dictations"),
+            Self::Overview => language.text("听写回顾", "Dictation Review"),
             Self::Files => language.text("转写文件", "Transcribe Files"),
             Self::Sources => language.text("转写来源", "Transcription Sources"),
             Self::Device => language.text("输入设备", "Input Device"),
@@ -80,6 +82,7 @@ impl Page {
         match self {
             Self::Result => "result",
             Self::History => "history",
+            Self::Overview => "overview",
             Self::Files => "files",
             Self::Sources => "sources",
             Self::Device => "device",
@@ -93,6 +96,7 @@ impl Page {
         match self {
             Self::Result => "waveform",
             Self::History => "clock.arrow.circlepath",
+            Self::Overview => "chart.bar",
             Self::Files => "doc.text",
             Self::Sources => "square.stack",
             Self::Device => "mic",
@@ -118,10 +122,11 @@ impl Row {
     }
 }
 
-const ROWS: [Row; 11] = [
+const ROWS: [Row; 12] = [
     Row::Group("工作", "Work"),
     Row::Page(Page::Result),
     Row::Page(Page::History),
+    Row::Page(Page::Overview),
     Row::Page(Page::Files),
     Row::Group("配置", "Configuration"),
     Row::Page(Page::Sources),

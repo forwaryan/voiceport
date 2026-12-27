@@ -19,7 +19,7 @@ pub(in crate::app) fn isolated_regression(mtm: MainThreadMarker) {
         window.contentView().unwrap().layoutSubtreeIfNeeded();
         assert!(!window.isVisible());
         assert!(!window.isKeyWindow());
-        assert_eq!(sidebar.numberOfRows(), 11);
+        assert_eq!(sidebar.numberOfRows(), 12);
         assert_eq!(
             NSAccessibility::accessibilityLabel(sidebar)
                 .unwrap()
@@ -95,6 +95,7 @@ pub(in crate::app) fn isolated_regression(mtm: MainThreadMarker) {
         // Send the events directly to the table, without posting to the desktop.
         for (character, code, expected) in [
             ("\u{f701}", 125, Page::History),
+            ("\u{f701}", 125, Page::Overview),
             ("\u{f701}", 125, Page::Files),
             ("\u{f701}", 125, Page::Sources),
             ("\u{f700}", 126, Page::Files),
@@ -142,7 +143,7 @@ pub(in crate::app) fn isolated_regression(mtm: MainThreadMarker) {
         assert_eq!(workbench.ivars().selected.get(), Some(Page::Files));
         workbench.select(Page::Files);
         assert!(!pages[&Page::Files].view.isHidden());
-        assert_eq!(sidebar.selectedRow(), 3);
+        assert_eq!(sidebar.selectedRow(), 4);
     }
     let owner = crate::app::Delegate::new(mtm);
     let window = owner.prepare_workbench(None);
@@ -150,7 +151,7 @@ pub(in crate::app) fn isolated_regression(mtm: MainThreadMarker) {
     assert_eq!(shell.ivars().selected.get(), Some(Page::Result));
     {
         let pages = shell.ivars().pages.borrow();
-        assert_eq!(pages.len(), 8);
+        assert_eq!(pages.len(), 9);
         for page in ROWS.iter().filter_map(|row| row.page()) {
             assert!(std::ptr::eq(window, owner.prepare_workbench(Some(page))));
             let mounted = &pages[&page];

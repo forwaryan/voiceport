@@ -116,6 +116,7 @@ struct Ivars {
     dictation_result: OnceCell<dictation_page::Page>,
     file_page: OnceCell<file_transcription::Page>,
     history_page: OnceCell<Retained<recent_dictations::workbench::HistoryPage>>,
+    overview_page: OnceCell<Retained<recent_dictations::overview::Page>>,
     source_page: OnceCell<Retained<source_page::Page>>,
     diagnostics_page: OnceCell<Retained<diagnostics::Page>>,
     window: OnceCell<Retained<NSWindow>>,
@@ -1227,6 +1228,10 @@ impl Delegate {
             .history_page
             .get_or_init(|| recent_dictations::workbench::HistoryPage::build(self, frame));
         shell.mount(Page::History, history, &history.key_views());
+        let overview = iv
+            .overview_page
+            .get_or_init(|| recent_dictations::overview::Page::build(self, frame));
+        shell.mount(Page::Overview, overview, &overview.key_views());
         let files = self.file_page_with_bounds(frame);
         shell.mount(Page::Files, &files.content_view(), &files.key_views());
         let sources = iv
@@ -1291,6 +1296,9 @@ impl Delegate {
         if let Some(history) = self.ivars().history_page.get() {
             history.clear_display();
         }
+        if let Some(overview) = self.ivars().overview_page.get() {
+            overview.clear_display();
+        }
     }
     fn refresh(&self) {
         self.refresh_opened_update_page();
@@ -1344,6 +1352,9 @@ impl Delegate {
         let idle = snapshot.idle;
         if let Some(history) = self.ivars().history_page.get() {
             history.refresh(c);
+        }
+        if let Some(overview) = self.ivars().overview_page.get() {
+            overview.refresh(c);
         }
         if let Some(sources) = self.ivars().source_page.get()
             && !sources.isHiddenOrHasHiddenAncestor()

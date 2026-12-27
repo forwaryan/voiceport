@@ -1002,7 +1002,6 @@ pub(in crate::app) use fixture::{
 };
 
 struct Controls {
-    overview: Retained<NSButton>,
     previous: Retained<NSButton>,
     next: Retained<NSButton>,
     position: Retained<NSTextField>,
@@ -1094,14 +1093,6 @@ define_class!(
             let _: () = unsafe { msg_send![super(self), viewDidUnhide] };
             if self.ivars().controls.get().is_some() {
                 self.refresh_from_owner();
-            }
-        }
-
-        #[unsafe(method(showDictationOverview:))]
-        fn show_overview(&self, sender: &NSButton) {
-            if let Some(owner) = self.action_owner() && sender.isEnabled() && std::ptr::eq(sender, &*self.controls().overview) {
-                self.show_filter_panel(None);
-                super::overview::show(&owner);
             }
         }
 
@@ -1361,13 +1352,6 @@ impl HistoryPage {
             NSFontWeightSemibold
         })));
         title.setAutoresizingMask(top);
-        let overview = page.button(
-            "听写回顾",
-            sel!(showDictationOverview:),
-            "overview",
-            rect(96., height - 39., 92., 28.),
-        );
-        overview.setAutoresizingMask(top);
         let previous = page.button(
             "上一页",
             sel!(turnHistoryPage:),
@@ -1384,7 +1368,7 @@ impl HistoryPage {
             button.setAutoresizingMask(top | NSAutoresizingMaskOptions::ViewMinXMargin);
             button.setEnabled(false);
         }
-        let position = owner.label(&page, "", rect(192., height - 36., width - 370., 21.), 12.);
+        let position = owner.label(&page, "", rect(112., height - 36., width - 290., 21.), 12.);
         position.setAlignment(NSTextAlignment::Right);
         position.setAutoresizingMask(top | wide);
         position
@@ -1834,7 +1818,6 @@ impl HistoryPage {
         });
         page.addSubview(&panel);
         let _ = page.ivars().controls.set(Controls {
-            overview,
             previous,
             next,
             position,
@@ -1887,7 +1870,6 @@ impl HistoryPage {
     pub(in crate::app) fn key_views(&self) -> Vec<&NSView> {
         let controls = self.controls();
         let mut views: Vec<&NSView> = vec![
-            &controls.overview,
             &controls.previous,
             &controls.next,
             &controls.clear,
