@@ -759,8 +759,19 @@ fn discard_gui_recording_reports_unconfirmed_removal_and_revokes_retry() {
 
 #[test]
 fn failed_preview_copies_only_the_visible_attempt_without_delivery_or_history() {
+    use std::os::unix::fs::PermissionsExt;
+
     const PREVIEW: &str = "  预览🙂\n第二行  ";
+    let scope = tempfile::Builder::new()
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir_in("/private/tmp")
+        .unwrap();
+    let journal = operations::Journal::for_socket_in(
+        &scope.path().join("control.sock"),
+        &scope.path().join("diagnostics"),
+    );
     let mut rig = SyntheticDictations::new();
+    rig.controller.bind_operation_journal(journal.clone());
     let (generation, target) = rig.begin_in_application("com.example.Editor", true);
     rig.controller
         .update_dictation_partial(generation, PREVIEW.into());
@@ -772,6 +783,8 @@ fn failed_preview_copies_only_the_visible_attempt_without_delivery_or_history() 
     assert_eq!(c.failed_preview(), Some((generation, PREVIEW)));
     assert!(!c.copy_failed_preview(generation, "stale", |_| panic!("stale text")));
     assert!(!c.copy_failed_preview(generation, PREVIEW, |_| false));
+    assert!(journal.records().unwrap().is_empty());
+    let source = c.trace_id(generation).unwrap();
     let mut copied = Vec::new();
     assert!(c.copy_failed_preview(generation, PREVIEW, |text| {
         copied.push(text.to_owned());
@@ -794,6 +807,26 @@ fn failed_preview_copies_only_the_visible_attempt_without_delivery_or_history() 
     let c = &mut rig.controller;
     assert_eq!(c.failed_preview(), Some((next, PREVIEW)));
     assert!(!c.copy_failed_preview(generation, PREVIEW, |_| panic!("stale generation")));
+    let next_source = c.trace_id(next).unwrap();
+    assert_ne!(next_source, source);
+    assert!(c.copy_failed_preview(next, PREVIEW, |_| true));
+    let rows = journal.records().unwrap();
+    assert_eq!(rows.len(), 4);
+    for (pair, expected) in rows.chunks_exact(2).zip([source, next_source]) {
+        assert_eq!(pair[0].trace_id, pair[1].trace_id);
+        assert_ne!(pair[1].trace_id, expected);
+        assert!(matches!(
+            pair[1].event,
+            operations::Event::Copy {
+                route: CopyRoute::DictationPage,
+                outcome: OperationOutcome::Completed,
+                source: Some(id),
+                ..
+            } if id == expected
+        ));
+    }
+    let saved = std::fs::read_to_string(journal.current_path()).unwrap();
+    assert!(!saved.contains("预览") && !saved.contains("第二行"));
     c.cancel();
     assert!(c.failed_preview().is_none());
 }

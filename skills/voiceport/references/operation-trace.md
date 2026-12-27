@@ -58,6 +58,8 @@ Dictation, update and operation records persist in `~/Library/Application Suppor
 - Read the last settled `delivery` for that generation. Its `receipt` includes `state`, `stopped`, `submittedOperations` and `confirmedOperations`. `confirmed` records readback of submitted operations. `submitted` records submission. `partiallySent` or `uncertain` requires checking the target before any manual resend. `check:"readback"` with 2 submitted and 1 confirmed means the second submission lacks confirmation. `copied` records an explicit copy outcome for the same result generation, separately from target delivery.
 - `check:"menu_focus_restore"` locates a refusal before final target delivery. `guard:"menu_restore_expired"` means the menu return deadline elapsed. `focus_application_changed` requires a different observed application, `focus_element_changed` a different observed element, `focus_read_cannot_complete` the specific AX error, and `focus_unknown` insufficient evidence for a narrower reason. Each reason describes the observation. The initiating cause remains unknown unless independently observed.
 
+After copying a failed preview from the dictation page, inspect the `manual_copy` trace. The `copy` event's `source` is the original dictation Trace ID. Query it for the failed transcription. A manual selection can have no `source`.
+
 ## Locate an interrupted write
 
 For the same ID and generation, inspect the last settled `delivery`. An earlier milestone establishes progress only up to that point. `method` is the selected transport. The GUI and `receipt` count operations. The optional `route` and `progress` below describe keyboard and terminal delivery. Treat absent or `null` values as unknown, including on older logs and other transports.

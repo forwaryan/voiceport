@@ -26,6 +26,8 @@ App 退出后可以继续查询。`not_found`（退出 6）表示这个实例的
 
 ## 用证据定位
 
+在听写结果页成功复制失败预览后，查询该次 `manual_copy` 的 `copy` 事件。`source` 是原听写 Trace ID，用它查询转写失败的阶段和原因。手工选择正文的复制事件可能没有 `source`。
+
 1. 保存这次 Trace ID 和选择的实例，用同一 ID 读回事件。按 `generation` 看各次尝试，优先找第一条带失败/超时观测的阶段。保留后续事件。采集失败可能先报告超时，随后才观察到同一轮录音槽释放；打开或启动准备超时会先记录故障，再立即记录同一轮释放，顺序始终是 `failure`（`lane_held=true`）在前、`released`（`lane_held=false`）在后，旧线程迟到返回不会漏记或改写。
 2. `failure`、`released` 是录音故障诊断的原有观测。`opening`、`input_node`、`starting` 和 `first_frame` 区分打开、准备及首帧问题。`capture_sealed` 记录结束结果以及当时实际取得的摘要。普通取消可以只有 `outcome=cancelled`、`summary.signal=unknown`、回调/帧数与 `first_frame_ms` 为 `null`，即使实时电平已经出现。声音检查仍按麦克风页的指引操作。[录音诊断](MICROPHONE.md)
 3. `transcription` 的 `completed` 与 `result_ready` 分别表示转写已产出最终文字和结果已在面板可用。转写 `failed` 或 `empty` 时，先核对同一代次的采集与既有来源/语言设置。`recovery_available` 记录保留录音或片段的事实，随后显式重试的 `retry_requested` 使用新代次。`cancel_requested` 记录请求，`transcription.state=cancelled` 表示转写已经取消。普通取消可能没有 `released`。打开或启动准备期间的取消/停止同样只有取消与 `capture_sealed(outcome=cancelled)` 等事件，不记录 `failure`/`released`，但会立即让出音频槽，迟到返回的旧调用不追加记录。在新操作开始前读取同一 socket 和 PID 的 `status`，用 ID、代次对齐取消，检查 `data.state=idle`、`data.pending=false` 和 `data.audio_input_busy=false`，确认当前录音槽已经空闲。App 退出后的导出仍可证明记录到的取消阶段，普通取消的资源释放需要上述实时证据。
