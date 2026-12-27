@@ -489,6 +489,40 @@ fn stopping_preserves_pcm_before_the_next_status_and_excludes_late_frames() {
 }
 
 #[test]
+fn rejected_restart_preserves_the_stopped_tests_observed_detail() {
+    let (_root, mut c, backend, asr) = rig();
+    c.microphone_uid = Some("fixture-1".into());
+    let (resume, entered) = backend.block_next_samples();
+    c.start_microphone_test();
+    entered.recv_timeout(Duration::from_secs(3)).unwrap();
+    let operation = c.last_microphone_test_id().unwrap().to_owned();
+    let trace = c.microphone_test_trace_id(Some(&operation)).unwrap();
+    c.stop_microphone_test();
+    let busy = c.audio_input_busy();
+    c.start_microphone_test();
+    resume.send(()).unwrap();
+    until(|| !c.audio_input_busy());
+
+    assert!(busy);
+    assert_eq!(c.last_microphone_test_id(), Some(operation.as_str()));
+    assert_eq!(c.microphone_test_trace_id(Some(&operation)), Some(trace));
+    assert_eq!(
+        c.microphone_test_detail(Some(&operation)),
+        Some("电平测试已停止。")
+    );
+    assert_eq!(c.microphone_test_detail(None), None);
+    assert_eq!(c.microphone_test_status(), crate::audio::worker::AUDIO_BUSY);
+
+    c.start_microphone_test();
+    assert_ne!(c.last_microphone_test_id(), Some(operation.as_str()));
+    assert_eq!(c.microphone_test_detail(Some(&operation)), None);
+    assert_ne!(c.microphone_test_status(), crate::audio::worker::AUDIO_BUSY);
+    c.stop_microphone_test();
+    until(|| !c.audio_input_busy());
+    asr.assert_no_job();
+}
+
+#[test]
 fn stop_after_attachment_preserves_the_first_sample_and_its_route() {
     let (_root, mut c, backend, asr) = rig();
     backend.set_samples(0, 0.0);

@@ -192,9 +192,13 @@ impl Operation {
                 "Operation cancelled; Controller released its active job.",
             )
         } else if c.state.phase == Phase::Ready {
-            Response::ok(
-                json!({"operation":self.id,"state":"ready","text":c.transcript,"empty":c.transcript.is_empty(),"incomplete":c.fragment_generation(self.generation),"delivery":"none"}),
-            )
+            let mut data = json!({"operation":self.id,"state":"ready","text":c.transcript,"empty":c.transcript.is_empty(),"incomplete":c.fragment_generation(self.generation),"delivery":"none"});
+            if !self.sample
+                && let Some(capture) = c.audio_capture_status()
+            {
+                data["capture_attempt"] = json!(capture.attempt);
+            }
+            Response::ok(data)
         } else {
             let capture = c
                 .audio_capture_status()

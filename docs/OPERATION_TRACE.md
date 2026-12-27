@@ -22,6 +22,8 @@ voiceport --json trace TRACE_ID
 
 不区分操作类型时使用 `voiceport --json trace TRACE_ID`。macOS 依次查找操作、听写和更新日记，返回 `data.kind`（`operations`、`dictation` 或 `update`）、`data.start_retained`（听写同时保留原 `trigger_retained`）与 `data.events`。Windows 桌面查询默认实例的 `operations.jsonl`。`dictation trace` 和 `app update trace` 保持各自原有字段。
 
+文件转写失败时，用 `file status` 返回的 `data.trace_id` 查询同一次操作，结合 `finished` 事件的 `stage` 和 `reason` 定位失败。`preparing` 表示打开文件或准备快照（含文件头检查），`checking_input` 表示校验或转换音频，`transcribing` 表示调用转写来源或检查返回结果。三处都可能报告 `invalid_audio`。旧记录或工作线程未报告阶段时，缺失的 `stage` 表示阶段未知。
+
 用创建该 Trace 的实例 socket。`--json` 输出标准 CLI JSON 响应，按需重定向即可留存机器可读的副本。`data.events` 以本机日记写入顺序返回。`elapsed_ms` 是同一 Trace 内的单调时间，`triggered.unix_ms` 是收到触发时的 Unix 毫秒。不同线程写入的顺序可能与观察时间略有交错。`duration_ms` 只在现有计时能测到这一阶段时出现有效值。读回成功表示查询完成，听写与投递结果各看自己的事件。
 
 App 退出后可以继续查询。`not_found`（退出 6）表示这个实例的留存中找不到 ID。`busy`（退出 4）表示读回时日记正被写入，稍后可重查。权限或文件异常返回 `trace_unavailable`。`trigger_retained: false` 表示当前记录未包含 `triggered`，例如 GUI 起点已轮转，或本轮通过独立 CLI 采集 ID 查询。中断、写入失败和轮转均可能造成缺项。
