@@ -134,8 +134,12 @@ impl FileControl {
 
     fn status(&self, c: &Controller, operation: &str) -> Response {
         if let Some(id) = self.job_id(operation) {
-            return match c.file_jobs.status(id) {
-                Ok(status) => Response::ok(serialize_status(status)),
+            return match c.file_jobs.status_with_trace(id) {
+                Ok((status, trace)) => {
+                    let mut data = serialize_status(status);
+                    data["trace_write_failed"] = json!(trace.write_failed());
+                    Response::ok(data)
+                }
                 Err(e) => error_response(&e),
             };
         }

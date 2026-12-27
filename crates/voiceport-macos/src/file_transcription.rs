@@ -1106,12 +1106,20 @@ impl Jobs {
     }
 
     pub(crate) fn status(&self, operation: &str) -> Result<&Status, Error> {
+        self.status_with_trace(operation).map(|(status, _)| status)
+    }
+
+    pub(crate) fn status_with_trace(
+        &self,
+        operation: &str,
+    ) -> Result<(&Status, &operations::Trace), Error> {
         if let Some(active) = &self.active
             && active.status.operation == operation
         {
-            return Ok(&active.status);
+            return Ok((&active.status, &active.trace));
         }
-        Ok(&self.completed(operation)?.status)
+        let job = self.completed(operation)?;
+        Ok((&job.status, &job.trace))
     }
 
     fn completed(&self, operation: &str) -> Result<&Completed, Error> {
