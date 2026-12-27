@@ -1,7 +1,13 @@
 //! The model picker only stages a choice. Each attempt requires a separate confirmation.
-use super::{Delegate, source_manager::destination::Destination};
-use crate::local_models::SessionSource;
-use objc2::{DefinedClass, MainThreadOnly};
+use super::{
+    Delegate, file_transcription::disambiguate_source_titles, picker,
+    source_manager::destination::Destination,
+};
+use crate::{
+    controller::{Controller, failed_retry::Choice},
+    local_models::SessionSource,
+};
+use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, rc::Retained};
 use objc2_app_kit::{NSAccessibility, NSAlert, NSAlertSecondButtonReturn, NSPopUpButton};
 use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
 
@@ -38,6 +44,48 @@ fn confirmation(
     ))
 }
 
+fn retry_picker(mtm: MainThreadMarker, choices: &[Choice]) -> Retained<NSPopUpButton> {
+    let control = NSPopUpButton::initWithFrame_pullsDown(
+        NSPopUpButton::alloc(mtm),
+        NSRect::new(NSPoint::ZERO, NSSize::new(360., 30.)),
+        false,
+    );
+    control.setAccessibilityLabel(Some(&NSString::from_str("重试转写来源")));
+    let mut rows = vec![(String::new(), "请选择转写模型或来源".into())];
+    rows.extend(
+        choices
+            .iter()
+            .map(|choice| (choice.id.clone(), choice.title.clone())),
+    );
+    disambiguate_source_titles(&mut rows);
+    picker::set_rows(&control, &rows);
+    control
+}
+
+fn choice_for_id(choices: Vec<Choice>, selected: Option<String>) -> Option<Choice> {
+    let id = selected.filter(|id| !id.is_empty())?;
+    choices.into_iter().find(|choice| choice.id == id)
+}
+
+fn confirmation_alert(mtm: MainThreadMarker, choice: &Choice) -> Option<Retained<NSAlert>> {
+    let (details, action) = confirmation(&choice.source, &choice.title, &choice.language)?;
+    let alert = NSAlert::new(mtm);
+    alert.setMessageText(&NSString::from_str("重试本轮转写？"));
+    alert.setInformativeText(&NSString::from_str(&details));
+    alert.addButtonWithTitle(&NSString::from_str("取消并清理"));
+    alert.addButtonWithTitle(&NSString::from_str(action));
+    Some(alert)
+}
+
+fn discard_retry(c: &mut Controller, generation: u64) -> Option<&'static str> {
+    let (current, recording) = c.gui_failed_recording()?;
+    if current != generation {
+        return None;
+    }
+    let expected = std::sync::Arc::downgrade(recording);
+    c.discard_gui_recording(generation, &expected)
+}
+
 impl Delegate {
     pub(super) fn choose_failed_retry(&self, generation: u64) {
         let mut choices = Vec::new();
@@ -49,16 +97,7 @@ impl Delegate {
             self.retry_feedback("录音或转写来源已不可用，请检查本轮状态。");
             return;
         }
-        let picker = NSPopUpButton::initWithFrame_pullsDown(
-            NSPopUpButton::alloc(self.mtm()),
-            NSRect::new(NSPoint::ZERO, NSSize::new(360., 30.)),
-            false,
-        );
-        picker.setAccessibilityLabel(Some(&NSString::from_str("重试转写来源")));
-        picker.addItemWithTitle(&NSString::from_str("请选择转写模型或来源"));
-        for choice in &choices {
-            picker.addItemWithTitle(&NSString::from_str(&choice.title));
-        }
+        let picker = retry_picker(self.mtm(), &choices);
         let alert = NSAlert::new(self.mtm());
         alert.setMessageText(&NSString::from_str("选择本轮重试来源"));
         alert.setInformativeText(&NSString::from_str(
@@ -71,23 +110,13 @@ impl Delegate {
             self.cancel_failed_retry(generation);
             return;
         }
-        let index = picker.indexOfSelectedItem();
-        let Some(choice) = index
-            .checked_sub(1)
-            .and_then(|i| choices.into_iter().nth(i as usize))
-        else {
+        let Some(choice) = choice_for_id(choices, picker::selected_id(&picker)) else {
             self.retry_feedback("请先选择转写来源。");
             return;
         };
-        let Some((details, action)) = confirmation(&choice.source, &choice.title, &choice.language)
-        else {
+        let Some(confirm) = confirmation_alert(self.mtm(), &choice) else {
             return;
         };
-        let confirm = NSAlert::new(self.mtm());
-        confirm.setMessageText(&NSString::from_str("重试本轮转写？"));
-        confirm.setInformativeText(&NSString::from_str(&details));
-        confirm.addButtonWithTitle(&NSString::from_str("取消并清理"));
-        confirm.addButtonWithTitle(&NSString::from_str(action));
         if confirm.runModal() != NSAlertSecondButtonReturn {
             self.cancel_failed_retry(generation);
             return;
@@ -107,14 +136,7 @@ impl Delegate {
             return;
         }
         let mut feedback = None;
-        self.with_controller(|c| {
-            if let Some((current, recording)) = c.gui_failed_recording()
-                && current == generation
-            {
-                let expected = std::sync::Arc::downgrade(recording);
-                feedback = c.discard_gui_recording(generation, &expected);
-            }
-        });
+        self.with_controller(|c| feedback = discard_retry(c, generation));
         if let Some(message) = feedback {
             self.retry_feedback(message);
         }
@@ -127,13 +149,143 @@ impl Delegate {
     }
 }
 
+#[cfg(debug_assertions)]
+pub(super) fn isolated_regression(mtm: MainThreadMarker) {
+    use crate::controller::failed_retry::fixture::collision;
+    use crate::local_models::{CHATGPT, WHISPER, title};
+
+    let mut fixture = collision();
+    let generation = fixture.generation;
+    let choices = fixture.controller.retry_choices(generation);
+    let control = retry_picker(mtm, &choices);
+    assert_eq!(control.numberOfItems(), 4);
+    assert_eq!(
+        control.titleOfSelectedItem().unwrap().to_string(),
+        "请选择转写模型或来源"
+    );
+    assert!(choice_for_id(choices, picker::selected_id(&control)).is_none());
+    let custom_title = format!("{} · custom", title(WHISPER));
+    for (index, (id, label, destination, action)) in [
+        (WHISPER, title(WHISPER), "本机模型", "本机重试"),
+        (
+            CHATGPT,
+            title(CHATGPT),
+            "远端服务 · ChatGPT",
+            "同意发送并重试",
+        ),
+        (
+            "custom",
+            custom_title.as_str(),
+            "远端 HTTP · https://example.invalid",
+            "同意发送并重试",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let item = control.itemAtIndex(index as isize + 1).unwrap();
+        assert_eq!(item.title().to_string(), label);
+        control.selectItem(Some(&item));
+        let choices = fixture.controller.retry_choices(generation);
+        let choice = choice_for_id(choices, picker::selected_id(&control)).unwrap();
+        assert_eq!(choice.id, id);
+        let alert = confirmation_alert(mtm, &choice).unwrap();
+        let details = alert.informativeText().to_string();
+        assert!(details.starts_with(&format!("音频去向：{destination}\n")));
+        assert!(!details.contains("synthetic") && !details.contains("/path"));
+        assert_eq!(
+            alert.buttons().objectAtIndex(0).title().to_string(),
+            "取消并清理"
+        );
+        assert_eq!(alert.buttons().objectAtIndex(1).title().to_string(), action);
+        fixture.assert_no_job();
+    }
+    // A removed row must neither resolve by position nor start from a stale confirmation.
+    let stale = choice_for_id(
+        fixture.controller.retry_choices(generation),
+        picker::selected_id(&control),
+    )
+    .unwrap();
+    fixture
+        .controller
+        .catalog
+        .entries
+        .retain(|entry| entry.id != "custom");
+    assert!(
+        choice_for_id(
+            fixture.controller.retry_choices(generation),
+            picker::selected_id(&control)
+        )
+        .is_none()
+    );
+    assert!(!fixture.controller.retry_choice(stale));
+    assert!(!picker::select_id(&control, "missing"));
+    assert!(
+        choice_for_id(
+            fixture.controller.retry_choices(generation),
+            picker::selected_id(&control)
+        )
+        .is_none()
+    );
+    fixture.assert_no_job();
+
+    // Both dialogs use the same cancellation path. Revoke even a staged remote choice.
+    for staged in [false, true] {
+        let mut fixture = collision();
+        let generation = fixture.generation;
+        let choices = fixture.controller.retry_choices(generation);
+        let control = retry_picker(mtm, &choices);
+        if staged {
+            assert!(picker::select_id(&control, CHATGPT));
+        }
+        let choice = choice_for_id(choices, picker::selected_id(&control));
+        assert_eq!(choice.is_some(), staged);
+        assert!(discard_retry(&mut fixture.controller, generation).is_some());
+        assert!(fixture.controller.gui_failed_recording().is_none());
+        if let Some(choice) = choice {
+            assert!(!fixture.controller.retry_choice(choice));
+        }
+        fixture.assert_no_job();
+    }
+    println!(
+        "native failed retry: duplicate titles, stable IDs, destinations, cancellation and stale choices passed"
+    );
+}
+
+#[test]
+fn colliding_retry_titles_resolve_only_by_id() {
+    use crate::controller::failed_retry::fixture::collision;
+    use crate::local_models::{CHATGPT, WHISPER};
+
+    let mut fixture = collision();
+    let choices = fixture.controller.retry_choices(fixture.generation);
+    assert_eq!(
+        choices
+            .iter()
+            .map(|choice| choice.id.as_str())
+            .collect::<Vec<_>>(),
+        [WHISPER, CHATGPT, "custom"]
+    );
+    assert_eq!(choices[0].title, choices[2].title);
+    for id in [None, Some(""), Some("removed")] {
+        let choices = fixture.controller.retry_choices(fixture.generation);
+        assert!(choice_for_id(choices, id.map(String::from)).is_none());
+    }
+    let choice = choice_for_id(choices, Some(CHATGPT.into())).unwrap();
+    assert_eq!(choice.source, SessionSource::ChatGpt);
+    fixture.assert_no_job();
+}
+
 #[test]
 fn external_retry_requires_the_actual_destination_without_disclosing_secrets() {
     use crate::plugins::{HTTP, Source, Store};
     let plugin = Store::default().plugin(HTTP).unwrap();
-    let (chat, action) = confirmation(&SessionSource::ChatGpt, "ChatGPT", "zh").unwrap();
-    assert_eq!(action, "同意发送并重试");
-    assert!(chat.contains("远端服务 · ChatGPT"));
+    for language in ["zh", "ja"] {
+        let (chat, action) = confirmation(&SessionSource::ChatGpt, "ChatGPT", language).unwrap();
+        assert_eq!(action, "同意发送并重试");
+        assert!(chat.contains("远端服务 · ChatGPT"));
+        assert!(chat.contains(language));
+    }
     for endpoint in [
         "https://example.invalid/path?key=synthetic",
         "http://127.0.0.1:8/path?key=synthetic",

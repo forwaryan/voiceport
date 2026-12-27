@@ -222,7 +222,7 @@ impl Delegate {
         summary.setAccessibilityIdentifier(Some(ns_string!("voiceport.settings.fallback.summary")));
         let info = self.caption(
             section,
-            "仅限本机模型。顺序保存在本机，暂未用于重试。",
+            "按全局设置预览。手动重试时，按本轮语言优先列出可用的本机备用模型。",
             rect(16., 60., width - 32., 22.),
         );
         info.setAccessibilityElement(true);
