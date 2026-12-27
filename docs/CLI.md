@@ -48,6 +48,8 @@ For subtitle export, pass `--format srt` to standalone `transcribe-local --outpu
 
 ## 同一实例的文件转写与听写
 
+`file export` 找到任务并执行导出后，成功或失败的 JSON 回复都带有 `data.trace_id`。用 `trace` 查询同一任务的 `export` 事件，核对结果和失败原因。
+
 先用 `status --expect-bundle ABSOLUTE_APP` 核对 `data.readiness.instance`、`data.socket` 和 `data.pid`，再读 `app capabilities`。后续调用使用同一 `--socket`，用 `status --expect-bundle ABSOLUTE_APP --expect-pid PID` 复查。`mismatch` 也可能退出 0。PID 变化后，旧操作 ID 不能继续使用。
 
 - **文件转写**先用 `file sources` 和 `file plan` 核对来源、语言和去向。确认后运行 `file start ID --confirm`。用原提案 ID 或返回的任务 ID 读取 `file status`，其中 `working` 和 `cancelling` 表示处理阶段。`ready` 后可按需取文字或导出新文件。取消后继续读取原状态。任务失败或取消时，`file status` 仍可退出 0，而 `file result` 返回对应错误。图形界面可用 `app open files` 打开工作台，选择文件并确认去向。
@@ -91,7 +93,7 @@ voiceport --json sources probe-cancel OPERATION
 
 ## 听写 Trace ID
 
-在工作台展开「投递详情」，或从 `status.data.input.trace.trace_id` 取得最近一次 GUI Trace ID。对 CLI 发起的听写，从该轮录音的 `status.data.audio_capture.attempt` 取得采集 Trace ID。执行 `voiceport --json --socket ABSOLUTE_SOCKET dictation trace TRACE_ID` 导出本机保留的结构化事件，App 可以处于退出状态。`not_found` 表示这个实例的留存范围内无匹配记录。`dictation result` 仍用于显式取回 CLI 听写正文。按同一 `generation` 找最后一条已结算的 `delivery`，从 `route` 看选路依据，从 `progress` 看分段投递的 UTF-16 单元数。缺项保留未知，终端提交后仍须核对接收效果。[留存、阶段解释和复现流程](OPERATION_TRACE.md)
+在工作台展开「投递详情」，或从 `status.data.input.trace.trace_id` 取得最近一次 GUI Trace ID。对 CLI 发起的听写，保存 `dictation start` 成功回执的 `data.capture_attempt` 作为采集 Trace ID，旧版可在本轮录音中查 `status.data.audio_capture.attempt`。执行 `voiceport --json --socket ABSOLUTE_SOCKET dictation trace TRACE_ID` 导出本机保留的结构化事件，App 可以处于退出状态。`not_found` 表示这个实例的留存范围内无匹配记录。`dictation result` 仍用于显式取回 CLI 听写正文。按同一 `generation` 找最后一条已结算的 `delivery`，从 `route` 看选路依据，从 `progress` 看分段投递的 UTF-16 单元数。缺项保留未知，终端提交后仍须核对接收效果。[留存、阶段解释和复现流程](OPERATION_TRACE.md)
 
 文件转写、来源测试、麦克风电平测试、手工选择复制和 Windows 听写/托盘写入同一诊断目录的 `operations.jsonl`；`file status` 的 `data.trace_id`、`sources probe-result` 的 `data.trace_id`、`microphone status` 的 `data.test.trace_id` / `observed_trace_id` 给出对应 ID。不区分类型时执行 `voiceport --json trace TRACE_ID`：macOS 依次查找操作、听写和更新日记，返回 `data.kind`、`data.start_retained`（听写保留 `trigger_retained`）与 `data.events`；Windows 桌面读取默认实例操作日记。只保留固定枚举、计数和关联 ID，不记录正文、剪贴板、文件名或设备信息。
 

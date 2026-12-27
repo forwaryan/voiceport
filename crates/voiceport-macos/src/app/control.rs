@@ -82,7 +82,11 @@ impl Control {
             sample,
             result: None,
         });
-        Response::ok(json!({"operation":id,"state":phase(c.state.phase),"delivery":"none"}))
+        let mut data = json!({"operation":id,"state":phase(c.state.phase),"delivery":"none"});
+        if !sample && let Some(capture) = c.audio_capture_status() {
+            data["capture_attempt"] = json!(capture.attempt);
+        }
+        Response::ok(data)
     }
 }
 struct Operation {
@@ -1388,6 +1392,7 @@ mod operation_tests {
                     c.state.phase,
                 );
                 assert!(response.data.get("operation").is_none());
+                assert!(response.data.get("capture_attempt").is_none());
                 assert!(response.data.get("text").is_none());
                 if previous_operation {
                     let old = control.operation.as_ref().unwrap();
