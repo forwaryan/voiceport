@@ -267,6 +267,7 @@ mod tests {
         let job = queue.try_recv().unwrap();
         assert!(job.source.is_local() && job.text_processing.is_none() && job.output.is_identity());
         let next = job.generation;
+        let job_source = job.source.trace_source();
         drop(job);
         fail_preview(&mut rig, next);
         let c = &mut rig.controller;
@@ -277,6 +278,7 @@ mod tests {
                 .unwrap()
                 .contains("Local")
         );
+        assert_eq!(c.transcription_failure(next).unwrap().source, job_source);
         assert_eq!(c.gui_retry_offer().unwrap(), (next, &original, "zh"));
         assert!(c.gui_retry_sends_text());
         c.retry();

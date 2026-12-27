@@ -19,15 +19,21 @@ impl SourceMenu {
         let lock = panel.source_lock.get();
         let mut has_alternative = false;
         let mut has_current = false;
-        for entry in &c.catalog.entries {
+        let entries = &c.catalog.entries;
+        let mut labels: Vec<_> = entries
+            .iter()
+            .map(|entry| (entry.id.clone(), entry.title.clone()))
+            .collect();
+        file_transcription::disambiguate_source_titles(&mut labels);
+        for (entry, (_, title)) in entries.iter().zip(labels) {
             let current = entry.id == c.source_id;
             let unavailable = source_unavailable(entry, &c.language);
             has_current |= current;
             has_alternative |= !current && unavailable.is_none();
-            let title = unavailable.map_or_else(
-                || entry.title.clone(),
-                |reason| format!("{} · {reason}", entry.title),
-            );
+            let title = match unavailable {
+                Some(reason) => format!("{title} · {reason}"),
+                None => title,
+            };
             let item = d.menu_item(&title, sel!(chooseQuickSource:), "");
             item.setState(status_overlay::checked(current));
             item.setEnabled(lock.is_none() && unavailable.is_none());
