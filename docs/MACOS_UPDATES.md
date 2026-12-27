@@ -226,6 +226,7 @@ python3 -I scripts/macos_artifacts.py verify /absolute/attachments \
 
 **下载后准备手动安装时，先保存下载编号。** 退出后仍可执行 `voiceport --json app update trace TRACE_ID`。指定实例时，在 `app` 前加上原来的 `--socket ABSOLUTE_PATH`。如果 `data.install_ids` 有值，对其中每个编号再执行一次同样的命令。列表按保留的手动安装起点排序，可能包含多次「稍后」、交接失败或中断。每份 `data.events` 只属于所查编号，列表次序无法证明哪一次安装成功。
 
+- 查询检查 ID 时，`data.download_ids` 列出保留的 `download_started.check_id` 指向该检查的下载。查询下载 ID 时，列表按 `retry_of` 给出直接重试。按日志顺序逐个查询这些 ID，继续检查下载和安装。只要关联起点仍在，原操作的事件轮转后也可能得到名单，此时 `start_retained` 为 `false` 且 `events` 可能为空。
 - `started` 和 `checked` 记录版本检查。`download_started.check_id` 指向产生候选的检查，刷新失败时保留旧候选的来源。手动重试另取编号，`retry_of` 指向前一次下载。自动重试和自动安装沿用本次下载编号。
 - 按 `transfer.attempt` 分开看每次尝试的 `route`、`received` 和 `total`。`attempt_started` 才表示本轮已经发起。`release` 转到 `asset_api` 或 `github_cli` 重取时，字节从零计，页面回显的上轮字节不计入本轮。`response_received` 或 `cli_started` 之后，`first_body` 标记首次读到有效数据。`last_progress_ms` 从本轮开始计到实际读取，`idle_ms` 表示观测时距该次进展的时长，缺少读数时为空。
 - 已知总量且已收到部分数据时，页面刷新观察到两秒没有增长才记 `stalled`，再次增长记 `resumed`。这与传输超时分别计时。`body_complete` 只说明字节收齐，CLI 还要看 `cli_exited` 或 `cli_exit_failed`。以 `attempt_finished.outcome` 判断本轮结果。`received` 后看 `verification_started`、`digest_verified` 和 `ready`，依次表示开始验包、摘要相符和验包暂存完成。`failed.reason` 区分准备、传输、长度、摘要、暂存、解包、包预检和安装身份复核失败。

@@ -15,7 +15,7 @@ Use the same `--socket ABSOLUTE_PATH` before `app` in both commands for a custom
 
 In the workbench, 系统 → 诊断记录 lists retained local dictation, update and operation traces with time, Trace ID, operation/stage, result or failure reason, and target/route. Use the filter for errors only, copy the selected Trace ID, or open the log directory. It shows at most the newest 200 rows and notes when older rows are truncated. `voiceport app open diagnostics` opens the same page when `data.app_open_workbench` includes `diagnostics`.
 
-`download_started.check_id` identifies the check that supplied the candidate. Automatic retries and automatic installation keep the download ID. A manual retry gets a new ID with `retry_of` pointing back. Cancelling automatic installation leaves the download running.
+`data.download_ids` lists retained downloads linked to the queried check by `check_id` or to the queried download by `retry_of`. Query each ID separately. The links can survive rotation of the source events. `download_started.check_id` identifies the check that supplied the candidate. Automatic retries and automatic installation keep the download ID. A manual retry gets a new ID with `retry_of` pointing back. Cancelling automatic installation leaves the download running.
 
 **To find a manual installation after exit**, query the saved download ID. Run `voiceport --json app update trace INSTALL_ID` once for each UUID in `data.install_ids`, using the same socket. Each `install_started.download_id` links back to the download. The optional list follows the order of retained starts. Each `events` array contains only the requested ID. Check each attempt separately, including `install_deferred`, `install_blocked` and `failed`. A later attempt can be incomplete.
 
