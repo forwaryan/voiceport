@@ -53,6 +53,8 @@ Dictation, update and operation records persist in `~/Library/Application Suppor
 
 ## Interpret the stages
 
+For source tests, match `data.results[].probe_index` from `sources probe-result` to `data.events[].probe_index` within the same Trace ID. The one-based position follows the original request order. A missing source or a cancelled queued item can finish before an earlier probe. Older rows may lack the index.
+
 - `triggered`, `stop_requested` and `cancel_requested` mark requests. `capture_started` marks startup. `event:"failure"` with `stage` distinguishes `opening`, `input_node`, `starting`, `first_frame` and other recorded audio phases. A later `released` observes the audio slot release for a logged fault. `capture_sealed` supplies its outcome and the summary actually available.
 - A normal cancelled capture may show `capture_sealed.outcome:"cancelled"`, `summary.signal:"unknown"`, and `null` `summary.callbacks`, `summary.observed_frames` and `first_frame_ms`, even when frames had arrived. `cancel_requested` is the request and `transcription.state:"cancelled"` gives the disposition. The absence of `released` is expected for an ordinary cancellation. To confirm live cleanup before another operation starts, correlate ID and generation on the same socket and PID, and check `data.state:"idle"`, `data.pending:false` and `data.audio_input_busy:false`. An offline trace on its own cannot establish release for that cancellation.
 - `transcription_started` records execution. `transcription.state:"completed"` and `result_ready` mean transcription finished and the result became available in the panel. `recovery_available` marks retained audio or a fragment. A subsequent `retry_requested` belongs to the new generation.

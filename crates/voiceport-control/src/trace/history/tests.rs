@@ -275,6 +275,7 @@ fn operations_history_aggregates_fixed_stage_reason_and_route() {
         Some(3),
     );
     probe.record(OperationEvent::Probe {
+        probe_index: None,
         route: Route::PluginHttp,
         outcome: OperationOutcome::TimedOut,
         reason: Some(OperationReason::ProbeFailed),
