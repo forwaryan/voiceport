@@ -7,7 +7,7 @@ struct Row {
     entry: Entry,
     result: Retained<NSTextField>,
     test: Retained<NSButton>,
-    details: Retained<NSButton>,
+    detail: Retained<NSTextView>,
 }
 pub(super) struct PanelState {
     owner: Retained<Delegate>,
@@ -16,8 +16,6 @@ pub(super) struct PanelState {
     all: OnceCell<Retained<NSButton>>,
     cancel: OnceCell<Retained<NSButton>>,
     summary: OnceCell<Retained<NSTextField>>,
-    detail: OnceCell<Retained<NSTextView>>,
-    selected: RefCell<Option<Entry>>,
     done: OnceCell<Retained<NSButton>>,
     rows: RefCell<Vec<Row>>,
     closed: Cell<bool>,
@@ -44,21 +42,11 @@ define_class!(
         }
     }
     impl Panel {
-        #[unsafe(method(showProbeDetails:))]
-        fn show_details(&self, sender: &NSButton) {
-            let entry = self.ivars().rows.borrow().iter()
-                .find(|row| &*row.details == sender)
-                .map(|row| row.entry.clone());
-            if let Some(entry) = entry {
-                *self.ivars().selected.borrow_mut() = Some(entry);
-                self.refresh();
-                self.window().makeFirstResponder(Some(self.ivars().detail.get().unwrap()));
-            }
-        }
         #[unsafe(method(testProbeRow:))]
         fn test_row(&self, sender: &NSButton) {
-            let id = usize::try_from(sender.tag()).ok()
-                .and_then(|index| self.ivars().rows.borrow().get(index).filter(|row| &*row.test == sender).map(|row| row.entry.id.clone()));
+            let id = self.ivars().rows.borrow().iter()
+                .find(|row| &*row.test == sender)
+                .map(|row| row.entry.id.clone());
             if let Some(id) = id { self.start(vec![id]); }
         }
         #[unsafe(method(testAllProbes:))]
@@ -91,12 +79,12 @@ impl Panel {
         let Some(row) = rows.iter().find(|row| row.entry.id == id) else {
             return;
         };
-        row.test.scrollRectToVisible(row.test.bounds());
-        let target = if row.test.isEnabled() {
+        let target: &NSView = if row.test.isEnabled() {
             &row.test
         } else {
-            &row.details
+            &row.detail
         };
+        target.scrollRectToVisible(target.bounds());
         self.window().makeFirstResponder(Some(target));
     }
     pub(super) fn close(&self) {
@@ -176,16 +164,16 @@ impl Panel {
         if changed {
             let scroll = self.ivars().scroll.get().unwrap();
             let width = scroll.contentSize().width;
-            let height = (c.catalog.entries.len() as f64 * 82.).max(scroll.contentSize().height);
+            let height = (c.catalog.entries.len() as f64 * 140.).max(scroll.contentSize().height);
             let view =
                 NSView::initWithFrame(NSView::alloc(self.mtm()), rect(0., 0., width, height));
             let mut rows = Vec::new();
             for (index, entry) in c.catalog.entries.iter().enumerate() {
-                let y = height - (index + 1) as f64 * 82.;
+                let y = height - (index + 1) as f64 * 140.;
                 let title = owner.label(
                     &view,
                     &entry.title,
-                    rect(8., y + 49., width - 116., 21.),
+                    rect(8., y + 108., width - 116., 21.),
                     13.,
                 );
                 title.setToolTip(Some(&NSString::from_str(&entry.id)));
@@ -193,32 +181,40 @@ impl Panel {
                 let route = owner.label(
                     &view,
                     &destination,
-                    rect(8., y + 28., width - 116., 20.),
+                    rect(8., y + 87., width - 116., 20.),
                     11.,
                 );
                 route.setToolTip(Some(&NSString::from_str(&destination)));
-                let result = owner.label(&view, "未测试", rect(8., y + 6., width - 116., 22.), 11.);
+                let result =
+                    owner.label(&view, "未测试", rect(8., y + 65., width - 116., 22.), 11.);
                 let test = self.button(
                     &view,
                     "测试",
                     sel!(testProbeRow:),
-                    rect(width - 96., y + 28., 82., 30.),
+                    rect(width - 96., y + 87., 82., 30.),
                 );
-                let details = self.button(
-                    &view,
-                    "详情",
-                    sel!(showProbeDetails:),
-                    rect(width - 96., y + 1., 82., 28.),
-                );
-                details.setAccessibilityIdentifier(Some(&NSString::from_str(&format!(
+                let detail_scroll = NSTextView::scrollableTextView(self.mtm());
+                detail_scroll.setFrame(rect(8., y + 6., width - 22., 55.));
+                detail_scroll.setBorderType(NSBorderType::BezelBorder);
+                let detail = detail_scroll
+                    .documentView()
+                    .unwrap()
+                    .downcast::<NSTextView>()
+                    .unwrap();
+                detail.setEditable(false);
+                detail.setSelectable(true);
+                detail.setRichText(false);
+                detail.setAutomaticLinkDetectionEnabled(false);
+                detail.setFont(Some(&NSFont::systemFontOfSize(12.)));
+                detail.setAccessibilityIdentifier(Some(&NSString::from_str(&format!(
                     "voiceport.source-test.details.{}",
                     entry.id
                 ))));
-                details.setAccessibilityLabel(Some(&NSString::from_str(&format!(
-                    "查看{}（{}）的测试详情",
+                detail.setAccessibilityLabel(Some(&NSString::from_str(&format!(
+                    "{}（{}）的测试详情",
                     entry.title, entry.id
                 ))));
-                test.setTag(index as isize);
+                view.addSubview(&detail_scroll);
                 test.setAccessibilityIdentifier(Some(&NSString::from_str(&format!(
                     "voiceport.source-test.{}",
                     entry.id
@@ -231,10 +227,15 @@ impl Panel {
                     entry: entry.clone(),
                     result,
                     test,
-                    details,
+                    detail,
                 });
             }
-            *self.ivars().rows.borrow_mut() = rows;
+            for old in self.ivars().rows.replace(rows) {
+                old.detail.setString(ns_string!(""));
+                old.result.setToolTip(None);
+                old.test.setEnabled(false);
+                old.result.setStringValue(ns_string!(""));
+            }
             scroll.setDocumentView(Some(&view));
             // Rebuild only when catalog identities/configuration actually change.
             view.scrollPoint(NSPoint::new(0., height));
@@ -245,16 +246,13 @@ impl Panel {
                 self.ivars().done.get().unwrap(),
             ];
             for row in rows.iter() {
-                keys.extend([&*row.test as &NSView, &*row.details]);
+                keys.extend([&*row.test as &NSView, &*row.detail]);
             }
-            keys.push(self.ivars().detail.get().unwrap());
             for (view, next) in keys.iter().zip(keys.iter().cycle().skip(1)) {
                 unsafe { view.setNextKeyView(Some(next)) };
             }
-            self.ivars().selected.borrow_mut().take();
         }
         let mut any_available = false;
-        let mut selected_detail = None;
         let mut stale = false;
         for row in self.ivars().rows.borrow().iter() {
             let current = row.entry.current();
@@ -267,20 +265,16 @@ impl Panel {
             }
             let help = NSString::from_str(&detail);
             row.result.setToolTip(Some(&help));
-            row.details.setAccessibilityHelp(Some(&help));
-            row.test.setEnabled(blocked.is_none() && current.is_ok());
-            if self.ivars().selected.borrow().as_ref() == Some(&row.entry) {
-                selected_detail =
-                    Some(format!("{}（{}）\n{detail}", row.entry.title, row.entry.id));
+            let enabled = blocked.is_none() && current.is_ok();
+            if !enabled && self.window().firstResponder().as_deref() == Some(&****row.test) {
+                self.window().makeFirstResponder(Some(&row.detail));
             }
-        }
-        let field = self.ivars().detail.get().unwrap();
-        let detail = selected_detail
-            .as_deref()
-            .unwrap_or("选择一行的「详情」查看测试结果或无法测试的原因。");
-        if field.string().to_string() != detail {
-            field.setString(&NSString::from_str(detail));
-            field.scrollRangeToVisible(objc2_foundation::NSRange::new(0, 0));
+            row.test.setEnabled(enabled);
+            if *row.detail.string() != *help {
+                row.detail.setString(&help);
+                row.detail
+                    .scrollRangeToVisible(objc2_foundation::NSRange::new(0, 0));
+            }
         }
         let all = self.ivars().all.get().unwrap();
         all.setEnabled(blocked.is_none() && any_available);
@@ -294,7 +288,7 @@ impl Panel {
             .setEnabled(c.source_tests.busy());
         let summary = if c.discovering() {
             "正在刷新来源…".into()
-        } else if stale {
+        } else if stale && !c.source_tests.busy() {
             format!(
                 "部分来源当前不可用 · 历史记录：{}",
                 c.source_tests.summary()
@@ -382,8 +376,6 @@ fn build(owner: &Delegate) -> Retained<Panel> {
         all: OnceCell::new(),
         cancel: OnceCell::new(),
         summary: OnceCell::new(),
-        detail: OnceCell::new(),
-        selected: RefCell::new(None),
         done: OnceCell::new(),
         rows: RefCell::new(Vec::new()),
         closed: Cell::new(false),
@@ -438,31 +430,144 @@ fn build(owner: &Delegate) -> Retained<Panel> {
     );
     let scroll = NSScrollView::initWithFrame(
         NSScrollView::alloc(owner.mtm()),
-        rect(16., 158., width - 32., height - 244.),
+        rect(16., 78., width - 32., height - 164.),
     );
     scroll.setHasVerticalScroller(true);
     scroll.setAutohidesScrollers(true);
     view.addSubview(&scroll);
     owner.caption(&view, "点击测试会发送内置 1 秒静音样例；本地模型在本机解码，云端或适配器可能产生用量。不会录音、切换来源或输入文字。", rect(16., 36., width - 32., 35.));
     owner.caption(&view, "显示样例总耗时（含认证、连接或模型加载），不是网络 ping。30 秒后请求取消；静音样例不验证识别质量。", rect(16., 8., width - 32., 29.));
-    let detail_scroll = NSTextView::scrollableTextView(owner.mtm());
-    detail_scroll.setFrame(rect(16., 78., width - 32., 74.));
-    detail_scroll.setBorderType(NSBorderType::BezelBorder);
-    let detail = detail_scroll
-        .documentView()
-        .unwrap()
-        .downcast::<NSTextView>()
-        .unwrap();
-    detail.setEditable(false);
-    detail.setSelectable(true);
-    detail.setAccessibilityLabel(Some(ns_string!("来源测试详情")));
-    view.addSubview(&detail_scroll);
     panel.ivars().done.set(done).ok();
-    panel.ivars().detail.set(detail).ok();
     panel.ivars().all.set(all).ok();
     panel.ivars().cancel.set(cancel).ok();
     panel.ivars().summary.set(summary).ok();
     panel.ivars().scroll.set(scroll).ok();
     panel.ivars().window.set(window).ok();
     panel
+}
+
+#[cfg(debug_assertions)]
+pub(super) fn verify_offscreen(mtm: MainThreadMarker) {
+    let owner = Delegate::new(mtm);
+    let mut controller = Controller::new();
+    let model = crate::local_runtime::gguf::fixture::Fixture::new();
+    let entry = model.entry();
+    let mut missing = entry.clone();
+    missing.id = "fixture-disabled".into();
+    missing.source = Err("合成来源未配置。".into());
+    controller.catalog.entries = vec![entry.clone(), missing];
+    *owner.ivars().controller.borrow_mut() = Some(controller);
+    let panel = build(&owner);
+    let window = panel.window();
+    panel.refresh();
+    let rows = panel.ivars().rows.borrow();
+    let first = &rows[0];
+    let second = &rows[1];
+    assert!(first.test.isEnabled() && !second.test.isEnabled());
+    assert!(first.detail.isSelectable() && !first.detail.isEditable());
+    assert!(
+        second
+            .detail
+            .string()
+            .to_string()
+            .contains("合成来源未配置。")
+    );
+    let first_view: &NSView = &first.detail;
+    let second_view: &NSView = &second.detail;
+    assert_eq!(
+        unsafe { first_view.nextValidKeyView() }.as_deref(),
+        Some(second_view)
+    );
+    assert!(window.makeFirstResponder(Some(first_view)));
+    window.selectNextKeyView(None);
+    let responder: &NSResponder = second_view;
+    assert_eq!(window.firstResponder().as_deref(), Some(responder));
+    let old = first.detail.clone();
+    drop(rows);
+    owner.ivars().managing_sources.set(true);
+    panel.refresh();
+    assert!(old.string().to_string().contains("请先关闭设置窗口"));
+    owner.ivars().managing_sources.set(false);
+    model.replace();
+    let reason = entry.current().unwrap_err();
+    panel.locate(&entry.id);
+    assert!(old.string().to_string().contains(reason));
+    assert_eq!(window.firstResponder().as_deref(), Some(&****old));
+    assert!(!panel.ivars().all.get().unwrap().isEnabled());
+    owner.with_controller(|c| {
+        assert_eq!(c.source_tests.generation(), 0);
+        assert!(!c.source_tests.busy());
+        c.catalog.entries[0].source = Err("新配置不可用。".into());
+    });
+    panel.refresh();
+    assert_eq!(old.string().length(), 0);
+    assert!(
+        panel.ivars().rows.borrow()[0]
+            .detail
+            .string()
+            .to_string()
+            .contains("新配置不可用。")
+    );
+    assert!(!window.isVisible());
+    window.setDelegate(None);
+    window.close();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::source_tests::{SourceTests, Status};
+    use std::time::{Duration, Instant};
+
+    fn completed_probe(entry: &Entry, outcome: Result<(), &'static str>) -> SourceTests {
+        let mut tests = SourceTests::with_executor(Duration::from_secs(5), move |_, _, _, _| {
+            outcome.map_err(crate::plugin_process::Failure::from)
+        });
+        tests.start(vec![entry.clone()], String::new()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while tests.busy() && Instant::now() < deadline {
+            tests.poll();
+            std::thread::yield_now();
+        }
+        assert!(!tests.busy());
+        tests
+    }
+
+    #[test]
+    fn current_gguf_error_overrides_success_without_rediscovery() {
+        let model = crate::local_runtime::gguf::fixture::Fixture::new();
+        let entry = model.entry();
+        let tests = completed_probe(&entry, Ok(()));
+        let result = tests.row(&entry).unwrap();
+        assert_eq!(result.status, Status::Success);
+        assert!(
+            presentation(&entry, entry.current(), Some(result), None)
+                .0
+                .contains("测试通过")
+        );
+        model.replace();
+        let reason = entry.current().unwrap_err();
+        let (text, detail) = presentation(&entry, entry.current(), Some(result), None);
+        assert_eq!(text, "当前不可用");
+        assert!(detail.contains(reason));
+        assert_eq!(tests.generation(), 1);
+    }
+
+    #[test]
+    fn failed_probe_detail_is_readable_until_configuration_changes() {
+        let model = crate::local_runtime::gguf::fixture::Fixture::new();
+        let mut entry = model.entry();
+        let tests = completed_probe(&entry, Err("合成连接失败，请检查服务配置。"));
+        let result = tests.row(&entry).unwrap();
+        assert_eq!(result.status, Status::Failed);
+        let (text, detail) = presentation(&entry, entry.current(), Some(result), None);
+        assert!(text.contains("测试失败"));
+        assert_eq!(detail, result.detail);
+        entry.detail = "新配置".into();
+        assert!(tests.row(&entry).is_none());
+        assert_eq!(
+            presentation(&entry, entry.current(), tests.row(&entry), None).1,
+            "新配置"
+        );
+    }
 }
