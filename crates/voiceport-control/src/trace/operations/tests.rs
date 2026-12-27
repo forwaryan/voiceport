@@ -7,6 +7,17 @@ fn journal(root: &Path) -> Journal {
 }
 
 #[test]
+fn finished_without_failure_evidence_round_trips() {
+    let old = serde_json::json!({
+        "event": "finished",
+        "outcome": "failed",
+        "reason": "transcription_error"
+    });
+    let event: Event = serde_json::from_value(old.clone()).unwrap();
+    assert_eq!(serde_json::to_value(event).unwrap(), old);
+}
+
+#[test]
 fn records_fixed_operation_events_without_content_and_reads_legacy_sidecar() {
     let scope = tempfile::Builder::new()
         .prefix("vp-op-trace-")
@@ -106,17 +117,6 @@ fn records_fixed_operation_events_without_content_and_reads_legacy_sidecar() {
     let json = serde_json::to_string(&legacy_read).unwrap();
     assert!(!json.contains("PRIVATE"));
     assert!(json.contains("dictation_page"));
-}
-
-#[test]
-fn finished_without_failure_evidence_round_trips() {
-    let old = serde_json::json!({
-        "event": "finished",
-        "outcome": "failed",
-        "reason": "transcription_error"
-    });
-    let event: Event = serde_json::from_value(old.clone()).unwrap();
-    assert_eq!(serde_json::to_value(event).unwrap(), old);
 }
 
 #[test]

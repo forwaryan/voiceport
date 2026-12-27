@@ -111,10 +111,10 @@ pub(crate) struct Status {
 pub(crate) struct Error {
     pub code: &'static str,
     pub message: &'static str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub target: Option<Box<Target>>,
     #[serde(skip)]
     evidence: Option<voiceport_control::trace::TranscriptionFailure>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target: Option<Box<Target>>,
 }
 
 impl Error {
@@ -122,8 +122,8 @@ impl Error {
         Self {
             code,
             message,
-            target: None,
             evidence: None,
+            target: None,
         }
     }
 

@@ -36,14 +36,14 @@ App 退出后可以继续查询。`not_found`（退出 6）表示这个实例的
 
 在同一 Trace ID 下按 `generation` 查找 `event=transcription`、`state=failed`。普通听写和手动重试各自记录失败。CLI 独立听写沿用采集 Trace ID，失败时 `dictation result` 也给出 `data.trace_id` 和 `data.transcription_failure`。重试使用新操作 ID 和代次。系统 → 诊断记录显示最近一次转写失败的来源、阶段和原因，保留录音后仍可按「仅错误」筛选。重试后查看原失败请按 ID 导出事件。
 
+文件转写遇到插件错误时，用 `file status` 的 `data.trace_id` 查询 `event=finished`。外层 `reason=transcription_error` 表示任务失败。插件提供分类时，`failure` 也使用下列字段。例如 `stage=connect`、`reason=connection` 表示连接失败，`stage=response`、`reason=http`、`http_status=503` 表示已收到 503 响应。缺少 `failure` 时无法从这条事件细分插件原因。
+
 `reason=transcription_failed` 表示这次转写未完成。可选的 `failure` 只包含下列字段。旧记录或缺少细分证据的事件没有 `failure`，原因未知。`stop_requested.source` 仅表示停录动作。耗时、采集完成和未投递均不足以判断网络故障。
 
 - `source` 为 `chatgpt`、`http_plugin`、`jsonl_plugin` 或 `on_device`。只记录来源类别。
 - `stage` 为 `dispatch`（派发）、`preparation`（准备）、`authentication`（凭据检查）、`connect`（连接）、`request`（请求）、`response`（响应）、`recognition`（识别）、`plugin`（外部程序）或 `cleanup`（清理）。
 - `reason=connection` 表示 HTTP 客户端报告连接失败，可能涉及网络、代理或 TLS。`timeout` 表示超时，`transport` 表示请求或读取过程中通信失败。外部插件等待超时只说明插件未及时完成。`http` 表示收到非预期 HTTP 状态，`authentication` 表示凭据问题或服务返回 401/403。收到这些 HTTP 状态时同时给出数值 `http_status`。
 - `invalid_response` 表示响应格式或大小不符合协议。`local` 表示本机处理失败。`unknown` 表示无法细分，例如外部插件只报告转写失败。自定义插件错误码、原始响应、URL、密钥和正文均不进入这些字段。
-
-文件转写遇到插件错误时，用 `file status` 的 `data.trace_id` 查询 `event=finished`。外层 `reason=transcription_error` 表示任务失败。插件提供分类时，`failure` 也使用上述字段。例如 `stage=connect`、`reason=connection` 表示连接失败，`stage=response`、`reason=http`、`http_status=503` 表示已收到 503 响应。缺少 `failure` 时无法从这条事件细分插件原因。
 
 ## 区分开麦超时、停录和浮层隐藏
 
