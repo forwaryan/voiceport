@@ -231,6 +231,9 @@ impl SourceTests {
     pub fn trace_id(&self) -> Option<TraceId> {
         self.trace.as_ref().map(operations::Trace::id)
     }
+    pub fn trace_write_failed(&self) -> Option<bool> {
+        self.trace.as_ref().map(operations::Trace::write_failed)
+    }
     #[cfg(test)]
     pub(crate) fn with_executor(
         budget: Duration,

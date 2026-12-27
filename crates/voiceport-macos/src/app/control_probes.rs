@@ -140,9 +140,20 @@ impl ProbeOperation {
             })
         }).collect();
         let all_passed = !busy && rows.iter().all(|row| row["status"] == "success");
-        Response::ok(
-            json!({"operation":self.id,"trace_id":c.source_tests.trace_id().map(|id| id.to_string()),"state":if pending {"stopping"} else if busy {"running"} else {"completed"},"busy":busy,"pending":pending,"warning":if cleanup_pending {Some("cleanup_pending")}else{None},"language":if self.language.is_empty(){"auto"}else{&self.language},"all_passed":all_passed,"results":rows,"microphone":false,"delivery":"none"}),
-        )
+        Response::ok(json!({
+            "operation": self.id,
+            "trace_id": c.source_tests.trace_id().map(|id| id.to_string()),
+            "trace_write_failed": c.source_tests.trace_write_failed(),
+            "state": if pending { "stopping" } else if busy { "running" } else { "completed" },
+            "busy": busy,
+            "pending": pending,
+            "warning": if cleanup_pending { Some("cleanup_pending") } else { None },
+            "language": if self.language.is_empty() { "auto" } else { &self.language },
+            "all_passed": all_passed,
+            "results": rows,
+            "microphone": false,
+            "delivery": "none",
+        }))
     }
 }
 
@@ -446,5 +457,47 @@ mod tests {
         assert_eq!(stale.result(&c).error.unwrap().code, "not_found");
         c.source_tests.cancel();
         let _ = finish(&mut c, &mut stale);
+    }
+
+    #[test]
+    fn probe_report_distinguishes_journal_contention_from_source_failure() {
+        use std::os::unix::fs::PermissionsExt;
+        use voiceport_control::trace::operations::Journal;
+
+        let scope = tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir_in("/private/tmp")
+            .unwrap();
+        let root = scope.path();
+        let journal = Journal::for_socket_in(&root.join("control.sock"), &root.join("diagnostics"));
+        let mut c = controller();
+        c.source_tests = SourceTests::with_executor(Duration::from_secs(5), |_, _, _, _| Ok(()));
+        c.source_tests.bind_operations(journal.clone());
+        let start = |c: &mut Controller| {
+            ProbeOperation::start(c, Some("local".into()), String::new(), true).unwrap()
+        };
+        let mut first = start(&mut c);
+        let report = finish(&mut c, &mut first);
+        assert_eq!(report.data["all_passed"], true);
+        assert_eq!(report.data["trace_write_failed"], false);
+
+        let lock = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(journal.lock_path())
+            .unwrap();
+        lock.try_lock().unwrap();
+        let mut blocked = start(&mut c);
+        assert_eq!(blocked.result(&c).data["trace_write_failed"], true);
+        let report = finish(&mut c, &mut blocked);
+        drop(lock);
+        assert_eq!(report.data["all_passed"], true);
+        assert_eq!(report.data["trace_write_failed"], true);
+        let id = c.source_tests.trace_id().unwrap();
+        assert_eq!(journal.query(id).unwrap_err().exit_code(), 6);
+
+        let mut next = start(&mut c);
+        assert_eq!(finish(&mut c, &mut next).data["trace_write_failed"], false);
+        assert_eq!(blocked.result(&c).data, report.data);
     }
 }
