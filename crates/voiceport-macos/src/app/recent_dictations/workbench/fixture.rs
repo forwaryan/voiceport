@@ -551,7 +551,7 @@ pub(in crate::app) fn capture_pages(mtm: MainThreadMarker, output: &Path) {
     let controls = page.controls();
     let window = owner.ivars().window.get().unwrap();
     let content = window.contentView().unwrap();
-    super::super::overview::verify(mtm, output);
+    super::super::overview::verify(mtm, Some(output));
     assert!(controls.position.frame().max().x < controls.previous.frame().min().x);
     page.refresh_from_owner();
     assert!(!controls.previous.isEnabled() && !controls.next.isEnabled());

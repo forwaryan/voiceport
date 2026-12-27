@@ -21,6 +21,39 @@ pub struct TranscriptionClient {
     chunk_read: Option<std::sync::Arc<tokio::sync::Notify>>,
 }
 
+/// Keep the request boundary where a failure was observed. The underlying
+/// error is already redacted and contains no transport or response text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RequestFailure {
+    Preparation(Error),
+    Connect(Error),
+    Request(Error),
+    Response(Error),
+}
+
+impl RequestFailure {
+    pub fn from_send(error: reqwest::Error) -> Self {
+        if error.is_connect() {
+            Self::Connect(map_transport(error))
+        } else {
+            Self::Request(map_transport(error))
+        }
+    }
+
+    pub fn from_read(error: reqwest::Error) -> Self {
+        Self::Response(map_transport(error))
+    }
+
+    pub fn error(self) -> Error {
+        match self {
+            Self::Preparation(error)
+            | Self::Connect(error)
+            | Self::Request(error)
+            | Self::Response(error) => error,
+        }
+    }
+}
+
 impl TranscriptionClient {
     pub fn new(auth_file: PathBuf) -> Result<Self> {
         let proxy = std::env::var("VOICEPORT_HTTPS_PROXY").ok();
@@ -97,6 +130,36 @@ impl TranscriptionClient {
         language: Option<&str>,
         cancel: &CancellationToken,
     ) -> Result<String> {
+        self.transcribe_detailed(file, language, cancel)
+            .await
+            .map_err(RequestFailure::error)
+    }
+
+    pub async fn transcribe_detailed(
+        &self,
+        file: &Path,
+        language: Option<&str>,
+        cancel: &CancellationToken,
+    ) -> std::result::Result<String, RequestFailure> {
+        let request = self
+            .prepare(file, language, cancel)
+            .map_err(RequestFailure::Preparation)?;
+        let mut response = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(RequestFailure::Request(Error::Cancelled)),
+            result = self.client.execute(request) => result.map_err(RequestFailure::from_send)?,
+        };
+        self.read_response(&mut response, cancel)
+            .await
+            .map_err(RequestFailure::Response)
+    }
+
+    fn prepare(
+        &self,
+        file: &Path,
+        language: Option<&str>,
+        cancel: &CancellationToken,
+    ) -> Result<reqwest::Request> {
         check_cancelled(cancel)?;
         let credentials = CodexCredentials::load(&self.auth_file, auth::now_seconds())?;
         let language = audio::normalize_language(language)?;
@@ -111,18 +174,19 @@ impl TranscriptionClient {
         if let Some(language) = language {
             form = form.text("language", language);
         }
-        let request = self
-            .client
+        self.client
             .post(self.endpoint.clone())
             .headers(headers)
             .multipart(form)
             .build()
-            .map_err(|_| Error::Network)?;
-        let mut response = tokio::select! {
-            biased;
-            _ = cancel.cancelled() => return Err(Error::Cancelled),
-            result = self.client.execute(request) => result.map_err(map_transport)?,
-        };
+            .map_err(|_| Error::Network)
+    }
+
+    async fn read_response(
+        &self,
+        response: &mut reqwest::Response,
+        cancel: &CancellationToken,
+    ) -> Result<String> {
         check_cancelled(cancel)?;
         if response.status().as_u16() != 200 {
             return Err(Error::Service(response.status().as_u16()));

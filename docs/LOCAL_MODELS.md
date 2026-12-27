@@ -37,7 +37,7 @@ VoicePort 需要用 `HOME` 确认写入目录与 Orca 原件相互独立。即�
 | SenseVoice Small | 239.5 MB | 中文、英语、日语、韩语、粤语 | 停止后在本机分段识别 |
 | Whisper Large v3 Turbo | 1.04 GB | 100 种语言，含粤语 | 停止后在本机分段识别 |
 | Paraformer · 中英双语 | 237.2 MB | 中文、英语 | 流式预览并在本机完成最终识别 |
-| Whisper Tiny | 103.6 MB | 99 种语言，不含粤语 | 停止后在本机分段识别 |
+| Whisper Tiny | 103.6 MB | 99 种语言，不含粤语 | 录音中可在本机分段识别，停录后一次出字 |
 | Parakeet TDT v3 | 670.6 MB | 25 种欧洲语言，自动识别 | 停止后在本机分段识别 |
 | Parakeet TDT v2 | 661.3 MB | 英语 | 停止后在本机分段识别 |
 | Parakeet Unified EN | 663.0 MB | 英语 | 流式预览，560 ms 缓冲上下文 |
@@ -58,6 +58,20 @@ Apple Silicon macOS 上使用 **Whisper Tiny 与 sherpa-onnx 2.0.1** 转写文�
 分段时码缺失、不完整或无效时，普通正文仍可读取并导出 TXT 或 Markdown。SRT 导出返回 `missing_timestamps`，不创建该文件。其他来源、模型或旧引擎请求 SRT 时返回 `unsupported_format`。在批量转写中，SRT 导出会继续保存具有有效时码的成功项，并分别报告其他项的导出错误。写入沿用普通文件导出的新文件命名和防覆盖规则。
 
 参考 [Buzz 的分段与导出](https://github.com/chidiwilliams/buzz/blob/804acd28eb8cf77ee6bdbbeee7fdb11c395a69d6/docs/docs/usage/6_transcription_viewer.md#L18-L28) 和 [whisper.cpp 的 SRT 写入](https://github.com/ggml-org/whisper.cpp/blob/197887742188b0ca0368e350b6815e57a80e1375/examples/cli/cli.cpp#L503-L521)。
+
+## 推荐模型 · 仅供参考
+
+在 macOS「语音模型」窗口点「推荐模型 · 仅供参考…」，按用途查看三个外部包。点对应的「打开 … 包页…」才会在默认浏览器打开 Hugging Face 文件列表。VoicePort 不下载、不安装、不导入这三款，也不能用它们听写或转写文件。它们不参与「本地推荐」，不改变来源或语言。要在 VoicePort 中使用中英双语实时预览，可在原列表明确下载 Paraformer。
+
+| 用途 | 发布者与包页 | 权重及运行环境 | 仓库约大小 |
+| --- | --- | --- | ---: |
+| 中英混说 | [mlx-community/Qwen3-ASR-1.7B-8bit](https://huggingface.co/mlx-community/Qwen3-ASR-1.7B-8bit/tree/main) | MLX 8bit，Apple 芯片 Mac | 2.47 GB |
+| 轻量听写 | [mlx-community/Qwen3-ASR-0.6B-4bit](https://huggingface.co/mlx-community/Qwen3-ASR-0.6B-4bit/tree/main) | MLX 4bit，Apple 芯片 Mac | 713 MB |
+| 多人转写、区分说话人 | [OpenMOSS-Team/MOSS-Transcribe-Diarize](https://huggingface.co/OpenMOSS-Team/MOSS-Transcribe-Diarize/tree/main) | Transformers 原包，[官方示例](https://github.com/OpenMOSS/MOSS-Transcribe-Diarize)使用 CUDA，未确认原包的 macOS 支持 | 1.83 GB |
+
+三包均标注 Apache-2.0，权重为 Safetensors。两款 Qwen 是 [Qwen3-ASR](https://github.com/QwenLM/Qwen3-ASR) 的社区量化版，不是 GGUF，也不是 VoicePort 可安装的 ONNX 文件集。大小按 [Voxt 固定版本的包估值](https://github.com/hehehai/voxt/blob/baa6f316a6648cc0ef90c70d724acd10085eedaa/Voxt/Transcription/MLXModelSupport.swift)取整，与文件列表核对，非运行内存。用途不是 VoicePort 实测的准确率或速度排名。
+
+**识别词表与转写后替换不同。** Orca 事项 #99 的 Qwen3-ASR-0.6B int8 词表是隔离实验，不是这里的 4bit 包。13 对样本中，中英混说的目标命中从 1/5 到 4/5，同时出现近音误识和弱语音复读。不能外推到 1.7B、MOSS 或 Voxt 2。VoicePort 没有提供该识别词表；[本机词典](DICTATION_WORKFLOWS.md)只在转写或可选的云端整理后替换文字，不向识别模型传词。
 
 ## 下载、导入、更新与删除
 
@@ -142,6 +156,10 @@ Nemotron 的原始模型准确对应 [`nvidia/nemotron-3.5-asr-streaming-0.6b`](
 离线模型最多保留 180 秒归一化音频，每段最长 30 秒，在末尾五秒低能量窗口优先切分；长语句在分段边缘可能丢词或重复，没有跨段上下文或语义去重。流式模型在后台消费有界 PCM 队列，结束时补齐尾部上下文再获取最终文字；实时前缀投递继续遵循已有保护。单次录音最长三分钟。
 
 任一时刻只有一个音频 tap，保留受保护 AAC 并将 PCM 放入有界队列，在后台混为单声道、重采样到 16 kHz。支持 float32/64、int16/32，交错/非交错，1–8 声道、8–192 kHz。[麦克风恢复](MICROPHONE.md#断连恢复)成功时，新 tap 会转换为本轮原始采集格式，再交给同一录音与识别流程。队列溢出时只在 AAC 已完整写入并验证的情况下保留录音供手动重试；无法确认设备或格式的录音不提交。
+
+仅 ONNX Whisper Tiny（`orca:whisper-tiny`）的现场听写在积满 30 秒后，按 16 kHz 样本位置在最后五秒内选低能量切点，后台按顺序识别。停录且确认音频完整后补齐重采样尾部，剩余片段只处理一次，再交付一份终稿。短听写、文件转写和手动重试在音频完整后识别。
+
+录音中若解码失败或待识别队列已满（最多等待一段），丢弃本轮试算，继续收集音频。正常封存后用同一模型和语言从头识别完整 PCM 一次。取消、采集断流、PCM 队列溢出或重采样失败时停止转写。整轮重跑失败沿用原有失败提示和手动重试条件。
 
 模型载入和一次原生解码不能中途强制打断，取消在返回后生效。推理与 App 位于同一进程；底层库崩溃仍可能结束应用。C 桥核对版本并将常规 C++ 异常转为错误。
 

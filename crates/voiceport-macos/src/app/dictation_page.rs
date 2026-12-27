@@ -833,6 +833,8 @@ impl Page {
             "可确认原来源、语言及音频去向后转写片段。原输入框可能已有实时文字。"
         } else if incomplete {
             "不完整 · 仅供查看或复制。原输入框可能已有实时文字。"
+        } else if attempt.is_some_and(|r| waiting_for_delivery(r) || needs_inspection(r)) {
+            next_step(attempt)
         } else if let Some(detail) = source_issue {
             detail
         } else if self.retry.isEnabled() {

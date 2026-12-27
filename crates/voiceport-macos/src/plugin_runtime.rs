@@ -6,7 +6,10 @@ use crate::{
     plugins::{Adapter, Manifest, Source, Store, validate_endpoint},
 };
 use std::{collections::BTreeMap, path::Path, time::Duration};
-use voiceport_core::CancellationToken;
+use voiceport_control::trace::{
+    TranscriptionReason as Reason, TranscriptionSource as TraceSource, TranscriptionStage as Stage,
+};
+use voiceport_core::{CancellationToken, Error, RequestFailure};
 pub const MAX_RESPONSE: usize = 1_000_000;
 pub const MAX_WAV: usize = 44 + 180 * 16000 * 2;
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -28,6 +31,14 @@ impl Snapshot {
         self.secrets = Some(Secrets::pin(&self.source.credential_refs, &Keychain)?);
         Ok(self)
     }
+    pub(crate) fn trace_source(&self) -> TraceSource {
+        match self.manifest.adapter {
+            Adapter::Http => TraceSource::HttpPlugin,
+            Adapter::Jsonl => TraceSource::JsonlPlugin,
+            Adapter::Chatgpt => TraceSource::Chatgpt,
+            _ => TraceSource::OnDevice,
+        }
+    }
     pub(crate) fn transcribe(
         &self,
         path: &Path,
@@ -35,7 +46,14 @@ impl Snapshot {
         cancel: &CancellationToken,
         custody: &Custody,
     ) -> Result<String, Failure> {
-        let wav = convert(path, cancel)?;
+        let wav = convert(path, cancel).map_err(|message| {
+            Failure::classified(
+                message,
+                self.trace_source(),
+                Stage::Preparation,
+                Reason::Local,
+            )
+        })?;
         self.execute(wav, language, cancel, custody)
     }
     pub(crate) fn execute(
@@ -46,8 +64,19 @@ impl Snapshot {
         custody: &Custody,
     ) -> Result<String, Failure> {
         check(cancel)?;
-        let secrets = self.secrets.as_ref().ok_or("来源凭据尚未固定。")?;
-        secrets.check(&Keychain)?;
+        let auth = |message| {
+            Failure::classified(
+                message,
+                self.trace_source(),
+                Stage::Authentication,
+                Reason::Authentication,
+            )
+        };
+        let secrets = self
+            .secrets
+            .as_ref()
+            .ok_or_else(|| auth("来源凭据尚未固定。".into()))?;
+        secrets.check(&Keychain).map_err(auth)?;
         if wav.len() > MAX_WAV {
             return Err("音频超过 180 秒限制。".into());
         }
@@ -59,16 +88,14 @@ impl Snapshot {
                     .enable_all()
                     .build()
                     .map_err(|_| "无法启动 HTTP 转写任务。")?;
-                runtime
-                    .block_on(http(
-                        &config,
-                        wav,
-                        language,
-                        cancel,
-                        Duration::from_secs(110),
-                        Duration::from_secs(30),
-                    ))
-                    .map_err(Failure::from)
+                runtime.block_on(http(
+                    &config,
+                    wav,
+                    language,
+                    cancel,
+                    Duration::from_secs(110),
+                    Duration::from_secs(30),
+                ))
             }
             Adapter::Jsonl => crate::plugin_process::execute_owned(
                 &self.manifest,
@@ -81,7 +108,22 @@ impl Snapshot {
             ),
             _ => Err("此来源的插件不支持通用批量派发。".into()),
         };
-        redact_result(result, secrets)
+        redact_result(result, secrets).map_err(|mut error| {
+            if error.evidence.is_none() {
+                let stage = if self.manifest.adapter == Adapter::Jsonl {
+                    Stage::Plugin
+                } else {
+                    Stage::Preparation
+                };
+                error.evidence = Some(voiceport_control::trace::TranscriptionFailure {
+                    source: self.trace_source(),
+                    stage,
+                    reason: Reason::Local,
+                    http_status: None,
+                });
+            }
+            error
+        })
     }
 }
 fn redact_result(result: Result<String, Failure>, secrets: &Secrets) -> Result<String, Failure> {
@@ -149,14 +191,14 @@ pub fn wav(samples: &[f32]) -> Result<Vec<u8>, String> {
 pub fn sample() -> Vec<u8> {
     wav(&vec![0.; 16000]).expect("fixed silent sample")
 }
-pub async fn http(
+async fn http(
     config: &BTreeMap<String, String>,
     wav: Vec<u8>,
     language: &str,
     cancel: &CancellationToken,
     timeout: Duration,
     read_timeout: Duration,
-) -> Result<String, String> {
+) -> Result<String, Failure> {
     check(cancel)?;
     if wav.len() > MAX_WAV {
         return Err("音频超过大小限制。".into());
@@ -193,40 +235,55 @@ pub async fn http(
     }
     let mut request = client.post(endpoint).multipart(form);
     if let Some(key) = config.get("api_key").filter(|s| !s.is_empty()) {
-        let mut header = reqwest::header::HeaderValue::from_str(&format!("Bearer {key}"))
-            .map_err(|_| "来源密钥格式无效。")?;
+        let mut header =
+            reqwest::header::HeaderValue::from_str(&format!("Bearer {key}")).map_err(|_| {
+                Failure::classified(
+                    "来源密钥格式无效，请检查来源凭据。",
+                    TraceSource::HttpPlugin,
+                    Stage::Authentication,
+                    Reason::Authentication,
+                )
+            })?;
         header.set_sensitive(true);
         request = request.header(reqwest::header::AUTHORIZATION, header);
     }
+    let failure = |error| Failure::request(TraceSource::HttpPlugin, error);
+    let invalid = |message: String| {
+        Failure::classified(
+            message,
+            TraceSource::HttpPlugin,
+            Stage::Response,
+            Reason::InvalidResponse,
+        )
+    };
     let operation = async {
         let mut response = request
             .send()
             .await
-            .map_err(|_| "转写服务连接失败或超时。".to_string())?;
+            .map_err(|error| failure(RequestFailure::from_send(error)))?;
         if !response.status().is_success() {
-            return Err(format!(
-                "转写服务返回 HTTP {}；未显示服务错误正文。",
-                response.status().as_u16()
-            ));
+            return Err(failure(RequestFailure::Response(Error::Service(
+                response.status().as_u16(),
+            ))));
         }
         if response
             .content_length()
             .is_some_and(|s| s > MAX_RESPONSE as u64)
         {
-            return Err("转写响应超过大小限制。".into());
+            return Err(invalid("转写响应超过大小限制。".into()));
         }
         let mut body = vec![];
         while let Some(chunk) = response
             .chunk()
             .await
-            .map_err(|_| "读取转写响应失败或超时。")?
+            .map_err(|error| failure(RequestFailure::from_read(error)))?
         {
             if chunk.len() > MAX_RESPONSE - body.len() {
-                return Err("转写响应超过大小限制。".into());
+                return Err(invalid("转写响应超过大小限制。".into()));
             }
             body.extend_from_slice(&chunk);
         }
-        parse_response(&body)
+        parse_response(&body).map_err(invalid)
     };
     tokio::select! {biased; _=cancel.cancelled()=>Err("转写已取消。".into()),result=operation=>result}
 }
@@ -261,6 +318,7 @@ mod cleanup_redaction_tests {
         let error = redact_result(
             Err(Failure {
                 message: "插件转写超时。synthetic-secret".into(),
+                evidence: None,
                 cleanup: Some(child.custody.clone()),
             }),
             &secrets,

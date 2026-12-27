@@ -38,6 +38,17 @@ App 退出后可以继续查询。`not_found`（退出 6）表示这个实例的
 4. 最后一条结算的 `delivery` 显示提交、确认、停写标志与观察到的守卫。`confirmed` 表示全部提交操作都已读回。`submitted` 只确认请求已提交。`partiallySent` 与 `uncertain` 需要在目标位置检查。若 `keyboard_final` 显示 2 次提交、1 次确认且 `check=readback`，说明第二次写入提交后未成功确认。`check=menu_focus_restore` 标明停在菜单回到原输入位置的检查，`menu_restore_expired` 表示回切超过时限。`focus_application_changed` 和 `focus_element_changed` 分别表示观测到了不同的应用或元素，`focus_read_cannot_complete` 表示焦点查询返回 AX 无法完成，`focus_unknown` 表示现有证据无法细分。守卫只说明实际观测，发起原因仍需独立证据。已有写入不明时请先检查原输入框；主动复制产生的 `copied` 可按同一个 ID 和代次读回。[投递回执与恢复](INPUT_DELIVERY.md)
 5. 经授权后，用合成短句在隔离目标里走原快捷键或快捷面板流程。保留稳定对照与失败复现的两个 ID。修复后用同样的入口、条件和合成句再取新的 ID，比较首次异常阶段、边界、先后时序、提交/确认计数以及手动复制。需要验证用户原输入框接收时，由操作者查看目标。查询 Trace 本身无需读取目标、正文或剪贴板。
 
+## 转写失败的来源和阶段
+
+在同一 Trace ID 下按 `generation` 查找 `event=transcription`、`state=failed`。普通听写和手动重试各自记录失败。CLI 独立听写沿用采集 Trace ID，失败时 `dictation result` 也给出 `data.trace_id` 和 `data.transcription_failure`。重试使用新操作 ID 和代次。系统 → 诊断记录显示最近一次转写失败的来源、阶段和原因，保留录音后仍可按「仅错误」筛选。重试后查看原失败请按 ID 导出事件。
+
+`reason=transcription_failed` 表示这次转写未完成。可选的 `failure` 只包含下列字段。旧记录或缺少细分证据的事件没有 `failure`，原因未知。`stop_requested.source` 仅表示停录动作。耗时、采集完成和未投递均不足以判断网络故障。
+
+- `source` 为 `chatgpt`、`http_plugin`、`jsonl_plugin` 或 `on_device`。只记录来源类别。
+- `stage` 为 `dispatch`（派发）、`preparation`（准备）、`authentication`（凭据检查）、`connect`（连接）、`request`（请求）、`response`（响应）、`recognition`（识别）、`plugin`（外部程序）或 `cleanup`（清理）。
+- `reason=connection` 表示 HTTP 客户端报告连接失败，可能涉及网络、代理或 TLS。`timeout` 表示超时，`transport` 表示请求或读取过程中通信失败。外部插件等待超时只说明插件未及时完成。`http` 表示收到非预期 HTTP 状态，`authentication` 表示凭据问题或服务返回 401/403。收到这些 HTTP 状态时同时给出数值 `http_status`。
+- `invalid_response` 表示响应格式或大小不符合协议。`local` 表示本机处理失败。`unknown` 表示无法细分，例如外部插件只报告转写失败。自定义插件错误码、原始响应、URL、密钥和正文均不进入这些字段。
+
 ## 区分开麦超时、停录和浮层隐藏
 
 - 同一代次的 `failure` 指向 `input_node/timeout`，`capture_sealed` 的首帧与帧数字段为空，且没有 `capture_started`，可定位到开麦准备超时，本轮未接纳首帧。随后的 `released` 记录共享录音槽何时让出。系统调用是否返回、为何超时仍待现场证据。
