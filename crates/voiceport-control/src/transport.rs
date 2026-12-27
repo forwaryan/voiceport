@@ -357,7 +357,17 @@ impl Pending {
         let response = if serde_json::to_vec(&response).is_ok_and(|v| v.len() <= MAX_FRAME) {
             response
         } else {
-            failure("frame_too_large")
+            let mut error = failure("frame_too_large");
+            // Keep correlation on the first reply without changing the strict part format.
+            if let crate::Action::Result { operation } = &self.request.action
+                && response.data["state"] == "ready"
+                && let Some(attempt) =
+                    crate::result_parts::capture_attempt(&response.data, operation)
+            {
+                error.data =
+                    serde_json::json!({"operation": operation, "capture_attempt": attempt});
+            }
+            error
         };
         let _ = self.reply.try_send(response);
     }

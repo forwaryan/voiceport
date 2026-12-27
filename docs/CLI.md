@@ -58,6 +58,8 @@ For subtitle export, pass `--format srt` to standalone `transcribe-local --outpu
 
 使用 `voiceport skills get workflows` 获取随对应二进制分发的完整示例。仓库中的指南覆盖 [同实例检查](../skills/voiceport/references/workflows.md#connect-to-the-intended-app)、[文件操作](../skills/voiceport/references/workflows.md#transcribe-a-selected-file)、[听写](../skills/voiceport/references/workflows.md#explicit-recording)和[失败处理](../skills/voiceport/references/workflows.md#failure-handling)。
 
+普通 CLI 听写完成后，`dictation result` 的 `data.capture_attempt` 给出本轮采集 Trace ID。用 `dictation trace` 查询同一轮录音。匹配版本的 App 和 CLI 在分块读回长文本时也保留该 ID。没有本轮采集的结果省略此字段。
+
 ## Interrupted recordings
 
 After confirmed input loss, a failed CLI result can report `fragment_available:true` for the current operation. `dictation fragment OPERATION` reads the pinned source, language, destination and one-attempt `confirmation` token. It does not read transcript text or send audio. HTTP destinations show a redacted origin. Loopback HTTP and external programs may relay audio.
