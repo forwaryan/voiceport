@@ -464,6 +464,7 @@ pub struct Controller {
     pub language: String,
     pub source_id: String,
     pub catalog: Catalog,
+    pub(crate) fallback: crate::fallback::Policy,
     // A refresh can finish between UI ticks, even with identical catalog entries
     // when only a borrowed model's verified availability changed.
     pub(crate) catalog_revision: u64,
@@ -681,6 +682,7 @@ impl Controller {
             language: String::new(),
             source_id: CHATGPT.into(),
             catalog: Catalog::pending(CHATGPT),
+            fallback: Default::default(),
             catalog_revision: 0,
             source_tests: crate::source_tests::SourceTests::new(),
             file_jobs: crate::file_transcription::Jobs::default(),

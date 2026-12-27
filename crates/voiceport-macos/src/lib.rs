@@ -22,6 +22,8 @@ mod dictionary_exchange;
 #[cfg(target_os = "macos")]
 mod failed_recording_playback;
 #[cfg(target_os = "macos")]
+mod fallback;
+#[cfg(target_os = "macos")]
 mod file_acl;
 #[cfg(target_os = "macos")]
 mod file_transcript;
