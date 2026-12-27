@@ -357,7 +357,12 @@ def run_checks(commands, *, root, evidence, workers=3, timeout=600):
                 with deferred_termination() as stops:
                     try:
                         with Path(check['stdout']).open('xb') as out, Path(check['stderr']).open('xb') as err:
-                            process = subprocess.Popen(check['launch_argv'], cwd=root, env=env,
+                            # Run synthetic plugins with the interpreter already running this check,
+                            # outside the macOS developer-tool launcher's selection path.
+                            child_env = env
+                            if check['name'] == 'rust':
+                                child_env = dict(env, VOICEPORT_TEST_PLUGIN_PYTHON=sys.executable)
+                            process = subprocess.Popen(check['launch_argv'], cwd=root, env=child_env,
                                                        stdin=subprocess.DEVNULL, stdout=out, stderr=err,
                                                        start_new_session=True)
                             active[check['name']] = (process, check, began)
