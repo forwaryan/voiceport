@@ -12,6 +12,7 @@ mod local_state;
 use browse::{Browse, Order, preview_from_index};
 use voiceport_control::ModelPreview;
 mod presentation;
+mod references;
 use presentation::ROW_HEIGHT;
 
 struct Row {
@@ -150,6 +151,10 @@ define_class!(
             self.refresh();
             let list = self.ivars().list.get().unwrap();
             list.scrollPoint(NSPoint::new(0., list.frame().size.height));
+        }
+        #[unsafe(method(modelReferences:))]
+        fn references_action(&self, _sender: &NSButton) {
+            self.show_references();
         }
         #[unsafe(method(modelOpenSources:))]
         fn open_sources_action(&self, sender: &NSButton) {
@@ -865,6 +870,7 @@ pub(super) fn click_installed_model_fixture(owner: &Delegate, paths: Paths, id: 
         NSApplication::sharedApplication(owner.mtm()).activationPolicy(),
         NSApplicationActivationPolicy::Prohibited
     );
+    references::check_alert_layout(owner.mtm());
     let definition = MODELS.iter().find(|model| model.id == id).unwrap();
     local_state::write_engine(&paths);
     local_state::write_model(&paths.root, definition);
