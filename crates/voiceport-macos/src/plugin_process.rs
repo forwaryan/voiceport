@@ -717,7 +717,10 @@ fn execute_in(
                     Ok(0) => out_eof = true,
                     Ok(n) => {
                         if output.len() + n > MAX_RESPONSE {
-                            return Err("插件 stdout 或 JSONL 行超过大小限制。".into());
+                            return Err(Failure::plugin(
+                                "插件 stdout 或 JSONL 行超过大小限制，请检查插件输出。",
+                                Reason::InvalidResponse,
+                            ));
                         }
                         output.extend_from_slice(&buffer[..n]);
                     }

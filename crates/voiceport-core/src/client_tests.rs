@@ -277,6 +277,11 @@ async fn http_errors_are_structured_redacted_and_not_retried() {
             .await
             .unwrap_err();
         assert_eq!(error, Error::Service(status));
+        if status == 401 {
+            let message = error.to_string();
+            assert!(message.contains("HTTP 401") && message.contains("检查 Codex 登录状态"));
+            assert!(!message.contains("已失效"));
+        }
         assert!(!format!("{error} {error:?}").contains("private-secret"));
     }
 }

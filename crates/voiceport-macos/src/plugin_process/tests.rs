@@ -124,7 +124,6 @@ fn errors_and_output_limits_do_not_leak_stderr() {
         "import sys;sys.stdin.read();print('bad json')",
         "import sys;sys.stdin.read();print('{\"protocol_version\":2,\"event\":\"final\",\"text\":\"x\"}')",
         "import sys;sys.stdin.read();print('{\"protocol_version\":1,\"event\":\"error\",\"code\":\"failed\"}')",
-        "import sys;sys.stdin.read();print('x'*1000001)",
         "import sys;sys.stdin.read();sys.stderr.write('x'*65537)",
         "import sys;sys.stdin.read();print('{}\\n{}')",
     ] {
@@ -132,6 +131,22 @@ fn errors_and_output_limits_do_not_leak_stderr() {
         assert!(!error.message.contains("synthetic-secret"));
     }
 }
+#[test]
+fn oversized_jsonl_stdout_is_an_invalid_response_before_parsing() {
+    let error = run("import sys;sys.stdin.read();sys.stdout.write('x'*1000001)").unwrap_err();
+    assert!(error.message.contains("超过大小限制"));
+    assert_eq!(
+        error.evidence,
+        Some(TranscriptionFailure {
+            source: TraceSource::JsonlPlugin,
+            stage: Stage::Plugin,
+            reason: Reason::InvalidResponse,
+            http_status: None,
+        })
+    );
+    assert!(error.cleanup.is_none());
+}
+
 #[test]
 fn only_known_bridge_codes_refine_plugin_failures() {
     for (plugin, code, reason) in [
