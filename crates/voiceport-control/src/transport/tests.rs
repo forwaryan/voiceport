@@ -28,9 +28,15 @@ fn oversized_dictation_results_round_trip_across_frames() {
 
     let (_temp, path) = socket();
     let server = Server::bind(&path).unwrap();
-    for text in ["中".repeat(100_000), "\0".repeat(46_000)] {
-        let data = json!({"operation":"test-id", "state":"ready", "text":text,
+    for (text, attempt) in [
+        ("中".repeat(100_000), Some(crate::trace::TraceId::new_v4())),
+        ("\0".repeat(46_000), None),
+    ] {
+        let mut data = json!({"operation":"test-id", "state":"ready", "text":text,
             "empty":false, "incomplete":true, "delivery":"none"});
+        if let Some(attempt) = attempt {
+            data["capture_attempt"] = json!(attempt);
+        }
         let result = Response::ok(data.clone());
         assert!(serde_json::to_vec(&result).unwrap().len() > MAX_FRAME);
         let address = path.clone();

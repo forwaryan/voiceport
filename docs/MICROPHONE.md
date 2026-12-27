@@ -27,6 +27,8 @@
 
 用 `voiceport --json status` 查看 `data.hotkey.registration` 和 `data.permissions.microphone`。已接受的听写在 `data.audio_capture` 中有随机 `attempt`、`generation`、触发入口、当前 `stage`、`lane_held` 和固定提示 `fault`。`data.audio_input_busy` 表示录音、电平测试或设备查询任一操作占用共享槽。故障后可观察同一 `attempt` 的 `lane_held` 变为 `false`，`stage` 变为 `released`。`fault` 保留当时的阶段。CLI 听写的 `dictation result OPERATION` 包含同一次故障的固定提示和 `data.capture_failure`，保留原错误码，实时占用仍以 `status` 为准。隔离实例使用其独立 `--socket`，先核对 `bundle_path` 与 PID。
 
+`status.data.audio_capture.write_failed` 为 `true` 表示这次采集的 Trace 未绑定日记或至少一次写入失败。若 `lane_held` 已为 `false`，但日记中只有 `failure`，释放事件可能写入失败。实时占用以 `status` 为准。
+
 `voiceport --json status` 的 `data.audio_capture_log` 指向该实例的持久诊断日志 `~/Library/Application Support/VoicePort/diagnostics/<实例>/audio-capture.jsonl`。普通 GUI 听写开始时写入 Trace 起点，并用同一 `attempt` 记录录音故障和随后观察到的释放。CLI 发起的录音仍可用 `data.audio_capture.attempt` 查询故障。用同一 socket 执行 `voiceport --json dictation trace TRACE_ID` 读回留存事件，App 退出或重启后仍可查询；旧版本留在 `<socket>.audio-capture.jsonl` 的记录仍可读取。日志保留当前和上一批，每批最多 64 KiB，目录权限 `0700`、文件 `0600`。工作台「系统 → 诊断记录」可查看最近听写、更新、电平测试与手工复制等 Trace 与错误，或打开日志位置。[听写 Trace ID](OPERATION_TRACE.md)
 
 按随机 `attempt` 匹配同一轮的 `failure` 和随后观察到的 `released`。退出前未看到释放时，只留下故障记录。打开或启动准备超时会先记录故障，再在取消或退出系统调用前结束本轮，并在释放后立即记录同一轮的 `released`，把 `lane_held` 改为 `false`；同一轮总是先写 `failure`（`lane_held=true`）再写 `released`（`lane_held=false`）。打开或启动准备期间取消/停止也会立即让出共享槽，但不记录 `failure`/`released`。即使旧线程在取消或超时后立刻返回，或音频线程在调用返回时自行检查到超时，也只保留已有记录，不会漏记释放、追加记录或改变下一轮。同一实例顺序写入故障和释放，不等待其他进程释放文件锁；文件被外部锁定或无法写入时，仍可从状态查询读取本轮故障。`input_node` 超时表示本轮在等待输入节点调用的边界内到期，原因仍未知。记录只含版本、事件、尝试标识、轮次、触发入口、阶段、单调耗时、占用与结果。最终错误确为原生调用返回的 `NSOSStatusErrorDomain` 时才附数字码。重试前的权限或设备验证失败不会附带前一次拒绝的代码。原生错误自由文本、设备名称与标识、音频、转写、凭据及输入框内容均不写入。诊断文件留在本机。
@@ -41,11 +43,17 @@
 
 ## 测试电平
 
+如果新测试在分配操作 ID 前启动失败，`microphone status` 的 `observed_operation` 和 `observed_detail` 仍对应上一次已启动的测试。比如上一次已停止，`observed_detail` 仍显示“电平测试已停止。”
+
 空闲时点击「测试电平 · 10 秒」。须已允许麦克风权限；这个入口不弹出权限请求，也不会申请语音识别权限。同一结果区显示实际用于测试的设备和峰值（dBFS），区分已收到静音、尚无有效采样和读数过期。结束后保留该次测试确认的设备、结束原因和下一步。未收到有效采样时只报告采样缺失；收到有效采样时显示截至停止已测得的最后一次峰值，包括静音，即使电平状态还未刷新。以停止时刻判断读数是否过期，停止后的采样不会改变结果。若测试在确认设备前失败，会明确标为尚未确认。打开、接入和检查输入超时按后台正在执行的阶段给出对应步骤，即使首次电平状态还未返回；打开超时会立即让出音频槽，接入和检查输入超时仍等后台实际释放输入。音频只在内存中用于测量，不保存、不转写、不发送，也不操作目标应用。测试期间不启动听写。面板发起的测试会在时间到、点击停止、离开设备页面、关闭面板、退出、设备失效或权限撤回时停止。CLI 发起的测试可用其操作 ID 停止。
+
+`microphone status` 的 `data.test.trace_write_failed` 与 `observed_trace_write_failed` 分别对应 `trace_id` 和 `observed_trace_id`。值为 `true` 表示该次测试未绑定日记或至少一次写入失败，Trace 可能缺项。对应操作的状态已不可用时，标记与 ID 一起返回 `null`。
 
 如果接入后、首个非空采样前收到一次系统音频重配通知，测试会在原打开期限内复核同一引擎、设备 UID 和 ID、格式、权限与默认输入。通过后继续测量，只接收复核后的合格采样。检测到引擎停止、格式改动、设备无法核验或权限撤回时会报告相应原因。默认输入变化、再次重配等导致原采样接入失效时会报告 `reconfigured`。设备断开的提示需要检测到设备丢失。
 
 `voiceport --json microphone status` 的 `data.test.operation` 标识 CLI 操作，`detail` 对应该操作，只有仍保留其状态时才有值；`data.test.trace_id` 与 `observed_trace_id` 是对应操作 Trace ID，可用 `voiceport --json trace TRACE_ID` 读回打开、接入、检查输入、复核和结束原因，记录只含固定阶段、原因、计数与 ID，不含设备名称或 UID。`observed_operation` 标识最近一次面板或 CLI 电平测试，`observed_detail` 是该次测试的提示或电平，`startup_revalidated` 表示接入后是否复核并恢复了同一引擎，结束后仍可查询。该次测试的 `fault` 为 `null` 或含固定 `stage` 和 `reason` 的对象，阶段包括打开 `opening`、接入 `admitting` 和接入后检查 `checking_input`。面板发起的测试从面板停止。
+
+`microphone test-start --confirm` 进入测试后若启动失败并返回 `device_error`，用该回执的 `data.trace_id` 查询本次 Trace。工作线程未能启动时可见 `opening` 和 `start_failed`。上一轮的 `observed_trace_id` 可能仍指向旧测试。权限、确认或忙碌检查在分配 Trace 之前拒绝时没有本次 ID。
 
 ## 断连恢复
 

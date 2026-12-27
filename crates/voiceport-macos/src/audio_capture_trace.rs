@@ -86,6 +86,7 @@ pub(crate) struct Snapshot {
     origin: Origin,
     pub stage: Stage,
     pub lane_held: bool,
+    write_failed: bool,
     elapsed_ms: u64,
     pub fault: Option<Fault>,
 }
@@ -308,6 +309,7 @@ impl Trace {
                 p.stage
             }),
             lane_held: p.held,
+            write_failed: self.0.operation.write_failed(),
             elapsed_ms: self.elapsed_ms(),
             fault: p.fault,
         }
@@ -349,6 +351,46 @@ impl Trace {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn capture_snapshot_distinguishes_release_from_a_missing_release_record() {
+        use super::*;
+        use std::{fs, os::unix::fs::PermissionsExt};
+
+        let dir = tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir_in("/private/tmp")
+            .unwrap();
+        let root = dir.path();
+        let journal = Journal::for_socket_in(&root.join("control.sock"), &root.join("diagnostics"));
+        let trace = Trace::new(1, Origin::Pinned, Some(journal.clone()));
+        let occupied = AtomicBool::new(true);
+        trace.reserve();
+        trace.failure(Some(Stage::InputNode), Outcome::Timeout);
+        let before = serde_json::to_value(trace.snapshot()).unwrap();
+        assert_eq!(before["write_failed"], false);
+        assert_eq!(before["lane_held"], true);
+
+        let lock = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(journal.file().lock_path())
+            .unwrap();
+        lock.try_lock().unwrap();
+        trace.release(&occupied);
+        drop(lock);
+        let after = serde_json::to_value(trace.snapshot()).unwrap();
+        assert_eq!(after["attempt"], before["attempt"]);
+        assert_eq!(after["fault"], before["fault"]);
+        assert_eq!(after["lane_held"], false);
+        assert_eq!(after["write_failed"], true);
+        assert!(!occupied.load(Ordering::Acquire));
+        let report = journal.file().query(trace.operation().id()).unwrap();
+        assert_eq!(report.events.len(), 1);
+        let next = Trace::new(2, Origin::Pinned, Some(journal));
+        assert!(!next.snapshot().write_failed);
+        assert!(Trace::new(3, Origin::Pinned, None).snapshot().write_failed);
+    }
+
     #[test]
     fn journal_orders_late_release_before_next_attempt_failure() {
         use super::*;

@@ -36,6 +36,8 @@ use latest_output::LatestOutput;
 #[path = "controller/operation_trace.rs"]
 mod operation_trace;
 use operation_trace::GuiTraces;
+#[path = "controller/failed_retry.rs"]
+pub(crate) mod failed_retry;
 
 use std::sync::Mutex;
 use std::{
@@ -462,6 +464,7 @@ pub struct Controller {
     pub language: String,
     pub source_id: String,
     pub catalog: Catalog,
+    pub(crate) fallback: crate::fallback::Policy,
     // A refresh can finish between UI ticks, even with identical catalog entries
     // when only a borrowed model's verified availability changed.
     pub(crate) catalog_revision: u64,
@@ -469,6 +472,7 @@ pub struct Controller {
     pub(crate) file_jobs: crate::file_transcription::Jobs,
     discovery: Option<Receiver<Catalog>>,
     catalog_refresh_failed: bool,
+    failed_retry: Option<failed_retry::Retention>,
     recorded_source: SessionSource,
     recorded_app_assets: Option<Arc<AppModelAssets>>,
     partial: PartialSlot,
@@ -479,7 +483,7 @@ pub struct Controller {
     capture_trace: Option<AudioTrace>,
     audio_capture_log: Option<Arc<capture_trace::Journal>>,
     operation_journal: Option<operations::Journal>,
-    last_microphone_test_trace_id: Option<operations::TraceId>,
+    last_microphone_test_trace: Option<operations::Trace>,
     gui_traces: GuiTraces,
     capture_failure_until: Option<Instant>,
     capture_incoming: Option<Incoming>,
@@ -493,6 +497,7 @@ pub struct Controller {
     recorded_microphone_uid: Option<String>,
     microphone_test: Option<crate::audio::level::Job>,
     microphone_test_status: String,
+    microphone_test_start_error: Option<String>,
     microphone_test_fault: Option<crate::audio::level::Fault>,
     microphone_test_reading: Option<(crate::audio::level::Reading, Instant)>,
     microphone_test_revalidated: bool,
@@ -668,6 +673,7 @@ impl Controller {
             workflows: Workflows::default(),
             text_processing: Default::default(),
             recorded_text_processing: None,
+            failed_retry: None,
             recorded_output: Arc::default(),
             recorded_menu: None,
             message: "聚焦输入框，按快捷键开始听写。".into(),
@@ -677,6 +683,7 @@ impl Controller {
             language: String::new(),
             source_id: CHATGPT.into(),
             catalog: Catalog::pending(CHATGPT),
+            fallback: Default::default(),
             catalog_revision: 0,
             source_tests: crate::source_tests::SourceTests::new(),
             file_jobs: crate::file_transcription::Jobs::default(),
@@ -692,7 +699,7 @@ impl Controller {
             capture_trace: None,
             audio_capture_log: None,
             operation_journal: None,
-            last_microphone_test_trace_id: None,
+            last_microphone_test_trace: None,
             gui_traces: GuiTraces::default(),
             capture_failure_until: None,
             capture_incoming: None,
@@ -706,6 +713,7 @@ impl Controller {
             recorded_microphone_uid: None,
             microphone_test: None,
             microphone_test_status: String::new(),
+            microphone_test_start_error: None,
             microphone_test_fault: None,
             microphone_test_reading: None,
             microphone_test_revalidated: false,
@@ -1125,6 +1133,7 @@ impl Controller {
         );
     }
     fn discard_recording(&mut self) {
+        self.failed_retry = None;
         self.playback.stop();
         self.recording = None;
         self.recorded_app_assets = None;
@@ -1355,7 +1364,10 @@ impl Controller {
         self.record_gui_transcription(transcription, reason, None);
     }
     fn report_transcription_failure(&mut self, error: &Failure, elapsed: Option<Duration>) {
-        let source = self.recorded_source.trace_source();
+        let source = self
+            .selected_retry_source()
+            .unwrap_or(&self.recorded_source)
+            .trace_source();
         let failure = error.evidence.unwrap_or(TranscriptionFailure {
             source,
             stage: FailureStage::Recognition,
@@ -1426,19 +1438,25 @@ impl Controller {
                     },
                 );
             }
-            if transcription == TranscriptionState::Failed
-                && self.state.retry_available
-                && self.recording.is_some()
-            {
-                self.gui_traces.record(
-                    generation,
-                    TraceEvent::RecoveryAvailable {
-                        incomplete: self.fragment_generation(generation),
-                    },
-                );
+            if transcription == TranscriptionState::Failed {
+                self.offer_gui_recovery(generation);
             }
         }
     }
+
+    fn offer_gui_recovery(&mut self, generation: u64) {
+        if !self.state.retry_available || self.recording.is_none() {
+            return;
+        }
+        let incomplete = self.fragment_generation(generation);
+        if !incomplete {
+            self.failed_retry
+                .get_or_insert_with(failed_retry::Retention::new);
+        }
+        self.gui_traces
+            .record(generation, TraceEvent::RecoveryAvailable { incomplete });
+    }
+
     pub(crate) fn reject_shortcut_target(&mut self, message: &str) {
         let previous = self.state.generation();
         self.reject_start(message);
@@ -1494,7 +1512,7 @@ impl Controller {
     }
     fn mark_start_rejected(&mut self, message: &str) {
         self.playback.stop();
-        if self.interrupted_recording.take().is_some() {
+        if self.interrupted_recording.take().is_some() || self.failed_retry.is_some() {
             self.discard_recording();
         }
         self.state.phase = Phase::Failed;
@@ -2381,9 +2399,10 @@ impl Controller {
     pub(crate) fn microphone_route(&self) -> Option<String> {
         self.capture_route.clone()
     }
-    pub(crate) fn start_microphone_test(&mut self) {
+    /// Return this attempt's Trace ID even when the audio worker fails to start.
+    pub(crate) fn start_microphone_test(&mut self) -> Option<operations::TraceId> {
         if self.busy() {
-            return;
+            return None;
         }
         let trace = operations::Trace::start(
             self.operation_journal.clone(),
@@ -2398,12 +2417,13 @@ impl Controller {
             Some(trace.clone()),
         ) {
             Ok(test) => {
+                self.microphone_test_start_error = None;
                 self.microphone_test_status = "正在打开麦克风…".into();
                 self.microphone_test_fault = None;
                 self.microphone_test_reading = None;
                 self.microphone_test_revalidated = false;
                 self.last_microphone_test = Some(test.id.clone());
-                self.last_microphone_test_trace_id = Some(trace.id());
+                self.last_microphone_test_trace = Some(trace.clone());
                 self.microphone_test = Some(test);
                 self.poll_microphone_test();
             }
@@ -2414,9 +2434,11 @@ impl Controller {
                     Some(OperationReason::StartFailed),
                     None,
                 );
-                self.microphone_test_status = error;
+                // A rejected start has no operation ID. Keep the last test's detail.
+                self.microphone_test_start_error = Some(error);
             }
         }
+        Some(trace.id())
     }
     pub(crate) fn microphone_test_running(&self) -> bool {
         self.microphone_test.is_some()
@@ -2430,7 +2452,9 @@ impl Controller {
         self.microphone_test.as_ref().map(|test| test.id.as_str())
     }
     pub(crate) fn microphone_test_status(&self) -> &str {
-        &self.microphone_test_status
+        self.microphone_test_start_error
+            .as_deref()
+            .unwrap_or(&self.microphone_test_status)
     }
     pub(crate) fn last_microphone_test_id(&self) -> Option<&str> {
         self.last_microphone_test.as_deref()
@@ -2477,9 +2501,20 @@ impl Controller {
         &self,
         operation: Option<&str>,
     ) -> Option<operations::TraceId> {
-        self.is_last_microphone_test(operation)
-            .then_some(self.last_microphone_test_trace_id)
-            .flatten()
+        self.microphone_test_trace(operation)
+            .map(operations::Trace::id)
+    }
+    pub(crate) fn microphone_test_trace_write_failed(
+        &self,
+        operation: Option<&str>,
+    ) -> Option<bool> {
+        self.microphone_test_trace(operation)
+            .map(operations::Trace::write_failed)
+    }
+    fn microphone_test_trace(&self, operation: Option<&str>) -> Option<&operations::Trace> {
+        self.last_microphone_test_trace
+            .as_ref()
+            .filter(|_| self.is_last_microphone_test(operation))
     }
     pub(crate) fn stop_microphone_test(&mut self) {
         if let Some(test) = self.microphone_test.take() {
@@ -2513,6 +2548,10 @@ impl Controller {
             && self.recording.is_some()
             && self.state.phase == Phase::Failed
             && self.state.retry_available
+            && self
+                .failed_retry
+                .as_ref()
+                .is_none_or(|window| !window.expired())
             && self.interrupted_recording.is_none()
     }
 
@@ -2609,12 +2648,8 @@ impl Controller {
     }
 
     pub(crate) fn gui_retry_offer(&self) -> Option<(u64, &SessionSource, &str)> {
-        let receipt = self.gui_receipt.as_ref()?;
-        (self.state.accepts(receipt.generation) && self.can_retry_recording()).then_some((
-            receipt.generation,
-            &self.recorded_source,
-            &self.recorded_language,
-        ))
+        let (generation, _) = self.gui_failed_recording()?;
+        Some((generation, &self.recorded_source, &self.recorded_language))
     }
 
     pub(crate) fn gui_fragment_retained(&self) -> bool {
@@ -2646,25 +2681,31 @@ impl Controller {
             self.message = "无法确认麦克风权限；未转写录音片段。".into();
             return false;
         }
-        self.retry_retained(true)
+        self.retry_retained(true, None)
     }
 
     pub fn retry(&mut self) {
         if self.can_retry_recording() {
-            self.retry_retained(false);
+            self.retry_retained(false, None);
         }
     }
 
-    fn retry_retained(&mut self, incomplete: bool) -> bool {
+    fn retry_retained(
+        &mut self,
+        incomplete: bool,
+        selection: Option<(SessionSource, GuiResultContext)>,
+    ) -> bool {
         self.playback.stop();
-        if !incomplete
+        if selection.is_none()
+            && !incomplete
             && let Some(snapshot) = &self.recorded_text_processing
             && !snapshot.authorized_by(&self.text_processing)
         {
             self.message = "文字处理设置已改变，录音已保留。请重新开始听写。".into();
             return false;
         }
-        if let Some(assets) = &self.recorded_app_assets
+        if selection.is_none()
+            && let Some(assets) = &self.recorded_app_assets
             && let Err(error) = assets.verify()
         {
             self.message = format!("原本机模型的快照已不可用，录音已保留。{error}");
@@ -2676,6 +2717,9 @@ impl Controller {
         let Some(generation) = self.state.retry() else {
             return false;
         };
+        if let Some(window) = &mut self.failed_retry {
+            window.begin_attempt(selection, &mut self.gui_result_context);
+        }
         if incomplete {
             self.interrupted_recording = Some(InterruptedRecording::new(generation));
         }
@@ -2713,6 +2757,9 @@ impl Controller {
         self.submit_input(None);
     }
     fn submit_input(&mut self, incoming: Option<Incoming>) {
+        let selection = self.selected_retry_source().cloned();
+        let selected = selection.is_some();
+        let source = selection.unwrap_or_else(|| self.recorded_source.clone());
         let result = (|| {
             if self.worker.is_none() {
                 self.worker = Some(Worker::new()?);
@@ -2728,36 +2775,45 @@ impl Controller {
             let retained_recording = recording.clone();
             let generation = self.state.generation();
             let mut text_receipt = None;
-            let text_processing = if self.testing || self.fragment_generation(generation) {
-                None
-            } else {
-                self.recorded_text_processing.clone().map(|snapshot| {
-                    let (pending, sender) = crate::text_processing::Pending::new(snapshot);
-                    if incoming.is_some() {
-                        text_receipt = Some(sender);
-                    } else if self.state.phase == Phase::Transcribing && recording.is_some() {
-                        // File-based jobs start only after Stop or an explicit retry of that lease.
-                        let _ = sender.send(generation);
-                    }
-                    pending
-                })
-            };
+            let text_processing =
+                if selected || self.testing || self.fragment_generation(generation) {
+                    None
+                } else {
+                    self.recorded_text_processing.clone().map(|snapshot| {
+                        let (pending, sender) = crate::text_processing::Pending::new(snapshot);
+                        if incoming.is_some() {
+                            text_receipt = Some(sender);
+                        } else if self.state.phase == Phase::Transcribing && recording.is_some() {
+                            // File-based jobs start only after Stop or an explicit retry of that lease.
+                            let _ = sender.send(generation);
+                        }
+                        pending
+                    })
+                };
             let job = Job {
-                output: self.recorded_output.clone(),
+                output: if selected {
+                    Arc::default()
+                } else {
+                    self.recorded_output.clone()
+                },
                 text_processing,
                 generation,
                 recording,
                 custody: custody.clone(),
                 sample: self.testing,
                 language: self.recorded_language.clone(),
-                proxy: if matches!(self.recorded_source, SessionSource::ChatGpt) {
+                proxy: if matches!(source, SessionSource::ChatGpt) {
                     crate::proxy::https_proxy()
                 } else {
                     None
                 },
                 cancel: cancel.clone(),
-                source: self.recorded_source.clone(),
-                app_assets: self.recorded_app_assets.clone(),
+                source: source.clone(),
+                app_assets: if selected {
+                    None
+                } else {
+                    self.recorded_app_assets.clone()
+                },
                 incoming,
                 partial: self.partial.clone(),
                 incomplete: self.fragment_generation(self.state.generation()),
@@ -2799,9 +2855,9 @@ impl Controller {
         })();
         match result {
             Ok(()) => {
-                self.message = if self.recorded_source.is_local() {
+                self.message = if source.is_local() {
                     "正在载入本地模型并处理音频…"
-                } else if matches!(self.recorded_source, SessionSource::Plugin(_)) {
+                } else if matches!(source, SessionSource::Plugin(_)) {
                     if self.testing {
                         "正在发送内置一秒静音样例；未启用麦克风，可取消。"
                     } else {
@@ -2822,7 +2878,7 @@ impl Controller {
                 self.message = self.trial_failure_message(message);
                 let error = Failure::classified(
                     self.message.clone(),
-                    self.recorded_source.trace_source(),
+                    source.trace_source(),
                     FailureStage::Dispatch,
                     FailureReason::Local,
                 );
@@ -2857,7 +2913,9 @@ impl Controller {
         if error.evidence.is_none() {
             error = Failure::classified(
                 error.message,
-                self.recorded_source.trace_source(),
+                self.selected_retry_source()
+                    .unwrap_or(&self.recorded_source)
+                    .trace_source(),
                 FailureStage::Cleanup,
                 FailureReason::Unknown,
             );
@@ -2936,6 +2994,12 @@ impl Controller {
                 } else {
                     self.state.phase = Phase::Failed;
                     self.state.retry_available = self.recording.is_some();
+                    if self.current_gui_receipt().is_some_and(|receipt| {
+                        receipt.generation == block.generation
+                            && receipt.transcription == TranscriptionState::Failed
+                    }) {
+                        self.offer_gui_recovery(block.generation);
+                    }
                     self.message = format!("{}插件清理已确认；未重试转写。", block.original_error);
                 }
             }
@@ -3054,6 +3118,11 @@ impl Controller {
     fn apply_dictation_final(&mut self, text: String, processed: Option<String>) {
         self.copied_final_generation = None;
         self.copied_raw_generation = None;
+        if self.selected_retry_source().is_some() {
+            self.transcript = text;
+            self.raw_transcript = None;
+            return;
+        }
         let body = processed.as_deref().unwrap_or(&text);
         // Only a truly empty body clears the original. Whitespace still follows
         // the frozen formatting rules, while delivery checks for visible text.
@@ -3458,7 +3527,9 @@ impl Controller {
                             .into();
                             let error = Failure::classified(
                                 self.message.clone(),
-                                self.recorded_source.trace_source(),
+                                self.selected_retry_source()
+                                    .unwrap_or(&self.recorded_source)
+                                    .trace_source(),
                                 FailureStage::Dispatch,
                                 FailureReason::Local,
                             );
@@ -3482,6 +3553,7 @@ impl Controller {
             Option<crate::local_audio::Input>,
         ) -> Result<Option<bool>, String>,
     ) {
+        self.poll_failed_retry();
         let mut playback = std::mem::take(&mut self.playback);
         playback.poll(self.gui_failed_recording());
         self.playback = playback;

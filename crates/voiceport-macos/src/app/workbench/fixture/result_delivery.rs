@@ -29,6 +29,7 @@ fn snapshot<'a>(current: ResultDetails<'a>, retained: Option<ResultDetails<'a>>)
             recording: false,
             can_toggle: true,
             can_cancel: false,
+            retry_kept: false,
             can_retry: retained.is_some(),
             can_discard: retained.is_some(),
             playing: false,
@@ -135,7 +136,7 @@ pub(super) fn run(mtm: MainThreadMarker) {
             "partial" => ("无法确认是否完整写入", "先检查原输入框"),
             "uncertain" => ("无法确认是否完整写入", "先检查原输入框"),
             "submitted" => ("无法确认是否完整写入", "先检查原输入框"),
-            "retained" => ("未提交写入", "可用本轮保留的录音"),
+            "retained" => ("未提交写入", "录音暂存 1 分钟"),
             _ => unreachable!(),
         };
         assert_eq!(
@@ -197,7 +198,7 @@ pub(super) fn run(mtm: MainThreadMarker) {
         }
         if retained.is_some() {
             assert_eq!(page.copy.title().to_string(), "复制上一轮正文");
-            assert_eq!(page.retry.title().to_string(), "重试本轮转写");
+            assert_eq!(page.retry.title().to_string(), "保留并重试…");
             assert_eq!(
                 page.result_label.stringValue().to_string(),
                 "上一轮正文 · 已写入"

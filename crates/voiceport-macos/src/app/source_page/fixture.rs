@@ -78,6 +78,7 @@ pub(in crate::app) fn native(mtm: MainThreadMarker) {
         app.activationPolicy(),
         NSApplicationActivationPolicy::Prohibited
     );
+    crate::app::source_probes::verify_offscreen(mtm);
     let window = owner.prepare_workbench(Some(workbench::Page::Sources));
     assert!(!window.isVisible());
     let page = owner.ivars().source_page.get().unwrap();
