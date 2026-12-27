@@ -347,6 +347,65 @@ fn write_png(path: &std::path::Path, data: &NSData) -> std::io::Result<()> {
     std::fs::File::create_new(path)?.write_all(&data.to_vec())
 }
 
+fn preview_size(visible: NSSize, full: NSSize) -> Option<NSSize> {
+    let margin = 12.;
+    let available_width = visible.width - 2. * margin - (full.width - WIDTH);
+    let available_height = visible.height - 2. * margin - (full.height - HEIGHT);
+    let scale = (available_width / WIDTH)
+        .min(available_height / HEIGHT)
+        .min(1.);
+    let size = NSSize::new((WIDTH * scale).floor(), (HEIGHT * scale).floor());
+    (size.width >= 1. && size.height >= 1.).then_some(size)
+}
+
+fn share_alert(owner: &Delegate, data: &NSData, visible: NSRect) -> Retained<NSAlert> {
+    let Some(image) = NSImage::initWithData(NSImage::alloc(), data).filter(|image| image.isValid())
+    else {
+        return owner.workflow_alert(
+            "无法预览图片",
+            "图片解码失败，请重新打开分享预览。",
+            &["关闭"],
+        );
+    };
+    let preview =
+        NSImageView::initWithFrame(NSImageView::alloc(owner.mtm()), rect(0., 0., WIDTH, HEIGHT));
+    preview.setImage(Some(&image));
+    preview.setImageAlignment(NSImageAlignment::AlignCenter);
+    preview.setImageScaling(NSImageScaling::ScaleProportionallyDown);
+    let alert = owner.workflow_alert(
+        "分享预览",
+        "图片仅含汇总数据。导出后可自行分享。",
+        &["取消", "导出 PNG…"],
+    );
+    alert.setAccessoryView(Some(&preview));
+    // Measure AppKit's title, text, buttons and insets before fitting the image.
+    alert.layout();
+    let window = alert.window();
+    let too_small = || {
+        owner.workflow_alert(
+            "无法预览图片",
+            "请将工作台移至更大的屏幕后重试。",
+            &["关闭"],
+        )
+    };
+    let Some(size) = preview_size(visible.size, window.frame().size) else {
+        return too_small();
+    };
+    if size != preview.frame().size {
+        preview.setFrameSize(size);
+        alert.layout();
+    }
+    let size = window.frame().size;
+    if size.width > visible.size.width || size.height > visible.size.height {
+        return too_small();
+    }
+    window.setFrameOrigin(NSPoint::new(
+        visible.origin.x + (visible.size.width - size.width) / 2.,
+        visible.origin.y + (visible.size.height - size.height) / 2.,
+    ));
+    alert
+}
+
 // Read directly from the chart's aggregate snapshot; never retain a second
 // history copy or start a separate scan when switching views.
 struct DayTableState {
@@ -560,8 +619,7 @@ define_class!(
         fn preview(&self, sender: &NSButton) {
             let iv = self.ivars();
             if let Some(owner) = iv.owner.load() && std::ptr::eq(sender, &*iv.share) && self.is_current(&owner) {
-                let data = iv.chart.ivars().summary.borrow().as_deref().and_then(png);
-                self.share(owner, data);
+                self.share(&owner);
             }
         }
     }
@@ -769,57 +827,88 @@ impl Page {
             })
     }
 
-    fn share(&self, owner: Retained<Delegate>, data: Option<Retained<NSData>>) {
+    fn share(&self, owner: &Delegate) {
         let mtm = owner.mtm();
-        let revision = self.ivars().revision.get();
-        let still_current = || self.ivars().revision.get() == revision && self.is_current(&owner);
-        let Some(data) = data else {
-            owner
-                .workflow_alert("无法生成图片", "请重试。", &["好"])
-                .runModal();
-            return;
-        };
-        let Some(image) =
-            NSImage::initWithData(NSImage::alloc(), &data).filter(|image| image.isValid())
-        else {
-            owner
-                .workflow_alert(
-                    "无法预览图片",
-                    "图片解码失败，请重新打开分享预览。",
-                    &["关闭"],
-                )
-                .runModal();
-            return;
-        };
-        let preview =
-            NSImageView::initWithFrame(NSImageView::alloc(mtm), rect(0., 0., WIDTH, HEIGHT));
-        preview.setImage(Some(&image));
-        let alert = owner.workflow_alert(
-            "分享预览",
-            "图片仅含汇总数据。导出后可自行分享。",
-            &["取消", "导出 PNG…"],
-        );
-        alert.setAccessoryView(Some(&preview));
-        if alert.runModal() != NSAlertSecondButtonReturn || !still_current() {
-            return;
-        }
-        let panel = NSSavePanel::savePanel(mtm);
-        panel.setNameFieldStringValue(ns_string!("VoicePort-听写回顾.png"));
-        panel.setMessage(Some(ns_string!("请选择新文件名。")));
-        if panel.runModal() != NSModalResponseOK || !still_current() {
+        let visible = self
+            .window()
+            .and_then(|window| window.screen())
+            .or_else(|| NSScreen::mainScreen(mtm))
+            .map_or(rect(0., 0., 640., 480.), |screen| screen.visibleFrame());
+        self.share_with(owner, visible, png, NSAlert::runModal, || {
+            let panel = NSSavePanel::savePanel(mtm);
+            panel.setNameFieldStringValue(ns_string!("VoicePort-听写回顾.png"));
+            panel.setMessage(Some(ns_string!("请选择新文件名。")));
+            if panel.runModal() != NSModalResponseOK {
+                return Ok(None);
+            }
+            let path = panel
+                .URL()
+                .and_then(|url| url.path())
+                .ok_or(std::io::ErrorKind::InvalidInput)?;
+            Ok(Some(std::path::PathBuf::from(path.to_string())))
+        });
+    }
+
+    fn share_with(
+        &self,
+        owner: &Delegate,
+        visible: NSRect,
+        render: impl FnOnce(&Overview) -> Option<Retained<NSData>>,
+        mut present: impl FnMut(&NSAlert) -> NSModalResponse,
+        destination: impl FnOnce() -> std::io::Result<Option<std::path::PathBuf>>,
+    ) {
+        let iv = self.ivars();
+        let revision = iv.revision.get();
+        let still_current = || iv.revision.get() == revision && self.is_current(owner);
+        if !still_current() {
             return;
         }
-        let result = panel
-            .URL()
-            .and_then(|url| url.path())
-            .and_then(|path| write_png(std::path::Path::new(&path.to_string()), &data).ok());
-        if result.is_none() {
-            owner
-                .workflow_alert("导出失败", "请检查文件名和写入权限后重试。", &["好"])
-                .runModal();
+        let focus = self.window().and_then(|window| {
+            let view = window.firstResponder()?.downcast::<NSView>().ok()?;
+            view.isDescendantOf(self).then_some((window, view))
+        });
+        let data = iv
+            .chart
+            .ivars()
+            .summary
+            .borrow()
+            .as_deref()
+            .and_then(render);
+        if let Some(data) = data {
+            let alert = share_alert(owner, &data, visible);
+            if present(&alert) == NSAlertSecondButtonReturn
+                && alert.accessoryView().is_some()
+                && still_current()
+            {
+                let target = destination();
+                if still_current()
+                    && target
+                        .and_then(|path| path.map_or(Ok(()), |path| write_png(&path, &data)))
+                        .is_err()
+                {
+                    present(&owner.workflow_alert(
+                        "导出失败",
+                        "请检查文件名和写入权限后重试。",
+                        &["关闭"],
+                    ));
+                }
+            }
+        } else {
+            present(&owner.workflow_alert("无法生成图片", "请重试。", &["关闭"]));
+        }
+        if let Some((window, view)) = focus
+            && still_current()
+            && view.window().as_deref() == Some(&*window)
+            && !view.isHiddenOrHasHiddenAncestor()
+            && window.firstResponder().as_deref() != Some(&*view as &NSResponder)
+        {
+            window.makeFirstResponder(Some(&view));
         }
     }
 }
+
+#[cfg(debug_assertions)]
+mod share_fixture;
 
 #[cfg(debug_assertions)]
 pub(in crate::app) fn verify(mtm: MainThreadMarker, output: Option<&std::path::Path>) {
@@ -1128,25 +1217,15 @@ pub(in crate::app) fn verify(mtm: MainThreadMarker, output: Option<&std::path::P
     assert!(!view.isHidden() && iv.detail.isHidden());
     unsafe { iv.daily.performClick(None) };
     assert!(page.is_current(&owner));
-    let data = {
+    {
         let summary = view.ivars().summary.borrow();
         let s = summary.as_ref().unwrap();
         assert_eq!(s.entries, 28);
         assert_eq!(s.recording_ms, Some(280_000));
         assert_eq!(s.mean_recognition_ms, Some(800.));
-        png(s).unwrap()
-    };
-    let image = NSBitmapImageRep::initWithData(NSBitmapImageRep::alloc(), &data).unwrap();
-    assert_eq!(image.pixelsWide(), WIDTH as isize * 2);
-    assert_eq!(image.pixelsHigh(), HEIGHT as isize * 2);
+    }
     let path = output.unwrap_or(profile.path()).join("overview-export.png");
-    write_png(&path, &data).unwrap();
-    assert_eq!(
-        write_png(&path, &data).unwrap_err().kind(),
-        std::io::ErrorKind::AlreadyExists
-    );
-    assert_eq!(std::fs::read(path).unwrap(), data.to_vec());
-    clear();
+    share_fixture::verify(page, &owner, &path, clear);
     assert!(!window.isVisible() && !window.isKeyWindow());
     window.close();
     assert!(view.ivars().summary.borrow().is_none());
