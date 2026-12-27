@@ -523,4 +523,10 @@ impl Workbench {
 #[cfg(debug_assertions)]
 mod fixture;
 #[cfg(debug_assertions)]
-pub(super) use fixture::isolated_regression;
+mod preferences_resize;
+
+#[cfg(debug_assertions)]
+pub(super) fn isolated_regression(mtm: MainThreadMarker) {
+    fixture::isolated_regression(mtm);
+    preferences_resize::verify(mtm);
+}
