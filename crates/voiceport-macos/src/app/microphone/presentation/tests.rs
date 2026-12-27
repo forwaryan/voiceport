@@ -648,6 +648,29 @@ fn level_test_records_trace_id_and_fixed_stages_without_device_text() {
     let journal = Journal::for_socket_in(&socket, &scope.path().join("diagnostics"));
     c.bind_operation_journal(journal.clone());
     c.microphone_uid = Some("fixture-1".into());
+    let (resume, entered) = backend.block_next_samples();
+    let started = c.start_microphone_test().unwrap();
+    let operation = c.last_microphone_test_id().unwrap().to_owned();
+    let id = c.microphone_test_trace_id(Some(&operation)).unwrap();
+    assert_eq!(started, id);
+    assert!(c.start_microphone_test().is_none());
+    entered.recv_timeout(Duration::from_secs(3)).unwrap();
+    c.stop_microphone_test();
+    assert!(c.audio_input_busy());
+    let rejected = c.start_microphone_test().unwrap();
+    resume.send(()).unwrap();
+    until(|| !c.audio_input_busy());
+    assert_ne!(rejected, id);
+    assert_eq!(c.microphone_test_trace_id(Some(&operation)), Some(id));
+    let failure = journal.query(rejected).unwrap();
+    assert!(matches!(
+        failure.events.last().unwrap().event,
+        Event::Finished {
+            outcome: Outcome::Failed,
+            reason: Some(Reason::StartFailed),
+            ..
+        }
+    ));
     c.start_microphone_test();
     let operation = c.last_microphone_test_id().unwrap().to_owned();
     let id = c.microphone_test_trace_id(Some(&operation)).unwrap();

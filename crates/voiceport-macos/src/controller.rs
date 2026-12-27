@@ -2301,9 +2301,10 @@ impl Controller {
     pub(crate) fn microphone_route(&self) -> Option<String> {
         self.capture_route.clone()
     }
-    pub(crate) fn start_microphone_test(&mut self) {
+    /// Return this attempt's Trace ID even when the audio worker fails to start.
+    pub(crate) fn start_microphone_test(&mut self) -> Option<operations::TraceId> {
         if self.busy() {
-            return;
+            return None;
         }
         let trace = operations::Trace::start(
             self.operation_journal.clone(),
@@ -2337,6 +2338,7 @@ impl Controller {
                 self.microphone_test_status = error;
             }
         }
+        Some(trace.id())
     }
     pub(crate) fn microphone_test_running(&self) -> bool {
         self.microphone_test.is_some()
