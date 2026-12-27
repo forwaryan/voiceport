@@ -522,7 +522,7 @@ pub(in crate::controller) fn verify_refused_shortcut_history() {
 }
 
 #[cfg(test)]
-fn fail_preview(rig: &mut SyntheticDictations, generation: u64) {
+pub(in crate::controller) fn fail_preview(rig: &mut SyntheticDictations, generation: u64) {
     rig.completions
         .send(Completion {
             processed: None,
