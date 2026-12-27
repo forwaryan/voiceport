@@ -578,6 +578,8 @@ fn execute_in(
         .process_group(0)
         .spawn()
         .map_err(|_| "无法执行插件本地程序。")?;
+    #[cfg(test)]
+    tests::mark(started, |t| &mut t.spawned);
     custody.install(child);
     let guard = CleanupGuard(custody.clone());
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -590,6 +592,8 @@ fn execute_in(
         nonblocking(stdin.as_ref().ok_or("插件 stdin 不可用。")?.as_raw_fd())?;
         nonblocking(stdout.as_raw_fd())?;
         nonblocking(stderr.as_raw_fd())?;
+        #[cfg(test)]
+        tests::mark(started, |t| &mut t.pipes_ready);
         let mut written = 0;
         let mut output = vec![];
         let mut errors = 0usize;
@@ -599,24 +603,41 @@ fn execute_in(
         loop {
             check(cancel)?;
             if started.elapsed() >= timeout {
+                #[cfg(test)]
+                tests::mark(started, |t| &mut t.timeout);
                 return Err("插件转写超时。".into());
             }
             if let Some(pipe) = stdin.as_mut() {
                 match pipe.write(&input[written..]) {
                     Ok(0) => return Err("插件提前关闭请求管道。".into()),
-                    Ok(n) => written += n,
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                    Ok(n) => {
+                        #[cfg(test)]
+                        tests::mark(started, |t| &mut t.first_write);
+                        written += n;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        #[cfg(test)]
+                        tests::mark(started, |t| &mut t.write_blocked);
+                    }
                     Err(_) => return Err("无法发送插件请求。".into()),
                 }
                 if written == input.len() {
                     stdin.take();
+                    #[cfg(test)]
+                    tests::mark(started, |t| &mut t.request_complete);
                 }
             }
             // At most one chunk per pipe per iteration; noisy plugins cannot starve cancellation.
             if !out_eof {
                 match stdout.read(&mut buffer) {
-                    Ok(0) => out_eof = true,
+                    Ok(0) => {
+                        out_eof = true;
+                        #[cfg(test)]
+                        tests::mark(started, |t| &mut t.stdout_eof);
+                    }
                     Ok(n) => {
+                        #[cfg(test)]
+                        tests::mark(started, |t| &mut t.first_stdout);
                         if output.len() + n > MAX_RESPONSE {
                             return Err("插件 stdout 或 JSONL 行超过大小限制。".into());
                         }
@@ -628,7 +649,11 @@ fn execute_in(
             }
             if !err_eof {
                 match stderr.read(&mut buffer) {
-                    Ok(0) => err_eof = true,
+                    Ok(0) => {
+                        err_eof = true;
+                        #[cfg(test)]
+                        tests::mark(started, |t| &mut t.stderr_eof);
+                    }
                     Ok(n) => {
                         errors += n;
                         if errors > MAX_STDERR {
@@ -639,7 +664,18 @@ fn execute_in(
                     Err(_) => return Err("无法读取插件错误管道。".into()),
                 }
             }
-            if let Some(success) = exited_successfully(child)?
+            let exited = exited_successfully(child)?;
+            #[cfg(test)]
+            if let Some(success) = exited {
+                tests::mark(started, |t| {
+                    if success {
+                        &mut t.exit_ok
+                    } else {
+                        &mut t.exit_failed
+                    }
+                });
+            }
+            if let Some(success) = exited
                 && out_eof
                 && err_eof
             {
@@ -649,6 +685,8 @@ fn execute_in(
                 if written != input.len() {
                     return Err("插件未接收完整请求。".into());
                 }
+                #[cfg(test)]
+                tests::mark(started, |t| &mut t.parse);
                 return parse(&output, config, &manifest.id);
             }
             std::thread::sleep(Duration::from_millis(5));
@@ -661,7 +699,11 @@ fn execute_in(
         .cloned()
         .unwrap_or_else(|| "插件已响应，但转写尚未完成。".into());
     custody.remember_failure(&original);
+    #[cfg(test)]
+    tests::mark(started, |t| &mut t.cleanup_start);
     let cleanup = custody.finish_initial();
+    #[cfg(test)]
+    tests::mark(started, |t| &mut t.cleanup_end);
     drop(guard); // No second attempt after either success or failure.
     if cleanup.is_err() {
         return Err(Failure {
