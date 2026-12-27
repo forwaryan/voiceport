@@ -425,6 +425,8 @@ impl DayTable {
                 )));
                 if count {
                     label.setAlignment(NSTextAlignment::Right);
+                } else if *id == *ns_string!("missing") {
+                    label.setAlignment(NSTextAlignment::Center);
                 }
                 cell.addSubview(&label);
                 unsafe { cell.setTextField(Some(&label)) };
@@ -478,6 +480,8 @@ impl DayTable {
             column.setEditable(false);
             if id == "count" {
                 column.headerCell().setAlignment(NSTextAlignment::Right);
+            } else if id == "missing" {
+                column.headerCell().setAlignment(NSTextAlignment::Center);
             }
             table.addTableColumn(&column);
         }
@@ -853,6 +857,8 @@ pub(super) fn verify(mtm: MainThreadMarker, output: &std::path::Path) {
         assert!(!page.is_current(&owner));
         page.refresh_from_owner();
         assert!(view.isHidden() && iv.share.isHidden() && iv.daily.isHidden());
+        assert!(iv.detail.isHidden());
+        assert_eq!(page.table().numberOfRows(), 0);
         wait();
         assert_eq!(view.ivars().summary.borrow().as_ref().unwrap().entries, 0);
     };
@@ -943,6 +949,92 @@ pub(super) fn verify(mtm: MainThreadMarker, output: &std::path::Path) {
     assert_eq!(view.ivars().selected.get(), 0);
     view.select(140);
     assert_eq!(view.ivars().selected.get(), 0);
+    let table = page.table();
+    unsafe { iv.daily.performClick(None) };
+    assert!(view.isHidden() && !iv.detail.isHidden() && !iv.share.isHidden());
+    assert!(page.is_current(&owner));
+    assert_eq!(iv.daily.title().to_string(), "返回");
+    assert_eq!(table.numberOfRows(), 140);
+    assert_eq!(table.selectedRow(), 0);
+    assert_eq!(
+        window.firstResponder().as_deref(),
+        Some(table as &NSResponder)
+    );
+    let scroll = table.enclosingScrollView().unwrap();
+    let initial_style = scroll.scrollerStyle();
+    for style in [NSScrollerStyle::Legacy, NSScrollerStyle::Overlay] {
+        scroll.setScrollerStyle(style);
+        scroll.layoutSubtreeIfNeeded();
+        assert!(table.frame().size.width <= scroll.contentSize().width + 0.5);
+    }
+    scroll.setScrollerStyle(initial_style);
+    let top = scroll.documentVisibleRect().origin.y;
+    let cell = |column, row| {
+        let cell = table
+            .viewAtColumn_row_makeIfNecessary(column, row, true)
+            .unwrap()
+            .downcast::<NSTableCellView>()
+            .unwrap();
+        unsafe { cell.textField() }.unwrap()
+    };
+    for (name, theme, size) in unsafe {
+        [
+            ("light", NSAppearanceNameAqua, window.contentMinSize()),
+            ("dark", NSAppearanceNameDarkAqua, NSSize::new(1030., 680.)),
+        ]
+    } {
+        window.setContentSize(size);
+        window.setAppearance(NSAppearance::appearanceNamed(theme).as_deref());
+        let content = window.contentView().unwrap();
+        content.layoutSubtreeIfNeeded();
+        assert!(scroll.documentVisibleRect().size.width >= table.frame().size.width - 0.5);
+        assert_eq!(cell(1, 0).alignment(), NSTextAlignment::Right);
+        assert_eq!(cell(1, 0).stringValue().to_string(), "4 字");
+        assert_eq!(cell(1, 1).stringValue().to_string(), "0 字");
+        assert_eq!(
+            NSAccessibility::accessibilityLabel(&*cell(1, 1))
+                .unwrap()
+                .to_string(),
+            "字数，0 字"
+        );
+        crate::app::quick_panel::fixture::capture_view(
+            window,
+            &content,
+            &output.join(format!("overview-days-{name}.png")),
+        );
+    }
+    key(125, "\u{f701}");
+    assert_eq!(table.selectedRow(), 1);
+    key(126, "\u{f700}");
+    assert_eq!(table.selectedRow(), 0);
+    table.scrollRowToVisible(139);
+    assert!(scroll.documentVisibleRect().origin.y > 0.);
+    let days = view.ivars().summary.borrow();
+    for (row, day) in days.as_ref().unwrap().days.iter().rev().enumerate() {
+        assert_eq!(cell(0, row as isize).stringValue().to_string(), day.date);
+        assert_eq!(
+            cell(1, row as isize).stringValue().to_string(),
+            format!("{} 字", day.characters)
+        );
+    }
+    drop(days);
+    view.ivars().summary.borrow_mut().as_mut().unwrap().days[0].missing_text = 2;
+    table.reloadData();
+    assert_eq!(cell(2, 139).stringValue().to_string(), "2 条缺正文");
+    view.ivars().summary.borrow_mut().as_mut().unwrap().days[0].missing_text = 0;
+    key(53, "\u{1b}");
+    assert!(!view.isHidden() && iv.detail.isHidden());
+    assert_eq!(view.ivars().selected.get(), 0);
+    assert_eq!(
+        window.firstResponder().as_deref(),
+        Some(&**view as &NSResponder)
+    );
+    unsafe { iv.daily.performClick(None) };
+    assert_eq!(scroll.documentVisibleRect().origin.y, top);
+    unsafe { iv.daily.performClick(None) };
+    assert!(!view.isHidden() && iv.detail.isHidden());
+    unsafe { iv.daily.performClick(None) };
+    assert!(page.is_current(&owner));
     let data = {
         let summary = view.ivars().summary.borrow();
         let s = summary.as_ref().unwrap();
