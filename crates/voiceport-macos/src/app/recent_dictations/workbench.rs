@@ -1073,7 +1073,7 @@ fn verify_expanded_detail(mtm: MainThreadMarker) {
     assert!(!controls.metadata.isHidden() && controls.context.isHidden());
     assert_eq!(controls.metadata_text.string().to_string(), full_context);
     assert_eq!(controls.text.string().to_string(), body);
-    assert_eq!(controls.text.selectedRange(), selection);
+    assert_eq!(NSText::selectedRange(&controls.text), selection);
     assert!(controls.detail.frame().size.height > DETAIL_BODY_HEIGHT);
     assert!(controls.list.frame().size.height >= ROW_PITCH);
     assert!(controls.list.frame().origin.y >= controls.expand.frame().max().y + DETAIL_GAP);
@@ -1087,7 +1087,7 @@ fn verify_expanded_detail(mtm: MainThreadMarker) {
     unsafe { controls.expand.performClick(None) };
     assert_eq!(controls.list.frame(), compact);
     assert!(controls.metadata.isHidden() && !controls.context.isHidden());
-    assert_eq!(controls.text.selectedRange(), selection);
+    assert_eq!(NSText::selectedRange(&controls.text), selection);
     unsafe { controls.expand.performClick(None) };
     page.select_row(c, &controls.rows[1]);
     assert!(controls.metadata.isHidden() && !controls.expand.isAccessibilityExpanded());
