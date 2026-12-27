@@ -5,6 +5,8 @@ use std::sync::Weak;
 pub(super) struct Retention {
     until: Instant,
     kept: bool,
+    selected: Option<SessionSource>,
+    original_context: Option<GuiResultContext>,
 }
 
 impl Retention {
@@ -12,6 +14,25 @@ impl Retention {
         Self {
             until: Instant::now() + Duration::from_secs(60),
             kept: false,
+            selected: None,
+            original_context: None,
+        }
+    }
+
+    pub(super) fn begin_attempt(
+        &mut self,
+        selection: Option<(SessionSource, GuiResultContext)>,
+        context: &mut GuiResultContext,
+    ) {
+        self.selected = selection.map(|(source, selected_context)| {
+            let previous = std::mem::replace(context, selected_context);
+            self.original_context.get_or_insert(previous);
+            source
+        });
+        if self.selected.is_none()
+            && let Some(original) = self.original_context.take()
+        {
+            *context = original;
         }
     }
 
@@ -30,6 +51,10 @@ pub(crate) struct Choice {
 }
 
 impl Controller {
+    pub(super) fn selected_retry_source(&self) -> Option<&SessionSource> {
+        self.failed_retry.as_ref()?.selected.as_ref()
+    }
+
     pub(super) fn poll_failed_retry(&mut self) {
         if !self.failed_retry.as_ref().is_some_and(Retention::expired) {
             return;
@@ -125,20 +150,14 @@ impl Controller {
         }
         let mut context =
             GuiResultContext::at_start(&source, &choice.language, &self.catalog, &choice.id, false);
-        context.target = self.gui_result_context.target.take();
+        context.target = self.gui_result_context.target.clone();
         context.without_history = self.gui_result_context.without_history;
         if context.without_history
             && let Some(title) = &mut context.source
         {
             title.push_str(" · 本轮不留历史");
         }
-        self.gui_result_context = context;
-        self.recorded_source = source;
-        self.recorded_app_assets = None;
-        self.recorded_text_processing = None;
-        self.recorded_output = Arc::default();
-        self.recorded_menu = None;
-        self.retry_retained(false)
+        self.retry_retained(false, Some((source, context)))
     }
 }
 
@@ -148,7 +167,7 @@ mod tests {
     use crate::local_models::{Entry, Model, ModelKind};
     use recent_dictations::fixture::{SyntheticDictations, fail_preview};
 
-    fn failed() -> (tempfile::TempDir, SyntheticDictations, u64, Receiver<Job>) {
+    fn pending() -> (tempfile::TempDir, SyntheticDictations, u64, Receiver<Job>) {
         let mut rig = SyntheticDictations::new();
         let (generation, _) = rig.begin_without_history(false);
         let folder = tempfile::tempdir().unwrap();
@@ -164,7 +183,6 @@ mod tests {
         audio.secure_audio_file().unwrap();
         audio.validate_finalized().unwrap();
         rig.controller.recording = Some(Arc::new(audio));
-        fail_preview(&mut rig, generation);
         let c = &mut rig.controller;
         let (jobs, queue) = mpsc::sync_channel(1);
         c.worker.as_mut().unwrap().jobs = jobs;
@@ -203,11 +221,80 @@ mod tests {
         (folder, rig, generation, queue)
     }
 
+    fn failed() -> (tempfile::TempDir, SyntheticDictations, u64, Receiver<Job>) {
+        let (folder, mut rig, generation, queue) = pending();
+        fail_preview(&mut rig, generation);
+        (folder, rig, generation, queue)
+    }
+
+    #[test]
+    fn confirmed_cleanup_starts_the_first_retention_window_only_after_release() {
+        let (_folder, mut rig, generation, queue) = pending();
+        let c = &mut rig.controller;
+        let path = c.recording.as_ref().unwrap().path().to_owned();
+        c.block_cleanup("synthetic plugin failure".into());
+        assert!(c.failed_retry.is_none() && c.gui_failed_recording().is_none());
+        let (sender, receiver) = mpsc::sync_channel(1);
+        c.cleanup.as_mut().unwrap().observation = Some(receiver);
+        sender.send(true).unwrap();
+        c.poll();
+        assert!(c.gui_failed_recording().is_some());
+        let window = c.failed_retry.as_mut().unwrap();
+        assert!(!window.kept && !window.expired());
+        window.until = Instant::now();
+        assert!(c.retry_choices(generation).is_empty());
+        c.poll();
+        assert!(!path.exists() && c.gui_failed_recording().is_none());
+        assert!(queue.try_recv().is_err());
+    }
+
+    #[test]
+    fn failed_selection_keeps_original_source_and_processing_for_cli_retry() {
+        let (_folder, mut rig, generation, queue) = failed();
+        let c = &mut rig.controller;
+        let original = c.recorded_source.clone();
+        let original_context = c.gui_result_context.source.clone();
+        let (policy, snapshot) = crate::text_processing::synthetic_policy();
+        c.text_processing = policy;
+        c.recorded_text_processing = Some(snapshot);
+        c.workflows.output_rules.stop_phrase = Some(crate::dictation_output::StopPhrase::Chinese);
+        c.recorded_output =
+            Arc::new(OutputPipeline::compile(&[], c.workflows.output_rules).unwrap());
+        let pipeline = c.recorded_output.clone();
+        let choice = c.retry_choices(generation).remove(0);
+        assert_ne!(choice.source, original);
+        assert!(c.retry_choice(choice));
+        let job = queue.try_recv().unwrap();
+        assert!(job.source.is_local() && job.text_processing.is_none() && job.output.is_identity());
+        let next = job.generation;
+        drop(job);
+        fail_preview(&mut rig, next);
+        let c = &mut rig.controller;
+        assert!(
+            c.gui_result_context
+                .source
+                .as_ref()
+                .unwrap()
+                .contains("Local")
+        );
+        assert_eq!(c.gui_retry_offer().unwrap(), (next, &original, "zh"));
+        assert!(c.gui_retry_sends_text());
+        c.retry();
+        let job = queue.try_recv().unwrap();
+        assert_eq!(job.source, original);
+        assert!(job.text_processing.is_some() && Arc::ptr_eq(&job.output, &pipeline));
+        assert_eq!(c.gui_result_context.source, original_context);
+        assert!(!c.allow_delivery);
+    }
+
     #[test]
     fn manual_choice_reuses_sealed_audio_and_language_once_without_delivery_or_processing() {
         let (_folder, mut rig, generation, queue) = failed();
         let c = &mut rig.controller;
         let preferred = c.source_id.clone();
+        c.workflows.output_rules.stop_phrase = Some(crate::dictation_output::StopPhrase::Chinese);
+        c.recorded_output =
+            Arc::new(OutputPipeline::compile(&[], c.workflows.output_rules).unwrap());
         let audio = Arc::downgrade(c.recording.as_ref().unwrap());
         let path = c.recording.as_ref().unwrap().path().to_owned();
         c.language = "ja".into();
@@ -233,13 +320,13 @@ mod tests {
         drop(job);
         rig.finish(
             next,
-            "原话，  不改写。
+            "原话，  不改写。听写结束。
 ",
         );
         let c = &rig.controller;
         assert_eq!(
             c.transcript,
-            "原话，  不改写。
+            "原话，  不改写。听写结束。
 "
         );
         let receipt = c.gui_dictation_receipt().unwrap();

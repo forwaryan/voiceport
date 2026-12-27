@@ -1349,23 +1349,25 @@ impl Controller {
                     duration_ms: millis(self.gui_diagnostics.timings.transcription),
                 },
             );
-            if transcription == TranscriptionState::Failed
-                && self.state.retry_available
-                && self.recording.is_some()
-            {
-                if self.interrupted_recording.is_none() {
-                    self.failed_retry
-                        .get_or_insert_with(failed_retry::Retention::new);
-                }
-                self.gui_traces.record(
-                    generation,
-                    TraceEvent::RecoveryAvailable {
-                        incomplete: self.fragment_generation(generation),
-                    },
-                );
+            if transcription == TranscriptionState::Failed {
+                self.offer_gui_recovery(generation);
             }
         }
     }
+
+    fn offer_gui_recovery(&mut self, generation: u64) {
+        if !self.state.retry_available || self.recording.is_none() {
+            return;
+        }
+        let incomplete = self.fragment_generation(generation);
+        if !incomplete {
+            self.failed_retry
+                .get_or_insert_with(failed_retry::Retention::new);
+        }
+        self.gui_traces
+            .record(generation, TraceEvent::RecoveryAvailable { incomplete });
+    }
+
     pub(crate) fn reject_shortcut_target(&mut self, message: &str) {
         let previous = self.state.generation();
         self.reject_start(message);
@@ -2575,25 +2577,31 @@ impl Controller {
             self.message = "无法确认麦克风权限；未转写录音片段。".into();
             return false;
         }
-        self.retry_retained(true)
+        self.retry_retained(true, None)
     }
 
     pub fn retry(&mut self) {
         if self.can_retry_recording() {
-            self.retry_retained(false);
+            self.retry_retained(false, None);
         }
     }
 
-    fn retry_retained(&mut self, incomplete: bool) -> bool {
+    fn retry_retained(
+        &mut self,
+        incomplete: bool,
+        selection: Option<(SessionSource, GuiResultContext)>,
+    ) -> bool {
         self.playback.stop();
-        if !incomplete
+        if selection.is_none()
+            && !incomplete
             && let Some(snapshot) = &self.recorded_text_processing
             && !snapshot.authorized_by(&self.text_processing)
         {
             self.message = "文字处理设置已改变，录音已保留。请重新开始听写。".into();
             return false;
         }
-        if let Some(assets) = &self.recorded_app_assets
+        if selection.is_none()
+            && let Some(assets) = &self.recorded_app_assets
             && let Err(error) = assets.verify()
         {
             self.message = format!("原本机模型的快照已不可用，录音已保留。{error}");
@@ -2605,6 +2613,9 @@ impl Controller {
         let Some(generation) = self.state.retry() else {
             return false;
         };
+        if let Some(window) = &mut self.failed_retry {
+            window.begin_attempt(selection, &mut self.gui_result_context);
+        }
         if incomplete {
             self.interrupted_recording = Some(InterruptedRecording::new(generation));
         }
@@ -2641,6 +2652,9 @@ impl Controller {
         self.submit_input(None);
     }
     fn submit_input(&mut self, incoming: Option<Incoming>) {
+        let selection = self.selected_retry_source().cloned();
+        let selected = selection.is_some();
+        let source = selection.unwrap_or_else(|| self.recorded_source.clone());
         let result = (|| {
             if self.worker.is_none() {
                 self.worker = Some(Worker::new()?);
@@ -2656,36 +2670,45 @@ impl Controller {
             let retained_recording = recording.clone();
             let generation = self.state.generation();
             let mut text_receipt = None;
-            let text_processing = if self.testing || self.fragment_generation(generation) {
-                None
-            } else {
-                self.recorded_text_processing.clone().map(|snapshot| {
-                    let (pending, sender) = crate::text_processing::Pending::new(snapshot);
-                    if incoming.is_some() {
-                        text_receipt = Some(sender);
-                    } else if self.state.phase == Phase::Transcribing && recording.is_some() {
-                        // File-based jobs start only after Stop or an explicit retry of that lease.
-                        let _ = sender.send(generation);
-                    }
-                    pending
-                })
-            };
+            let text_processing =
+                if selected || self.testing || self.fragment_generation(generation) {
+                    None
+                } else {
+                    self.recorded_text_processing.clone().map(|snapshot| {
+                        let (pending, sender) = crate::text_processing::Pending::new(snapshot);
+                        if incoming.is_some() {
+                            text_receipt = Some(sender);
+                        } else if self.state.phase == Phase::Transcribing && recording.is_some() {
+                            // File-based jobs start only after Stop or an explicit retry of that lease.
+                            let _ = sender.send(generation);
+                        }
+                        pending
+                    })
+                };
             let job = Job {
-                output: self.recorded_output.clone(),
+                output: if selected {
+                    Arc::default()
+                } else {
+                    self.recorded_output.clone()
+                },
                 text_processing,
                 generation,
                 recording,
                 custody: custody.clone(),
                 sample: self.testing,
                 language: self.recorded_language.clone(),
-                proxy: if matches!(self.recorded_source, SessionSource::ChatGpt) {
+                proxy: if matches!(source, SessionSource::ChatGpt) {
                     crate::proxy::https_proxy()
                 } else {
                     None
                 },
                 cancel: cancel.clone(),
-                source: self.recorded_source.clone(),
-                app_assets: self.recorded_app_assets.clone(),
+                source: source.clone(),
+                app_assets: if selected {
+                    None
+                } else {
+                    self.recorded_app_assets.clone()
+                },
                 incoming,
                 partial: self.partial.clone(),
                 incomplete: self.fragment_generation(self.state.generation()),
@@ -2724,9 +2747,9 @@ impl Controller {
         })();
         match result {
             Ok(()) => {
-                self.message = if self.recorded_source.is_local() {
+                self.message = if source.is_local() {
                     "正在载入本地模型并处理音频…"
-                } else if matches!(self.recorded_source, SessionSource::Plugin(_)) {
+                } else if matches!(source, SessionSource::Plugin(_)) {
                     if self.testing {
                         "正在发送内置一秒静音样例；未启用麦克风，可取消。"
                     } else {
@@ -2852,6 +2875,12 @@ impl Controller {
                 } else {
                     self.state.phase = Phase::Failed;
                     self.state.retry_available = self.recording.is_some();
+                    if self.current_gui_receipt().is_some_and(|receipt| {
+                        receipt.generation == block.generation
+                            && receipt.transcription == TranscriptionState::Failed
+                    }) {
+                        self.offer_gui_recovery(block.generation);
+                    }
                     self.message = format!("{}插件清理已确认；未重试转写。", block.original_error);
                 }
             }
@@ -2970,6 +2999,11 @@ impl Controller {
     fn apply_dictation_final(&mut self, text: String, processed: Option<String>) {
         self.copied_final_generation = None;
         self.copied_raw_generation = None;
+        if self.selected_retry_source().is_some() {
+            self.transcript = text;
+            self.raw_transcript = None;
+            return;
+        }
         let body = processed.as_deref().unwrap_or(&text);
         // Only a truly empty body clears the original. Whitespace still follows
         // the frozen formatting rules, while delivery checks for visible text.
