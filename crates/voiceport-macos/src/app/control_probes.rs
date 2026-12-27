@@ -126,10 +126,11 @@ impl ProbeOperation {
         let busy = c.source_tests.busy();
         let cleanup_pending = c.source_tests.cleanup_pending();
         let pending = busy && (self.cancelled || cleanup_pending);
-        let rows: Vec<_> = self.entries.iter().map(|entry| {
+        let rows: Vec<_> = self.entries.iter().enumerate().map(|(index, entry)| {
             let result = c.source_tests.row(entry);
             json!({
                 "source":entry.id,
+                "probe_index": index + 1,
                 "status":result.map_or("unavailable", |r| match r.status {
                     Status::Pending => "pending", Status::Running => "running", Status::Success => "success",
                     Status::Failed => "failed", Status::TimedOut => "timed_out", Status::Cancelled => "cancelled", Status::CleanupPending => "cleanup_pending",
@@ -201,6 +202,66 @@ mod tests {
         assert!(!c.source_tests.busy());
         op.result(c)
     }
+    #[test]
+    fn probe_trace_correlates_same_route_failures_with_original_result_rows() {
+        use std::os::unix::fs::PermissionsExt;
+        use voiceport_control::trace::operations::Journal;
+
+        let scope = tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir_in("/private/tmp")
+            .unwrap();
+        let journal = Journal::for_socket_in(
+            &scope.path().join("control.sock"),
+            &scope.path().join("diagnostics"),
+        );
+        let mut c = controller();
+        let mut second = c.catalog.entries[1].clone();
+        second.id = "PRIVATE_SECOND".into();
+        c.catalog.entries = vec![
+            c.catalog.entries[1].clone(),
+            c.catalog.entries[2].clone(),
+            second,
+        ];
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        c.source_tests = SourceTests::with_executor(Duration::from_secs(5), move |_, _, _, _| {
+            if calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0 {
+                return Err("PRIVATE_FAILURE".into());
+            }
+            panic!("PRIVATE_PANIC");
+        });
+        c.source_tests.bind_operations(journal.clone());
+        let mut op = ProbeOperation::start(&mut c, None, "en".into(), true).unwrap();
+        let report = finish(&mut c, &mut op);
+        let trace = journal.query(c.source_tests.trace_id().unwrap()).unwrap();
+        let events = serde_json::to_value(&trace.events).unwrap();
+        let saved = std::fs::read_to_string(journal.current_path()).unwrap();
+        for private in ["PRIVATE", "never-opened", "disabled", "\"local\""] {
+            assert!(!saved.contains(private));
+        }
+        let rows = report.data["results"].as_array().unwrap();
+        assert_eq!(report.data["trace_id"], trace.trace_id.to_string());
+        assert_eq!(events.as_array().unwrap().len(), 7);
+        let probes = &events.as_array().unwrap()[1..6];
+        let indexes: Vec<_> = probes.iter().map(|event| &event["probe_index"]).collect();
+        eprintln!("bytes={} indices={indexes:?}", saved.len());
+        assert_eq!(
+            indexes,
+            [&json!(2), &json!(1), &json!(1), &json!(3), &json!(3)]
+        );
+        for (row, reason) in rows
+            .iter()
+            .zip(["probe_failed", "source_missing", "thread_panicked"])
+        {
+            assert_eq!(row["status"], "failed");
+            let result = probes
+                .iter()
+                .find(|e| e["event"] == "probe" && e["probe_index"] == row["probe_index"])
+                .unwrap();
+            assert_eq!(result["reason"], reason);
+        }
+    }
+
     #[test]
     fn consent_and_validation_do_not_dispatch_and_reports_preserve_dictation() {
         let mut c = controller();
