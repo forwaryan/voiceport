@@ -189,6 +189,9 @@ impl FileControl {
             Err(error) => {
                 let mut reply = error_response(&error);
                 reply.data = proposal.data("failed");
+                if let Some(id) = error.trace_id {
+                    reply.data["trace_id"] = json!(id);
+                }
                 proposal.state = ProposalState::Rejected(reply.clone());
                 reply
             }
@@ -227,6 +230,67 @@ pub(super) fn error_response(error: &files::Error) -> Response {
         reply.data = json!({"target":target});
     }
     reply
+}
+
+#[test]
+fn failed_file_worker_start_keeps_the_trace_on_the_rejected_proposal() {
+    use crate::local_models::{CHATGPT, Catalog};
+    use std::os::unix::fs::PermissionsExt;
+    use voiceport_control::trace::operations::{Event, Journal, Outcome, Reason};
+
+    let scope = tempfile::Builder::new()
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir_in("/private/tmp")
+        .unwrap();
+    let root = scope.path();
+    let journal = Journal::for_socket_in(&root.join("control.sock"), &root.join("diagnostics"));
+    let path = root.join("private-input.wav");
+    std::fs::write(&path, crate::plugin_runtime::sample()).unwrap();
+    let mut c = Controller::new();
+    c.catalog = Catalog::pending(CHATGPT);
+    c.file_jobs.bind_operations(journal.clone());
+    c.file_jobs.fail_next_worker_start = true;
+    let mut control = FileControl::default();
+    let plan = Plan::resolve(&c.catalog, CHATGPT, "").unwrap();
+    let prepared = control.prepare(Box::new(Prepared {
+        input: Input::open(&path).unwrap(),
+        plan,
+    }));
+    let id = prepared.data["operation"].as_str().unwrap();
+    assert!(
+        control
+            .start(&mut c, id, false, false)
+            .data
+            .get("trace_id")
+            .is_none()
+    );
+    assert!(journal.records().unwrap().is_empty());
+    let failed = control.start(&mut c, id, true, false);
+    assert_eq!(failed.error.as_ref().unwrap().code, "transcription_error");
+    assert_eq!(failed.data["state"], "failed");
+    assert_eq!(failed.data["operation"], id);
+    assert!(!c.file_jobs.has_active());
+    assert_eq!(control.status(&c, id).data, failed.data);
+    assert_eq!(control.start(&mut c, id, true, false).data, failed.data);
+    let rows = journal.records().unwrap();
+    assert_eq!(rows.len(), 3);
+    assert!(
+        rows.iter()
+            .all(|row| json!(row.trace_id) == failed.data["trace_id"])
+    );
+    assert!(matches!(
+        rows.last().unwrap().event,
+        Event::Finished {
+            outcome: Outcome::Failed,
+            reason: Some(Reason::ThreadStartFailed),
+            ..
+        }
+    ));
+    assert!(
+        !std::fs::read_to_string(journal.current_path())
+            .unwrap()
+            .contains("private-input")
+    );
 }
 
 #[cfg(all(test, target_arch = "aarch64"))]

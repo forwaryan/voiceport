@@ -22,6 +22,8 @@ voiceport --json trace TRACE_ID
 
 用创建该 Trace 的实例 socket。`--json` 输出标准 CLI JSON 响应，按需重定向即可留存机器可读的副本。`data.events` 以本机日记写入顺序返回。`elapsed_ms` 是同一 Trace 内的单调时间，`triggered.unix_ms` 是收到触发时的 Unix 毫秒。不同线程写入的顺序可能与观察时间略有交错。`duration_ms` 只在现有计时能测到这一阶段时出现有效值。读回成功表示查询完成，听写与投递结果各看自己的事件。
 
+`file start ID --confirm` 若在分配 Trace 后未能启动工作线程，失败回执和原提案的 `file status` 都会给出 `data.trace_id`。用该 ID 查询结束原因 `thread_start_failed`。在分配前被拒绝的提案没有本次 Trace ID。
+
 App 退出后可以继续查询。`not_found`（退出 6）表示这个实例的留存中找不到 ID。`busy`（退出 4）表示读回时日记正被写入，稍后可重查。权限或文件异常返回 `trace_unavailable`。`trigger_retained: false` 表示当前记录未包含 `triggered`，例如 GUI 起点已轮转，或本轮通过独立 CLI 采集 ID 查询。中断、写入失败和轮转均可能造成缺项。
 
 ## 用证据定位
