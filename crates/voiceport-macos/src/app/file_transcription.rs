@@ -67,7 +67,7 @@ pub(super) struct Page {
     result: Retained<NSTextView>,
     result_scroll: Retained<NSScrollView>,
     result_heading: Retained<NSTextField>,
-    result_caption: Retained<NSTextField>,
+    result_caption: Retained<NSTextView>,
     result_status: Retained<NSTextField>,
     queue_heading: Retained<NSTextField>,
     save_text: Retained<NSButton>,
@@ -297,14 +297,29 @@ impl Page {
         queue_scroll.setHidden(true);
         area.addSubview(&queue_scroll);
         let result_status = owner.caption(&area, RESULT_HINT, rect(112., 219., 180., 21.));
-        let result_caption = owner.caption(&area, "", rect(196., 219., 352., 21.));
+        // A selectable NSTextField label still declines keyboard focus. Keep the
+        // complete name in a read-only text view and truncate only its layout.
+        let result_caption =
+            NSTextView::initWithFrame(NSTextView::alloc(mtm), rect(196., 219., 352., 21.));
         result_caption.setEditable(false);
         result_caption.setSelectable(true);
-        result_caption.setLineBreakMode(NSLineBreakMode::ByTruncatingMiddle);
+        result_caption.setRichText(false);
+        result_caption.setDrawsBackground(false);
+        result_caption.setVerticallyResizable(false);
+        result_caption.setTextContainerInset(NSSize::new(0., 0.));
+        result_caption.setFont(Some(&NSFont::systemFontOfSize(11.)));
+        result_caption.setTextColor(Some(&NSColor::secondaryLabelColor()));
+        let container = unsafe { result_caption.textContainer() }.unwrap();
+        container.setLineFragmentPadding(0.);
+        container.setWidthTracksTextView(true);
+        container.setHeightTracksTextView(true);
+        container.setMaximumNumberOfLines(1);
+        container.setLineBreakMode(NSLineBreakMode::ByTruncatingMiddle);
+        area.addSubview(&result_caption);
         result_caption.setHidden(true);
+        result_caption.setAccessibilityElement(false);
         result_caption.setAccessibilityRole(Some(unsafe { NSAccessibilityStaticTextRole }));
         result_caption.setAccessibilityLabel(Some(ns_string!("结果文件名")));
-        result_caption.setMaximumNumberOfLines(1);
         result_caption
             .setAccessibilityIdentifier(Some(ns_string!("voiceport.file.result-details")));
         let scroll =
@@ -912,7 +927,7 @@ impl Page {
                     RESULT_HINT
                 },
             );
-            set_label(&self.result_caption, caption);
+            self.result_caption.setString(&NSString::from_str(caption));
             self.result_caption
                 .setToolTip(result.map(|_| NSString::from_str(caption)).as_deref());
         }
