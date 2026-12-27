@@ -774,6 +774,77 @@ fn operations_trace_records_file_failure_ready_export_without_text() {
     assert!(saved.contains("\"route\":\"chatgpt\""));
 }
 
+#[test]
+fn file_trace_keeps_plugin_failure_evidence_without_changing_the_error_reply() {
+    use crate::plugin_process::Failure;
+    use std::os::unix::fs::PermissionsExt;
+    use voiceport_control::trace::TranscriptionSource;
+    use voiceport_core::RequestFailure;
+
+    let scope = tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir_in("/private/tmp")
+        .unwrap();
+    let root = scope.path();
+    let journal =
+        operations::Journal::for_socket_in(&root.join("control.sock"), &root.join("diagnostics"));
+    let path = wav(root);
+    let catalog = http_catalog("http://127.0.0.1:1/private");
+    let mut jobs = Jobs::default();
+    jobs.bind_operations(journal.clone());
+    fn plugin_error(request: RequestFailure) -> Error {
+        let mut failure = Failure::request(TranscriptionSource::HttpPlugin, request);
+        failure.message = "PRIVATE adapter detail".into();
+        Error::from_plugin(failure)
+    }
+    let cases: [(Transcriber, serde_json::Value); 2] = [
+        (
+            |_, _, _, _| {
+                Err(plugin_error(RequestFailure::Connect(
+                    voiceport_core::Error::Network,
+                )))
+            },
+            serde_json::json!({"source":"http_plugin","stage":"connect","reason":"connection"}),
+        ),
+        (
+            |_, _, _, _| {
+                Err(plugin_error(RequestFailure::Response(
+                    voiceport_core::Error::Service(503),
+                )))
+            },
+            serde_json::json!({"source":"http_plugin","stage":"response","reason":"http","http_status":503}),
+        ),
+    ];
+    for (transcriber, expected) in cases {
+        jobs.use_test_transcriber(transcriber);
+        let plan = Plan::resolve(&catalog, "remote-source", "").unwrap();
+        let started = jobs.start(Input::open(&path).unwrap(), plan, true).unwrap();
+        wait(&mut jobs);
+        let status = jobs.status(&started.operation).unwrap();
+        assert_eq!(status.state, State::Failed);
+        assert_eq!(
+            serde_json::to_value(&status.error).unwrap(),
+            serde_json::to_value(TRANSCRIPTION).unwrap()
+        );
+        let report = journal.query(started.trace_id).unwrap();
+        assert_eq!(report.events.len(), 4);
+        let event = serde_json::to_value(report.events.last().unwrap().event).unwrap();
+        assert_eq!(event["event"], "finished");
+        assert_eq!(event["reason"], "transcription_error");
+        assert_eq!(event["failure"], expected);
+    }
+    let saved = fs::read_to_string(journal.current_path()).unwrap();
+    for private in [
+        "PRIVATE",
+        "127.0.0.1",
+        "remote-source",
+        "selected.wav",
+        "Synthetic HTTP",
+    ] {
+        assert!(!saved.contains(private));
+    }
+}
+
 fn panicking_transcriber(
     _: &Plan,
     _: &Path,

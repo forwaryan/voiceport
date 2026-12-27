@@ -43,6 +43,8 @@ App 退出后可以继续查询。`not_found`（退出 6）表示这个实例的
 - `reason=connection` 表示 HTTP 客户端报告连接失败，可能涉及网络、代理或 TLS。`timeout` 表示超时，`transport` 表示请求或读取过程中通信失败。外部插件等待超时只说明插件未及时完成。`http` 表示收到非预期 HTTP 状态，`authentication` 表示凭据问题或服务返回 401/403。收到这些 HTTP 状态时同时给出数值 `http_status`。
 - `invalid_response` 表示响应格式或大小不符合协议。`local` 表示本机处理失败。`unknown` 表示无法细分，例如外部插件只报告转写失败。自定义插件错误码、原始响应、URL、密钥和正文均不进入这些字段。
 
+文件转写遇到插件错误时，用 `file status` 的 `data.trace_id` 查询 `event=finished`。外层 `reason=transcription_error` 表示任务失败。插件提供分类时，`failure` 也使用上述字段。例如 `stage=connect`、`reason=connection` 表示连接失败，`stage=response`、`reason=http`、`http_status=503` 表示已收到 503 响应。缺少 `failure` 时无法从这条事件细分插件原因。
+
 ## 区分开麦超时、停录和浮层隐藏
 
 - 同一代次的 `failure` 指向 `input_node/timeout`，`capture_sealed` 的首帧与帧数字段为空，且没有 `capture_started`，可定位到开麦准备超时，本轮未接纳首帧。随后的 `released` 记录共享录音槽何时让出。系统调用是否返回、为何超时仍待现场证据。

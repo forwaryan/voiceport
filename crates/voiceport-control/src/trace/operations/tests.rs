@@ -109,6 +109,17 @@ fn records_fixed_operation_events_without_content_and_reads_legacy_sidecar() {
 }
 
 #[test]
+fn finished_without_failure_evidence_round_trips() {
+    let old = serde_json::json!({
+        "event": "finished",
+        "outcome": "failed",
+        "reason": "transcription_error"
+    });
+    let event: Event = serde_json::from_value(old.clone()).unwrap();
+    assert_eq!(serde_json::to_value(event).unwrap(), old);
+}
+
+#[test]
 fn instances_are_isolated_and_errors_are_fixed() {
     let scope = tempfile::Builder::new()
         .prefix("vp-op-isolate-")
