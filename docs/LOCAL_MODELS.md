@@ -59,6 +59,20 @@ Apple Silicon macOS 上使用 **Whisper Tiny 与 sherpa-onnx 2.0.1** 转写文�
 
 参考 [Buzz 的分段与导出](https://github.com/chidiwilliams/buzz/blob/804acd28eb8cf77ee6bdbbeee7fdb11c395a69d6/docs/docs/usage/6_transcription_viewer.md#L18-L28) 和 [whisper.cpp 的 SRT 写入](https://github.com/ggml-org/whisper.cpp/blob/197887742188b0ca0368e350b6815e57a80e1375/examples/cli/cli.cpp#L503-L521)。
 
+## 推荐模型 · 仅供参考
+
+在 macOS「语音模型」窗口点「推荐模型 · 仅供参考…」，按用途查看三个外部包。点对应的「打开 … 包页…」才会在默认浏览器打开 Hugging Face 文件列表。VoicePort 不下载、不安装、不导入这三款，也不能用它们听写或转写文件。它们不参与「本地推荐」，不改变来源或语言。要在 VoicePort 中使用中英双语实时预览，可在原列表明确下载 Paraformer。
+
+| 用途 | 发布者与包页 | 权重及运行环境 | 仓库约大小 |
+| --- | --- | --- | ---: |
+| 中英混说 | [mlx-community/Qwen3-ASR-1.7B-8bit](https://huggingface.co/mlx-community/Qwen3-ASR-1.7B-8bit/tree/main) | MLX 8bit，Apple 芯片 Mac | 2.47 GB |
+| 轻量听写 | [mlx-community/Qwen3-ASR-0.6B-4bit](https://huggingface.co/mlx-community/Qwen3-ASR-0.6B-4bit/tree/main) | MLX 4bit，Apple 芯片 Mac | 713 MB |
+| 多人转写、区分说话人 | [OpenMOSS-Team/MOSS-Transcribe-Diarize](https://huggingface.co/OpenMOSS-Team/MOSS-Transcribe-Diarize/tree/main) | Transformers 原包，[官方示例](https://github.com/OpenMOSS/MOSS-Transcribe-Diarize)使用 CUDA，未确认原包的 macOS 支持 | 1.83 GB |
+
+三包均标注 Apache-2.0，权重为 Safetensors。两款 Qwen 是 [Qwen3-ASR](https://github.com/QwenLM/Qwen3-ASR) 的社区量化版，不是 GGUF，也不是 VoicePort 可安装的 ONNX 文件集。大小按 [Voxt 固定版本的包估值](https://github.com/hehehai/voxt/blob/baa6f316a6648cc0ef90c70d724acd10085eedaa/Voxt/Transcription/MLXModelSupport.swift)取整，与文件列表核对，非运行内存。用途不是 VoicePort 实测的准确率或速度排名。
+
+**识别词表与转写后替换不同。** Orca 事项 #99 的 Qwen3-ASR-0.6B int8 词表是隔离实验，不是这里的 4bit 包。13 对样本中，中英混说的目标命中从 1/5 到 4/5，同时出现近音误识和弱语音复读。不能外推到 1.7B、MOSS 或 Voxt 2。VoicePort 没有提供该识别词表；[本机词典](DICTATION_WORKFLOWS.md)只在转写或可选的云端整理后替换文字，不向识别模型传词。
+
 ## 下载、导入、更新与删除
 
 1. 在「全部模型」选择「下载」。首次会安装 sherpa-onnx **2.0.1** 共享引擎，也可先点击「安装识别引擎」，再离线导入模型。

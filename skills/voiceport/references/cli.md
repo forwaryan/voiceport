@@ -116,6 +116,8 @@ These actions use the eligible result still visible in the App, with a fallback 
 
 ## Local models
 
+- The macOS model window’s external references are browser links only. Neither Qwen3-ASR MLX variant nor MOSS-Transcribe-Diarize is a VoicePort model ID. They are excluded from `models list`, `models recommend`, installation and transcription.
+
 - The read-only Orca GGUF sources `orca:gguf-sensevoice-small` and `orca:gguf-whisper-tiny` use the existing Q8_0 files directly. Check `format`, `read_only`, `available`, and `selected` in `models list`. `models details ID` reports `origin`, `file`, `sha256`, `engine`, and a nullable `reason`. `voiceport_installation` stays `missing` for borrowed weights. Refresh after restoring the original in Orca. Download, import, update and removal reject these IDs. Recommendations cover the downloadable ONNX catalog.
 
 - `models list` returns the fixed library catalog with IDs, names, language summaries, bytes, availability and selection. `models details ID` adds the VoicePort-owned installation state. `models refresh` requests App catalog discovery. Read `models list` after `discovering:false`. Switch with `sources select ID` only after the user confirms that available model.

@@ -76,6 +76,8 @@ For a failed retained recording, use an authorized failure receipt with `state:"
 
 ## Step 5: Handle existing audio or results
 
+Qwen3-ASR 1.7B 8bit and 0.6B 4bit (MLX) and MOSS-Transcribe-Diarize are reference-only package pages in the macOS model window. Do not suggest them as installable, selectable or usable with `transcribe-local`. Dictionary replacements run after transcription, not as recognition hints.
+
 For Orca's existing GGUF Q8_0 models use `orca:gguf-sensevoice-small` or `orca:gguf-whisper-tiny`. These sources are read-only and use the bundled offline engine. Keep an existing ONNX selection until the user asks to switch. If a GGUF source is unavailable, report the reason and ask the user to check the original in Orca. Never propose a VoicePort install, update or removal for these IDs.
 
 For offline-only transcription with a user-chosen installed model, skip App status, source selection, and IPC. Run `voiceport --json transcribe-local AUDIO --model ID [--language CODE|auto]` for one file, or supply multiple explicit paths and inspect `data.results` even on `batch_failed`. When asked to save the successful results, include `--output-dir ABSOLUTE_DIR [--format text|markdown|srt]` and check `data.export` for actual paths and errors, including on exit 1. Request `srt` only for an eligible local source. Report missing timing without substituting generated cues or changing the export format. Read transcript text only when requested. If an ONNX model is unavailable, show the installation step; do not open the App, download or switch to a cloud source automatically. [Standalone command](references/cli.md#standalone-local-file-transcription)
