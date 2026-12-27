@@ -68,6 +68,7 @@ pub(super) struct Page {
     result_scroll: Retained<NSScrollView>,
     result_heading: Retained<NSTextField>,
     result_caption: Retained<NSTextField>,
+    result_status: Retained<NSTextField>,
     queue_heading: Retained<NSTextField>,
     save_text: Retained<NSButton>,
     save_markdown: Retained<NSButton>,
@@ -295,8 +296,14 @@ impl Page {
         queue_scroll.setDocumentView(Some(&queue));
         queue_scroll.setHidden(true);
         area.addSubview(&queue_scroll);
-        let result_caption = owner.caption(&area, RESULT_HINT, rect(112., 219., 436., 21.));
-        result_caption.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
+        let result_status = owner.caption(&area, RESULT_HINT, rect(112., 219., 180., 21.));
+        let result_caption = owner.caption(&area, "", rect(196., 219., 352., 21.));
+        result_caption.setEditable(false);
+        result_caption.setSelectable(true);
+        result_caption.setLineBreakMode(NSLineBreakMode::ByTruncatingMiddle);
+        result_caption.setHidden(true);
+        result_caption.setAccessibilityRole(Some(unsafe { NSAccessibilityStaticTextRole }));
+        result_caption.setAccessibilityLabel(Some(ns_string!("结果文件名")));
         result_caption.setMaximumNumberOfLines(1);
         result_caption
             .setAccessibilityIdentifier(Some(ns_string!("voiceport.file.result-details")));
@@ -367,12 +374,13 @@ impl Page {
         save_batch.setAccessibilityLabel(Some(ns_string!("导出成功项")));
         save_batch.setHidden(true);
         save_batch.setEnabled(false);
-        let fixed_width: [&NSView; 6] = [
+        let fixed_width: [&NSView; 7] = [
             &choose,
             &source_label,
             &start,
             &cancel,
             &result_heading,
+            &result_status,
             &queue_heading,
         ];
         for view in fixed_width {
@@ -421,6 +429,7 @@ impl Page {
             result_scroll: scroll,
             result_heading,
             result_caption,
+            result_status,
             queue_heading,
             save_text,
             save_markdown,
@@ -443,13 +452,14 @@ impl Page {
         self.view.clone().into_super()
     }
 
-    pub(super) fn key_views(&self) -> [&NSView; 10] {
+    pub(super) fn key_views(&self) -> [&NSView; 11] {
         [
             &self.choose,
             &self.source,
             &self.start,
             &self.cancel,
             &self.queue,
+            &self.result_caption,
             &self.result,
             &self.save_text,
             &self.save_markdown,
@@ -727,9 +737,11 @@ impl Page {
         self.save_batch.setHidden(hidden);
         let left = if batch { DETAIL_X } else { 24. };
         let right = self.view.bounds().size.width - 24.;
+        self.result_status.setHidden(batch);
+        let name_x = left + if batch { 88. } else { 172. };
         for (view, x) in [
             (&*self.result_scroll as &NSView, left),
-            (&*self.result_caption, left + 88.),
+            (&*self.result_caption, name_x),
         ] {
             let mut frame = view.frame();
             frame.origin.x = x;
@@ -745,6 +757,7 @@ impl Page {
         let batch = self.batch.borrow();
         self.set_batch_layout(batch.is_some());
         if let Some(batch) = batch.as_ref() {
+            set_label(&self.result_heading, "转写结果");
             self.refresh_batch(batch, controller);
             return;
         }
@@ -862,9 +875,17 @@ impl Page {
             set_label(&self.notice, message);
         }
         let text = current.and_then(|(_, text)| text);
+        let previous = new_selection && text.is_some();
+        set_label(
+            &self.result_heading,
+            if previous {
+                "上次结果"
+            } else {
+                "转写结果"
+            },
+        );
         if let Some((job, text)) = operation.as_ref().zip(text) {
-            let caption = format!("{} · 仅在此页显示", job.file_name);
-            self.show_result(Some((&job.id, &caption, text)));
+            self.show_result(Some((&job.id, &job.file_name, text)));
         } else {
             self.show_result(None);
         }
@@ -877,7 +898,20 @@ impl Page {
             self.result
                 .setString(&NSString::from_str(result.map_or("", |(_, _, text)| text)));
             *displayed = desired.map(str::to_owned);
-            let caption = result.map_or(RESULT_HINT, |(_, caption, _)| caption);
+            let caption = result.map_or("", |(_, name, _)| name);
+            self.result_caption.setHidden(result.is_none());
+            self.result_caption
+                .setAccessibilityElement(result.is_some());
+            let width = if result.is_some() { 80. } else { 180. };
+            self.result_status.setFrameSize(NSSize::new(width, 21.));
+            set_label(
+                &self.result_status,
+                if result.is_some() {
+                    "仅在此页显示"
+                } else {
+                    RESULT_HINT
+                },
+            );
             set_label(&self.result_caption, caption);
             self.result_caption
                 .setToolTip(result.map(|_| NSString::from_str(caption)).as_deref());

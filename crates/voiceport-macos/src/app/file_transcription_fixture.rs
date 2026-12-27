@@ -621,6 +621,7 @@ pub fn isolated_file_transcription_regression(mtm: MainThreadMarker) {
         start_control,
         cancel,
         files,
+        name,
         result,
         text,
         markdown,
@@ -628,6 +629,7 @@ pub fn isolated_file_transcription_regression(mtm: MainThreadMarker) {
         batch_export,
     ] = page.key_views();
     assert!(choose.isDescendantOf(&view) && source.isDescendantOf(&view));
+    assert!(name.isDescendantOf(&view) && name.isHidden());
     assert!(files.isDescendantOf(&view) && files.isHiddenOrHasHiddenAncestor());
     assert!(batch_export.isDescendantOf(&view) && batch_export.isHidden());
     assert!(!page.save_batch.isEnabled());
@@ -723,8 +725,10 @@ pub fn isolated_file_transcription_regression(mtm: MainThreadMarker) {
     assert!(!txt.exists() && !md.exists());
     assert_eq!(
         page.result_caption.stringValue().to_string(),
-        "synthetic input.wav · 仅在此页显示"
+        "synthetic input.wav"
     );
+    assert_eq!(page.result_heading.stringValue().to_string(), "转写结果");
+    assert_eq!(page.result_status.stringValue().to_string(), "仅在此页显示");
     let save = |path: &Path, button: &NSButton| {
         page.fixture.borrow_mut().as_mut().unwrap().save = Some(url(path));
         assert!(unsafe {
@@ -771,9 +775,17 @@ pub fn isolated_file_transcription_regression(mtm: MainThreadMarker) {
         "next synthetic.wav"
     );
     assert_eq!(page.activity.stringValue().to_string(), "待转写");
+    assert_eq!(page.result_heading.stringValue().to_string(), "上次结果");
+    assert_eq!(
+        page.export_operation().as_deref(),
+        Some(first_operation.as_str())
+    );
+    let previous = folder.path().join("previous.txt");
+    save(&previous, &page.save_text);
+    assert_eq!(fs::read_to_string(previous).unwrap(), TEXT);
     assert_eq!(
         page.result_caption.stringValue().to_string(),
-        "synthetic input.wav · 仅在此页显示"
+        "synthetic input.wav"
     );
     assert!(
         !page
@@ -788,9 +800,10 @@ pub fn isolated_file_transcription_regression(mtm: MainThreadMarker) {
     start();
     assert_ne!(first_operation, operation_id(page));
     assert_eq!(CALLS.load(Ordering::SeqCst), 2);
+    assert_eq!(page.result_heading.stringValue().to_string(), "转写结果");
     assert_eq!(
         page.result_caption.stringValue().to_string(),
-        "next synthetic.wav · 仅在此页显示"
+        "next synthetic.wav"
     );
 
     let choose_url = |input: &NSURL| {
@@ -815,7 +828,7 @@ pub fn isolated_file_transcription_regression(mtm: MainThreadMarker) {
     assert_eq!(CALLS.load(Ordering::SeqCst), 4);
     assert_eq!(
         page.result_caption.stringValue().to_string(),
-        "synthetic input.wav · 仅在此页显示"
+        "synthetic input.wav"
     );
     assert!(page.notice.stringValue().is_empty());
 
@@ -953,6 +966,8 @@ fn batch_queue_layout(app: &NSApplication, page: &Page, output: Option<&Path>) {
         assert!(page.result.string().to_string().contains(text));
         assert_eq!(window.firstResponder().as_deref(), Some(queue_responder));
     }
+    window.selectNextKeyView(None);
+    assert!(page.result_caption.currentEditor().is_some());
     window.selectNextKeyView(None);
     assert_eq!(window.firstResponder().as_deref(), Some(result));
     for pair in page.key_views().windows(2) {
