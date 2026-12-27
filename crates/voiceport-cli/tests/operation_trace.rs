@@ -233,7 +233,25 @@ fn check_update_trace(socket: &Path) {
     assert_eq!(incomplete["data"]["events"][4]["event"], "launch_requested");
     assert!(!incomplete.to_string().contains("restart_confirmed"));
     assert_eq!(read(&saved.to_string(), 0), report);
-    assert_eq!(read(&id, 0), reply);
+    let linked = read(&id, 0);
+    assert_eq!(linked["data"]["events"], reply["data"]["events"]);
+    assert_eq!(
+        linked["data"]["download_ids"],
+        serde_json::json!([operation])
+    );
+    let generic = Command::new(env!("CARGO_BIN_EXE_voiceport"))
+        .args(["--json", "--socket"])
+        .arg(socket)
+        .args(["trace", &id])
+        .output()
+        .unwrap();
+    assert!(generic.status.success());
+    let generic: Value = serde_json::from_slice(&generic.stdout).unwrap();
+    assert_eq!(generic["data"]["kind"], "update");
+    assert_eq!(
+        generic["data"]["download_ids"],
+        linked["data"]["download_ids"]
+    );
     assert!(!socket.exists());
 
     // Old /tmp update journals remain readable through the offline CLI.

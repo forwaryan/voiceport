@@ -674,6 +674,8 @@ fn execute_in(
         .process_group(0)
         .spawn()
         .map_err(|_| "无法执行插件本地程序。")?;
+    #[cfg(test)]
+    tests::mark(started, |t| &mut t.spawned);
     custody.install(child);
     let guard = CleanupGuard(custody.clone());
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -686,6 +688,8 @@ fn execute_in(
         nonblocking(stdin.as_ref().ok_or("插件 stdin 不可用。")?.as_raw_fd())?;
         nonblocking(stdout.as_raw_fd())?;
         nonblocking(stderr.as_raw_fd())?;
+        #[cfg(test)]
+        tests::mark(started, |t| &mut t.pipes_ready);
         let mut written = 0;
         let mut output = vec![];
         let mut errors = 0usize;
@@ -694,7 +698,12 @@ fn execute_in(
         let mut buffer = [0; 8192];
         loop {
             check(cancel)?;
-            if started.elapsed() >= timeout {
+            let timed_out = started.elapsed() >= timeout;
+            #[cfg(test)]
+            if timed_out {
+                tests::mark(started, |t| &mut t.timeout);
+            }
+            if timed_out {
                 return Err(Failure::plugin(
                     "插件转写超时，请检查插件服务状态后手动重试。",
                     Reason::Timeout,
@@ -703,17 +712,39 @@ fn execute_in(
             if let Some(pipe) = stdin.as_mut() {
                 match pipe.write(&input[written..]) {
                     Ok(0) => return Err("插件提前关闭请求管道。".into()),
-                    Ok(n) => written += n,
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                    Ok(n) => {
+                        #[cfg(test)]
+                        tests::mark(started, |t| &mut t.first_write);
+                        written += n;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        #[cfg(test)]
+                        tests::mark(started, |t| &mut t.write_blocked);
+                    }
                     Err(_) => return Err("无法发送插件请求。".into()),
                 }
                 if written == input.len() {
                     stdin.take();
+                    #[cfg(test)]
+                    tests::mark(started, |t| &mut t.request_complete);
                 }
             }
             // At most one chunk per pipe per iteration; noisy plugins cannot starve cancellation.
+            let previous_size = output.len();
             if !out_eof {
-                match stdout.read(&mut buffer) {
+                let read = stdout.read(&mut buffer);
+                #[cfg(test)]
+                if let Ok(n) = read {
+                    tests::record_stdout(n);
+                    tests::mark(started, |t| {
+                        if n == 0 {
+                            &mut t.stdout_eof
+                        } else {
+                            &mut t.first_stdout
+                        }
+                    });
+                }
+                match read {
                     Ok(0) => out_eof = true,
                     Ok(n) => append_stdout(&mut output, &buffer[..n])?,
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
@@ -722,8 +753,14 @@ fn execute_in(
             }
             if !err_eof {
                 match stderr.read(&mut buffer) {
-                    Ok(0) => err_eof = true,
+                    Ok(0) => {
+                        err_eof = true;
+                        #[cfg(test)]
+                        tests::mark(started, |t| &mut t.stderr_eof);
+                    }
                     Ok(n) => {
+                        #[cfg(test)]
+                        tests::mark(started, |t| &mut t.first_stderr);
                         errors += n;
                         if errors > MAX_STDERR {
                             return Err("插件 stderr 超过大小限制。".into());
@@ -733,7 +770,22 @@ fn execute_in(
                     Err(_) => return Err("无法读取插件错误管道。".into()),
                 }
             }
-            if let Some(success) = exited_successfully(child)?
+            let exited = exited_successfully(child)?;
+            #[cfg(test)]
+            if let Some(success) = exited {
+                tests::mark(started, |t| {
+                    if success {
+                        &mut t.exit_ok
+                    } else {
+                        &mut t.exit_failed
+                    }
+                });
+            }
+            #[cfg(test)]
+            if exited == Some(true) && out_eof && err_eof && written == input.len() {
+                tests::mark(started, |t| &mut t.parse);
+            }
+            if let Some(success) = exited
                 && out_eof
                 && err_eof
             {
@@ -751,6 +803,13 @@ fn execute_in(
                     }
                 });
             }
+            // A full pipe can block the child before it exits. Recheck both
+            // pipes and the deadline immediately while stdout is advancing.
+            if output.len() > previous_size {
+                continue;
+            }
+            #[cfg(test)]
+            tests::record_wait(previous_size);
             std::thread::sleep(Duration::from_millis(5));
         }
     }))
@@ -761,7 +820,11 @@ fn execute_in(
         .map(|error| error.message.clone())
         .unwrap_or_else(|| "插件已响应，但转写尚未完成。".into());
     custody.remember_failure(&original);
+    #[cfg(test)]
+    tests::mark(started, |t| &mut t.cleanup_start);
     let cleanup = custody.finish_initial();
+    #[cfg(test)]
+    tests::mark(started, |t| &mut t.cleanup_end);
     drop(guard); // No second attempt after either success or failure.
     if cleanup.is_err() {
         let mut failure = result
