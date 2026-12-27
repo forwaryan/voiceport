@@ -482,7 +482,7 @@ pub struct Controller {
     capture_trace: Option<AudioTrace>,
     audio_capture_log: Option<Arc<capture_trace::Journal>>,
     operation_journal: Option<operations::Journal>,
-    last_microphone_test_trace_id: Option<operations::TraceId>,
+    last_microphone_test_trace: Option<operations::Trace>,
     gui_traces: GuiTraces,
     capture_failure_until: Option<Instant>,
     capture_incoming: Option<Incoming>,
@@ -696,7 +696,7 @@ impl Controller {
             capture_trace: None,
             audio_capture_log: None,
             operation_journal: None,
-            last_microphone_test_trace_id: None,
+            last_microphone_test_trace: None,
             gui_traces: GuiTraces::default(),
             capture_failure_until: None,
             capture_incoming: None,
@@ -2417,7 +2417,7 @@ impl Controller {
                 self.microphone_test_reading = None;
                 self.microphone_test_revalidated = false;
                 self.last_microphone_test = Some(test.id.clone());
-                self.last_microphone_test_trace_id = Some(trace.id());
+                self.last_microphone_test_trace = Some(trace.clone());
                 self.microphone_test = Some(test);
                 self.poll_microphone_test();
             }
@@ -2491,9 +2491,20 @@ impl Controller {
         &self,
         operation: Option<&str>,
     ) -> Option<operations::TraceId> {
-        self.is_last_microphone_test(operation)
-            .then_some(self.last_microphone_test_trace_id)
-            .flatten()
+        self.microphone_test_trace(operation)
+            .map(operations::Trace::id)
+    }
+    pub(crate) fn microphone_test_trace_write_failed(
+        &self,
+        operation: Option<&str>,
+    ) -> Option<bool> {
+        self.microphone_test_trace(operation)
+            .map(operations::Trace::write_failed)
+    }
+    fn microphone_test_trace(&self, operation: Option<&str>) -> Option<&operations::Trace> {
+        self.last_microphone_test_trace
+            .as_ref()
+            .filter(|_| self.is_last_microphone_test(operation))
     }
     pub(crate) fn stop_microphone_test(&mut self) {
         if let Some(test) = self.microphone_test.take() {
