@@ -493,6 +493,7 @@ pub struct Controller {
     recorded_microphone_uid: Option<String>,
     microphone_test: Option<crate::audio::level::Job>,
     microphone_test_status: String,
+    microphone_test_start_error: Option<String>,
     microphone_test_fault: Option<crate::audio::level::Fault>,
     microphone_test_reading: Option<(crate::audio::level::Reading, Instant)>,
     microphone_test_revalidated: bool,
@@ -706,6 +707,7 @@ impl Controller {
             recorded_microphone_uid: None,
             microphone_test: None,
             microphone_test_status: String::new(),
+            microphone_test_start_error: None,
             microphone_test_fault: None,
             microphone_test_reading: None,
             microphone_test_revalidated: false,
@@ -2398,6 +2400,7 @@ impl Controller {
             Some(trace.clone()),
         ) {
             Ok(test) => {
+                self.microphone_test_start_error = None;
                 self.microphone_test_status = "正在打开麦克风…".into();
                 self.microphone_test_fault = None;
                 self.microphone_test_reading = None;
@@ -2414,7 +2417,8 @@ impl Controller {
                     Some(OperationReason::StartFailed),
                     None,
                 );
-                self.microphone_test_status = error;
+                // A rejected start has no operation ID. Keep the last test's detail.
+                self.microphone_test_start_error = Some(error);
             }
         }
     }
@@ -2430,7 +2434,9 @@ impl Controller {
         self.microphone_test.as_ref().map(|test| test.id.as_str())
     }
     pub(crate) fn microphone_test_status(&self) -> &str {
-        &self.microphone_test_status
+        self.microphone_test_start_error
+            .as_deref()
+            .unwrap_or(&self.microphone_test_status)
     }
     pub(crate) fn last_microphone_test_id(&self) -> Option<&str> {
         self.last_microphone_test.as_deref()
