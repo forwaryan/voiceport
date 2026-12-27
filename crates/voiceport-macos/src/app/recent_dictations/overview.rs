@@ -2,7 +2,7 @@
 use super::*;
 use crate::controller::recent_dictations::overview::{Overview, OverviewTask};
 use objc2::{AnyThread, Message, rc::Weak};
-use objc2_foundation::{NSData, NSDictionary};
+use objc2_foundation::{NSData, NSDictionary, NSIndexSet};
 use std::io::Write;
 
 const WIDTH: f64 = 536.;
@@ -347,36 +347,148 @@ fn write_png(path: &std::path::Path, data: &NSData) -> std::io::Result<()> {
     std::fs::File::create_new(path)?.write_all(&data.to_vec())
 }
 
-fn daily_rows(s: &Overview) -> String {
-    s.days
-        .iter()
-        .rev()
-        .map(day_label)
-        .collect::<Vec<_>>()
-        .join("\n")
+// Read directly from the chart's aggregate snapshot; never retain a second
+// history copy or start a separate scan when switching views.
+struct DayTableState {
+    owner: Weak<Page>,
 }
 
-fn daily_list(owner: &Delegate, rows: &str) {
-    let mtm = owner.mtm();
-    let scroll = NSScrollView::initWithFrame(NSScrollView::alloc(mtm), rect(0., 0., 320., 260.));
-    scroll.setHasVerticalScroller(true);
-    let list = NSTextView::initWithFrame(
-        NSTextView::alloc(mtm),
-        rect(0., 0., scroll.contentSize().width, 260.),
-    );
-    list.setEditable(false);
-    list.setRichText(false);
-    list.setVerticallyResizable(true);
-    list.setFont(Some(&NSFont::systemFontOfSize(13.)));
-    list.setString(&NSString::from_str(rows));
-    scroll.setDocumentView(Some(&list));
-    let alert = owner.workflow_alert(
-        "每日明细",
-        "近 140 天，按本机完成日期从新到旧排列。",
-        &["返回"],
-    );
-    alert.setAccessoryView(Some(&scroll));
-    alert.runModal();
+define_class!(
+    #[unsafe(super = NSTableView)]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = DayTableState]
+    struct DayTable;
+
+    impl DayTable {
+        #[unsafe(method(keyDown:))]
+        fn key_down(&self, event: &NSEvent) {
+            if event.keyCode() == 53 && let Some(page) = self.ivars().owner.load() {
+                page.toggle_days(sel!(showOverviewDays:), &page.ivars().daily);
+                return;
+            }
+            unsafe { msg_send![super(self), keyDown: event] }
+        }
+    }
+
+    unsafe impl NSObjectProtocol for DayTable {}
+    unsafe impl NSControlTextEditingDelegate for DayTable {}
+    unsafe impl NSTableViewDataSource for DayTable {
+        #[unsafe(method(numberOfRowsInTableView:))]
+        fn number_of_rows(&self, _table: &NSTableView) -> isize {
+            self.ivars().owner.load().map_or(0, |page| {
+                page.ivars().chart.ivars().summary.borrow().as_ref().map_or(0, |s| s.days.len() as isize)
+            })
+        }
+    }
+
+    unsafe impl NSTableViewDelegate for DayTable {
+        #[unsafe(method_id(tableView:viewForTableColumn:row:))]
+        fn cell(&self, _table: &NSTableView, column: Option<&NSTableColumn>, row: isize) -> Option<Retained<NSView>> {
+            self.cell_for(column, row)
+        }
+    }
+);
+
+impl DayTable {
+    fn cell_for(&self, column: Option<&NSTableColumn>, row: isize) -> Option<Retained<NSView>> {
+        let column = column?;
+        let page = self.ivars().owner.load()?;
+        let summary = page.ivars().chart.ivars().summary.borrow();
+        let day = summary.as_ref()?.days.iter().rev().nth(row as usize)?;
+        let id = column.identifier();
+        let count = *id == *ns_string!("count");
+        let value = if count {
+            format!("{} 字", day.characters)
+        } else if *id == *ns_string!("date") {
+            day.date.clone()
+        } else if day.missing_text > 0 {
+            format!("{} 条缺正文", day.missing_text)
+        } else {
+            String::new()
+        };
+        let title = NSString::from_str(&value);
+        drop(summary);
+        let cell = unsafe { self.makeViewWithIdentifier_owner(&id, None) }
+            .and_then(|view| view.downcast::<NSTableCellView>().ok())
+            .unwrap_or_else(|| {
+                let cell = NSTableCellView::initWithFrame(
+                    NSTableCellView::alloc(self.mtm()),
+                    rect(0., 0., column.width(), 26.),
+                );
+                cell.setIdentifier(Some(&id));
+                let label = NSTextField::labelWithString(ns_string!(""), self.mtm());
+                label.setFrame(rect(10., 3., column.width() - 20., 20.));
+                label.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
+                label.setFont(Some(&NSFont::monospacedDigitSystemFontOfSize_weight(
+                    13.,
+                    unsafe { NSFontWeightRegular },
+                )));
+                if count {
+                    label.setAlignment(NSTextAlignment::Right);
+                }
+                cell.addSubview(&label);
+                unsafe { cell.setTextField(Some(&label)) };
+                cell
+            });
+        let label = unsafe { cell.textField() }?;
+        label.setStringValue(&title);
+        label.setAccessibilityLabel(Some(&NSString::from_str(&format!(
+            "{}，{}",
+            column.title(),
+            value
+        ))));
+        label.setToolTip(Some(&title));
+        Some(cell.into_super())
+    }
+
+    fn build(page: &Page, scroll: &NSScrollView) -> Retained<Self> {
+        let mtm = page.mtm();
+        let table = Self::alloc(mtm).set_ivars(DayTableState {
+            owner: Weak::from_retained(&page.retain()),
+        });
+        let table: Retained<Self> = unsafe {
+            msg_send![super(table), initWithFrame: rect(0.,0.,scroll.contentSize().width,0.)]
+        };
+        table.setStyle(NSTableViewStyle::Plain);
+        table.setRowSizeStyle(NSTableViewRowSizeStyle::Custom);
+        table.setRowHeight(26.);
+        table.setIntercellSpacing(NSSize::new(0., 0.));
+        table.setUsesAlternatingRowBackgroundColors(true);
+        table.setAllowsColumnReordering(false);
+        table.setAllowsColumnResizing(false);
+        table.setColumnAutoresizingStyle(
+            NSTableViewColumnAutoresizingStyle::FirstColumnOnlyAutoresizingStyle,
+        );
+        table.setAccessibilityIdentifier(Some(ns_string!("voiceport.workbench.overview.days")));
+        table.setAccessibilityLabel(Some(ns_string!(
+            "每日明细，近 140 天，按本机完成日期从新到旧排列"
+        )));
+        table.setAccessibilityHelp(Some(ns_string!("上下键选择日期，按 Esc 返回听写回顾")));
+        for (id, title, width) in [
+            ("date", "日期", 180.),
+            ("count", "字数", 160.),
+            ("missing", "备注", 160.),
+        ] {
+            let column = NSTableColumn::initWithIdentifier(
+                NSTableColumn::alloc(mtm),
+                &NSString::from_str(id),
+            );
+            column.setTitle(&NSString::from_str(title));
+            column.setWidth(width);
+            column.setEditable(false);
+            if id == "count" {
+                column.headerCell().setAlignment(NSTextAlignment::Right);
+            }
+            table.addTableColumn(&column);
+        }
+        unsafe {
+            table.setDataSource(Some(ProtocolObject::from_ref(&*table)));
+            table.setDelegate(Some(ProtocolObject::from_ref(&*table)));
+        }
+        scroll.setDocumentView(Some(&table));
+        table.sizeLastColumnToFit();
+        table
+    }
 }
 
 pub(in crate::app) struct PageState {
@@ -387,6 +499,8 @@ pub(in crate::app) struct PageState {
     status: Retained<NSTextField>,
     reload: Retained<NSButton>,
     daily: Retained<NSButton>,
+    detail: Retained<NSView>,
+    table: OnceCell<Retained<DayTable>>,
     share: Retained<NSButton>,
 }
 
@@ -422,11 +536,10 @@ define_class!(
         }
 
         #[unsafe(method(showOverviewDays:))]
-        fn show_days(&self, sender: &NSButton) {
+        fn toggle_days(&self, sender: &NSButton) {
             let iv = self.ivars();
             if let Some(owner) = iv.owner.load() && std::ptr::eq(sender, &*iv.daily) && self.is_current(&owner) {
-                let rows = iv.chart.ivars().summary.borrow().as_deref().map(daily_rows);
-                if let Some(rows) = rows { daily_list(&owner, &rows); }
+                self.show_days(iv.detail.isHidden());
             }
         }
 
@@ -461,6 +574,8 @@ impl Page {
             status: NSTextField::labelWithString(ns_string!(""), mtm),
             reload: button("重试", 232., 108.),
             daily: button("每日明细", 326., 108.),
+            detail: NSView::initWithFrame(NSView::alloc(mtm), rect(18., 48., WIDTH, HEIGHT)),
+            table: OnceCell::new(),
             share: button("分享预览…", 438., 116.),
         });
         let page: Retained<Self> = unsafe { msg_send![super(page), initWithFrame: frame] };
@@ -472,6 +587,24 @@ impl Page {
         iv.status.setAlignment(NSTextAlignment::Center);
         iv.status.setFont(Some(&NSFont::systemFontOfSize(15.)));
         page.addSubview(&iv.chart);
+        let title = owner.label(&iv.detail, "每日明细", rect(12., 324., 120., 24.), 17.);
+        title.setFont(Some(&NSFont::systemFontOfSize_weight(17., unsafe {
+            NSFontWeightSemibold
+        })));
+        let note = owner.caption(
+            &iv.detail,
+            "近 140 天  ·  本机完成日期从新到旧",
+            rect(140., 324., 384., 20.),
+        );
+        note.setAlignment(NSTextAlignment::Right);
+        let scroll =
+            NSScrollView::initWithFrame(NSScrollView::alloc(mtm), rect(0., 0., WIDTH, 314.));
+        scroll.setHasVerticalScroller(true);
+        scroll.setHasHorizontalScroller(false);
+        scroll.setAutohidesScrollers(true);
+        iv.detail.addSubview(&scroll);
+        let _ = iv.table.set(DayTable::build(&page, &scroll));
+        page.addSubview(&iv.detail);
         page.addSubview(&iv.status);
         for (button, action, id) in [
             (&iv.reload, sel!(toggleOverviewScan:), "reload"),
@@ -491,9 +624,36 @@ impl Page {
         page
     }
 
-    pub(in crate::app) fn key_views(&self) -> [&NSView; 4] {
+    pub(in crate::app) fn key_views(&self) -> [&NSView; 5] {
         let iv = self.ivars();
-        [&iv.chart, &iv.daily, &iv.share, &iv.reload]
+        [&iv.chart, self.table(), &iv.daily, &iv.share, &iv.reload]
+    }
+
+    fn table(&self) -> &DayTable {
+        self.ivars().table.get().unwrap()
+    }
+
+    fn show_days(&self, visible: bool) {
+        let iv = self.ivars();
+        iv.chart.setHidden(visible);
+        iv.detail.setHidden(!visible);
+        iv.daily.setTitle(if visible {
+            ns_string!("返回")
+        } else {
+            ns_string!("每日明细")
+        });
+        let target: &NSView = if visible {
+            let table = self.table();
+            table.reloadData();
+            table.selectRowIndexes_byExtendingSelection(&NSIndexSet::indexSetWithIndex(0), false);
+            table.scrollRowToVisible(0);
+            table
+        } else {
+            &iv.chart
+        };
+        if let Some(window) = self.window() {
+            window.makeFirstResponder(Some(target));
+        }
     }
 
     pub(in crate::app) fn clear_display(&self) {
@@ -506,7 +666,10 @@ impl Page {
 
     fn show_status(&self, message: &str, loading: bool) {
         let iv = self.ivars();
+        iv.detail.setHidden(true);
+        iv.daily.setTitle(ns_string!("每日明细"));
         iv.chart.display(None);
+        self.table().reloadData();
         iv.daily.setHidden(true);
         iv.share.setHidden(true);
         iv.status.setStringValue(&NSString::from_str(message));
@@ -568,7 +731,7 @@ impl Page {
     fn is_current(&self, owner: &Delegate) -> bool {
         !self.isHiddenOrHasHiddenAncestor()
             && !owner.ivars().quitting.get()
-            && !self.ivars().chart.isHidden()
+            && self.ivars().chart.ivars().summary.borrow().is_some()
             && owner.ivars().controller.try_borrow().is_ok_and(|slot| {
                 slot.as_ref()
                     .is_some_and(|c| self.ivars().revision.get() == Some(c.history_revision()))
@@ -721,7 +884,7 @@ pub(super) fn verify(mtm: MainThreadMarker, output: &std::path::Path) {
     );
     assert_eq!(
         unsafe { view.nextKeyView() }.as_deref(),
-        Some(&*iv.daily as &NSView)
+        Some(page.table() as &NSView)
     );
     assert_eq!(
         unsafe { iv.daily.nextKeyView() }.as_deref(),
@@ -786,13 +949,6 @@ pub(super) fn verify(mtm: MainThreadMarker, output: &std::path::Path) {
         assert_eq!(s.entries, 28);
         assert_eq!(s.recording_ms, Some(280_000));
         assert_eq!(s.mean_recognition_ms, Some(800.));
-        let rows = daily_rows(s);
-        assert_eq!(rows.lines().count(), 140);
-        assert_eq!(
-            rows.lines().next().unwrap(),
-            day_label(s.days.last().unwrap())
-        );
-        assert!(!rows.contains("合成测试"));
         png(s).unwrap()
     };
     let image = NSBitmapImageRep::initWithData(NSBitmapImageRep::alloc(), &data).unwrap();
