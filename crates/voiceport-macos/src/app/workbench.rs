@@ -221,7 +221,12 @@ define_class!(
                     )
                 });
             let _: () = unsafe { msg_send![super(self), resizeSubviewsWithOldSize: old_size] };
-            if let Some(view) = focused {
+            if let Some(view) = focused
+                && let Some(window) = self.window()
+                && window
+                    .firstResponder()
+                    .is_some_and(|current| std::ptr::eq(&*current, &**view))
+            {
                 super::preferences::reveal_focused_control(&view);
             }
         }
