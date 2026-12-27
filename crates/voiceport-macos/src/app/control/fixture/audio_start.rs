@@ -1609,10 +1609,9 @@ pub fn isolated_audio_start_regression(
         asr.complete(generation)
     });
     phase(&fixture, Phase::Ready);
-    assert_eq!(
-        fixture.call(&["dictation", "result", &operation], 0)["data"]["text"],
-        "Synthetic capture result"
-    );
+    let result = fixture.call(&["dictation", "result", &operation], 0);
+    assert_eq!(result["data"]["text"], "Synthetic capture result");
+    assert_eq!(result["data"]["capture_attempt"], attempt);
     asr.assert_no_job();
     let trace = fixture.call(&["dictation", "trace", attempt], 0);
     assert_eq!(trace["data"]["trace_id"], attempt);
