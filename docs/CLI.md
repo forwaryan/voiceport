@@ -48,6 +48,8 @@ For subtitle export, pass `--format srt` to standalone `transcribe-local --outpu
 
 ## 同一实例的文件转写与听写
 
+`file export` 找到任务并执行导出后，成功或失败的 JSON 回复都带有 `data.trace_id`。用 `trace` 查询同一任务的 `export` 事件，核对结果和失败原因。
+
 先用 `status --expect-bundle ABSOLUTE_APP` 核对 `data.readiness.instance`、`data.socket` 和 `data.pid`，再读 `app capabilities`。后续调用使用同一 `--socket`，用 `status --expect-bundle ABSOLUTE_APP --expect-pid PID` 复查。`mismatch` 也可能退出 0。PID 变化后，旧操作 ID 不能继续使用。
 
 - **文件转写**先用 `file sources` 和 `file plan` 核对来源、语言和去向。确认后运行 `file start ID --confirm`。用原提案 ID 或返回的任务 ID 读取 `file status`，其中 `working` 和 `cancelling` 表示处理阶段。`ready` 后可按需取文字或导出新文件。取消后继续读取原状态。任务失败或取消时，`file status` 仍可退出 0，而 `file result` 返回对应错误。图形界面可用 `app open files` 打开工作台，选择文件并确认去向。
@@ -55,6 +57,8 @@ For subtitle export, pass `--format srt` to standalone `transcribe-local --outpu
   GUI 结果由 `dictation gui-result` 和 `gui-jobs dictation-result` 读取，两个入口均不分块。本轮不留历史时，终稿和原文均返回 `not_found`，请在面板手动取回。其他会话整理失败时默认在 stderr 提示，stdout 输出原文，JSON 的 `data.text_processing_error` 记录失败原因。所选文字超过 32000 字节时返回 `output_too_large`，请用 `app open result` 查看面板。此时若整理失败，错误消息仍提示失败，JSON 保留 `data.text_processing_error` 和 `data.next`。GUI 重试需按原会话的文字去向单独授权，`--accept-text-upload` 同意发送去掉已配置末尾结束词后的全部非空正文。
 
 使用 `voiceport skills get workflows` 获取随对应二进制分发的完整示例。仓库中的指南覆盖 [同实例检查](../skills/voiceport/references/workflows.md#connect-to-the-intended-app)、[文件操作](../skills/voiceport/references/workflows.md#transcribe-a-selected-file)、[听写](../skills/voiceport/references/workflows.md#explicit-recording)和[失败处理](../skills/voiceport/references/workflows.md#failure-handling)。
+
+普通 CLI 听写完成后，`dictation result` 的 `data.capture_attempt` 给出本轮采集 Trace ID。用 `dictation trace` 查询同一轮录音。匹配版本的 App 和 CLI 在分块读回长文本时也保留该 ID。没有本轮采集的结果省略此字段。
 
 ## Interrupted recordings
 
@@ -79,6 +83,8 @@ voiceport --json sources probe-cancel OPERATION
 
 `OPERATION` 使用实际返回的 ID；隔离实例的每条命令均携带同一个 `--socket`。`sources probe --all --language en --accept-upload` 串行测试全部目录项，需已授权所有目的地；不可用项只记失败，不执行。报告返回逐来源固定状态码、样例执行耗时和完成时间，不返回样例识别文字或原始错误正文。退出 0 表示报告已读取，完成且全部通过须检查 `state:"completed"` 与 `all_passed:true`。静音测试不代表识别准确率。
 
+用报告的 `data.trace_id` 查询 Trace，按 `data.results[].probe_index` 对照本批各来源的阶段和原因。[批量来源测试定位](OPERATION_TRACE.md#批量来源测试定位)
+
 取消和清理未确认时仍保持 busy，不能启动新任务或正常退出；只读轮询不触发新的清理观察。再次显式取消只检查一次，不能自动反复调用。独立操作 ID 不接管 GUI 测试；旧 `sources test` 与 `dictation result/cancel` 的插件样例协议继续兼容。新操作需要同样包含这些命令的 App，旧 App 会返回 `invalid_request`，应显式启动匹配版本后再使用。
 
 `sources probe` 和 `sources probe-result` 的 `data.trace_write_failed` 为 `true` 时，当前批次的 Trace 未绑定日记或至少一次写入失败。此时按 `data.trace_id` 查询可能缺少事件或返回 `not_found`。来源测试结果仍看 `all_passed` 和各行状态。
@@ -93,7 +99,7 @@ voiceport --json sources probe-cancel OPERATION
 
 ## 听写 Trace ID
 
-在工作台展开「投递详情」，或从 `status.data.input.trace.trace_id` 取得最近一次 GUI Trace ID。对 CLI 发起的听写，从该轮录音的 `status.data.audio_capture.attempt` 取得采集 Trace ID。执行 `voiceport --json --socket ABSOLUTE_SOCKET dictation trace TRACE_ID` 导出本机保留的结构化事件，App 可以处于退出状态。`not_found` 表示这个实例的留存范围内无匹配记录。`dictation result` 仍用于显式取回 CLI 听写正文。按同一 `generation` 找最后一条已结算的 `delivery`，从 `route` 看选路依据，从 `progress` 看分段投递的 UTF-16 单元数。缺项保留未知，终端提交后仍须核对接收效果。[留存、阶段解释和复现流程](OPERATION_TRACE.md)
+在工作台展开「投递详情」，或从 `status.data.input.trace.trace_id` 取得最近一次 GUI Trace ID。对 CLI 发起的听写，保存 `dictation start` 成功回执的 `data.capture_attempt` 作为采集 Trace ID，旧版可在本轮录音中查 `status.data.audio_capture.attempt`。执行 `voiceport --json --socket ABSOLUTE_SOCKET dictation trace TRACE_ID` 导出本机保留的结构化事件，App 可以处于退出状态。`not_found` 表示这个实例的留存范围内无匹配记录。`dictation result` 仍用于显式取回 CLI 听写正文。按同一 `generation` 找最后一条已结算的 `delivery`，从 `route` 看选路依据，从 `progress` 看分段投递的 UTF-16 单元数。缺项保留未知，终端提交后仍须核对接收效果。[留存、阶段解释和复现流程](OPERATION_TRACE.md)
 
 文件转写、来源测试、麦克风电平测试、手工选择复制和 Windows 听写/托盘写入同一诊断目录的 `operations.jsonl`；`file status` 的 `data.trace_id`、`sources probe-result` 的 `data.trace_id`、`microphone status` 的 `data.test.trace_id` / `observed_trace_id` 给出对应 ID。不区分类型时执行 `voiceport --json trace TRACE_ID`：macOS 依次查找操作、听写和更新日记，返回 `data.kind`、`data.start_retained`（听写保留 `trigger_retained`）与 `data.events`；Windows 桌面读取默认实例操作日记。只保留固定枚举、计数和关联 ID，不记录正文、剪贴板、文件名或设备信息。
 

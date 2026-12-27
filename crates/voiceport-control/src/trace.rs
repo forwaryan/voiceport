@@ -101,6 +101,54 @@ pub enum CopyKind {
     Raw,
 }
 
+/// Evidence from one transcription attempt. Only fixed labels and an HTTP
+/// status can cross the journal boundary, even for third-party adapters.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TranscriptionFailure {
+    pub source: TranscriptionSource,
+    pub stage: TranscriptionStage,
+    pub reason: TranscriptionReason,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http_status: Option<u16>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TranscriptionSource {
+    Chatgpt,
+    HttpPlugin,
+    JsonlPlugin,
+    OnDevice,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TranscriptionStage {
+    Dispatch,
+    Preparation,
+    Authentication,
+    Connect,
+    Request,
+    Response,
+    Recognition,
+    Plugin,
+    Cleanup,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TranscriptionReason {
+    Connection,
+    Timeout,
+    Transport,
+    Http,
+    Authentication,
+    InvalidResponse,
+    Local,
+    Unknown,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DeliveryMethod {
@@ -308,6 +356,8 @@ pub enum Event {
     Transcription {
         state: TranscriptionState,
         reason: Option<DictationBlockReason>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        failure: Option<TranscriptionFailure>,
         duration_ms: Option<u64>,
     },
     ResultReady {

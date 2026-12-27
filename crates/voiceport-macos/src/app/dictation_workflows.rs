@@ -289,6 +289,12 @@ define_class!(
     }
 );
 
+fn scene_delete_escape(event: &NSEvent, window: &NSWindow, modal: Option<&NSWindow>) -> bool {
+    event.keyCode() == 53
+        && event.windowNumber() == window.windowNumber()
+        && modal.is_some_and(|active| std::ptr::eq(active, window))
+}
+
 #[cfg(debug_assertions)]
 pub(super) fn isolated_dictionary_preview(mtm: MainThreadMarker) {
     let owner = Delegate::new(mtm);
@@ -309,6 +315,40 @@ pub(super) fn isolated_dictionary_preview(mtm: MainThreadMarker) {
     fields.rules.setString(ns_string!("无分隔规则"));
     unsafe { button.performClick(None) };
     assert!(fields.result.string().to_string().contains("检查草稿规则"));
+
+    let name = "合成场景";
+    assert!(!owner.confirm_preset_deletion(name, |alert| {
+        assert_eq!(alert.informativeText().to_string(), name);
+        let buttons = alert.buttons();
+        let cancel = buttons.objectAtIndex(0);
+        let delete = buttons.objectAtIndex(1);
+        assert_eq!(cancel.title().to_string(), "取消");
+        assert_eq!(delete.title().to_string(), "删除");
+        assert_eq!(cancel.keyEquivalent().to_string(), "\r");
+        assert!(delete.keyEquivalent().to_string().is_empty());
+        let window = alert.window();
+        let default = window.defaultButtonCell().unwrap();
+        let cell = cancel.cell().unwrap().downcast::<NSButtonCell>().unwrap();
+        assert!(std::ptr::eq(&*cell, &*default));
+        let key = |number, chars, code| {
+            NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
+                NSEventType::KeyDown, NSPoint::ZERO, NSEventModifierFlags::empty(), 0., number,
+                None, chars, chars, false, code,
+            ).unwrap()
+        };
+        let escape = key(window.windowNumber(), ns_string!("\u{1b}"), 53);
+        assert!(scene_delete_escape(&escape, &window, Some(&window)));
+        assert!(!scene_delete_escape(&escape, &window, None));
+        let other = key(window.windowNumber() + 1, ns_string!("\u{1b}"), 53);
+        assert!(!scene_delete_escape(&other, &window, Some(&window)));
+        let enter = key(window.windowNumber(), ns_string!("\r"), 36);
+        assert!(!scene_delete_escape(&enter, &window, Some(&window)));
+        NSAlertFirstButtonReturn
+    }));
+    assert!(!owner.confirm_preset_deletion(name, |_| NSModalResponseCancel));
+    assert!(owner.confirm_preset_deletion(name, |_| NSAlertSecondButtonReturn));
+    owner.ivars().quitting.set(true);
+    assert!(!owner.confirm_preset_deletion(name, |_| NSAlertSecondButtonReturn));
 }
 
 impl Delegate {
@@ -343,7 +383,7 @@ impl Delegate {
                 Policy::Invalid => "设置无效，请重新选择",
                 _ => "仅本机规则",
             };
-            let detail = format!("当前：{mode}。转写来源单独选择。\n\n启用后，每次普通听写（含本机转写与手动重试）会先按设置去掉原文末尾的一个结束词。正文非空时，将全部正文和整理指令发送到 OpenAI 的 {ENDPOINT}，使用 {MODEL}，可能产生费用。整理后再应用本机词典、首尾修剪和换行规则。整理失败时保留原文，停止自动输入。\n\n选择仅本机规则后停止发送文字，保留已存密钥。音频仍按转写来源处理。");
+            let detail = format!("当前：{mode}。转写来源单独选择。\n\n启用后，每次普通听写（含本机转写）会先按设置去掉原文末尾的一个结束词。正文非空时，将全部正文和整理指令发送到 OpenAI 的 {ENDPOINT}，使用 {MODEL}，可能产生费用。整理后再应用本机词典、首尾修剪和换行规则。整理失败时保留原文，停止自动输入。听写结果页选模型重试时仅显示识别原文。\n\n选择仅本机规则后停止发送文字，保留已存密钥。音频仍按转写来源处理。");
             let alert = self.workflow_alert("文字处理", &detail, &["仅本机规则", "同意发送并启用 OpenAI", "取消"]);
             let key = NSSecureTextField::initWithFrame(NSSecureTextField::alloc(self.mtm()), rect(0., 0., 410., 24.));
             let hint = if current.reference().is_some() { "留空使用已存的文字密钥，输入新密钥可替换" } else { "输入 OpenAI API 密钥，保存在钥匙串" };
@@ -757,11 +797,7 @@ impl Delegate {
                 continue;
             }
             if response == NSAlertThirdButtonReturn
-                && self
-                    .workflow_alert("删除听写场景", &preset.name, &["删除", "取消"])
-                    .runModal()
-                    == NSAlertFirstButtonReturn
-                && !self.ivars().quitting.get()
+                && self.confirm_preset_deletion(&preset.name, NSAlert::runModal)
             {
                 let mut preferences = preferences;
                 preferences.remove_preset(selection);
@@ -769,6 +805,41 @@ impl Delegate {
             }
             return Ok(());
         }
+    }
+
+    fn confirm_preset_deletion(
+        &self,
+        name: &str,
+        confirm: impl FnOnce(&NSAlert) -> NSModalResponse,
+    ) -> bool {
+        let alert = self.workflow_alert("删除听写场景", name, &["取消", "删除"]);
+        let buttons = alert.buttons();
+        buttons.objectAtIndex(0).setKeyEquivalent(ns_string!("\r"));
+        buttons.objectAtIndex(1).setKeyEquivalent(ns_string!(""));
+        alert.layout();
+        let window = alert.window();
+        let mtm = self.mtm();
+        // AppKit reserves the first button's single key equivalent for Return at layout.
+        let handler = block2::RcBlock::new(move |event: std::ptr::NonNull<NSEvent>| {
+            let app = NSApplication::sharedApplication(mtm);
+            if scene_delete_escape(
+                unsafe { event.as_ref() },
+                &window,
+                app.modalWindow().as_deref(),
+            ) {
+                app.stopModalWithCode(NSAlertFirstButtonReturn);
+                return std::ptr::null_mut();
+            }
+            event.as_ptr()
+        });
+        let Some(monitor) = (unsafe {
+            NSEvent::addLocalMonitorForEventsMatchingMask_handler(NSEventMask::KeyDown, &handler)
+        }) else {
+            return false;
+        };
+        let response = confirm(&alert);
+        unsafe { NSEvent::removeMonitor(&monitor) };
+        response == NSAlertSecondButtonReturn && !self.ivars().quitting.get()
     }
 
     fn create_preset(&self, mut preferences: Workflows) -> Result<(), String> {

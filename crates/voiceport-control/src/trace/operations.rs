@@ -350,6 +350,8 @@ pub enum Event {
     Stage {
         stage: Stage,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        probe_index: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         route: Option<Route>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         count: Option<u32>,
@@ -373,6 +375,8 @@ pub enum Event {
     },
     Probe {
         route: Route,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        probe_index: Option<u32>,
         outcome: Outcome,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reason: Option<Reason>,
@@ -553,6 +557,7 @@ impl Trace {
 
     pub fn stage(&self, stage: Stage, route: Option<Route>, count: Option<u32>) {
         self.record(Event::Stage {
+            probe_index: None,
             stage,
             route,
             count,
@@ -568,6 +573,7 @@ impl Trace {
         reason: Option<Reason>,
     ) {
         self.record(Event::Stage {
+            probe_index: None,
             stage,
             route,
             count,

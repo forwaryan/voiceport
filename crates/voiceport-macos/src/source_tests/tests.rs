@@ -176,6 +176,16 @@ fn ordinary_cancel_stops_queue_and_waits_for_active_resources() {
         assert!(cancel.is_cancelled());
         Err("cancel observed".into())
     });
+    use std::os::unix::fs::PermissionsExt;
+    let scope = tempfile::Builder::new()
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir_in("/private/tmp")
+        .unwrap();
+    let journal = operations::Journal::for_socket_in(
+        &scope.path().join("control.sock"),
+        &scope.path().join("diagnostics"),
+    );
+    tests.bind_operations(journal.clone());
     let active = entry("active");
     let queued = entry("queued");
     tests
@@ -192,6 +202,35 @@ fn ordinary_cancel_stops_queue_and_waits_for_active_resources() {
     finish(&mut tests);
     assert_eq!(tests.row(&active).unwrap().status, Status::Cancelled);
     assert_eq!(launches.load(Ordering::SeqCst), 1);
+    let report = journal.query(tests.trace_id().unwrap()).unwrap();
+    let events: Vec<_> = report.events.iter().map(|row| row.event).collect();
+    assert!(matches!(
+        events.as_slice(),
+        [
+            TraceEvent::Started { .. },
+            TraceEvent::Stage {
+                stage: Stage::Probing,
+                probe_index: Some(1),
+                ..
+            },
+            TraceEvent::Probe {
+                outcome: Outcome::Cancelled,
+                probe_index: Some(2),
+                ..
+            },
+            TraceEvent::Stage {
+                stage: Stage::Cancelling,
+                probe_index: Some(1),
+                ..
+            },
+            TraceEvent::Probe {
+                outcome: Outcome::Cancelled,
+                probe_index: Some(1),
+                ..
+            },
+            TraceEvent::Finished { .. },
+        ]
+    ));
 }
 
 #[test]
@@ -524,6 +563,7 @@ fn unknown_cleanup_blocks_admission_stops_queue_and_only_explicit_checks_observe
         let fixture = PendingChild::in_custody(custody.clone());
         fixture_tx.send(fixture).unwrap();
         Err(Failure {
+            evidence: None,
             message: "synthetic failure".into(),
             cleanup: Some(custody.clone()),
         })
@@ -638,6 +678,7 @@ fn failure_cleanup_owner_is_retained_even_when_distinct_or_already_resolved() {
         let cleanup = child.custody.clone();
         fixture_tx.send(child).unwrap();
         Err(Failure {
+            evidence: None,
             message: "distinct owner".into(),
             cleanup: Some(cleanup),
         })
@@ -654,6 +695,7 @@ fn failure_cleanup_owner_is_retained_even_when_distinct_or_already_resolved() {
 
     let mut tests = SourceTests::with_executor(BUDGET, |_, _, _, _| {
         Err(Failure {
+            evidence: None,
             message: "explicit cleanup marker".into(),
             cleanup: Some(Custody::default()),
         })
@@ -780,6 +822,7 @@ fn operations_trace_records_batch_counts_without_source_text() {
             route: operations::Route::MissingSource,
             outcome: Outcome::Failed,
             reason: Some(Reason::SourceMissing),
+            probe_index: Some(2),
         }
     )));
     assert!(report.events.iter().any(|row| matches!(
@@ -788,6 +831,7 @@ fn operations_trace_records_batch_counts_without_source_text() {
             route: operations::Route::LocalSource,
             outcome: Outcome::Completed,
             reason: None,
+            probe_index: Some(1),
         }
     )));
     let finished = report.events.last().unwrap();
@@ -911,6 +955,7 @@ fn operations_trace_marks_worker_panic_with_fixed_reason() {
             route: operations::Route::LocalSource,
             outcome: Outcome::Failed,
             reason: Some(Reason::ThreadPanicked),
+            probe_index: Some(1),
         }
     )));
     assert!(matches!(

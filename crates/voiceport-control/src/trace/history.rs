@@ -2,7 +2,7 @@
 use super::{
     CaptureEvent, CaptureFailure, CaptureStage, CopyKind, DeliveryCheck, DeliveryGuard,
     DeliveryTarget, DictationBlockReason, Event, Evidence, Outcome, Record, ResultKind, TraceId,
-    TranscriptionState,
+    TranscriptionFailure, TranscriptionState,
     operations::{
         Event as OperationEvent, Outcome as OperationOutcome, Record as OperationRecord,
         Stage as OperationStage,
@@ -27,6 +27,7 @@ pub struct Entry {
     pub failed: bool,
     pub reason: Option<&'static str>,
     pub target: Option<&'static str>,
+    pub transcription_failure: Option<TranscriptionFailure>,
 }
 
 impl Entry {
@@ -42,6 +43,7 @@ impl Entry {
             failed: false,
             reason: None,
             target: None,
+            transcription_failure: None,
         }
     }
 }
@@ -92,6 +94,7 @@ pub fn dictation(records: &[Record]) -> Vec<Entry> {
                 }
             }
         }
+        entry.failed |= entry.transcription_failure.is_some();
     }
     entries.sort_by_key(|entry| std::cmp::Reverse(entry.0));
     entries.into_iter().map(|(_, entry)| entry).collect()
@@ -140,6 +143,7 @@ fn apply_dictation_event(entry: &mut Entry, event: Event) {
             entry.reason = None;
         }
         Event::RetryRequested { incomplete } => {
+            entry.transcription_failure = None;
             entry.stage = "retry_requested";
             entry.outcome = "retrying";
             entry.failed = false;
@@ -151,7 +155,13 @@ fn apply_dictation_event(entry: &mut Entry, event: Event) {
             entry.failed = false;
             entry.reason = incomplete.then_some("incomplete");
         }
-        Event::Transcription { state, reason, .. } => {
+        Event::Transcription {
+            state,
+            reason,
+            failure,
+            ..
+        } => {
+            entry.transcription_failure = failure.filter(|_| state == TranscriptionState::Failed);
             entry.stage = "transcription";
             entry.outcome = transcription_state(state);
             entry.failed = state == TranscriptionState::Failed;
@@ -261,6 +271,12 @@ fn apply_operation_event(entry: &mut Entry, event: &OperationEvent) {
             );
             entry.reason = reason.map(|reason| reason.as_str());
         }
+        // An export without a transcript is a consequence of the failed job.
+        OperationEvent::Export {
+            batch: false,
+            outcome: OperationOutcome::Failed,
+            reason: Some(super::operations::Reason::InvalidState),
+        } if entry.failed => {}
         OperationEvent::Export {
             outcome, reason, ..
         } => {
@@ -273,6 +289,7 @@ fn apply_operation_event(entry: &mut Entry, event: &OperationEvent) {
             route,
             outcome,
             reason,
+            ..
         } => {
             entry.stage = "probed";
             entry.outcome = operation_outcome(*outcome);

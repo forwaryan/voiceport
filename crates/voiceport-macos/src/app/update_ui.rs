@@ -695,7 +695,7 @@ impl Delegate {
             // Bind a new check ID only when the user opens it again.
             if preparing && let Some((offer, id)) = offer {
                 item.setTitle(&NSString::from_str(&format!(
-                    "发现新版 v{} · 更新",
+                    "发现新版 v{} · 下载并重启",
                     offer.candidate.version
                 )));
                 unsafe { item.setRepresentedObject(Some(&***NSString::from_str(&id.to_string()))) };

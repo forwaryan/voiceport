@@ -101,6 +101,7 @@ struct Row {
 }
 struct Queued {
     id: String,
+    probe_index: u32,
     source: SessionSource,
     route: Route,
 }
@@ -162,6 +163,7 @@ struct Cleanup {
 }
 struct Active {
     id: String,
+    probe_index: u32,
     route: Route,
     cancel: CancellationToken,
     custody: HeldCustody,
@@ -175,6 +177,18 @@ struct Active {
     stop: Option<Stop>,
     cleanup: Option<Cleanup>,
     cleanup_traced: bool,
+}
+
+impl Active {
+    fn trace_stage(&self, trace: &operations::Trace, stage: Stage, reason: Option<Reason>) {
+        trace.record(TraceEvent::Stage {
+            stage,
+            route: Some(self.route),
+            probe_index: Some(self.probe_index),
+            count: None,
+            reason,
+        });
+    }
 }
 
 pub struct SourceTests {
@@ -281,12 +295,15 @@ impl SourceTests {
         self.trace = Some(trace.clone());
         self.batch_ids = entries.iter().map(|entry| entry.id.clone()).collect();
         self.batch_finished = false;
-        for entry in entries {
+        for (index, entry) in entries.into_iter().enumerate() {
+            // MAX_ENTRIES bounds this one-based position before any preflight filtering.
+            let probe_index = index as u32 + 1;
             let mut result = ProbeResult::pending();
             match entry.current() {
                 Ok(source) => {
                     let route = source_route(source);
                     self.queue.push_back(Queued {
+                        probe_index,
                         id: entry.id.clone(),
                         source: source.clone(),
                         route,
@@ -298,6 +315,7 @@ impl SourceTests {
                     result.completed_at = Some(SystemTime::now());
                     trace.record(TraceEvent::Probe {
                         route: Route::MissingSource,
+                        probe_index: Some(probe_index),
                         outcome: Outcome::Failed,
                         reason: Some(Reason::SourceMissing),
                     });
@@ -328,7 +346,7 @@ impl SourceTests {
         if active.stop.is_none() {
             active.stop = Some(Stop::Cancelled(Instant::now()));
             if let Some(trace) = &self.trace {
-                trace.stage(Stage::Cancelling, Some(active.route), None);
+                active.trace_stage(trace, Stage::Cancelling, None);
             }
         }
         active.cancel.cancel();
@@ -371,6 +389,7 @@ impl SourceTests {
             if let Some(trace) = &self.trace {
                 trace.record(TraceEvent::Probe {
                     route: queued.route,
+                    probe_index: Some(queued.probe_index),
                     outcome: Outcome::Cancelled,
                     reason: Some(Reason::Cancelled),
                 });
@@ -408,6 +427,7 @@ impl SourceTests {
                     if let Some(trace) = &self.trace {
                         trace.record(TraceEvent::Probe {
                             route: queued.route,
+                            probe_index: Some(queued.probe_index),
                             outcome: Outcome::Failed,
                             reason: Some(Reason::ThreadStartFailed),
                         });
@@ -416,7 +436,8 @@ impl SourceTests {
                 }
             };
             // Parent ownership is established before the worker can pin or run.
-            self.active = Some(Active {
+            let active = Active {
+                probe_index: queued.probe_index,
                 id: queued.id.clone(),
                 route: queued.route,
                 cancel: cancel.clone(),
@@ -431,13 +452,14 @@ impl SourceTests {
                 stop: None,
                 cleanup: None,
                 cleanup_traced: false,
-            });
+            };
             let row = &mut self.rows.get_mut(&queued.id).expect("queued row").result;
             row.status = Status::Running;
             row.detail = "正在测试此来源。".into();
             if let Some(trace) = &self.trace {
-                trace.stage(Stage::Probing, Some(queued.route), None);
+                active.trace_stage(trace, Stage::Probing, None);
             }
+            self.active = Some(active);
             let language = self.language.clone();
             let executor = self.executor.clone();
             let worker_custody = HeldCustody(custody);
@@ -496,6 +518,7 @@ impl SourceTests {
                     if let Some(trace) = &self.trace {
                         trace.record(TraceEvent::Probe {
                             route: queued.route,
+                            probe_index: Some(queued.probe_index),
                             outcome: Outcome::Failed,
                             reason: Some(Reason::ThreadStartFailed),
                         });
@@ -549,12 +572,7 @@ impl SourceTests {
         if active.cleanup.is_some() && !active.cleanup_traced {
             active.cleanup_traced = true;
             if let Some(trace) = &self.trace {
-                trace.stage_reason(
-                    Stage::CleanupPending,
-                    Some(active.route),
-                    None,
-                    Some(Reason::CleanupPending),
-                );
+                active.trace_stage(trace, Stage::CleanupPending, Some(Reason::CleanupPending));
             }
         }
         if active.cleanup.is_some() {
@@ -680,6 +698,7 @@ impl SourceTests {
             };
             trace.record(TraceEvent::Probe {
                 route: active.route,
+                probe_index: Some(active.probe_index),
                 outcome,
                 reason,
             });
