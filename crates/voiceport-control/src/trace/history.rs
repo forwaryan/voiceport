@@ -283,6 +283,7 @@ fn apply_operation_event(entry: &mut Entry, event: &OperationEvent) {
             route,
             outcome,
             reason,
+            ..
         } => {
             entry.stage = "probed";
             entry.outcome = operation_outcome(*outcome);

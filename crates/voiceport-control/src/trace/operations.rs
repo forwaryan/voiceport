@@ -3,6 +3,7 @@
 //! fixed codes, routes, counts, durations and IDs only; never transcript,
 //! clipboard, input field, file name, source label or device text.
 pub use super::TraceId;
+use super::TranscriptionFailure;
 use crate::Response;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -376,6 +377,8 @@ pub enum Event {
         outcome: Outcome,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reason: Option<Reason>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        failure: Option<TranscriptionFailure>,
     },
     Copy {
         route: CopyRoute,
