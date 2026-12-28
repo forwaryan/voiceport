@@ -1834,6 +1834,22 @@ pub(crate) mod stop_failure_fixture {
         (recorder, weak, path)
     }
 
+    pub(crate) fn append_tail_marker(recorder: &Recorder) {
+        // A short final callback with a different frequency and amplitude from the head.
+        let (_, buffer) = tests::synthetic_buffer(48_000.0, 1, 3072);
+        // SAFETY: synthetic_buffer initializes one writable Float32 channel of frameLength samples.
+        unsafe {
+            let samples = std::slice::from_raw_parts_mut(
+                (*buffer.floatChannelData()).as_ptr(),
+                buffer.frameLength() as usize,
+            );
+            for (index, sample) in samples.iter_mut().enumerate() {
+                *sample = (index as f32 * 1760.0 * std::f32::consts::TAU / 48_000.0).sin() * 0.4;
+            }
+        }
+        recorder.sink.as_ref().unwrap().consume(&buffer);
+    }
+
     pub(crate) fn owns_recording(recorder: &Recorder) -> bool {
         recorder.recording.is_some()
     }
