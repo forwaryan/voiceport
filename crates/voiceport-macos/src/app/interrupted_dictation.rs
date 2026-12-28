@@ -26,6 +26,9 @@ impl FragmentPlan {
     }
 
     pub(super) fn read_gui_retry(c: &Controller) -> Option<Self> {
+        if !c.complete_failure() {
+            return None;
+        }
         let (generation, source, language) = c.gui_retry_offer()?;
         let mut plan = Self::for_source(generation, "", source, language)?;
         plan.sends_text = c.gui_retry_sends_text();

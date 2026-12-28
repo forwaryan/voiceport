@@ -687,10 +687,13 @@ fn run_control(mtm: MainThreadMarker, cli: &Path, updates_only: bool) {
     assert!(matches!(listener.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock));
     let server = thread::spawn(move || loopback(listener, requests, finished));
     fixture.lose_start_reply(&proposal);
-    let canonical = fixture.wait_for(&proposal, "ready")["data"]["operation"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    let ready = fixture.wait_for(&proposal, "ready");
+    // This fixture binds the control server without the App's operations journal.
+    assert_eq!(ready["data"]["trace_write_failed"], true);
+    let canonical = ready["data"]["operation"].as_str().unwrap().to_owned();
+    let by_job = call(&["file", "status", &canonical], 0);
+    assert_eq!(by_job["data"]["trace_id"], ready["data"]["trace_id"]);
+    assert_eq!(by_job["data"]["trace_write_failed"], true);
     assert_ne!(canonical, proposal);
     assert_eq!(
         call(&["file", "start", &proposal, "--confirm"], 0)["data"]["operation"],

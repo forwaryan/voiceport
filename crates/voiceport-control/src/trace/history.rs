@@ -84,7 +84,9 @@ pub fn dictation(records: &[Record]) -> Vec<Entry> {
                     CaptureEvent::Released => {
                         // A capture fault is recorded before the lane release.
                         // Release only proves cleanup; it must not hide the fault.
-                        if !(entry.failed && entry.stage == "capture_failure") {
+                        if !(entry.failed
+                            && matches!(entry.stage, "capture_failure" | "capture_sealed"))
+                        {
                             entry.stage = "capture_released";
                             entry.outcome = "released";
                             entry.failed = false;
@@ -130,6 +132,16 @@ fn apply_dictation_event(entry: &mut Entry, event: Event) {
             entry.failed = false;
             entry.reason = None;
         }
+        // A failed seal and a skipped transcription describe the same opening fault.
+        Event::CaptureSealed {
+            outcome: Outcome::Failed,
+            ..
+        }
+        | Event::Transcription {
+            state: TranscriptionState::NotStarted,
+            reason: Some(DictationBlockReason::CaptureFailed),
+            ..
+        } if entry.stage == "capture_failure" => {}
         Event::CaptureSealed { outcome, .. } => {
             entry.stage = "capture_sealed";
             entry.outcome = outcome_name(outcome);
@@ -259,8 +271,13 @@ fn apply_operation_event(entry: &mut Entry, event: &OperationEvent) {
             outcome,
             stage,
             reason,
+            counts,
             ..
         } => {
+            // The last probe may have passed even when the batch failed.
+            if entry.operation == "source_test" && counts.is_some_and(|c| c.total > 1) {
+                entry.target = None;
+            }
             entry.stage = stage.map(OperationStage::as_str).unwrap_or("finished");
             entry.outcome = operation_outcome(*outcome);
             entry.failed = matches!(
@@ -271,6 +288,12 @@ fn apply_operation_event(entry: &mut Entry, event: &OperationEvent) {
             );
             entry.reason = reason.map(|reason| reason.as_str());
         }
+        // An export without a transcript is a consequence of the failed job.
+        OperationEvent::Export {
+            batch: false,
+            outcome: OperationOutcome::Failed,
+            reason: Some(super::operations::Reason::InvalidState),
+        } if entry.failed => {}
         OperationEvent::Export {
             outcome, reason, ..
         } => {
@@ -283,6 +306,7 @@ fn apply_operation_event(entry: &mut Entry, event: &OperationEvent) {
             route,
             outcome,
             reason,
+            ..
         } => {
             entry.stage = "probed";
             entry.outcome = operation_outcome(*outcome);

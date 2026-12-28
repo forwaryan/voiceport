@@ -202,9 +202,13 @@ impl Operation {
                 "Operation cancelled; Controller released its active job.",
             )
         } else if c.state.phase == Phase::Ready {
-            Response::ok(
-                json!({"operation":self.id,"state":"ready","text":c.transcript,"empty":c.transcript.is_empty(),"incomplete":c.fragment_generation(self.generation),"delivery":"none"}),
-            )
+            let mut data = json!({"operation":self.id,"state":"ready","text":c.transcript,"empty":c.transcript.is_empty(),"incomplete":c.fragment_generation(self.generation),"delivery":"none"});
+            if !self.sample
+                && let Some(capture) = c.audio_capture_status()
+            {
+                data["capture_attempt"] = json!(capture.attempt);
+            }
+            Response::ok(data)
         } else {
             let capture = c
                 .audio_capture_status()
@@ -223,9 +227,11 @@ impl Operation {
                     ),
             );
             response.data = json!({"operation":self.id,"state":"failed","retry_available":self.retry_available(c),"fragment_available":self.fragment_plan(c).is_some(),"incomplete":c.fragment_generation(self.generation),"delivery":"none"});
+            if let Some(id) = c.trace_id(self.generation) {
+                response.data["trace_id"] = json!(id);
+            }
             if let Some(failure) = c.transcription_failure(self.generation) {
                 response.data["transcription_failure"] = json!(failure);
-                response.data["trace_id"] = json!(c.trace_id(self.generation));
             }
             if let Some(capture) = capture {
                 // Only store immutable fault details on the result. Live lane

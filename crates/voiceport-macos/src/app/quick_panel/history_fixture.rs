@@ -157,6 +157,7 @@ pub(in crate::app::quick_panel) fn run(
             recording: false,
             can_toggle: true,
             can_cancel: false,
+            retry_kept: false,
             can_retry: false,
             can_discard: false,
             playing: false,
