@@ -390,9 +390,14 @@ impl Delegate {
                         "Allow VoicePort microphone access in the first-run panel before testing.",
                     );
                 }
-                c.start_microphone_test();
+                let Some(trace_id) = c.start_microphone_test() else {
+                    return busy();
+                };
                 let Some(operation) = c.microphone_test_id() else {
-                    return err("device_error", "Could not start the microphone level test.");
+                    let mut response =
+                        err("device_error", "Could not start the microphone level test.");
+                    response.data = json!({"trace_id": trace_id});
+                    return response;
                 };
                 control.microphone_operation = Some(operation.into());
                 microphone_status(c, Some(operation))
@@ -1148,8 +1153,10 @@ fn microphone_status(c: &Controller, operation: Option<&str>) -> Response {
             "operation":operation, "running":owned && running, "pending":owned && !running, "device_in_test":running,
             "detail":c.microphone_test_detail(operation),
             "trace_id":c.microphone_test_trace_id(operation).map(|id| id.to_string()),
+            "trace_write_failed":c.microphone_test_trace_write_failed(operation),
             "observed_operation":observed,
             "observed_trace_id":c.microphone_test_trace_id(observed).map(|id| id.to_string()),
+            "observed_trace_write_failed":c.microphone_test_trace_write_failed(observed),
             "observed_detail":c.microphone_test_detail(observed),
             "fault":c.microphone_test_fault(observed),
             "startup_revalidated":c.microphone_test_revalidated(observed),

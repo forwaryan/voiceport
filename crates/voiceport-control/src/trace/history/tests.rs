@@ -275,9 +275,11 @@ fn operations_history_aggregates_fixed_stage_reason_and_route() {
         Some(3),
     );
     probe.record(OperationEvent::Probe {
+        probe_index: None,
         route: Route::PluginHttp,
         outcome: OperationOutcome::TimedOut,
         reason: Some(OperationReason::ProbeFailed),
+        failure: None,
     });
     probe.finished(
         OperationOutcome::TimedOut,
@@ -310,4 +312,51 @@ fn operations_history_aggregates_fixed_stage_reason_and_route() {
     assert_eq!(probe_entry.reason, Some("timeout"));
     assert_eq!(probe_entry.target, Some("plugin_http"));
     assert!(probe_entry.failed);
+}
+
+#[test]
+fn failed_file_keeps_its_cause_after_export_without_a_transcript() {
+    use crate::trace::operations::{Operation, Outcome, Reason, Stage, Trace};
+
+    let (dir, socket) = scope();
+    let journal =
+        crate::trace::operations::Journal::for_socket_in(&socket, &dir.path().join("diagnostics"));
+    let file = Trace::start(
+        Some(journal.clone()),
+        Operation::FileTranscription,
+        None,
+        None,
+    );
+    file.finished(
+        Outcome::Failed,
+        Some(Stage::CheckingInput),
+        Some(Reason::InvalidAudio),
+        None,
+    );
+    file.exported(false, Outcome::Failed, Some(Reason::InvalidState));
+    file.exported(false, Outcome::Failed, Some(Reason::InvalidState));
+    let records = journal.records().unwrap();
+    let entry = &operations(&records)[0];
+    assert!(entry.failed);
+    assert_eq!(entry.stage, "checking_input");
+    assert_eq!(entry.reason, Some("invalid_audio"));
+    assert_eq!(entry.elapsed_ms, records.last().unwrap().elapsed_ms);
+
+    let export_only = &operations(&records[records.len() - 1..])[0];
+    assert_eq!(export_only.stage, "exported");
+    assert_eq!(export_only.reason, Some("invalid_state"));
+
+    let ready = Trace::start(
+        Some(journal.clone()),
+        Operation::FileTranscription,
+        None,
+        None,
+    );
+    ready.finished(Outcome::Completed, None, None, None);
+    ready.exported(false, Outcome::Failed, Some(Reason::ExportError));
+    let entry = &operations(&journal.records().unwrap())[0];
+    assert_eq!(entry.trace_id, ready.id());
+    assert!(entry.failed);
+    assert_eq!(entry.stage, "exported");
+    assert_eq!(entry.reason, Some("export_error"));
 }

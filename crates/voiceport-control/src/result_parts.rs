@@ -15,6 +15,16 @@ struct Part {
     text: String,
 }
 
+pub(super) fn capture_attempt(
+    data: &serde_json::Value,
+    operation: &str,
+) -> Option<crate::trace::TraceId> {
+    if data["operation"] != operation {
+        return None;
+    }
+    data["capture_attempt"].as_str()?.parse().ok()
+}
+
 fn malformed() -> Response {
     Response::error("protocol_error", "Invalid dictation result part.")
 }
@@ -99,10 +109,12 @@ pub fn read(
         }
         text.push_str(&part.text);
         if text.len() == part.bytes {
-            return Ok(Response::ok(
-                json!({"operation":operation, "state":"ready", "text":text,
-                "empty":false, "incomplete":part.incomplete, "delivery":"none"}),
-            ));
+            let mut data = json!({"operation":operation, "state":"ready", "text":text,
+                "empty":false, "incomplete":part.incomplete, "delivery":"none"});
+            if let Some(attempt) = capture_attempt(&first.data, &operation) {
+                data["capture_attempt"] = json!(attempt);
+            }
+            return Ok(Response::ok(data));
         }
     }
 }
@@ -137,6 +149,16 @@ mod tests {
         })
         .unwrap();
         assert_eq!(legacy.error.unwrap().message, "legacy");
+    }
+
+    #[test]
+    fn capture_attempt_requires_a_matching_operation_and_uuid() {
+        let id = crate::trace::TraceId::new_v4();
+        let mut data = json!({"operation":"test-id", "capture_attempt":id});
+        assert_eq!(capture_attempt(&data, "test-id"), Some(id));
+        assert_eq!(capture_attempt(&data, "other"), None);
+        data["capture_attempt"] = json!("invalid");
+        assert_eq!(capture_attempt(&data, "test-id"), None);
     }
 
     #[test]

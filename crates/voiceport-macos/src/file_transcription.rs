@@ -115,6 +115,8 @@ pub(crate) struct Error {
     evidence: Option<voiceport_control::trace::TranscriptionFailure>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub target: Option<Box<Target>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trace_id: Option<TraceId>,
 }
 
 impl Error {
@@ -124,6 +126,15 @@ impl Error {
             message,
             evidence: None,
             target: None,
+            trace_id: None,
+        }
+    }
+
+    fn worker_start_failed(trace: &operations::Trace) -> Self {
+        trace.finished(Outcome::Failed, None, Some(Reason::ThreadStartFailed), None);
+        Self {
+            trace_id: Some(trace.id()),
+            ..TRANSCRIPTION
         }
     }
 
@@ -430,6 +441,7 @@ pub(crate) struct Work {
 impl Work {
     fn execute(
         self,
+        stage: &mut Stage,
         open_input: impl FnOnce() -> Result<Input, Error>,
         transcribe: impl FnOnce(
             &Plan,
@@ -440,6 +452,7 @@ impl Work {
     ) -> Result<FileTranscript, Error> {
         check_cancel(&self.cancel)?;
         let snapshot = open_input()?.stage(&self.cancel)?;
+        *stage = Stage::CheckingInput;
         let path = if matches!(self.plan.source, SessionSource::ChatGpt) {
             // The portable ChatGPT client uploads its input bytes as-is. Give
             // it only resampled audio, never source containers or metadata.
@@ -451,6 +464,7 @@ impl Work {
             snapshot.path.clone()
         };
         check_cancel(&self.cancel)?;
+        *stage = Stage::Transcribing;
         let result = transcribe(&self.plan, &path, &self.cancel, &self.custody);
         check_cancel(&self.cancel)?;
         finish_result(result?)
@@ -798,7 +812,7 @@ fn check_cancel(cancel: &CancellationToken) -> Result<(), Error> {
 }
 
 type WorkResult = (Result<FileTranscript, Error>, Option<Input>);
-type WorkCompletion = (WorkResult, bool);
+type WorkCompletion = (WorkResult, bool, Option<Stage>);
 
 struct Active {
     status: Status,
@@ -846,6 +860,8 @@ pub(crate) struct Jobs {
     journal: Option<operations::Journal>,
     #[cfg(any(test, debug_assertions))]
     transcriber: Option<Transcriber>,
+    #[cfg(test)]
+    pub(crate) fail_next_worker_start: bool,
 }
 
 impl Jobs {
@@ -955,14 +971,22 @@ impl Jobs {
         };
         #[cfg(any(test, debug_assertions))]
         let transcriber = self.transcriber.unwrap_or(transcriber);
+        #[cfg(test)]
+        if std::mem::take(&mut self.fail_next_worker_start) {
+            return Err(Error::worker_start_failed(&trace));
+        }
         let worker_trace = trace.clone();
         let spawned = std::thread::Builder::new()
             .name("voiceport-file-transcription".into())
             .spawn(move || {
                 worker_trace.stage(Stage::Working, None, None);
-                let (result, panicked) = match std::panic::catch_unwind(|| {
+                // Only the last assigned stage is observed after a panic.
+                let mut stage = Stage::Preparing;
+                let mut progress = std::panic::AssertUnwindSafe(&mut stage);
+                let (result, panicked) = match std::panic::catch_unwind(move || {
                     let mut opened = None;
                     let result = work.execute(
+                        &mut progress,
                         || {
                             let input = open_input()?;
                             if batch_row.is_some() {
@@ -987,11 +1011,10 @@ impl Jobs {
                     Ok(result) => (result, false),
                     Err(_) => ((Err(TRANSCRIPTION), None), true),
                 };
-                let _ = sender.send((generation, (result, panicked)));
+                let _ = sender.send((generation, (result, panicked, Some(stage))));
             });
         if spawned.is_err() {
-            trace.finished(Outcome::Failed, None, Some(Reason::ThreadStartFailed), None);
-            return Err(TRANSCRIPTION);
+            return Err(Error::worker_start_failed(&trace));
         }
         self.generation = generation;
         self.active = Some(Active {
@@ -1019,7 +1042,7 @@ impl Jobs {
                     Some(completion)
                 }
                 Ok(_) | Err(TryRecvError::Empty) => None,
-                Err(TryRecvError::Disconnected) => Some(((Err(TRANSCRIPTION), None), false)),
+                Err(TryRecvError::Disconnected) => Some(((Err(TRANSCRIPTION), None), false, None)),
             };
         }
         if active.completion.is_none() {
@@ -1041,8 +1064,8 @@ impl Jobs {
         let Some(mut active) = self.active.take() else {
             return;
         };
-        let ((result, retry_input), panicked) = if active.cancel.is_cancelled() {
-            ((Err(CANCELLED), None), false)
+        let ((result, retry_input), panicked, stage) = if active.cancel.is_cancelled() {
+            ((Err(CANCELLED), None), false, None)
         } else {
             active.completion.take().expect("settled job")
         };
@@ -1074,7 +1097,7 @@ impl Jobs {
                     } else {
                         Outcome::Failed
                     },
-                    None,
+                    if cancelled { None } else { stage },
                     Some(reason),
                 );
                 None
@@ -1115,12 +1138,20 @@ impl Jobs {
     }
 
     pub(crate) fn status(&self, operation: &str) -> Result<&Status, Error> {
+        self.status_with_trace(operation).map(|(status, _)| status)
+    }
+
+    pub(crate) fn status_with_trace(
+        &self,
+        operation: &str,
+    ) -> Result<(&Status, &operations::Trace), Error> {
         if let Some(active) = &self.active
             && active.status.operation == operation
         {
-            return Ok(&active.status);
+            return Ok((&active.status, &active.trace));
         }
-        Ok(&self.completed(operation)?.status)
+        let job = self.completed(operation)?;
+        Ok((&job.status, &job.trace))
     }
 
     fn completed(&self, operation: &str) -> Result<&Completed, Error> {

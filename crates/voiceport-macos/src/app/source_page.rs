@@ -8,7 +8,7 @@ use voiceport_core::language;
 #[cfg(debug_assertions)]
 pub(super) mod fixture;
 
-const NEXT_DICTATION: &str = "切换用于下一轮听写。已有录音和手动重试继续使用当时的来源与配置。";
+const NEXT_DICTATION: &str = "切换用于下一轮听写。重试失败录音时可单独选择来源并确认去向。";
 const SOURCE_CHANGED: &str = "来源或听写设置已变化，请重新查看并确认音频去向。";
 const UNAVAILABLE: &str = "所选来源不可用，请选择其他来源。";
 const CHOOSE_LANGUAGE: &str = "请选择兼容语言";

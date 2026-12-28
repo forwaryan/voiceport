@@ -77,6 +77,7 @@ mod local_runtime;
 #[path = "../src"]
 mod plugin_dependencies {
     pub(crate) mod delivery;
+    pub(crate) mod fallback;
     pub(crate) mod file_transcription;
     pub(crate) mod model_library;
     pub(crate) mod plugin_credentials;
@@ -88,7 +89,7 @@ mod plugin_dependencies {
 }
 #[cfg(target_os = "macos")]
 use plugin_dependencies::{
-    delivery, file_transcription, model_library, plugin_credentials, plugin_process,
+    delivery, fallback, file_transcription, model_library, plugin_credentials, plugin_process,
     plugin_runtime, source_probe, source_tests, text_processing,
 };
 #[cfg(target_os = "macos")]

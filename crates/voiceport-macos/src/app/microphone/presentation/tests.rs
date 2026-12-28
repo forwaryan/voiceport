@@ -489,6 +489,40 @@ fn stopping_preserves_pcm_before_the_next_status_and_excludes_late_frames() {
 }
 
 #[test]
+fn rejected_restart_preserves_the_stopped_tests_observed_detail() {
+    let (_root, mut c, backend, asr) = rig();
+    c.microphone_uid = Some("fixture-1".into());
+    let (resume, entered) = backend.block_next_samples();
+    c.start_microphone_test();
+    entered.recv_timeout(Duration::from_secs(3)).unwrap();
+    let operation = c.last_microphone_test_id().unwrap().to_owned();
+    let trace = c.microphone_test_trace_id(Some(&operation)).unwrap();
+    c.stop_microphone_test();
+    let busy = c.audio_input_busy();
+    c.start_microphone_test();
+    resume.send(()).unwrap();
+    until(|| !c.audio_input_busy());
+
+    assert!(busy);
+    assert_eq!(c.last_microphone_test_id(), Some(operation.as_str()));
+    assert_eq!(c.microphone_test_trace_id(Some(&operation)), Some(trace));
+    assert_eq!(
+        c.microphone_test_detail(Some(&operation)),
+        Some("电平测试已停止。")
+    );
+    assert_eq!(c.microphone_test_detail(None), None);
+    assert_eq!(c.microphone_test_status(), crate::audio::worker::AUDIO_BUSY);
+
+    c.start_microphone_test();
+    assert_ne!(c.last_microphone_test_id(), Some(operation.as_str()));
+    assert_eq!(c.microphone_test_detail(Some(&operation)), None);
+    assert_ne!(c.microphone_test_status(), crate::audio::worker::AUDIO_BUSY);
+    c.stop_microphone_test();
+    until(|| !c.audio_input_busy());
+    asr.assert_no_job();
+}
+
+#[test]
 fn stop_after_attachment_preserves_the_first_sample_and_its_route() {
     let (_root, mut c, backend, asr) = rig();
     backend.set_samples(0, 0.0);
@@ -648,6 +682,29 @@ fn level_test_records_trace_id_and_fixed_stages_without_device_text() {
     let journal = Journal::for_socket_in(&socket, &scope.path().join("diagnostics"));
     c.bind_operation_journal(journal.clone());
     c.microphone_uid = Some("fixture-1".into());
+    let (resume, entered) = backend.block_next_samples();
+    let started = c.start_microphone_test().unwrap();
+    let operation = c.last_microphone_test_id().unwrap().to_owned();
+    let id = c.microphone_test_trace_id(Some(&operation)).unwrap();
+    assert_eq!(started, id);
+    assert!(c.start_microphone_test().is_none());
+    entered.recv_timeout(Duration::from_secs(3)).unwrap();
+    c.stop_microphone_test();
+    assert!(c.audio_input_busy());
+    let rejected = c.start_microphone_test().unwrap();
+    resume.send(()).unwrap();
+    until(|| !c.audio_input_busy());
+    assert_ne!(rejected, id);
+    assert_eq!(c.microphone_test_trace_id(Some(&operation)), Some(id));
+    let failure = journal.query(rejected).unwrap();
+    assert!(matches!(
+        failure.events.last().unwrap().event,
+        Event::Finished {
+            outcome: Outcome::Failed,
+            reason: Some(Reason::StartFailed),
+            ..
+        }
+    ));
     c.start_microphone_test();
     let operation = c.last_microphone_test_id().unwrap().to_owned();
     let id = c.microphone_test_trace_id(Some(&operation)).unwrap();
@@ -700,5 +757,54 @@ fn level_test_records_trace_id_and_fixed_stages_without_device_text() {
     ));
     let saved = std::fs::read_to_string(journal.current_path()).unwrap();
     assert!(!saved.contains("fixture-1") && !saved.contains("Synthetic"));
+    asr.assert_no_job();
+}
+
+#[test]
+fn level_test_write_failure_tracks_only_the_observed_operation() {
+    use voiceport_control::trace::operations::Journal;
+
+    let (_root, mut c, _, asr) = rig();
+    let scope = tempfile::Builder::new()
+        .permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700))
+        .tempdir_in("/private/tmp")
+        .unwrap();
+    let root = scope.path();
+    let journal = Journal::for_socket_in(&root.join("control.sock"), &root.join("diagnostics"));
+    c.bind_operation_journal(journal.clone());
+    assert_eq!(c.microphone_test_trace_write_failed(None), None);
+    c.start_microphone_test();
+    let first = c.last_microphone_test_id().unwrap().to_owned();
+    until(|| {
+        c.poll();
+        c.microphone_test_measuring()
+    });
+    assert_eq!(
+        c.microphone_test_trace_write_failed(Some(&first)),
+        Some(false)
+    );
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(journal.lock_path())
+        .unwrap();
+    lock.try_lock().unwrap();
+    c.stop_microphone_test();
+    until(|| !c.audio_input_busy());
+    drop(lock);
+    assert_eq!(
+        c.microphone_test_trace_write_failed(Some(&first)),
+        Some(true)
+    );
+    c.start_microphone_test();
+    let second = c.last_microphone_test_id().unwrap().to_owned();
+    assert_ne!(first, second);
+    assert_eq!(c.microphone_test_trace_write_failed(Some(&first)), None);
+    assert_eq!(
+        c.microphone_test_trace_write_failed(Some(&second)),
+        Some(false)
+    );
+    c.stop_microphone_test();
+    until(|| !c.audio_input_busy());
     asr.assert_no_job();
 }
