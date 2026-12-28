@@ -367,6 +367,8 @@ pub enum Event {
         reason: Option<Reason>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         counts: Option<Counts>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        failure: Option<super::TranscriptionFailure>,
     },
     Export {
         batch: bool,
@@ -596,6 +598,7 @@ impl Trace {
             stage,
             reason,
             counts,
+            failure: None,
         });
     }
 

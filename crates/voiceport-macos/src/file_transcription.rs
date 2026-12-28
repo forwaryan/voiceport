@@ -111,6 +111,8 @@ pub(crate) struct Status {
 pub(crate) struct Error {
     pub code: &'static str,
     pub message: &'static str,
+    #[serde(skip)]
+    evidence: Option<voiceport_control::trace::TranscriptionFailure>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub target: Option<Box<Target>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -122,6 +124,7 @@ impl Error {
         Self {
             code,
             message,
+            evidence: None,
             target: None,
             trace_id: None,
         }
@@ -131,6 +134,13 @@ impl Error {
         trace.finished(Outcome::Failed, None, Some(Reason::ThreadStartFailed), None);
         Self {
             trace_id: Some(trace.id()),
+            ..TRANSCRIPTION
+        }
+    }
+
+    fn from_plugin(failure: crate::plugin_process::Failure) -> Self {
+        Self {
+            evidence: failure.evidence,
             ..TRANSCRIPTION
         }
     }
@@ -728,7 +738,7 @@ fn run_source(
         SessionSource::Plugin(plugin) => plugin
             .transcribe(path, language, cancel, custody)
             .map(FileTranscript::plain)
-            .map_err(|_| TRANSCRIPTION),
+            .map_err(Error::from_plugin),
         SessionSource::ChatGpt => {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -819,7 +829,13 @@ struct Active {
 impl Active {
     fn finish(&mut self, outcome: Outcome, stage: Option<Stage>, reason: Option<Reason>) {
         if !self.finished_traced {
-            self.trace.finished(outcome, stage, reason, None);
+            self.trace.record(operations::Event::Finished {
+                outcome,
+                stage,
+                reason,
+                counts: None,
+                failure: self.status.error.as_ref().and_then(|error| error.evidence),
+            });
             self.finished_traced = true;
         }
     }
