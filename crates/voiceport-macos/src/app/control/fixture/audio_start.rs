@@ -120,6 +120,12 @@ fn binding_retry(
         let capture = &status["data"]["audio_capture"];
         let result = fixture.call(&["dictation", "result", &operation], 1);
         assert_eq!(result["data"]["capture_failure"]["fault"], capture["fault"]);
+        assert!(result["data"].get("transcription_failure").is_none());
+        assert_eq!(result["data"]["trace_id"], capture["attempt"]);
+        assert_eq!(
+            result["data"]["capture_failure"]["attempt"],
+            capture["attempt"]
+        );
         assert!(capture["fault"].get("system_error").is_none());
         let row = journal(&fixture.socket)
             .into_iter()
