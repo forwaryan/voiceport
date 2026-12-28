@@ -85,6 +85,8 @@ For a synthetic 100-unit web input, 1 submission and 0 confirmations with progre
 
 With authorization, use the original shortcut or quick-panel action and the same synthetic input in an isolated target. Save separate stable and failing IDs and their exports. Repeat the same conditions after the fix. Compare the first failed stage, check and guard, the final submitted/confirmed counts, and the explicit same-generation copy outcome. For a 2/1 readback stop, check for zero further writes after the target focus returns and after a late completion. For cancellation, check live idle and audio slot state and read the previous ID again to confirm its evidence still belongs to the earlier result.
 
+For a finished multi-source test, the diagnostics summary omits the route. The final probe can pass even when the batch fails. Query the batch Trace ID and check `route`, `outcome` and `reason` on each `probe` event.
+
 The following are source-checkout commands for macOS, using already cached Cargo dependencies. They exercise the shipped code with private socket directories and synthetic inputs.
 
 ```bash
