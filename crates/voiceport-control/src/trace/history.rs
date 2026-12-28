@@ -259,8 +259,13 @@ fn apply_operation_event(entry: &mut Entry, event: &OperationEvent) {
             outcome,
             stage,
             reason,
+            counts,
             ..
         } => {
+            // The last probe may have passed even when the batch failed.
+            if entry.operation == "source_test" && counts.is_some_and(|c| c.total > 1) {
+                entry.target = None;
+            }
             entry.stage = stage.map(OperationStage::as_str).unwrap_or("finished");
             entry.outcome = operation_outcome(*outcome);
             entry.failed = matches!(
@@ -271,6 +276,12 @@ fn apply_operation_event(entry: &mut Entry, event: &OperationEvent) {
             );
             entry.reason = reason.map(|reason| reason.as_str());
         }
+        // An export without a transcript is a consequence of the failed job.
+        OperationEvent::Export {
+            batch: false,
+            outcome: OperationOutcome::Failed,
+            reason: Some(super::operations::Reason::InvalidState),
+        } if entry.failed => {}
         OperationEvent::Export {
             outcome, reason, ..
         } => {
@@ -283,6 +294,7 @@ fn apply_operation_event(entry: &mut Entry, event: &OperationEvent) {
             route,
             outcome,
             reason,
+            ..
         } => {
             entry.stage = "probed";
             entry.outcome = operation_outcome(*outcome);

@@ -60,10 +60,17 @@ fn sampled(fixture: &Fixture<'_>) {
 }
 
 pub(super) fn cli_start(fixture: &Fixture<'_>) -> String {
+    cli_start_reply(fixture)["data"]["operation"]
+        .as_str()
+        .unwrap()
+        .into()
+}
+
+fn cli_start_reply(fixture: &Fixture<'_>) -> Value {
     let reply = fixture.call(&["dictation", "start", "--source", CHATGPT], 0);
     assert_eq!(reply["data"]["state"], "permissions");
     assert_eq!(reply["data"]["delivery"], "none");
-    reply["data"]["operation"].as_str().unwrap().into()
+    reply
 }
 
 fn binding_retry(
@@ -1550,7 +1557,11 @@ pub fn isolated_audio_start_regression(
     owner.with_controller(|c| c.microphone_uid = Some("fixture-1".into()));
     let before = backend.counts();
     let resume = backend.block_next_open();
-    let operation = cli_start(&fixture);
+    let started = cli_start_reply(&fixture);
+    let operation = started["data"]["operation"].as_str().unwrap().to_owned();
+    let attempt = started["data"]["capture_attempt"].as_str().unwrap();
+    assert_ne!(attempt, operation);
+    assert_ne!(attempt, raced_attempt);
     until(|| backend.counts().0 == before.0 + 1);
     backend.set_default(2);
     assert!(!backend.notify_default_changed());
@@ -1588,7 +1599,7 @@ pub fn isolated_audio_start_regression(
     assert_eq!(recording["data"]["state"], "recording");
     assert_eq!(recording["data"]["operation"], operation);
     let capture = &recording["data"]["audio_capture"];
-    let attempt = capture["attempt"].as_str().unwrap();
+    assert_eq!(capture["attempt"], attempt);
     let generation = capture["generation"].as_u64().unwrap();
     assert_eq!(
         fixture.call(&["dictation", "stop", &operation], 0)["data"]["state"],
@@ -1604,10 +1615,9 @@ pub fn isolated_audio_start_regression(
         asr.complete(generation)
     });
     phase(&fixture, Phase::Ready);
-    assert_eq!(
-        fixture.call(&["dictation", "result", &operation], 0)["data"]["text"],
-        "Synthetic capture result"
-    );
+    let result = fixture.call(&["dictation", "result", &operation], 0);
+    assert_eq!(result["data"]["text"], "Synthetic capture result");
+    assert_eq!(result["data"]["capture_attempt"], attempt);
     asr.assert_no_job();
     let trace = fixture.call(&["dictation", "trace", attempt], 0);
     assert_eq!(trace["data"]["trace_id"], attempt);
@@ -2382,6 +2392,8 @@ pub fn isolated_audio_start_regression(
     assert_eq!(test["running"], false);
     assert_eq!(test["operation"], operation);
     assert_eq!(test["observed_operation"], operation);
+    assert_eq!(test["trace_write_failed"], false);
+    assert_eq!(test["observed_trace_write_failed"], false);
     assert_eq!(test["detail"], "电平测试已停止。");
     assert_eq!(test["observed_detail"], test["detail"]);
     released(&fixture);
@@ -2393,13 +2405,17 @@ pub fn isolated_audio_start_regression(
     prepare();
     let first = backend.counts();
     let (resume, entered) = backend.block_next_samples();
-    fixture.owner.with_controller(|c| c.start_microphone_test());
+    fixture.owner.with_controller(|c| {
+        c.start_microphone_test();
+    });
     until(|| entered.try_recv().is_ok());
     let pending = fixture.call(&["microphone", "status"], 0);
     let test = &pending["data"]["test"];
     let observed = test["observed_operation"].as_str().unwrap();
     assert_eq!(test["operation"], operation);
     assert_ne!(observed, operation);
+    assert!(test["trace_write_failed"].is_null());
+    assert_eq!(test["observed_trace_write_failed"], false);
     assert!(test["detail"].is_null());
     assert!(test["observed_detail"].is_string());
     assert_eq!(test["device_in_test"], false);

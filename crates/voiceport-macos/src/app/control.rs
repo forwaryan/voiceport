@@ -82,7 +82,11 @@ impl Control {
             sample,
             result: None,
         });
-        Response::ok(json!({"operation":id,"state":phase(c.state.phase),"delivery":"none"}))
+        let mut data = json!({"operation":id,"state":phase(c.state.phase),"delivery":"none"});
+        if !sample && let Some(capture) = c.audio_capture_status() {
+            data["capture_attempt"] = json!(capture.attempt);
+        }
+        Response::ok(data)
     }
 }
 struct Operation {
@@ -188,9 +192,13 @@ impl Operation {
                 "Operation cancelled; Controller released its active job.",
             )
         } else if c.state.phase == Phase::Ready {
-            Response::ok(
-                json!({"operation":self.id,"state":"ready","text":c.transcript,"empty":c.transcript.is_empty(),"incomplete":c.fragment_generation(self.generation),"delivery":"none"}),
-            )
+            let mut data = json!({"operation":self.id,"state":"ready","text":c.transcript,"empty":c.transcript.is_empty(),"incomplete":c.fragment_generation(self.generation),"delivery":"none"});
+            if !self.sample
+                && let Some(capture) = c.audio_capture_status()
+            {
+                data["capture_attempt"] = json!(capture.attempt);
+            }
+            Response::ok(data)
         } else {
             let capture = c
                 .audio_capture_status()
@@ -1390,6 +1398,7 @@ mod operation_tests {
                     c.state.phase,
                 );
                 assert!(response.data.get("operation").is_none());
+                assert!(response.data.get("capture_attempt").is_none());
                 assert!(response.data.get("text").is_none());
                 if previous_operation {
                     let old = control.operation.as_ref().unwrap();
