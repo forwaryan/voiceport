@@ -621,7 +621,10 @@ fn assert_reaped(pid: libc::pid_t) {
 // Use the same monotonic clock on both sides of fork. The retry timestamp
 // precedes the production idle timer, which starts after spawn returns.
 fn monotonic_ns() -> io::Result<u64> {
-    let mut now = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    let mut now = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
     // SAFETY: clock_gettime writes to a valid timespec and is async-signal-safe.
     if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut now) } != 0 {
         return Err(io::Error::last_os_error());
@@ -657,11 +660,8 @@ fn fixture_cli(
                 first
             } else {
                 let stamp = monotonic_ns()?.to_ne_bytes();
-                let written = libc::write(
-                    retry_clock.as_raw_fd(),
-                    stamp.as_ptr().cast(),
-                    stamp.len(),
-                );
+                let written =
+                    libc::write(retry_clock.as_raw_fd(), stamp.as_ptr().cast(), stamp.len());
                 if written != stamp.len() as isize {
                     return Err(io::Error::from_raw_os_error(libc::EIO));
                 }
@@ -818,7 +818,13 @@ fn scheduled_read(
         }
         rx.recv_timeout(Duration::ZERO)
     };
-    receive_output(&output, wait, deadline, Some(progress), || at(current.get()))
+    receive_output(
+        &output,
+        wait,
+        deadline,
+        Some(progress),
+        || at(current.get()),
+    )
 }
 
 #[test]
@@ -1061,8 +1067,13 @@ fn cli_retry_uses_the_remaining_budget_at_each_boundary() {
             || {
                 if progress.snapshot().attempt == 1 {
                     launches += 1;
-                    return scheduled_read(&progress, start, &current, &[(2, first_read, first_read)])
-                        .map(|(bytes, _)| bytes);
+                    return scheduled_read(
+                        &progress,
+                        start,
+                        &current,
+                        &[(2, first_read, first_read)],
+                    )
+                    .map(|(bytes, _)| bytes);
                 }
                 assert_eq!(progress.snapshot().attempt, 2);
                 assert_eq!(current.get(), 200);
