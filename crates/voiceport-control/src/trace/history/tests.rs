@@ -98,6 +98,64 @@ fn dictation_history_marks_capture_failure_and_delivery_guard() {
 }
 
 #[test]
+fn opening_failure_survives_sealing_and_either_release_order() {
+    for release_first in [true, false] {
+        let (dir, socket) = scope();
+        let journal =
+            crate::trace::Journal::for_socket_in(&socket, &dir.path().join("diagnostics"));
+        let trace = Trace::new(1, Some(journal.clone()));
+        trace.trigger(Origin::Shortcut, true);
+        let fault = crate::trace::CaptureRecord {
+            event: CaptureEvent::Failure,
+            origin: Origin::Shortcut,
+            stage: CaptureStage::InputNode,
+            lane_held: true,
+            outcome: CaptureFailure::Timeout,
+            system_error: None,
+        };
+        trace.capture(5, fault);
+        let release = || {
+            trace.capture(
+                25,
+                crate::trace::CaptureRecord {
+                    event: CaptureEvent::Released,
+                    stage: CaptureStage::Released,
+                    lane_held: false,
+                    ..fault
+                },
+            );
+        };
+        if release_first {
+            release();
+        }
+        trace.record(Event::Transcription {
+            state: TranscriptionState::NotStarted,
+            reason: Some(DictationBlockReason::CaptureFailed),
+            failure: None,
+            duration_ms: None,
+        });
+        trace.record(Event::CaptureSealed {
+            outcome: Outcome::Failed,
+            summary: None,
+            first_frame_ms: None,
+        });
+        if !release_first {
+            release();
+        }
+        let records = journal.records().unwrap();
+        let entries = dictation(&records);
+        assert_eq!(entries.len(), 1);
+        assert!(entries[0].failed);
+        assert_eq!(entries[0].stage, "capture_failure");
+        assert_eq!(entries[0].outcome, "timeout");
+        assert_eq!(entries[0].reason, Some("input_node"));
+        let sealed = dictation(&records[records.len() - if release_first { 1 } else { 2 }..]);
+        assert_eq!(sealed[0].stage, "capture_sealed");
+        assert!(sealed[0].failed);
+    }
+}
+
+#[test]
 fn capture_release_preserves_the_preceding_failure() {
     let (dir, socket) = scope();
     let journal = crate::trace::Journal::for_socket_in(&socket, &dir.path().join("diagnostics"));
