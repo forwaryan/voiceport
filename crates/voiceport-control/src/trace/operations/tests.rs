@@ -109,6 +109,17 @@ fn records_fixed_operation_events_without_content_and_reads_legacy_sidecar() {
 }
 
 #[test]
+fn legacy_probe_events_keep_unknown_positions_absent() {
+    for event in [
+        serde_json::json!({"event":"stage", "stage":"probing", "route":"local_source"}),
+        serde_json::json!({"event":"probe", "route":"local_source", "outcome":"failed", "reason":"probe_failed"}),
+    ] {
+        let decoded: Event = serde_json::from_value(event.clone()).unwrap();
+        assert_eq!(serde_json::to_value(decoded).unwrap(), event);
+    }
+}
+
+#[test]
 fn instances_are_isolated_and_errors_are_fixed() {
     let scope = tempfile::Builder::new()
         .prefix("vp-op-isolate-")

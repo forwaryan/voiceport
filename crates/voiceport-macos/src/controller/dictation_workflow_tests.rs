@@ -754,6 +754,7 @@ pub(super) fn verify_app_local_delivery_and_retry() {
         assert!(!speech);
         assert_eq!(c.source_id, "unavailable-global");
         assert_eq!(c.language, "en");
+        assert_eq!(c.gui_result_context().source_id, PARAFORMER);
         let expected = c.recorded_source.clone();
         let SessionSource::Local(ref model) = expected else {
             panic!("configured native source must reach the worker");
