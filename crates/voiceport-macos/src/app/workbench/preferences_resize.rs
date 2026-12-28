@@ -1,0 +1,101 @@
+//! Offscreen regression for a focused settings control during window resizing.
+use super::*;
+
+// A child of the host changes focus synchronously inside the host's super call.
+define_class!(
+    #[unsafe(super = NSView)]
+    #[thread_kind = MainThreadOnly]
+    struct FocusOnResize;
+
+    impl FocusOnResize {
+        #[unsafe(method(resizeWithOldSuperviewSize:))]
+        fn resize_with_superview(&self, old_size: NSSize) {
+            let _: () = unsafe { msg_send![super(self), resizeWithOldSuperviewSize: old_size] };
+            if let Some(window) = self.window() {
+                let sidebar = window.initialFirstResponder().unwrap();
+                let accepted = window.makeFirstResponder(Some(&sidebar));
+                println!("preferences_resize: child autoresize, sidebar accepted={accepted}");
+            }
+        }
+    }
+);
+
+pub(super) fn verify(mtm: MainThreadMarker) {
+    let owner = crate::app::Delegate::new(mtm);
+    let window = owner.prepare_workbench(Some(Page::Settings));
+    let root = window.contentView().unwrap();
+    let button = owner.ivars().manage_models.get().unwrap();
+    let scroll = button.enclosingScrollView().unwrap();
+    let document = scroll.documentView().unwrap();
+    let responder: &NSResponder = button;
+    let assert_focused_and_visible = |size| {
+        root.layoutSubtreeIfNeeded();
+        assert_eq!(root.bounds().size, size);
+        assert!(!window.isVisible());
+        assert!(!button.isHiddenOrHasHiddenAncestor());
+        assert_eq!(window.firstResponder().as_deref(), Some(responder));
+        let frame = document.convertRect_fromView(button.bounds(), Some(button));
+        let viewport = scroll.documentVisibleRect();
+        assert!(
+            frame.origin.x >= viewport.origin.x
+                && frame.origin.y >= viewport.origin.y
+                && frame.max().x <= viewport.max().x
+                && frame.max().y <= viewport.max().y,
+            "preferences_resize: model button {frame:?} clipped by {viewport:?} at {size:?}"
+        );
+        println!(
+            "preferences_resize: focused model button {frame:?} inside {viewport:?} at {size:?}"
+        );
+    };
+
+    let large = NSSize::new(916., 800.);
+    window.setContentSize(large);
+    root.layoutSubtreeIfNeeded();
+    assert!(window.makeFirstResponder(Some(button)));
+    assert_focused_and_visible(large);
+
+    let small = NSSize::new(788., 440.);
+    window.setContentSize(small);
+    assert_focused_and_visible(small);
+
+    // Scroll away while the button still has focus, then shrink again.
+    let medium = NSSize::new(916., 600.);
+    window.setContentSize(medium);
+    root.layoutSubtreeIfNeeded();
+    let clip = scroll.contentView();
+    clip.scrollToPoint(objc2_foundation::NSPoint::ZERO);
+    scroll.reflectScrolledClipView(&clip);
+    let assert_scrolled_away = |size| {
+        root.layoutSubtreeIfNeeded();
+        assert_eq!(root.bounds().size, size);
+        assert_eq!(window.firstResponder().as_deref(), Some(responder));
+        let viewport = scroll.documentVisibleRect();
+        assert_eq!(viewport.origin.y, 0.);
+        let frame = document.convertRect_fromView(button.bounds(), Some(button));
+        assert!(frame.origin.y > viewport.max().y);
+    };
+    assert_scrolled_away(medium);
+    window.setContentSize(small);
+    assert_scrolled_away(small);
+    println!("preferences_resize: manual scroll to top retained across a second shrink");
+
+    // A responder change during resizing must not reveal the old button.
+    window.setContentSize(large);
+    assert_focused_and_visible(large);
+    let host = owner.ivars().workbench.get().unwrap().host();
+    let frame = host.bounds();
+    let probe: Retained<FocusOnResize> =
+        unsafe { msg_send![FocusOnResize::alloc(mtm), initWithFrame: frame] };
+    probe.setAutoresizingMask(NSAutoresizingMaskOptions::ViewHeightSizable);
+    host.addSubview(&probe);
+    assert_eq!(window.firstResponder().as_deref(), Some(responder));
+    window.setContentSize(small);
+    root.layoutSubtreeIfNeeded();
+    assert_eq!(root.bounds().size, small);
+    let sidebar = window.initialFirstResponder().unwrap();
+    let sidebar_responder: &NSResponder = &sidebar;
+    assert_eq!(window.firstResponder().as_deref(), Some(sidebar_responder));
+    assert_eq!(scroll.documentVisibleRect().origin.y, 0.);
+    println!("preferences_resize: sidebar took focus during resize, old button stayed offscreen");
+    window.close();
+}

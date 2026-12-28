@@ -83,7 +83,7 @@ fn gguf_originals_decode_queued_audio_and_app_file() {
             cancel: cancel.clone(),
             custody: Custody::default(),
         }
-        .execute(|| Input::open(&wav), run_source)
+        .execute(&mut Stage::Preparing, || Input::open(&wav), run_source)
         .unwrap();
         assert!(file.text.to_lowercase().contains("quick brown fox"));
         assert!(file.text.to_lowercase().contains("lazy dog"));
@@ -174,7 +174,9 @@ fn gguf_removed_after_selection_fails_single_batch_and_app_without_text() {
     };
     for run in [run_source as Transcriber, run_local_batch_source] {
         assert_eq!(
-            work().execute(|| Input::open(&selected), run).unwrap_err(),
+            work()
+                .execute(&mut Stage::Preparing, || Input::open(&selected), run)
+                .unwrap_err(),
             error
         );
     }
@@ -189,6 +191,7 @@ fn gguf_removed_after_selection_fails_single_batch_and_app_without_text() {
         );
     }
     let result = work().execute(
+        &mut Stage::Preparing,
         || Input::open(&selected),
         |_, _, token, _| {
             token.cancel();
@@ -693,6 +696,57 @@ fn local_language_capability_matches_the_real_model_and_has_no_upload_gate() {
 }
 
 #[test]
+fn file_status_tracks_late_export_write_failure_only_for_the_matching_job() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let scope = tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir_in("/private/tmp")
+        .unwrap();
+    let root = scope.path();
+    let journal =
+        operations::Journal::for_socket_in(&root.join("control.sock"), &root.join("diagnostics"));
+    let path = wav(root);
+    let mut jobs = Jobs::default();
+    jobs.bind_operations(journal.clone());
+    jobs.use_test_transcriber(|_, _, _, _| Ok(FileTranscript::plain("PRIVATE transcript")));
+    let start = |jobs: &mut Jobs| {
+        let plan = Plan::resolve(&Catalog::pending(CHATGPT), CHATGPT, "").unwrap();
+        let job = jobs.start(Input::open(&path).unwrap(), plan, true).unwrap();
+        let (status, trace) = jobs.status_with_trace(&job.operation).unwrap();
+        assert_eq!(status.trace_id, trace.id());
+        assert!(!trace.write_failed());
+        wait(jobs);
+        job.operation
+    };
+    let first = start(&mut jobs);
+    let second = start(&mut jobs);
+    let lock = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(journal.lock_path())
+        .unwrap();
+    lock.try_lock().unwrap();
+    jobs.export(&first, &root.join("result.txt"), ExportFormat::Text)
+        .unwrap();
+    drop(lock);
+    let (status, trace) = jobs.status_with_trace(&first).unwrap();
+    assert_eq!(status.state, State::Ready);
+    assert_eq!(status.trace_id, trace.id());
+    assert!(trace.write_failed());
+    let report = journal.query(trace.id()).unwrap();
+    assert!(
+        !report
+            .events
+            .iter()
+            .any(|row| matches!(row.event, operations::Event::Export { .. }))
+    );
+    let (status, trace) = jobs.status_with_trace(&second).unwrap();
+    assert_eq!(status.trace_id, trace.id());
+    assert!(!trace.write_failed());
+}
+
+#[test]
 fn operations_trace_records_file_failure_ready_export_without_text() {
     use std::os::unix::fs::PermissionsExt;
     let scope = tempfile::Builder::new()
@@ -762,6 +816,36 @@ fn operations_trace_records_file_failure_ready_export_without_text() {
         report.events.last().unwrap().event,
         operations::Event::Finished {
             outcome: operations::Outcome::Failed,
+            stage: Some(Stage::Transcribing),
+            reason: Some(operations::Reason::InvalidAudio),
+            ..
+        }
+    ));
+
+    // Same reason, but the adapter must never run for a malformed header.
+    fs::write(&path, b"PRIVATE invalid header").unwrap();
+    jobs.use_test_transcriber(unexpected);
+    let bad_header = start(&mut jobs);
+    wait(&mut jobs);
+    let report = journal.query(bad_header.trace_id).unwrap();
+    assert!(matches!(
+        report.events.last().unwrap().event,
+        operations::Event::Finished {
+            outcome: operations::Outcome::Failed,
+            stage: Some(Stage::Preparing),
+            reason: Some(operations::Reason::InvalidAudio),
+            ..
+        }
+    ));
+    fs::write(&path, b"RIFF\x04\x00\x00\x00WAVE").unwrap();
+    let bad_pcm = start(&mut jobs);
+    wait(&mut jobs);
+    let report = journal.query(bad_pcm.trace_id).unwrap();
+    assert!(matches!(
+        report.events.last().unwrap().event,
+        operations::Event::Finished {
+            outcome: operations::Outcome::Failed,
+            stage: Some(Stage::CheckingInput),
             reason: Some(operations::Reason::InvalidAudio),
             ..
         }
@@ -772,6 +856,77 @@ fn operations_trace_records_file_failure_ready_export_without_text() {
         assert!(!saved.contains(private), "leaked {private}");
     }
     assert!(saved.contains("\"route\":\"chatgpt\""));
+}
+
+#[test]
+fn file_trace_keeps_plugin_failure_evidence_without_changing_the_error_reply() {
+    use crate::plugin_process::Failure;
+    use std::os::unix::fs::PermissionsExt;
+    use voiceport_control::trace::TranscriptionSource;
+    use voiceport_core::RequestFailure;
+
+    let scope = tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir_in("/private/tmp")
+        .unwrap();
+    let root = scope.path();
+    let journal =
+        operations::Journal::for_socket_in(&root.join("control.sock"), &root.join("diagnostics"));
+    let path = wav(root);
+    let catalog = http_catalog("http://127.0.0.1:1/private");
+    let mut jobs = Jobs::default();
+    jobs.bind_operations(journal.clone());
+    fn plugin_error(request: RequestFailure) -> Error {
+        let mut failure = Failure::request(TranscriptionSource::HttpPlugin, request);
+        failure.message = "PRIVATE adapter detail".into();
+        Error::from_plugin(failure)
+    }
+    let cases: [(Transcriber, serde_json::Value); 2] = [
+        (
+            |_, _, _, _| {
+                Err(plugin_error(RequestFailure::Connect(
+                    voiceport_core::Error::Network,
+                )))
+            },
+            serde_json::json!({"source":"http_plugin","stage":"connect","reason":"connection"}),
+        ),
+        (
+            |_, _, _, _| {
+                Err(plugin_error(RequestFailure::Response(
+                    voiceport_core::Error::Service(503),
+                )))
+            },
+            serde_json::json!({"source":"http_plugin","stage":"response","reason":"http","http_status":503}),
+        ),
+    ];
+    for (transcriber, expected) in cases {
+        jobs.use_test_transcriber(transcriber);
+        let plan = Plan::resolve(&catalog, "remote-source", "").unwrap();
+        let started = jobs.start(Input::open(&path).unwrap(), plan, true).unwrap();
+        wait(&mut jobs);
+        let status = jobs.status(&started.operation).unwrap();
+        assert_eq!(status.state, State::Failed);
+        assert_eq!(
+            serde_json::to_value(&status.error).unwrap(),
+            serde_json::to_value(TRANSCRIPTION).unwrap()
+        );
+        let report = journal.query(started.trace_id).unwrap();
+        assert_eq!(report.events.len(), 4);
+        let event = serde_json::to_value(report.events.last().unwrap().event).unwrap();
+        assert_eq!(event["event"], "finished");
+        assert_eq!(event["reason"], "transcription_error");
+        assert_eq!(event["failure"], expected);
+    }
+    let saved = fs::read_to_string(journal.current_path()).unwrap();
+    for private in [
+        "PRIVATE",
+        "127.0.0.1",
+        "remote-source",
+        "selected.wav",
+        "Synthetic HTTP",
+    ] {
+        assert!(!saved.contains(private));
+    }
 }
 
 fn panicking_transcriber(
@@ -806,6 +961,7 @@ fn operations_trace_marks_file_worker_panic_with_fixed_reason() {
         report.events.last().unwrap().event,
         operations::Event::Finished {
             outcome: Outcome::Failed,
+            stage: Some(Stage::Transcribing),
             reason: Some(Reason::ThreadPanicked),
             ..
         }

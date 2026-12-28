@@ -120,6 +120,12 @@ fn binding_retry(
         let capture = &status["data"]["audio_capture"];
         let result = fixture.call(&["dictation", "result", &operation], 1);
         assert_eq!(result["data"]["capture_failure"]["fault"], capture["fault"]);
+        assert!(result["data"].get("transcription_failure").is_none());
+        assert_eq!(result["data"]["trace_id"], capture["attempt"]);
+        assert_eq!(
+            result["data"]["capture_failure"]["attempt"],
+            capture["attempt"]
+        );
         assert!(capture["fault"].get("system_error").is_none());
         let row = journal(&fixture.socket)
             .into_iter()
@@ -1609,10 +1615,9 @@ pub fn isolated_audio_start_regression(
         asr.complete(generation)
     });
     phase(&fixture, Phase::Ready);
-    assert_eq!(
-        fixture.call(&["dictation", "result", &operation], 0)["data"]["text"],
-        "Synthetic capture result"
-    );
+    let result = fixture.call(&["dictation", "result", &operation], 0);
+    assert_eq!(result["data"]["text"], "Synthetic capture result");
+    assert_eq!(result["data"]["capture_attempt"], attempt);
     asr.assert_no_job();
     let trace = fixture.call(&["dictation", "trace", attempt], 0);
     assert_eq!(trace["data"]["trace_id"], attempt);
@@ -2400,7 +2405,9 @@ pub fn isolated_audio_start_regression(
     prepare();
     let first = backend.counts();
     let (resume, entered) = backend.block_next_samples();
-    fixture.owner.with_controller(|c| c.start_microphone_test());
+    fixture.owner.with_controller(|c| {
+        c.start_microphone_test();
+    });
     until(|| entered.try_recv().is_ok());
     let pending = fixture.call(&["microphone", "status"], 0);
     let test = &pending["data"]["test"];

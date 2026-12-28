@@ -418,6 +418,17 @@ sys.exit(m.unittest_owner({arguments!r}, pathlib.Path({str(receipt)!r})))
                 self.assertFalse(report['checks'][0]['cleanup_confirmed'])
                 self.assertEqual(report['checks'][0]['status'], 'cleanup_failed')
 
+    def test_rust_fixtures_use_the_running_interpreter_only_in_the_rust_job(self):
+        key = 'VOICEPORT_TEST_PLUGIN_PYTHON'
+        probe = self.command(f'import os; print(os.environ.get({key!r}, "absent"))')
+        with patch.dict(os.environ):
+            os.environ.pop(key, None)
+            report = self.run_checks([('rust', probe), ('other', probe)], workers=1)
+        self.assertTrue(report['passed'], report)
+        rust, other = report['checks']
+        self.assertEqual(Path(rust['stdout']).read_text().strip(), sys.executable)
+        self.assertEqual(Path(other['stdout']).read_text().strip(), 'absent')
+
     def test_command_inventory_preserves_checks_and_safely_expands_node_paths(self):
         directory = self.root / 'Tests/QQBridgeTests'
         directory.mkdir(parents=True)
