@@ -730,10 +730,12 @@ fn execute_in(
                 }
             }
             // At most one chunk per pipe per iteration; noisy plugins cannot starve cancellation.
+            let previous_size = output.len();
             if !out_eof {
                 let read = stdout.read(&mut buffer);
                 #[cfg(test)]
                 if let Ok(n) = read {
+                    tests::record_stdout(n);
                     tests::mark(started, |t| {
                         if n == 0 {
                             &mut t.stdout_eof
@@ -757,6 +759,8 @@ fn execute_in(
                         tests::mark(started, |t| &mut t.stderr_eof);
                     }
                     Ok(n) => {
+                        #[cfg(test)]
+                        tests::mark(started, |t| &mut t.first_stderr);
                         errors += n;
                         if errors > MAX_STDERR {
                             return Err("插件 stderr 超过大小限制。".into());
@@ -799,6 +803,13 @@ fn execute_in(
                     }
                 });
             }
+            // A full pipe can block the child before it exits. Recheck both
+            // pipes and the deadline immediately while stdout is advancing.
+            if output.len() > previous_size {
+                continue;
+            }
+            #[cfg(test)]
+            tests::record_wait(previous_size);
             std::thread::sleep(Duration::from_millis(5));
         }
     }))

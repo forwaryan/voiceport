@@ -176,6 +176,16 @@ fn ordinary_cancel_stops_queue_and_waits_for_active_resources() {
         assert!(cancel.is_cancelled());
         Err("cancel observed".into())
     });
+    use std::os::unix::fs::PermissionsExt;
+    let scope = tempfile::Builder::new()
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir_in("/private/tmp")
+        .unwrap();
+    let journal = operations::Journal::for_socket_in(
+        &scope.path().join("control.sock"),
+        &scope.path().join("diagnostics"),
+    );
+    tests.bind_operations(journal.clone());
     let active = entry("active");
     let queued = entry("queued");
     tests
@@ -192,6 +202,35 @@ fn ordinary_cancel_stops_queue_and_waits_for_active_resources() {
     finish(&mut tests);
     assert_eq!(tests.row(&active).unwrap().status, Status::Cancelled);
     assert_eq!(launches.load(Ordering::SeqCst), 1);
+    let report = journal.query(tests.trace_id().unwrap()).unwrap();
+    let events: Vec<_> = report.events.iter().map(|row| row.event).collect();
+    assert!(matches!(
+        events.as_slice(),
+        [
+            TraceEvent::Started { .. },
+            TraceEvent::Stage {
+                stage: Stage::Probing,
+                probe_index: Some(1),
+                ..
+            },
+            TraceEvent::Probe {
+                outcome: Outcome::Cancelled,
+                probe_index: Some(2),
+                ..
+            },
+            TraceEvent::Stage {
+                stage: Stage::Cancelling,
+                probe_index: Some(1),
+                ..
+            },
+            TraceEvent::Probe {
+                outcome: Outcome::Cancelled,
+                probe_index: Some(1),
+                ..
+            },
+            TraceEvent::Finished { .. },
+        ]
+    ));
 }
 
 #[test]
@@ -343,6 +382,7 @@ fn a_delayed_under_budget_completion_replaces_provisional_timeout() {
             finished: started + Duration::from_millis(100),
             completed_at: SystemTime::now(),
             result: Ok(()),
+            evidence: None,
             panicked: false,
             cleanup: None,
             _custody: HeldCustody(Custody::default()),
@@ -749,6 +789,79 @@ fn display_is_compact_and_never_includes_detail_or_snapshots() {
 }
 
 #[test]
+fn operations_trace_preserves_classified_probe_failures_without_adapter_text() {
+    use std::os::unix::fs::PermissionsExt;
+    use voiceport_control::trace::TranscriptionSource;
+    use voiceport_core::{Error, RequestFailure};
+
+    let scope = tempfile::Builder::new()
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir_in("/private/tmp")
+        .unwrap();
+    let root = scope.path();
+    let journal =
+        operations::Journal::for_socket_in(&root.join("control.sock"), &root.join("diagnostics"));
+    let source = crate::plugins::Source {
+        id: "synthetic-probe-http".into(),
+        name: "Synthetic HTTP".into(),
+        plugin_id: crate::plugins::HTTP.into(),
+        plugin_version: "1".into(),
+        enabled: true,
+        config: BTreeMap::from([
+            ("endpoint".into(), "http://127.0.0.1:1/private".into()),
+            ("model".into(), "fixture-model".into()),
+        ]),
+        credential_refs: BTreeMap::new(),
+    };
+    let snapshot =
+        crate::plugin_runtime::Snapshot::configured(&crate::plugins::Store::default(), &source)
+            .unwrap();
+    let mut probe = entry(&source.id);
+    probe.source = Ok(SessionSource::Plugin(Box::new(snapshot)));
+    for (error, expected) in [
+        (
+            RequestFailure::Connect(Error::Network),
+            serde_json::json!({"source":"http_plugin","stage":"connect","reason":"connection"}),
+        ),
+        (
+            RequestFailure::Response(Error::Service(503)),
+            serde_json::json!({"source":"http_plugin","stage":"response","reason":"http","http_status":503}),
+        ),
+    ] {
+        let failure = Failure::request(TranscriptionSource::HttpPlugin, error);
+        let mut tests = SourceTests::with_executor(BUDGET, move |_, _, _, _| {
+            Err(Failure {
+                message: "PRIVATE detail".into(),
+                evidence: failure.evidence,
+                cleanup: None,
+            })
+        });
+        tests.bind_operations(journal.clone());
+        tests.start(vec![probe.clone()], String::new()).unwrap();
+        finish(&mut tests);
+        let report = journal.query(tests.trace_id().unwrap()).unwrap();
+        let event = report
+            .events
+            .iter()
+            .find(|row| matches!(row.event, operations::Event::Probe { .. }))
+            .unwrap();
+        let value = serde_json::to_value(event.event).unwrap();
+        assert_eq!(value["reason"], "probe_failed");
+        assert_eq!(value["failure"], expected);
+        assert_eq!(report.events.len(), 4);
+    }
+    let saved = std::fs::read_to_string(journal.current_path()).unwrap();
+    for private in [
+        "PRIVATE",
+        "synthetic-probe-http",
+        "fixture-model",
+        "127.0.0.1",
+    ] {
+        assert!(!saved.contains(private));
+    }
+}
+
+#[test]
 fn operations_trace_records_batch_counts_without_source_text() {
     use std::os::unix::fs::PermissionsExt;
     let scope = tempfile::Builder::new()
@@ -780,17 +893,21 @@ fn operations_trace_records_batch_counts_without_source_text() {
     assert!(report.events.iter().any(|row| matches!(
         row.event,
         operations::Event::Probe {
+            failure: None,
             route: operations::Route::MissingSource,
             outcome: Outcome::Failed,
             reason: Some(Reason::SourceMissing),
+            probe_index: Some(2),
         }
     )));
     assert!(report.events.iter().any(|row| matches!(
         row.event,
         operations::Event::Probe {
+            failure: None,
             route: operations::Route::LocalSource,
             outcome: Outcome::Completed,
             reason: None,
+            probe_index: Some(1),
         }
     )));
     let finished = report.events.last().unwrap();
@@ -911,9 +1028,11 @@ fn operations_trace_marks_worker_panic_with_fixed_reason() {
     assert!(report.events.iter().any(|row| matches!(
         row.event,
         operations::Event::Probe {
+            failure: None,
             route: operations::Route::LocalSource,
             outcome: Outcome::Failed,
             reason: Some(Reason::ThreadPanicked),
+            probe_index: Some(1),
         }
     )));
     assert!(matches!(

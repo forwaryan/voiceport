@@ -276,6 +276,12 @@ fn apply_operation_event(entry: &mut Entry, event: &OperationEvent) {
             );
             entry.reason = reason.map(|reason| reason.as_str());
         }
+        // An export without a transcript is a consequence of the failed job.
+        OperationEvent::Export {
+            batch: false,
+            outcome: OperationOutcome::Failed,
+            reason: Some(super::operations::Reason::InvalidState),
+        } if entry.failed => {}
         OperationEvent::Export {
             outcome, reason, ..
         } => {
@@ -288,6 +294,7 @@ fn apply_operation_event(entry: &mut Entry, event: &OperationEvent) {
             route,
             outcome,
             reason,
+            ..
         } => {
             entry.stage = "probed";
             entry.outcome = operation_outcome(*outcome);

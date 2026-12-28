@@ -3,6 +3,7 @@
 //! fixed codes, routes, counts, durations and IDs only; never transcript,
 //! clipboard, input field, file name, source label or device text.
 pub use super::TraceId;
+use super::TranscriptionFailure;
 use crate::Response;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -350,6 +351,8 @@ pub enum Event {
     Stage {
         stage: Stage,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        probe_index: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         route: Option<Route>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         count: Option<u32>,
@@ -364,6 +367,8 @@ pub enum Event {
         reason: Option<Reason>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         counts: Option<Counts>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        failure: Option<super::TranscriptionFailure>,
     },
     Export {
         batch: bool,
@@ -373,9 +378,13 @@ pub enum Event {
     },
     Probe {
         route: Route,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        probe_index: Option<u32>,
         outcome: Outcome,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reason: Option<Reason>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        failure: Option<TranscriptionFailure>,
     },
     Copy {
         route: CopyRoute,
@@ -553,6 +562,7 @@ impl Trace {
 
     pub fn stage(&self, stage: Stage, route: Option<Route>, count: Option<u32>) {
         self.record(Event::Stage {
+            probe_index: None,
             stage,
             route,
             count,
@@ -568,6 +578,7 @@ impl Trace {
         reason: Option<Reason>,
     ) {
         self.record(Event::Stage {
+            probe_index: None,
             stage,
             route,
             count,
@@ -587,6 +598,7 @@ impl Trace {
             stage,
             reason,
             counts,
+            failure: None,
         });
     }
 
