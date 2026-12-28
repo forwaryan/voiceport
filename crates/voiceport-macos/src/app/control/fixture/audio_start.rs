@@ -1913,6 +1913,12 @@ pub fn isolated_audio_start_regression(
     fixture.call(&["dictation", "fragment", operation], 6);
     let mut generation = 0;
     owner.with_controller(|c| generation = c.state.generation());
+    assert_ne!(generation, interrupted_generation);
+    assert_eq!(accepted["data"]["generation"], generation);
+    assert_eq!(
+        accepted["data"]["trace_id"],
+        result["data"]["capture_failure"]["attempt"]
+    );
     asr.stale_reply(interrupted_generation);
     pump();
     phase(&fixture, Phase::Transcribing);

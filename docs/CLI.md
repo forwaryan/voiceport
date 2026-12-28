@@ -66,6 +66,8 @@ After confirmed input loss, a failed CLI result can report `fragment_available:t
 
 After the user confirms this specific audio destination and requests transcription, run `dictation transcribe-fragment OPERATION --confirm TOKEN`, adding `--accept-upload` when the preview reports `requires_accept_upload:true`. Acceptance returns a new ID in `data.operation`. Use `dictation result NEW_OPERATION` to read the result when authorized or `dictation cancel NEW_OPERATION` to request cancellation of the transcription. The result reports `incomplete:true` and `delivery:"none"`. Before submission, `dictation cancel OPERATION` can discard the retained offer. Stop alone cannot submit a fragment. A new dictation invalidates the old offer. If a submission reply is lost, inspect status on the same App instance before taking further action.
 
+`dictation retry` 和 `dictation transcribe-fragment` 成功受理后，若有对应 Trace，回执中的 `data.trace_id` 沿用原录音的 ID，`data.generation` 标识这次转写的新代次。用 `dictation trace` 查询该 ID，按新代次定位 `retry_requested` 及后续事件。
+
 `voiceport dictation transcribe-fragment --help` 可离线查看命令指南。
 
 ## 来源连通性与耗时测试

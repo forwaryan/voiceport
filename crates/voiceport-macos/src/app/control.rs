@@ -175,9 +175,19 @@ impl Operation {
         self.id = uuid::Uuid::new_v4().to_string();
         self.generation = c.state.generation();
         self.result = None;
-        Response::ok(
-            json!({"operation":self.id,"state":phase(c.state.phase),"incomplete":true,"delivery":"none"}),
-        )
+        self.continuation_reply(c, true)
+    }
+
+    fn continuation_reply(&self, c: &Controller, incomplete: bool) -> Response {
+        let mut data = json!({"operation":self.id,"state":phase(c.state.phase),"delivery":"none"});
+        if incomplete {
+            data["incomplete"] = json!(true);
+        }
+        if let Some(id) = c.trace_id(self.generation) {
+            data["trace_id"] = json!(id);
+            data["generation"] = json!(self.generation);
+        }
+        Response::ok(data)
     }
 
     fn settle(&mut self, c: &Controller) {
@@ -266,7 +276,7 @@ impl Operation {
         self.id = uuid::Uuid::new_v4().to_string();
         self.generation = c.state.generation();
         self.result = None;
-        Response::ok(json!({"operation":self.id,"state":phase(c.state.phase),"delivery":"none"}))
+        self.continuation_reply(c, false)
     }
 }
 struct Completed {
@@ -1454,6 +1464,9 @@ mod operation_tests {
             let response = op.retry("failed-cli", c);
             assert!(response.error.is_none());
             assert_ne!(response.data["operation"], "failed-cli");
+            assert_eq!(response.data["trace_id"], failure.data["trace_id"]);
+            assert_eq!(response.data["generation"], c.state.generation());
+            assert_ne!(op.generation, generation);
             assert_eq!(response.data["delivery"], "none");
             assert!(op.result.is_none());
             assert_eq!(op.generation, c.state.generation());
