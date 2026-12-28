@@ -12,6 +12,7 @@ use std::{
     thread::JoinHandle,
     time::{Duration, Instant, SystemTime},
 };
+use voiceport_control::trace::TranscriptionFailure;
 use voiceport_control::trace::operations::{
     self, Counts, Event as TraceEvent, Operation, Outcome, Reason, Route, Stage, TraceId,
 };
@@ -135,6 +136,7 @@ struct Completion {
     finished: Instant,
     completed_at: SystemTime,
     result: Result<(), String>,
+    evidence: Option<TranscriptionFailure>,
     panicked: bool,
     cleanup: Option<HeldCustody>,
     _custody: HeldCustody,
@@ -318,6 +320,7 @@ impl SourceTests {
                         probe_index: Some(probe_index),
                         outcome: Outcome::Failed,
                         reason: Some(Reason::SourceMissing),
+                        failure: None,
                     });
                 }
             }
@@ -392,6 +395,7 @@ impl SourceTests {
                     probe_index: Some(queued.probe_index),
                     outcome: Outcome::Cancelled,
                     reason: Some(Reason::Cancelled),
+                    failure: None,
                 });
             }
         }
@@ -430,6 +434,7 @@ impl SourceTests {
                             probe_index: Some(queued.probe_index),
                             outcome: Outcome::Failed,
                             reason: Some(Reason::ThreadStartFailed),
+                            failure: None,
                         });
                     }
                     continue;
@@ -487,9 +492,13 @@ impl SourceTests {
                     drop(executor);
                     drop(language);
                     drop(cancel);
-                    let (result, cleanup) = match result {
-                        Ok(()) => (Ok(()), None),
-                        Err(failure) => (Err(failure.message), failure.cleanup.map(HeldCustody)),
+                    let (result, cleanup, evidence) = match result {
+                        Ok(()) => (Ok(()), None, None),
+                        Err(failure) => (
+                            Err(failure.message),
+                            failure.cleanup.map(HeldCustody),
+                            failure.evidence,
+                        ),
                     };
                     let finished = Instant::now();
                     let completion = Completion {
@@ -497,6 +506,7 @@ impl SourceTests {
                         finished,
                         completed_at: SystemTime::now(),
                         result,
+                        evidence,
                         panicked,
                         cleanup,
                         _custody: worker_custody,
@@ -521,6 +531,7 @@ impl SourceTests {
                             probe_index: Some(queued.probe_index),
                             outcome: Outcome::Failed,
                             reason: Some(Reason::ThreadStartFailed),
+                            failure: None,
                         });
                     }
                 }
@@ -701,6 +712,11 @@ impl SourceTests {
                 probe_index: Some(active.probe_index),
                 outcome,
                 reason,
+                failure: active
+                    .completion
+                    .as_ref()
+                    .and_then(|c| c.evidence)
+                    .filter(|_| reason == Some(Reason::ProbeFailed)),
             });
         }
     }

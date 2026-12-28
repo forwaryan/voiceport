@@ -162,3 +162,13 @@ fn instances_are_isolated_and_errors_are_fixed() {
     assert_eq!(Stage::CleanupPending.as_str(), "cleanup_pending");
     assert_eq!(Outcome::TimedOut.as_str(), "timed_out");
 }
+
+#[test]
+fn unclassified_probe_round_trips_without_failure_details() {
+    let old = serde_json::json!({
+        "event": "probe", "route": "plugin_http", "outcome": "failed", "reason": "probe_failed"
+    });
+    let event: Event = serde_json::from_value(old.clone()).unwrap();
+    assert!(matches!(event, Event::Probe { failure: None, .. }));
+    assert_eq!(serde_json::to_value(event).unwrap(), old);
+}
