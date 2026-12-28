@@ -225,6 +225,16 @@ impl Fixture {
         });
     }
 
+    pub(crate) fn report_stale_empty_text_once() {
+        STATE.with_borrow_mut(|slot| {
+            let state = slot.as_mut().unwrap();
+            assert_eq!(state.posts, 1);
+            assert!(!state.text.is_empty());
+            assert_eq!(state.selection.location, state.text.encode_utf16().count());
+            state.stale_text_once = Some(String::new());
+        });
+    }
+
     pub(crate) fn stale_text_once(&self, text: &str) {
         STATE.with_borrow_mut(|slot| {
             slot.as_mut().unwrap().stale_text_once = Some(text.to_owned());
