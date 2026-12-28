@@ -601,27 +601,104 @@ fn asset_redirects_allow_only_the_official_https_hosts_and_bounded_hops() {
     }
 }
 
+fn assert_reaped(pid: libc::pid_t) {
+    assert!(pid > 0);
+    // SAFETY: waitid writes to valid storage. WNOWAIT leaves any child untouched.
+    let mut info = unsafe { std::mem::zeroed::<libc::siginfo_t>() };
+    let status = unsafe {
+        libc::waitid(
+            libc::P_PID,
+            pid as libc::id_t,
+            &mut info,
+            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+        )
+    };
+    let error = io::Error::last_os_error();
+    assert_eq!(status, -1, "child {pid} was not reaped");
+    assert_eq!(error.raw_os_error(), Some(libc::ECHILD));
+}
+
+// Use the same monotonic clock on both sides of fork. The retry timestamp
+// precedes the production idle timer, which starts after spawn returns.
+fn monotonic_ns() -> io::Result<u64> {
+    let mut now = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: clock_gettime writes to a valid timespec and is async-signal-safe.
+    if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut now) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(now.tv_sec as u64 * 1_000_000_000 + now.tv_nsec as u64)
+}
+
 fn fixture_cli(
     first: &str,
     second: &str,
     idle: Duration,
     total: Duration,
-) -> (Result<Vec<u8>>, DownloadProgress) {
+) -> (Result<Vec<u8>>, DownloadProgress, bool) {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::process::CommandExt;
+
     let temp = tempfile::tempdir().unwrap();
+    let first_launch = fs::File::create(temp.path().join("first")).unwrap();
+    let retry_launch = fs::File::create(temp.path().join("retry_pid")).unwrap();
+    let retry_clock = fs::File::create(temp.path().join("retry_clock")).unwrap();
     let mut command = Command::new("/bin/sh");
+    // Record the child before spawn returns, outside the shell idle budget.
+    // SAFETY: The closure owns the descriptors and only uses async-signal-safe
+    // syscalls and stack storage between fork and exec.
+    unsafe {
+        command.pre_exec(move || {
+            let first = first_launch.as_raw_fd();
+            let offset = libc::lseek(first, 0, libc::SEEK_CUR);
+            if offset < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let fd = if offset == 0 {
+                first
+            } else {
+                let stamp = monotonic_ns()?.to_ne_bytes();
+                let written =
+                    libc::write(retry_clock.as_raw_fd(), stamp.as_ptr().cast(), stamp.len());
+                if written != stamp.len() as isize {
+                    return Err(io::Error::from_raw_os_error(libc::EIO));
+                }
+                retry_launch.as_raw_fd()
+            };
+            // Format the positive PID without allocating in the forked child.
+            let mut pid = libc::getpid();
+            let mut buf = [b'\n'; 11];
+            let mut pos = buf.len() - 1;
+            while pid > 0 {
+                pos -= 1;
+                buf[pos] = b'0' + (pid % 10) as u8;
+                pid /= 10;
+            }
+            let record = &buf[pos..];
+            let written = libc::write(fd, record.as_ptr().cast(), record.len());
+            if written != record.len() as isize {
+                return Err(io::Error::from_raw_os_error(libc::EIO));
+            }
+            Ok(())
+        });
+    }
     command
         .env_clear()
         .current_dir(temp.path())
         .arg("-c")
         .arg(format!(
             r#"
-            if test -f first; then
-                read -r pid < first
-                kill -0 "$pid" 2>/dev/null && exit 7
-                printf x >> retry
+            if test -s retry_pid; then
+                read -r pid < first || exit 6
+                if test "$pid" != "$$" && kill -0 "$pid" 2>/dev/null; then
+                    owner=$(/bin/ps -p "$pid" -o ppid=) || exit 6
+                    test "$((owner))" != "$PPID" || exit 7
+                fi
+                printf '%s\n' "$$" >> retry || exit 8
                 {second}
             else
-                printf '%s\n' $$ > first
                 {first}
             fi"#
         ));
@@ -629,9 +706,42 @@ fn fixture_cli(
     progress.set_total(Some(8));
     let start = Instant::now();
     let result = cli_archive(&mut command, 8, &progress, idle, total);
+    let finished = monotonic_ns().unwrap();
     let last = progress.snapshot();
-    let retries = fs::read(temp.path().join("retry")).unwrap_or_default();
-    assert_eq!(retries.len() + 1, usize::from(last.attempt));
+    let first_pid = fs::read_to_string(temp.path().join("first")).expect("first launch");
+    assert_reaped(first_pid.strip_suffix('\n').unwrap().parse().unwrap());
+    let retries = fs::read_to_string(temp.path().join("retry_pid")).expect("retry launches");
+    let clock = fs::read(temp.path().join("retry_clock")).expect("retry timestamp");
+    let launched = !retries.is_empty();
+    if launched {
+        let started = u64::from_ne_bytes(clock.try_into().expect("one retry timestamp"));
+        let elapsed = Duration::from_nanos(finished.checked_sub(started).unwrap());
+        if last.outcome == Some(TransferOutcome::TimedOut) && last.received == 0 {
+            assert!(elapsed >= idle, "retry timed out after {elapsed:?}");
+        }
+        assert_eq!(last.attempt, 2);
+        assert_reaped(retries.strip_suffix('\n').unwrap().parse().unwrap());
+        match fs::read_to_string(temp.path().join("retry")) {
+            Ok(marker) => assert_eq!(marker, retries),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                assert_eq!(last.received, 0);
+                match last.outcome {
+                    Some(TransferOutcome::TimedOut) => assert!(elapsed >= idle),
+                    Some(TransferOutcome::Deadline) => assert!(start.elapsed() >= total),
+                    _ => panic!("missing retry marker: {error}"),
+                }
+            }
+            Err(error) => panic!("read retry marker: {error}"),
+        }
+    } else {
+        assert!(clock.is_empty());
+        assert!(!temp.path().join("retry").try_exists().unwrap());
+        if last.attempt == 2 {
+            assert_eq!(last.outcome, Some(TransferOutcome::Deadline));
+            assert_eq!(last.received, 0);
+            assert!(start.elapsed() >= total);
+        }
+    }
     eprintln!(
         "cli {first:?} elapsed={:?} tries={} received={}/8 outcome={:?} idle={idle:?} total={total:?}",
         start.elapsed(),
@@ -639,7 +749,7 @@ fn fixture_cli(
         last.received,
         last.outcome
     );
-    (result, progress)
+    (result, progress, launched)
 }
 
 // Cumulative bytes, pipe read time and consumer time in ms. Reads with the
@@ -652,10 +762,8 @@ fn scheduled_with_progress(
     chunks: &[(u64, u64, u64)],
     progress: DownloadProgress,
 ) -> (Result<Vec<u8>>, DownloadProgress) {
-    use crate::app_update::{CommandOutput, receive_output};
-    use std::sync::{Mutex, mpsc};
-    progress.set_total(Some(8));
     let current = std::cell::Cell::new(0);
+    progress.set_total(Some(8));
     let result = cli_attempts(
         8,
         &progress,
@@ -665,39 +773,58 @@ fn scheduled_with_progress(
                 progress.received(8);
                 return Ok(b"12345678".to_vec());
             }
-            let start = Instant::now();
-            let at = |ms| start + Duration::from_millis(ms);
-            let deadline = at(900);
-            let idle = Duration::from_millis(200);
-            let (tx, rx) = mpsc::sync_channel(1);
-            let output = Mutex::new(CommandOutput {
-                snapshot: progress.snapshot(),
-                until: at(200),
-                result: None,
-            });
-            let mut batches = chunks.chunk_by(|a, b| a.2 == b.2);
-            let wait = |_| {
-                let mut state = output.lock().unwrap();
-                for &(count, read, consumed) in batches.next().unwrap() {
-                    assert!(read <= consumed);
-                    current.set(consumed);
-                    if let Err(err) = state.received(count, at(read), idle, deadline, &tx) {
-                        state.result = Some(Err(err));
-                        break;
-                    }
-                    if count == 8 {
-                        state.result = Some(Ok(b"12345678".to_vec()));
-                    }
-                }
-                rx.recv_timeout(Duration::ZERO)
-            };
-            receive_output(&output, wait, deadline, Some(&progress), || {
-                at(current.get())
-            })
-            .map(|(bytes, _)| bytes)
+            scheduled_read(&progress, Instant::now(), &current, chunks).map(|(bytes, _)| bytes)
         },
     );
     (result, progress)
+}
+
+// Both attempts use the same clock origin. With no more pipe events, advance
+// by the timeout requested by receive_output, including a shortened final wait.
+fn scheduled_read(
+    progress: &DownloadProgress,
+    start: Instant,
+    current: &std::cell::Cell<u64>,
+    chunks: &[(u64, u64, u64)],
+) -> io::Result<(Vec<u8>, Instant)> {
+    use crate::app_update::{CommandOutput, receive_output};
+    use std::sync::{Mutex, mpsc};
+    let at = |ms| start + Duration::from_millis(ms);
+    let deadline = at(900);
+    let idle = Duration::from_millis(200);
+    let (tx, rx) = mpsc::sync_channel(1);
+    let output = Mutex::new(CommandOutput {
+        snapshot: progress.snapshot(),
+        until: deadline.min(at(current.get()) + idle),
+        result: None,
+    });
+    let mut batches = chunks.chunk_by(|a, b| a.2 == b.2);
+    let wait = |timeout: Duration| {
+        let Some(batch) = batches.next() else {
+            current.set(current.get() + u64::try_from(timeout.as_millis()).unwrap());
+            return Err(mpsc::RecvTimeoutError::Timeout);
+        };
+        let mut state = output.lock().unwrap();
+        for &(count, read, consumed) in batch {
+            assert!(read <= consumed && current.get() <= consumed);
+            current.set(consumed);
+            if let Err(err) = state.received(count, at(read), idle, deadline, &tx) {
+                state.result = Some(Err(err));
+                break;
+            }
+            if count == 8 {
+                state.result = Some(Ok(b"12345678".to_vec()));
+            }
+        }
+        rx.recv_timeout(Duration::ZERO)
+    };
+    receive_output(
+        &output,
+        wait,
+        deadline,
+        Some(progress),
+        || at(current.get()),
+    )
 }
 
 #[test]
@@ -782,12 +909,13 @@ fn recovery_cli_idle_follows_progress_across_stdout_eof() {
         ),
         ("printf 12345678; exec 1>&-; exit 1", 1, CliFailure),
     ] {
-        let (result, progress) = fixture_cli(
+        let (result, progress, launched) = fixture_cli(
             first,
             "printf 12345678",
             Duration::from_millis(200),
             Duration::from_millis(900),
         );
+        assert_eq!(launched, attempts == 2);
         let last = progress.snapshot();
         assert!(!last.verifying);
         if last.attempt != attempts
@@ -803,7 +931,9 @@ fn recovery_cli_idle_follows_progress_across_stdout_eof() {
 #[test]
 fn cli_stall_reaps_the_child_and_restarts_only_once() {
     for second in ["printf 12345678", "exec /bin/sleep 4", "printf 12; exit 1"] {
-        let (result, progress) = fixture_cli("printf xx; exec /bin/sleep 4", second, IDLE, TOTAL);
+        let (result, progress, launched) =
+            fixture_cli("printf xx; exec /bin/sleep 4", second, IDLE, TOTAL);
+        assert!(launched);
         let first = progress.previous_attempt().unwrap();
         let last = progress.snapshot();
         assert_eq!(first.route, Some(DownloadRoute::GithubCli));
@@ -840,20 +970,140 @@ fn cli_does_not_retry_rejection_invalid_output_or_elapsed_deadline() {
 
 #[test]
 fn cli_retry_waits_for_complete_output_only_until_the_shared_deadline() {
-    let (result, progress) = fixture_cli(
+    // The first stall consumes at least 200 ms. The second child would exit
+    // successfully within a fresh 900 ms budget, but cannot finish in 700 ms.
+    let total = Duration::from_millis(900);
+    let start = Instant::now();
+    let (result, progress, launched) = fixture_cli(
         "printf 12; exec /bin/sleep 3",
-        "printf 12345678; exec 1>&-; exec /bin/sleep 3",
+        "printf 12345678; exec 1>&-; exec /bin/sleep .8",
         Duration::from_millis(200),
-        Duration::from_millis(900),
+        total,
     );
     assert!(result.is_err());
-    let first = progress.previous_attempt().unwrap();
-    assert_eq!(first.outcome, Some(TransferOutcome::TimedOut));
-    assert_eq!(first.received, 2);
     let last = progress.snapshot();
-    assert_eq!((last.attempt, last.received), (2, 8));
+    assert!(!last.verifying);
+    match progress.previous_attempt() {
+        None => {
+            assert!(!launched);
+            assert_eq!(last.attempt, 1);
+            assert!(matches!(last.received, 0 | 2));
+            assert_eq!(last.outcome, Some(TransferOutcome::Deadline));
+            assert!(start.elapsed() >= total);
+        }
+        Some(first) => {
+            assert_eq!(first.attempt, 1);
+            assert_eq!(first.outcome, Some(TransferOutcome::TimedOut));
+            assert!(matches!(first.received, 0 | 2));
+            assert_eq!(last.attempt, 2);
+            // A read can miss the idle cutoff or publication can miss the total
+            // deadline. A complete published body must still await exit.
+            match (launched, last.received, last.outcome) {
+                (true, 0, Some(TransferOutcome::TimedOut)) => {
+                    assert!(last.last_progress.is_none());
+                }
+                (_, 0, Some(TransferOutcome::Deadline)) => {
+                    assert!(last.last_progress.is_none());
+                    assert!(start.elapsed() >= total);
+                }
+                (true, 8, Some(TransferOutcome::Deadline)) => {
+                    assert!(last.last_progress.is_some());
+                    assert!(start.elapsed() >= total);
+                }
+                stage => panic!("unexpected retry stage: {stage:?}"),
+            }
+        }
+    }
+}
+
+#[test]
+fn cli_timeout_classified_at_the_shared_deadline_does_not_restart() {
+    let progress = DownloadProgress::default();
+    progress.set_total(Some(8));
+    let current = std::cell::Cell::new(0);
+    let result = cli_attempts(
+        8,
+        &progress,
+        || current.get() >= 900,
+        || {
+            assert_eq!(progress.snapshot().attempt, 1);
+            let result = scheduled_read(&progress, Instant::now(), &current, &[(2, 0, 0)]);
+            assert_eq!(current.get(), 200);
+            assert_eq!(result.as_ref().unwrap_err().kind(), io::ErrorKind::TimedOut);
+            // Cleanup consumed the rest of the budget before classification.
+            current.set(900);
+            result.map(|(bytes, _)| bytes)
+        },
+    );
+    assert!(result.is_err());
+    assert!(progress.previous_attempt().is_none());
+    let last = progress.snapshot();
+    assert_eq!((last.attempt, last.received), (1, 2));
     assert_eq!(last.outcome, Some(TransferOutcome::Deadline));
     assert!(!last.verifying);
+}
+
+#[test]
+fn cli_retry_uses_the_remaining_budget_at_each_boundary() {
+    use TransferOutcome::{Deadline, TimedOut};
+    for (first_read, restart, received, read, consumed, published, end, outcome) in [
+        (0, 200, 8, 250, 250, 8, 900, Deadline),
+        (0, 200, 2, 250, 250, 2, 450, TimedOut),
+        (0, 800, 2, 850, 850, 2, 900, Deadline),
+        (0, 900, 0, 900, 900, 0, 900, Deadline),
+        (0, 200, 8, 250, 900, 0, 900, Deadline),
+        (200, 200, 8, 250, 250, 8, 900, Deadline),
+        (0, 200, 8, 400, 400, 0, 400, TimedOut),
+    ] {
+        let progress = DownloadProgress::default();
+        progress.set_total(Some(8));
+        let current = std::cell::Cell::new(0);
+        let start = Instant::now();
+        let mut launches = 0;
+        let result = cli_attempts(
+            8,
+            &progress,
+            || current.get() >= 900,
+            || {
+                if progress.snapshot().attempt == 1 {
+                    launches += 1;
+                    return scheduled_read(
+                        &progress,
+                        start,
+                        &current,
+                        &[(2, first_read, first_read)],
+                    )
+                    .map(|(bytes, _)| bytes);
+                }
+                assert_eq!(progress.snapshot().attempt, 2);
+                assert_eq!(current.get(), 200);
+                // Scheduling can consume the remaining budget after begin_attempt.
+                current.set(restart);
+                if current.get() >= 900 {
+                    return Err(io::ErrorKind::TimedOut.into());
+                }
+                launches += 1;
+                let (bytes, until) =
+                    scheduled_read(&progress, start, &current, &[(received, read, consumed)])?;
+                // The complete body reached EOF, but the child never exits.
+                assert_eq!(bytes, b"12345678");
+                assert_eq!(until, start + Duration::from_millis(900));
+                current.set(u64::try_from(until.duration_since(start).as_millis()).unwrap());
+                Err(io::ErrorKind::TimedOut.into())
+            },
+        );
+        assert!(result.is_err());
+        assert_eq!(current.get(), end);
+        assert_eq!(launches, if restart == 900 { 1 } else { 2 });
+        let first = progress.previous_attempt().unwrap();
+        assert_eq!(first.attempt, 1);
+        assert_eq!(first.received, if first_read == 0 { 2 } else { 0 });
+        assert_eq!(first.outcome, Some(TimedOut));
+        let last = progress.snapshot();
+        assert_eq!((last.attempt, last.received), (2, published));
+        assert_eq!(last.outcome, Some(outcome));
+        assert!(!last.verifying);
+    }
 }
 
 #[test]
