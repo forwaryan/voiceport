@@ -53,6 +53,20 @@ impl Retention {
 }
 
 impl Deadline {
+    #[cfg(test)]
+    fn expire_after_validation(&mut self) {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let until = self.until;
+        let first = AtomicBool::new(true);
+        self.test_now = Some(Arc::new(move || {
+            if first.swap(false, Ordering::Relaxed) {
+                until - Duration::from_millis(1)
+            } else {
+                until
+            }
+        }));
+    }
+
     fn now(&self) -> Instant {
         #[cfg(test)]
         if let Some(now) = &self.test_now {
@@ -291,6 +305,21 @@ pub(crate) mod fixture {
     }
 
     impl Collision {
+        #[cfg(test)]
+        pub(crate) fn expire_after_validation(&mut self) {
+            self.controller
+                .failed_retry
+                .as_mut()
+                .unwrap()
+                .deadline
+                .expire_after_validation();
+        }
+
+        #[cfg(test)]
+        pub(crate) fn assert_job_started(&self, generation: u64) {
+            assert_eq!(self.queue.try_recv().unwrap().generation, generation);
+        }
+
         pub(crate) fn assert_no_job(&self) {
             assert!(matches!(self.queue.try_recv(), Err(TryRecvError::Empty)));
         }
@@ -654,20 +683,14 @@ mod tests {
 
     #[test]
     fn retry_expiring_between_validation_and_enqueue_never_reaches_the_worker() {
-        use std::sync::atomic::{AtomicBool, Ordering};
         let (_folder, mut rig, _, queue) = failed();
         let c = &mut rig.controller;
         let path = c.recording.as_ref().unwrap().path().to_owned();
-        let window = c.failed_retry.as_mut().unwrap();
-        let until = window.deadline.until;
-        let first = AtomicBool::new(true);
-        window.deadline.test_now = Some(Arc::new(move || {
-            if first.swap(false, Ordering::Relaxed) {
-                until - Duration::from_millis(1)
-            } else {
-                until
-            }
-        }));
+        c.failed_retry
+            .as_mut()
+            .unwrap()
+            .deadline
+            .expire_after_validation();
         c.retry();
         assert!(queue.try_recv().is_err());
         assert!(c.active.is_none() && !path.exists() && !c.has_retained_recording());

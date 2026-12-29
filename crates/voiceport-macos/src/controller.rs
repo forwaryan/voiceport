@@ -2697,10 +2697,8 @@ impl Controller {
         self.retry_retained(true, None)
     }
 
-    pub fn retry(&mut self) {
-        if self.can_retry_recording() {
-            self.retry_retained(false, None);
-        }
+    pub fn retry(&mut self) -> bool {
+        self.can_retry_recording() && self.retry_retained(false, None)
     }
 
     fn retry_retained(
@@ -7444,7 +7442,7 @@ pub(crate) mod tests {
 
     #[test]
     fn retry_snapshots_original_local_source_and_language_without_cloud_dispatch() {
-        check_control_retry(|c, _| c.retry());
+        check_control_retry(|c, _| assert!(c.retry()));
     }
     pub(crate) fn check_control_retry(retry: impl FnOnce(&mut Controller, u64)) {
         let temp = tempfile::tempdir().unwrap();
