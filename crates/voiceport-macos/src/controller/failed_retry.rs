@@ -2,10 +2,15 @@
 use super::*;
 use std::sync::Weak;
 
-pub(super) struct Retention {
+#[derive(Clone)]
+pub(crate) struct Deadline {
     until: Instant,
     #[cfg(test)]
-    test_now: Option<Box<dyn Fn() -> Instant + Send + Sync>>,
+    test_now: Option<Arc<dyn Fn() -> Instant + Send + Sync>>,
+}
+
+pub(super) struct Retention {
+    pub(super) deadline: Deadline,
     kept: bool,
     selected: Option<SessionSource>,
     original_context: Option<GuiResultContext>,
@@ -14,9 +19,11 @@ pub(super) struct Retention {
 impl Retention {
     pub(super) fn new() -> Self {
         Self {
-            until: Instant::now() + Duration::from_secs(60),
-            #[cfg(test)]
-            test_now: None,
+            deadline: Deadline {
+                until: Instant::now() + Duration::from_secs(60),
+                #[cfg(test)]
+                test_now: None,
+            },
             kept: false,
             selected: None,
             original_context: None,
@@ -40,6 +47,12 @@ impl Retention {
         }
     }
 
+    pub(super) fn expired(&self) -> bool {
+        self.deadline.expired()
+    }
+}
+
+impl Deadline {
     fn now(&self) -> Instant {
         #[cfg(test)]
         if let Some(now) = &self.test_now {
@@ -48,8 +61,19 @@ impl Retention {
         Instant::now()
     }
 
-    pub(super) fn expired(&self) -> bool {
+    fn expired(&self) -> bool {
         self.now() >= self.until
+    }
+
+    pub(crate) fn check(deadline: Option<&Self>, cancel: &CancellationToken) -> Result<(), String> {
+        let Some(deadline) = deadline else {
+            return Ok(());
+        };
+        if deadline.expired() {
+            cancel.cancel();
+            return Err("本轮录音已到期，已中止重试。".into());
+        }
+        crate::plugin_runtime::check(cancel)
     }
 }
 
@@ -110,13 +134,13 @@ impl Controller {
         let Some(window) = &mut self.failed_retry else {
             return Vec::new();
         };
-        let now = window.now();
-        if now >= window.until {
+        let now = window.deadline.now();
+        if now >= window.deadline.until {
             return Vec::new();
         }
         if !window.kept {
             window.kept = true;
-            window.until = now + Duration::from_secs(300);
+            window.deadline.until = now + Duration::from_secs(300);
         }
         self.playback.stop();
         let preferred = self.fallback.candidates(
@@ -141,7 +165,7 @@ impl Controller {
                     language: self.recorded_language.clone(),
                     id: entry.id.clone(),
                     generation,
-                    until: window.until,
+                    until: window.deadline.until,
                     recording: recording.clone(),
                 })
             })
@@ -482,7 +506,7 @@ mod tests {
         assert!(c.gui_failed_recording().is_some());
         let window = c.failed_retry.as_mut().unwrap();
         assert!(!window.kept && !window.expired());
-        window.until = Instant::now();
+        window.deadline.until = Instant::now();
         assert!(c.retry_choices(generation).is_empty());
         c.poll();
         assert!(!path.exists() && c.gui_failed_recording().is_none());
@@ -614,18 +638,131 @@ mod tests {
         let c = &mut rig.controller;
         let path = c.recording.as_ref().unwrap().path().to_owned();
         let start = Instant::now();
-        c.failed_retry.as_mut().unwrap().test_now = Some(Box::new(move || start));
+        c.failed_retry.as_mut().unwrap().deadline.test_now = Some(Arc::new(move || start));
         let first = c.retry_choices(generation).remove(0);
         assert_eq!(first.until, start + Duration::from_secs(300));
-        c.failed_retry.as_mut().unwrap().test_now =
-            Some(Box::new(move || first.until - Duration::from_millis(1)));
+        c.failed_retry.as_mut().unwrap().deadline.test_now =
+            Some(Arc::new(move || first.until - Duration::from_millis(1)));
         let reopened = c.retry_choices(generation).remove(0);
         assert_eq!(reopened.until, first.until);
         assert!(path.exists());
-        c.failed_retry.as_mut().unwrap().test_now = Some(Box::new(move || first.until));
+        c.failed_retry.as_mut().unwrap().deadline.test_now = Some(Arc::new(move || first.until));
         assert!(!c.retry_choice(reopened));
         assert!(!path.exists() && !c.has_retained_recording());
         assert!(queue.try_recv().is_err());
+    }
+
+    #[test]
+    fn retry_expiring_between_validation_and_enqueue_never_reaches_the_worker() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let (_folder, mut rig, _, queue) = failed();
+        let c = &mut rig.controller;
+        let path = c.recording.as_ref().unwrap().path().to_owned();
+        let window = c.failed_retry.as_mut().unwrap();
+        let until = window.deadline.until;
+        let first = AtomicBool::new(true);
+        window.deadline.test_now = Some(Arc::new(move || {
+            if first.swap(false, Ordering::Relaxed) {
+                until - Duration::from_millis(1)
+            } else {
+                until
+            }
+        }));
+        c.retry();
+        assert!(queue.try_recv().is_err());
+        assert!(c.active.is_none() && !path.exists() && !c.has_retained_recording());
+        assert_eq!(
+            c.gui_dictation_receipt().unwrap().transcription,
+            TranscriptionState::Cancelled
+        );
+    }
+
+    #[test]
+    fn retry_expiring_in_queue_is_cancelled_before_worker_start() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let (_folder, mut rig, generation, queue) = failed();
+        let c = &mut rig.controller;
+        let choice = c.retry_choices(generation).remove(0);
+        let until = choice.until;
+        let expired = Arc::new(AtomicBool::new(false));
+        let clock = expired.clone();
+        c.failed_retry.as_mut().unwrap().deadline.test_now = Some(Arc::new(move || {
+            if clock.load(Ordering::Relaxed) {
+                until
+            } else {
+                until - Duration::from_millis(1)
+            }
+        }));
+        assert!(c.retry_choice(choice));
+        let job = queue.try_recv().unwrap();
+        assert!(job.source.is_local() && job.text_processing.is_none());
+        let path = job.recording.as_ref().unwrap().path().to_owned();
+        let cancel = job.cancel.clone();
+        expired.store(true, Ordering::Relaxed);
+        let worker = Worker::new().unwrap();
+        worker.jobs.send(job).unwrap();
+        let completion = worker.results.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(cancel.is_cancelled() && completion.processed.is_none());
+        assert!(
+            completion
+                .result
+                .as_ref()
+                .err()
+                .unwrap()
+                .message
+                .contains("已到期")
+        );
+        assert!(path.exists());
+        c.worker = Some(worker);
+        c.deferred_completion = Some(completion);
+        c.poll();
+        assert!(c.active.is_none() && !path.exists() && !c.has_retained_recording());
+        assert_eq!(
+            c.gui_dictation_receipt().unwrap().transcription,
+            TranscriptionState::Cancelled
+        );
+    }
+
+    #[test]
+    fn retry_text_transport_respects_expiry_even_without_a_controller_poll() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        for expired in [false, true] {
+            let (_folder, mut rig, _, queue) = failed();
+            let c = &mut rig.controller;
+            let (policy, snapshot) = crate::text_processing::synthetic_policy();
+            c.text_processing = policy;
+            c.recorded_text_processing = Some(snapshot);
+            let window = c.failed_retry.as_mut().unwrap();
+            let until = window.deadline.until;
+            let crossed = Arc::new(AtomicBool::new(false));
+            let clock = crossed.clone();
+            window.deadline.test_now = Some(Arc::new(move || {
+                if clock.load(Ordering::Relaxed) {
+                    until
+                } else {
+                    until - Duration::from_millis(1)
+                }
+            }));
+            c.retry();
+            let mut job = queue.try_recv().unwrap();
+            crossed.store(expired, Ordering::Relaxed);
+            let mut calls = 0;
+            let processed = job.prepare_text("synthetic", |pending, generation, _, cancel| {
+                pending.process_with(generation, cancel, |_| async {
+                    calls += 1;
+                    Ok("processed".into())
+                })
+            });
+            assert_eq!(calls, usize::from(!expired));
+            assert_eq!(job.cancel.is_cancelled(), expired);
+            let generation = job.generation;
+            drop(job);
+            rig.finish(generation, "synthetic");
+            assert_eq!(rig.controller.transcript == "synthetic", !expired);
+            assert!(!rig.controller.has_retained_recording());
+            assert!(!rig.controller.has_recent_dictations());
+            assert_eq!(processed.unwrap().is_ok(), !expired);
+        }
     }
 
     #[test]
@@ -634,22 +771,22 @@ mod tests {
             let (_folder, mut rig, generation, queue) = scene_failure();
             let c = &mut rig.controller;
             let path = c.recording.as_ref().unwrap().path().to_owned();
-            let initial = c.failed_retry.as_ref().unwrap().until;
+            let initial = c.failed_retry.as_ref().unwrap().deadline.until;
             if keep {
                 let choice = c.retry_choices(generation).remove(0);
-                let extended = c.failed_retry.as_ref().unwrap().until;
+                let extended = c.failed_retry.as_ref().unwrap().deadline.until;
                 assert!(extended > initial);
                 assert!(c.retry_choice(choice));
                 let next = queue.try_recv().unwrap().generation;
                 fail_preview(&mut rig, next);
                 assert_eq!(
-                    rig.controller.failed_retry.as_ref().unwrap().until,
+                    rig.controller.failed_retry.as_ref().unwrap().deadline.until,
                     extended
                 );
             }
             let c = &mut rig.controller;
             let choice = keep.then(|| c.retry_choices(c.state.generation()).remove(0));
-            c.failed_retry.as_mut().unwrap().until = Instant::now();
+            c.failed_retry.as_mut().unwrap().deadline.until = Instant::now();
             if let Some(choice) = choice {
                 assert!(!c.retry_choice(choice));
             }
@@ -673,7 +810,7 @@ mod tests {
             let cancel = job.cancel.clone();
             drop(job);
             let first_read = AtomicBool::new(true);
-            c.failed_retry.as_mut().unwrap().test_now = Some(Box::new(move || {
+            c.failed_retry.as_mut().unwrap().deadline.test_now = Some(Arc::new(move || {
                 if first_read.swap(false, Ordering::Relaxed) || !crosses_deadline {
                     until - Duration::from_millis(1)
                 } else {
@@ -710,7 +847,8 @@ mod tests {
         let job = queue.try_recv().unwrap();
         let path = job.recording.as_ref().unwrap().path().to_owned();
         let next = job.generation;
-        c.failed_retry.as_mut().unwrap().test_now = Some(Box::new(move || choice_deadline));
+        c.failed_retry.as_mut().unwrap().deadline.test_now =
+            Some(Arc::new(move || choice_deadline));
         c.poll();
         assert!(job.cancel.is_cancelled() && path.exists());
         assert_eq!(c.state.phase, Phase::Stopping);

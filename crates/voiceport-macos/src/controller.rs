@@ -81,8 +81,19 @@ struct Job {
     custody: Custody,
     incomplete: bool,
     trace: Option<Trace>,
+    retry_deadline: Option<failed_retry::Deadline>,
 }
 impl Job {
+    fn check_retry_deadline(&self) -> Result<(), String> {
+        failed_retry::Deadline::check(self.retry_deadline.as_ref(), &self.cancel)
+    }
+
+    fn start(&self) -> Result<(), String> {
+        self.check_retry_deadline()?;
+        self.trace_started();
+        Ok(())
+    }
+
     fn prepare_text(
         &mut self,
         raw: &str,
@@ -140,11 +151,11 @@ impl Worker {
             .spawn(move || {
                 while let Ok(mut job) = incoming.recv() {
                     let generation = job.generation;
-                    job.trace_started();
                     let started = StageTimer::start(Instant::now);
                     // Unwind on the worker only. Controller already holds custody
                     // and its recording lease before Job can drop or send can fail.
                     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        job.start()?;
                         if job.incomplete {
                             crate::plugin_runtime::check(&job.cancel)?;
                             job.recording
@@ -187,6 +198,7 @@ impl Worker {
                                         *slot = Some((generation, text));
                                     }
                                 };
+                                job.check_retry_deadline()?;
                                 return match job.incoming.take() {
                                     Some(incoming) => crate::local_runtime::transcribe_live(
                                         model,
@@ -235,6 +247,7 @@ impl Worker {
                         let client =
                             TranscriptionClient::new_with_proxy(auth, job.proxy.as_deref())
                                 .map_err(preparation)?;
+                        job.check_retry_deadline()?;
                         let recording = job.recording.as_ref().ok_or("录音已不可用。")?;
                         runtime
                             .block_on(client.transcribe_detailed(
@@ -2751,7 +2764,7 @@ impl Controller {
         }
         self.allow_delivery = false;
         self.submit();
-        true
+        self.active.is_some()
     }
     fn submit(&mut self) {
         self.submit_input(None);
@@ -2774,13 +2787,18 @@ impl Controller {
             // Controller. No worker/channel path can become the sole custodian.
             let retained_recording = recording.clone();
             let generation = self.state.generation();
+            let retry_deadline = self
+                .failed_retry
+                .as_ref()
+                .map(|window| window.deadline.clone());
             let mut text_receipt = None;
             let text_processing =
                 if selected || self.testing || self.fragment_generation(generation) {
                     None
                 } else {
                     self.recorded_text_processing.clone().map(|snapshot| {
-                        let (pending, sender) = crate::text_processing::Pending::new(snapshot);
+                        let (pending, sender) =
+                            crate::text_processing::Pending::new(snapshot, retry_deadline.clone());
                         if incoming.is_some() {
                             text_receipt = Some(sender);
                         } else if self.state.phase == Phase::Transcribing && recording.is_some() {
@@ -2817,11 +2835,15 @@ impl Controller {
                 incoming,
                 partial: self.partial.clone(),
                 incomplete: self.fragment_generation(self.state.generation()),
+                retry_deadline,
                 trace: self
                     .current_gui_trace()
                     .filter(|trace| trace.generation() == generation)
                     .cloned(),
             };
+            if job.check_retry_deadline().is_err() {
+                return Ok(false);
+            }
             self.active = Some(ActiveJob {
                 text_receipt,
                 generation,
@@ -2851,10 +2873,14 @@ impl Controller {
                     .into());
                 }
             }
-            Ok::<(), String>(())
+            Ok::<bool, String>(true)
         })();
         match result {
-            Ok(()) => {
+            Ok(false) => {
+                self.cancel();
+                self.message = "本轮录音已到期，无法再重试。".into();
+            }
+            Ok(true) => {
                 self.message = if source.is_local() {
                     "正在载入本地模型并处理音频…"
                 } else if matches!(source, SessionSource::Plugin(_)) {

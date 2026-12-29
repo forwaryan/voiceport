@@ -1,4 +1,5 @@
 //! Independent, opt-in text processing. No audio source supplies credentials here.
+use crate::controller::failed_retry::Deadline;
 use crate::plugin_credentials::{Credentials, Secrets, TextKeychain};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -91,13 +92,24 @@ pub(crate) struct Snapshot {
 /// writer closes, so an ASR result alone never authorizes a text request.
 pub(crate) struct Pending {
     snapshot: Snapshot,
+    retry_deadline: Option<Deadline>,
     receipt: tokio::sync::oneshot::Receiver<u64>,
 }
 
 impl Pending {
-    pub(crate) fn new(snapshot: Snapshot) -> (Self, tokio::sync::oneshot::Sender<u64>) {
+    pub(crate) fn new(
+        snapshot: Snapshot,
+        retry_deadline: Option<Deadline>,
+    ) -> (Self, tokio::sync::oneshot::Sender<u64>) {
         let (sender, receipt) = tokio::sync::oneshot::channel();
-        (Self { snapshot, receipt }, sender)
+        (
+            Self {
+                snapshot,
+                receipt,
+                retry_deadline,
+            },
+            sender,
+        )
     }
 
     pub(crate) fn process(
@@ -106,8 +118,11 @@ impl Pending {
         text: &str,
         cancel: &CancellationToken,
     ) -> Result<String, String> {
+        let retry_deadline = self.retry_deadline.clone();
         self.process_with(generation, cancel, |snapshot| async move {
-            snapshot.send(text, cancel, &TextKeychain).await
+            snapshot
+                .send(text, cancel, &TextKeychain, retry_deadline.as_ref())
+                .await
         })
     }
 
@@ -121,8 +136,9 @@ impl Pending {
             .enable_all()
             .build()
             .map_err(|_| FAILED)?;
-        runtime.block_on(after_capture(self.receipt, generation, cancel, || {
-            transport(self.snapshot)
+        runtime.block_on(after_capture(self.receipt, generation, cancel, || async {
+            Deadline::check(self.retry_deadline.as_ref(), cancel)?;
+            transport(self.snapshot).await
         }))
     }
 }
@@ -175,6 +191,7 @@ impl Snapshot {
         text: &str,
         cancel: &CancellationToken,
         credentials: &impl Credentials,
+        retry_deadline: Option<&Deadline>,
     ) -> Result<String, String> {
         crate::plugin_runtime::check(cancel)?;
         if text.trim().is_empty() || text.len() > LIMIT {
@@ -196,6 +213,7 @@ impl Snapshot {
             biased;
             _ = cancel.cancelled() => Err("已取消文字整理。".into()),
             result = async {
+                Deadline::check(retry_deadline, cancel)?;
                 let mut response = client.execute(request).await.map_err(|_| FAILED)?;
                 if !response.status().is_success() { return Err(FAILED.into()); }
                 let mut bytes = Vec::new();
@@ -347,12 +365,17 @@ mod tests {
         let token = CancellationToken::new();
         assert!(
             snapshot
-                .send("样例", &token, &Fake("changed"))
+                .send("样例", &token, &Fake("changed"), None)
                 .await
                 .is_err()
         );
         token.cancel();
-        assert!(snapshot.send("样例", &token, &Fake("test")).await.is_err());
+        assert!(
+            snapshot
+                .send("样例", &token, &Fake("test"), None)
+                .await
+                .is_err()
+        );
     }
 
     #[test]
