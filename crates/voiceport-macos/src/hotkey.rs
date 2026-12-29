@@ -82,11 +82,27 @@ unsafe extern "C" {
 #[link(name = "CoreGraphics", kind = "framework")]
 unsafe extern "C" {
     fn CGEventSourceKeyState(state: i32, key: u16) -> bool;
+    fn CGEventSourceFlagsState(state: i32) -> u64;
 }
 
 pub(crate) fn key_is_down(key: u16) -> bool {
     // Combined session state includes the key state seen by the session.
     unsafe { CGEventSourceKeyState(0, key) }
+}
+
+/// Read only the configured chord. The audio tap can run ahead of Carbon
+/// dispatch, so a physical press must close admission even before delivery.
+pub(crate) fn mute_chord_down(shortcut: Shortcut) -> bool {
+    let chord = shortcut.stop_chord();
+    [0, 1].into_iter().any(|source| unsafe {
+        CGEventSourceKeyState(source, chord.key_code)
+            && CGEventSourceFlagsState(source) & chord.modifiers == chord.modifiers
+    })
+}
+
+pub(crate) fn mute_key_up(shortcut: Shortcut) -> bool {
+    let key = shortcut.key_code() as u16;
+    !key_is_down(key) && !unsafe { CGEventSourceKeyState(1, key) }
 }
 
 enum Listener {
@@ -392,6 +408,20 @@ impl GlobalHotKey {
         self.active_key_stroke(shortcut.key_code() as u16, |key| unsafe {
             CGEventSourceKeyState(1, key)
         })
+    }
+
+    /// A missing release is not evidence that the user wants to resume.
+    /// Never call active_stroke here: it synthesizes a release for hold-to-talk.
+    pub(crate) fn mute_listener_valid(&self, shortcut: Shortcut) -> bool {
+        if self.reference.is_null() || self.handler.is_null() {
+            return false;
+        }
+        let edges = self.context.edges.get();
+        if edges.active.is_some() {
+            !mute_key_up(shortcut)
+        } else {
+            !edges.wait_for_up && !mute_chord_down(shortcut)
+        }
     }
 
     pub(crate) fn reconcile_stop_space(&self, down: bool) {
