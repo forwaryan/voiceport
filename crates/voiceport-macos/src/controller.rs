@@ -7591,6 +7591,16 @@ pub(crate) mod tests {
         };
         let mut protected = Controller::new();
         begin(&mut protected);
+        // The library test runs off the AppKit thread: prepare_start calls
+        // clear(), which records MainThread. Use an inert, unbound delivery
+        // for this isolated menu protection observation after startup.
+        protected.delivery = Delivery::new();
+        assert_eq!(protected.delivery.failure_stage(), None);
+        assert!(
+            protected
+                .overlay_preview(protected.overlay_snapshot())
+                .is_some()
+        );
         protected
             .delivery
             .block_menu_delivery(crate::delivery::model::Failure::SecureInput);
