@@ -598,12 +598,7 @@ impl Page {
             });
         match plan {
             Ok(plan) => {
-                let label = plan.target.destination.label();
-                let language = voiceport_core::language::LANGUAGES
-                    .iter()
-                    .find(|(code, _)| *code == plan.target.language)
-                    .map_or("自动检测", |(_, name)| name);
-                let detail = format!("音频去向：{label} · {language}");
+                let detail = plan.target.confirmation_detail();
                 set_label(&self.destination, &detail);
                 self.destination
                     .setToolTip(Some(&NSString::from_str(&detail)));
@@ -621,7 +616,25 @@ impl Page {
         }
     }
 
+    fn destination_alert(owner: &Delegate, detail: &str) -> Retained<NSAlert> {
+        let alert = owner.workflow_alert(
+            "确认文件转写的音频去向？",
+            "请核对完整来源标识、去向和语言。",
+            &["取消", "同意发送并转写"],
+        );
+        let view = NSView::initWithFrame(NSView::alloc(owner.mtm()), rect(0., 0., 410., 160.));
+        owner.workflow_text(&view, detail, "文件转写来源和音频去向", 0., 160., false);
+        alert.setAccessoryView(Some(&view));
+        alert
+    }
+
     fn start(&self, owner: &Delegate) {
+        self.start_with_confirmation(owner, |detail| {
+            Self::destination_alert(owner, detail).runModal() == NSAlertSecondButtonReturn
+        });
+    }
+
+    fn start_with_confirmation(&self, owner: &Delegate, confirm: impl FnOnce(&str) -> bool) {
         if owner.ivars().quitting.get() || !self.start.isEnabled() {
             return;
         }
@@ -643,8 +656,40 @@ impl Page {
             self.select_source(owner);
             return;
         }
+        let Some(input) = self
+            .selection
+            .borrow()
+            .as_ref()
+            .map(|file| file.input.clone())
+        else {
+            return;
+        };
+        if plan.target.destination.requires_confirmation() {
+            let size = self.destination.bounds().size;
+            let clipped = self.destination.cell().is_none_or(|cell| {
+                cell.cellSizeForBounds(rect(0., 0., size.width, f64::MAX))
+                    .height
+                    > size.height
+            });
+            if clipped && !confirm(&plan.target.confirmation_detail()) {
+                return;
+            }
+        }
+        // A modal run loop may have refreshed the page or replaced the selected file.
+        if owner.ivars().quitting.get()
+            || !self.start.isEnabled()
+            || self.plan.borrow().as_ref() != Some(&plan)
+            || picker::selected_id(&self.source).as_deref() != Some(plan.target.source.as_str())
+            || !self
+                .selection
+                .borrow()
+                .as_ref()
+                .is_some_and(|file| file.input.same_selection(&input))
+        {
+            return;
+        }
         owner.with_controller(|controller| {
-            if !controller.busy() && self.selection.borrow().is_some() {
+            if !controller.busy() {
                 let _ = self.start_one(controller, plan, true);
             }
         });
