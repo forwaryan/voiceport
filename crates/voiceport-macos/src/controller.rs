@@ -3804,6 +3804,9 @@ impl Controller {
                 self.block_cleanup(error);
                 return;
             }
+            // A retry can expire while this poll is receiving its completion.
+            // Cancel while the active job still owns its token and recording lease.
+            self.poll_failed_retry();
             self.active = None;
             if self.state.phase == Phase::Stopping {
                 // The receiver can disconnect in an earlier poll than the recognizer failure.
