@@ -788,9 +788,11 @@ mod tests {
         std::thread::sleep(Duration::from_millis(320));
         let no_frames = capture.level();
         let mut levels = Vec::new();
+        // Replay already captured blocks while the device check is blocked.
+        // The meter depends on sample counts, not 90 real-time capture waits.
         for rms in [0.0, 0.009, 0.018, 0.045, 0.22, 0.0] {
             for _ in 0..15 {
-                backend.deliver_pcm(48_000.0, 960, rms);
+                backend.deliver_pcm_at(48_000.0, 960, rms, devices::audio_host_time());
             }
             levels.push(capture.level());
         }
