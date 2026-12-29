@@ -462,6 +462,77 @@ fn released_reservation_overrides_the_restarted_index_for_copy_and_repaste() {
 }
 
 #[test]
+fn history_filters_before_paging_and_copies_the_entire_selected_body() {
+    use search::HistorySearch;
+
+    let mut controller = Controller::new();
+    let body = format!("第一行🙂\n{}\n最后一行", "正文".repeat(4096));
+    for index in 0..25 {
+        let id = format!("history-{index}");
+        let mut metadata = metadata(&id);
+        metadata.application_bundle_id = Some(
+            if index == 0 {
+                "com.example.Other"
+            } else {
+                "com.example.Notes"
+            }
+            .into(),
+        );
+        if index == 1 {
+            metadata.delivery.submitted(false);
+        }
+        if index == 2 {
+            metadata.delivery.submitted(true);
+        }
+        let text = if index == 3 {
+            "其他文字".to_owned()
+        } else {
+            format!("{body} {index}")
+        };
+        controller.recent_dictations.entries.push_back(Entry {
+            generation: None,
+            awaiting_delivery: false,
+            clear_id: None,
+            pending_save: None,
+            metadata,
+            completion_order: None,
+            recording_ms: None,
+            recognition_ms: None,
+            text: Some(text),
+            possible_duplicate: false,
+            prior_write: None,
+            repasted: false,
+        });
+    }
+    let mut search = HistorySearch::new(&controller, " 最后一行 ");
+    let matches = search.poll().unwrap().unwrap();
+    let page = |offset, delivery| {
+        controller.history_page(
+            offset,
+            20,
+            Some(matches),
+            Some(delivery),
+            ApplicationFilter::Bundle("com.example.Notes"),
+        )
+    };
+    let (total, first) = page(0, HistoryDelivery::NotSent);
+    assert_eq!(total, 21);
+    assert_eq!(first.len(), 20);
+    assert_eq!(first[0].id, "history-4");
+    let (total, second) = page(20, HistoryDelivery::NotSent);
+    assert_eq!(total, 21);
+    assert_eq!(second.len(), 1);
+    let id = &second[0].id;
+    assert_eq!(id, "history-24");
+    let preview = controller.history_previews(&[id], 256);
+    assert!(!preview[0].as_ref().unwrap().contains("最后一行"));
+    let (_, copied, _) = controller.recent_dictation_for_copy(id).unwrap();
+    assert_eq!(copied, format!("{body} 24"));
+    assert_eq!(page(0, HistoryDelivery::Uncertain).1[0].id, "history-1");
+    assert_eq!(page(0, HistoryDelivery::Pending).1[0].id, "history-2");
+}
+
+#[test]
 fn history_previews_collapse_whitespace_and_trim_utf8_boundaries() {
     let profile = tempfile::tempdir().unwrap();
     let store = Store::for_sources(&profile.path().join("sources.json")).unwrap();
