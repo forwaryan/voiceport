@@ -162,12 +162,11 @@ impl Fixture {
     pub(crate) fn verify_guarded_draft(
         check_display: impl Fn(voiceport_control::trace::DeliveryObservation, &str),
     ) {
-        let rules = crate::dictation_dictionary::parse_rules(
-            "[整句]\n评审清单 → 检查边界、回归和证据",
-        )
-        .unwrap();
-        let pipeline = crate::dictation_output::OutputPipeline::compile(&rules, Default::default())
-            .unwrap();
+        let rules =
+            crate::dictation_dictionary::parse_rules("[整句]\n评审清单 → 检查边界、回归和证据")
+                .unwrap();
+        let pipeline =
+            crate::dictation_output::OutputPipeline::compile(&rules, Default::default()).unwrap();
         let stages = pipeline.process_final("评审清单");
         for mode in ["accepted", "refused"] {
             let endpoint = Endpoint::new(mode, true);
@@ -185,7 +184,9 @@ impl Fixture {
             );
             assert_eq!(delivery.receipt().confirmed_operations, 0);
         }
-        println!("PASS whole phrase: guarded draft bytes, accepted and refused, no Quartz fallback");
+        println!(
+            "PASS whole phrase: guarded draft bytes, accepted and refused, no Quartz fallback"
+        );
         for case in [
             "before-poll",
             "after-poll",
