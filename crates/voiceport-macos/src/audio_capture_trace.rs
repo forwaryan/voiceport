@@ -66,7 +66,6 @@ struct Progress {
     fault: Option<Fault>,
     fault_logged: bool,
     returned: Option<(Stage, Option<SystemError>)>,
-    worker_failure: Option<Stage>,
 }
 
 struct Attempt {
@@ -199,7 +198,6 @@ impl Trace {
                 fault: None,
                 fault_logged: false,
                 returned: None,
-                worker_failure: None,
             }),
         }))
     }
@@ -253,12 +251,22 @@ impl Trace {
         }
     }
 
-    pub(super) fn worker_failed(&self) {
-        let mut p = self.0.progress.lock().unwrap();
-        p.worker_failure = Some(p.stage);
+    pub(super) fn worker_failed(&self, outcome: Outcome) {
+        // The receiver may poll only after the worker has dropped its guard.
+        // Record before sending the reply, unless cancellation already released it.
+        self.record_failure(None, outcome, true);
     }
 
     pub(crate) fn failure(&self, stage: Option<Stage>, outcome: Outcome) -> Fault {
+        self.record_failure(stage, outcome, false).unwrap()
+    }
+
+    fn record_failure(
+        &self,
+        stage: Option<Stage>,
+        outcome: Outcome,
+        require_lane: bool,
+    ) -> Option<Fault> {
         let _order = self
             .0
             .journal
@@ -267,14 +275,16 @@ impl Trace {
         let snapshot = {
             let mut p = self.0.progress.lock().unwrap();
             if let Some(fault) = p.fault {
-                return fault;
+                return Some(fault);
+            }
+            if require_lane && !p.held {
+                return None;
             }
             // A timeout only describes the call still in flight. A code from
             // an earlier returned/retried call is not an explanation for it.
             let returned = p.returned.filter(|_| outcome == Outcome::Failed);
             let stage = stage
                 .or_else(|| returned.map(|(stage, _)| stage))
-                .or_else(|| p.worker_failure)
                 .unwrap_or(p.stage);
             p.fault = Some(Fault {
                 stage,
@@ -291,7 +301,7 @@ impl Trace {
         if self.log(CaptureEvent::Failure, snapshot) {
             self.0.progress.lock().unwrap().fault_logged = true;
         }
-        fault
+        Some(fault)
     }
 
     pub(crate) fn snapshot(&self) -> Snapshot {

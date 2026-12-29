@@ -283,7 +283,12 @@ impl Capture {
             if let Err(error) = worker.run(start, deadline, &worker_recording, &trace)
                 && !worker.activity.cancelled()
             {
-                trace.worker_failed();
+                let outcome = if matches!(error.as_str(), START_TIMEOUT | RECOVERY_TIMEOUT) {
+                    Outcome::Timeout
+                } else {
+                    Outcome::Failed
+                };
+                trace.worker_failed(outcome);
                 let _ = worker.replies.send(Reply::Failed(error));
             }
         })?;
@@ -782,6 +787,70 @@ mod tests {
             }
         }
         assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    #[test]
+    fn starting_failure_is_recorded_before_release_even_with_a_delayed_reader() {
+        use super::*;
+        use crate::audio::capture_trace::{Journal, Origin};
+        use std::{fs, os::unix::fs::PermissionsExt};
+
+        let folder = tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir_in("/private/tmp")
+            .unwrap();
+        let root = folder.path().canonicalize().unwrap();
+        let backend =
+            devices::fixture::Backend::new(crate::storage::Storage::at(root.join("capture")));
+        let journal = Journal::for_socket_in(&root.join("control.sock"), &root.join("diagnostics"));
+        let trace = Trace::new(7, Origin::Shortcut, Some(journal.clone()));
+        let lane = Lane {
+            fixture: Some(backend.clone()),
+            ..Lane::default()
+        };
+        let capture = Capture::begin(
+            &lane,
+            trace.clone(),
+            Start {
+                generation: 7,
+                events: mpsc::channel().0,
+                speech: false,
+                language: "en".into(),
+                preferred_uid: None,
+                local: None,
+            },
+        )
+        .unwrap();
+        assert!(matches!(
+            capture.replies.recv_timeout(WAIT).unwrap(),
+            Reply::Prepared
+        ));
+        assert!(backend.notify_default_changed());
+        capture.commit().unwrap();
+        let deadline = Instant::now() + WAIT;
+        while lane.busy() {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(matches!(
+            capture.replies.recv_timeout(WAIT).unwrap(),
+            Reply::Failed(_)
+        ));
+        let fault = trace.failure(None, Outcome::Failed);
+        assert_eq!(
+            (fault.stage, fault.outcome),
+            (Stage::Starting, Outcome::Failed)
+        );
+        let rows: Vec<serde_json::Value> = fs::read_to_string(journal.path())
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(rows[0]["event"], "failure");
+        assert_eq!(rows[0]["lane_held"], true);
+        assert_eq!(rows[1]["event"], "released");
+        assert_eq!(rows[1]["lane_held"], false);
+        assert_eq!(backend.counts(), (1, 1, 0, 1));
     }
 
     #[test]
