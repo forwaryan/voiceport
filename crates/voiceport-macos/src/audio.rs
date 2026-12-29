@@ -2224,6 +2224,113 @@ mod tests {
 
     #[cfg(debug_assertions)]
     #[test]
+    fn mute_filters_tap_before_writer_and_local_preview_across_device_recovery() {
+        use crate::hotkey::Stroke;
+        let dir = tempfile::tempdir().unwrap();
+        let storage =
+            storage::Storage::at(dir.path().canonicalize().unwrap().join(storage::NAMESPACE));
+        let backend = devices::fixture::Backend::new(storage.clone());
+        backend.set_first_input_rate(48_000);
+        backend.set_samples(960, 0.01);
+        devices::fixture::set_current(Some(backend.clone()));
+        let check = || Ok(());
+        let mut recorder = Recorder::new();
+        let activity = worker::Activity::default();
+        let mute = activity.mute.clone();
+        let (local, incoming) = crate::local_audio::channel();
+        let (events, _receiver) = std::sync::mpsc::channel();
+        recorder
+            .start_prepared(
+                PreparedCapture {
+                    input: Recorder::prepare_input(None, &check).unwrap(),
+                    started: StageTimer::start(Instant::now),
+                },
+                worker::Start {
+                    generation: 1,
+                    events,
+                    speech: false,
+                    language: String::new(),
+                    preferred_uid: None,
+                    local: Some(local),
+                },
+                activity,
+                &check,
+                || Ok(()),
+                || {
+                    storage
+                        .create_recording()
+                        .map(Arc::new)
+                        .map_err(|e| e.to_string())
+                },
+            )
+            .unwrap();
+        let sink = recorder.sink.as_ref().unwrap().clone();
+        let frames = || sink.state.lock().unwrap().frames;
+        let stroke = Stroke::fixture_stroke(1);
+        for _ in 0..5 {
+            backend.deliver_pcm(48_000., 960, 0.01);
+        }
+        assert_eq!(frames(), 4800);
+        assert_eq!(
+            incoming
+                .receiver
+                .try_iter()
+                .map(|packet| packet.samples.len())
+                .sum::<usize>(),
+            4800
+        );
+        mute.press(stroke);
+        backend.deliver_pcm(48_000., 960, 0.85);
+        assert_eq!(recorder.live_level(), None);
+        backend.set_default(2);
+        backend.disconnect(1);
+        backend.notify_engine_configuration();
+        backend.set_samples(320, 0.85);
+        assert!(matches!(
+            recorder
+                .recover_input(None, &check, || Ok(()), || false)
+                .unwrap(),
+            Recovery::Recovered
+        ));
+        backend.deliver_pcm(16_000., 320, 0.85);
+        let during = devices::audio_host_time();
+        mute.release(stroke);
+        let tap = recorder.input.as_ref().unwrap().tap().upgrade().unwrap();
+        let (format, stale) = synthetic_buffer(16_000., 1, 1600);
+        tap.consume(&stale, &format, || Some(during));
+        assert_eq!(frames(), 4800);
+        assert!(incoming.receiver.try_recv().is_err());
+        assert_eq!(recorder.live_level(), None);
+        for _ in 0..5 {
+            backend.deliver_pcm(16_000., 320, 0.01);
+        }
+        let resumed = frames();
+        assert!(resumed > 4800);
+        let preview: Vec<_> = incoming
+            .receiver
+            .try_iter()
+            .flat_map(|packet| packet.samples)
+            .collect();
+        assert_eq!(preview.len() as u64, resumed - 4800);
+        assert!(preview.iter().all(|sample| sample.abs() < 0.05));
+        mute.press(Stroke::fixture_stroke(2));
+        backend.deliver_pcm(16_000., 320, 0.85);
+        let recording = recorder.finalize_capture().unwrap();
+        assert_eq!(frames(), resumed);
+        assert!(incoming.receiver.try_recv().is_err());
+        let mut decoded = Vec::new();
+        read_pcm(recording.path(), |packet| {
+            decoded.extend(packet.samples);
+            Ok(())
+        })
+        .unwrap();
+        assert!(!decoded.is_empty());
+        assert!(decoded.iter().all(|sample| sample.abs() < 0.05));
+        devices::fixture::set_current(None);
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
     fn status_overlay_meter_starts_fresh_on_replacement_input() {
         let dir = tempfile::tempdir().unwrap();
         let storage =

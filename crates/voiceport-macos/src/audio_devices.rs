@@ -675,7 +675,7 @@ impl TapGate {
             .is_ok()
     }
 
-    fn consume(
+    pub(super) fn consume(
         &self,
         buffer: &AVAudioPCMBuffer,
         expected_format: &AVAudioFormat,

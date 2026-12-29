@@ -414,6 +414,42 @@ mod tests {
     }
 
     #[test]
+    fn mute_display_is_reversible_without_rewinding_capture_stages() {
+        use super::*;
+        use crate::audio::MuteState;
+        let mut lifecycle = Lifecycle::default();
+        let generation = lifecycle.begin().unwrap();
+        assert!(lifecycle.permissions(generation, true));
+        let mut view = Visibility::default();
+        for stage in [CaptureStage::Recording, CaptureStage::Resumed] {
+            let mut snapshot = Snapshot::project(
+                &lifecycle,
+                Some((generation, TranscriptionState::Pending)),
+                false,
+                Some(7),
+                Some(stage),
+            );
+            for (mute, shown) in [
+                (MuteState::Held, CaptureStage::Muted),
+                (MuteState::Open, stage),
+                (MuteState::Interrupted, CaptureStage::MuteInterrupted),
+            ] {
+                snapshot.mute = mute;
+                assert_eq!(view.observe(snapshot, true), snapshot.stage);
+                assert_eq!(snapshot.display_stage(), Some(Stage::Capture(shown)));
+                assert_eq!(
+                    snapshot.display_stage().unwrap().shows_level(),
+                    mute == MuteState::Open
+                );
+            }
+            assert_eq!(CaptureStage::Muted.title(), "已静音 · 松开恢复");
+            assert_eq!(CaptureStage::MuteInterrupted.title(), "已静音 · 空格结束");
+            snapshot.stage = Some(Stage::Capture(CaptureStage::Finalizing));
+            assert_eq!(snapshot.display_stage(), snapshot.stage);
+        }
+    }
+
+    #[test]
     fn real_lifecycle_projects_only_the_live_gui_attempt_and_final_queue() {
         use super::{CaptureStage, Lifecycle, Phase, Snapshot, Stage, Visibility};
         use voiceport_control::TranscriptionState::{Completed, Empty, Pending};
