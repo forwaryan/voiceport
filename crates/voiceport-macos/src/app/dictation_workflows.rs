@@ -15,6 +15,99 @@ pub(in crate::app) mod app_rules;
 
 const APPLY: &str = "应用场景";
 
+#[test]
+fn conflict_after_downgrade_survives_output_save_and_can_be_edited() {
+    use crate::dictation_dictionary::parse_rules;
+    use objc2::AnyThread;
+
+    let suite = NSString::from_str(&format!("vp.synthetic.{}", uuid::Uuid::new_v4()));
+    let defaults =
+        NSUserDefaults::initWithSuiteName(NSUserDefaults::alloc(), Some(&suite)).unwrap();
+    let original = Workflows {
+        dictionary_enabled: true,
+        rules: parse_rules("[整句]\n签名 → 谢谢\n北经 → 北京\n[整句]\n清单 → 检查边界").unwrap(),
+        ..Default::default()
+    };
+    let (legacy, phrases) = original.encode_preferences().unwrap();
+    let mut old = Workflows::load(Some(&legacy)).unwrap();
+    old.rules.extend(parse_rules("签名 → 旧版签名").unwrap());
+    old.output_rules.normalize_newlines = true;
+    let legacy = serde_json::to_string(&old).unwrap();
+    let words_key = ns_string!("dictationWorkflowsV1");
+    let phrases_key = ns_string!("dictationWholePhrasesV1");
+    unsafe {
+        defaults.setObject_forKey(Some(&NSString::from_str(&legacy)), words_key);
+        defaults.setObject_forKey(Some(&NSString::from_str(&phrases)), phrases_key);
+    }
+    let reopen = || {
+        let mut c = Controller::new();
+        load(&mut c, &defaults);
+        c
+    };
+    let save = |settings: &Workflows| {
+        for (key, value) in workflow_changes(settings).unwrap() {
+            unsafe { defaults.setObject_forKey(Some(&value), key) };
+        }
+    };
+    let mut c = reopen();
+    let mut expected = original.rules;
+    expected.push(old.rules[1].clone());
+    println!(
+        "reopen: {} rules={} enabled={}",
+        c.message,
+        c.workflows.rules.len(),
+        c.workflows.dictionary_enabled
+    );
+    c.workflows.output_rules.trim_edges = true;
+    save(&c.workflows);
+    let mut again = reopen();
+    let saved_phrases = defaults.stringForKey(phrases_key).unwrap().to_string();
+    println!(
+        "after output-only save: rules={} phrases={saved_phrases}",
+        again.workflows.rules.len()
+    );
+    defaults.removePersistentDomainForName(&suite);
+    assert!(c.message.contains("重复"));
+    assert_eq!(c.workflows.rules, expected);
+    assert_eq!(again.workflows.rules, expected);
+    assert_eq!(saved_phrases, phrases);
+    assert!(again.workflows.dictionary_enabled);
+    assert!(again.workflows.output_rules.trim_edges);
+    assert!(again.workflows.output_rules.normalize_newlines);
+    let pipeline = again
+        .workflows
+        .output_for_session(true, again.workflows.output_rules);
+    assert_eq!(pipeline.process_final(" 签名 ").final_text(), "签名");
+    assert_eq!(pipeline.process_final("签名").final_text(), "签名");
+    assert_eq!(pipeline.process_final("北经").final_text(), "北经");
+    let draft = exchange::format_editor(&again.workflows.rules);
+    assert!(exchange::parse_editor(&draft).is_err());
+    again.workflows.replace_rules(
+        exchange::parse_editor(&draft.replace("签名 → 旧版签名", "落款 → 旧版签名")).unwrap(),
+    );
+    assert!(again.workflows.recovery.is_none());
+    save(&again.workflows);
+    let repaired = reopen();
+    defaults.removePersistentDomainForName(&suite);
+    assert_eq!(repaired.workflows.rules, again.workflows.rules);
+    let pipeline = repaired
+        .workflows
+        .output_for_session(true, repaired.workflows.output_rules);
+    assert_eq!(pipeline.process_final("签名").final_text(), "谢谢");
+    assert_eq!(pipeline.process_final("落款").final_text(), "旧版签名");
+    assert_eq!(pipeline.process_final("北经").final_text(), "北京");
+    assert_eq!(pipeline.process_final("清单").final_text(), "检查边界");
+    let plan = exchange::ImportPlan::new(
+        &repaired.workflows.rules,
+        parse_rules("签名 → 新签名\n[com.example.Mail]\n签名 → 邮件签名").unwrap(),
+        DictionaryImportMode::Merge,
+    )
+    .unwrap();
+    assert_eq!(plan.skipped_duplicates, 1);
+    assert_eq!(plan.rules.len(), 5);
+    assert_eq!(plan.rules[0], repaired.workflows.rules[0]);
+}
+
 pub(super) fn workflow_changes(
     preferences: &Workflows,
 ) -> Result<[(&'static NSString, Retained<NSString>); 2], String> {
@@ -47,7 +140,13 @@ pub(super) fn load(controller: &mut Controller, defaults: &NSUserDefaults) {
         saved.as_ref().map(|value| value.to_string()).as_deref(),
         phrases.as_ref().map(|value| value.to_string()).as_deref(),
     ) {
-        Ok(preferences) => controller.workflows = preferences,
+        Ok(preferences) => {
+            if let Some(recovery) = &preferences.recovery {
+                controller.message =
+                    format!("{}词典已暂停，请在个人词典中修改后保存。", recovery.error);
+            }
+            controller.workflows = preferences;
+        }
         Err(error) => controller.message = error,
     }
 }
@@ -233,7 +332,7 @@ struct DictionaryFields {
 
 impl DictionaryFields {
     fn read(&self, mut preferences: Workflows) -> Result<Workflows, String> {
-        preferences.rules = exchange::parse_editor(&self.rules.string().to_string())?;
+        preferences.replace_rules(exchange::parse_editor(&self.rules.string().to_string())?);
         preferences.dictionary_enabled = self.enable.state() == NSControlStateValueOn;
         preferences.output_rules = OutputRules {
             trim_edges: self.trim.state() == NSControlStateValueOn,

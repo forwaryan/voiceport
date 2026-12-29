@@ -16,6 +16,16 @@ pub(crate) struct Workflows {
     pub(crate) output_rules: OutputRules,
     pub(crate) presets: Vec<Preset>,
     pub(crate) app_rules: crate::dictation_app_rules::AppRules,
+    #[serde(skip)]
+    pub(crate) recovery: Option<DictionaryRecovery>,
+}
+
+// Only a pair of independently valid preference lists can enter recovery.
+#[derive(Clone)]
+pub(crate) struct DictionaryRecovery {
+    rules: Vec<Rule>,
+    phrases: String,
+    pub(crate) error: String,
 }
 
 #[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
@@ -41,16 +51,26 @@ impl Workflows {
     // V1 readers ignore unknown fields on a rule. Keep snippets out of their
     // word list entirely, and preserve the row order for previews and export.
     pub(crate) fn encode_preferences(&self) -> Result<(String, String), String> {
-        Dictionary::compile(&self.rules)?;
         let mut legacy = self.clone();
         legacy.rules.retain(|rule| !rule.whole_phrase);
+        let encode_error = |_| "无法保存听写设置。".to_string();
+        // An unrelated setting may be saved while the original conflict is pending.
+        // Preserve the sidecar verbatim, including positions clipped on load.
+        if let Some(recovery) = &self.recovery
+            && self.rules == recovery.rules
+        {
+            return Ok((
+                serde_json::to_string(&legacy).map_err(encode_error)?,
+                recovery.phrases.clone(),
+            ));
+        }
+        Dictionary::compile(&self.rules)?;
         let phrases: Vec<_> = self
             .rules
             .iter()
             .enumerate()
             .filter(|(_, rule)| rule.whole_phrase)
             .collect();
-        let encode_error = |_| "无法保存听写设置。".to_string();
         Ok((
             serde_json::to_string(&legacy).map_err(encode_error)?,
             serde_json::to_string(&phrases).map_err(encode_error)?,
@@ -67,7 +87,8 @@ impl Workflows {
         };
         let invalid = || "无法读取整句规则。".to_string();
         let rows: Vec<(usize, Rule)> = serde_json::from_str(phrases).map_err(|_| invalid())?;
-        if settings.rules.len() + rows.len() > crate::dictation_dictionary::RULE_LIMIT {
+        let phrase_count = rows.len();
+        if phrase_count > crate::dictation_dictionary::RULE_LIMIT {
             return Err(invalid());
         }
         let mut next = 0;
@@ -81,8 +102,31 @@ impl Workflows {
             settings.rules.insert(index.min(settings.rules.len()), rule);
             next = index + 1;
         }
-        Dictionary::compile(&settings.rules)?;
+        if let Err(error) = Dictionary::compile(&settings.rules) {
+            // A downgrade can introduce a collision or exceed the combined limit.
+            // Reject malformed sidecars even when a collision masks a later error.
+            let snippets: Vec<_> = settings
+                .rules
+                .iter()
+                .filter(|r| r.whole_phrase)
+                .cloned()
+                .collect();
+            if snippets.len() != phrase_count {
+                return Err(invalid());
+            }
+            Dictionary::compile(&snippets)?;
+            settings.recovery = Some(DictionaryRecovery {
+                rules: settings.rules.clone(),
+                phrases: phrases.to_owned(),
+                error,
+            });
+        }
         Ok(settings)
+    }
+
+    pub(crate) fn replace_rules(&mut self, rules: Vec<Rule>) {
+        self.rules = rules;
+        self.recovery = None;
     }
 
     pub(crate) fn needs_application_target(&self) -> bool {
@@ -104,7 +148,7 @@ impl Workflows {
         output_rules: OutputRules,
         target: Option<&str>,
     ) -> OutputPipeline {
-        let rules = if dictionary_enabled {
+        let rules = if dictionary_enabled && self.recovery.is_none() {
             &self.rules[..]
         } else {
             &[]
@@ -297,6 +341,42 @@ mod tests {
             "请发评审清单"
         );
         assert_eq!(global.process_final("签名").final_text(), "签名");
+    }
+
+    #[test]
+    fn downgrade_recovery_requires_valid_lists_and_preserves_over_limit_rows() {
+        use super::*;
+        use crate::dictation_dictionary::{RULE_LIMIT, parse_rules};
+        let mut old = Workflows::default();
+        for index in 0..RULE_LIMIT {
+            old.rules
+                .extend(parse_rules(&format!("词{index} → 普通词")).unwrap());
+        }
+        let legacy = serde_json::to_string(&old).unwrap();
+        let phrases = r#"[[255, {"input":"短语","output":"整句","whole_phrase":true}]]"#;
+        let settings = Workflows::load_preferences(Some(&legacy), Some(phrases)).unwrap();
+        assert_eq!(settings.rules.len(), RULE_LIMIT + 1);
+        assert!(settings.recovery.as_ref().unwrap().error.contains("最多"));
+        assert_eq!(settings.encode_preferences().unwrap().1, phrases);
+        let mut edited = settings.clone();
+        edited.rules[0].output = "改动".into();
+        assert!(edited.encode_preferences().is_err());
+        let invalid = r#"[[0,{"input":"词0","output":"整句","whole_phrase":true}],[1,{"input":"短语","output":"","whole_phrase":true}]]"#;
+        assert!(Workflows::load_preferences(Some(&legacy), Some(invalid)).is_err());
+    }
+
+    #[test]
+    fn downgrade_conflict_uses_canonical_input_and_exact_group() {
+        use super::*;
+        let phrases = r#"[[0,{"input":"café","output":"整句","whole_phrase":true}]]"#;
+        let legacy = r#"{"rules":[{"input":"cafe\u0301","output":"普通词","bundle_id":"com.example.Mail"}]}"#;
+        let settings = Workflows::load_preferences(Some(legacy), Some(phrases)).unwrap();
+        assert!(settings.recovery.is_none());
+        let output = settings.output_for_target(true, Default::default(), Some("com.example.Mail"));
+        assert_eq!(output.process_final("café").final_text(), "普通词");
+        let global = r#"{"rules":[{"input":"cafe\u0301","output":"普通词"}]}"#;
+        let settings = Workflows::load_preferences(Some(global), Some(phrases)).unwrap();
+        assert!(settings.recovery.is_some());
     }
 
     #[test]
