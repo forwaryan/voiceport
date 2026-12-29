@@ -401,6 +401,7 @@ impl Backend {
                 ));
             }
             check()?;
+            capture_trace::checkpoint(|startup, ms| startup.node_ready_ms = Some(ms));
         }
         check()?;
         let binding = self.0.next_binding_status.lock().unwrap().pop_front();

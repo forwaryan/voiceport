@@ -337,6 +337,11 @@ fn operation_trace_failures(
     assert_eq!(failed["audio_capture"]["attempt"], id);
     let frame_failure = export(id);
     let rows = frame_failure["events"].as_array().unwrap();
+    let fault = rows.iter().find(|row| row["event"] == "failure").unwrap();
+    let progress = &fault["startup"];
+    assert!(progress["attached_ms"].is_u64());
+    assert!(progress["first_frame_ms"].is_null());
+    assert_eq!(fault["generation"], failed["audio_capture"]["generation"]);
     assert!(rows.iter().any(|row| row["event"] == "capture_started"));
     assert!(
         rows.iter()
@@ -641,6 +646,24 @@ pub(super) fn journal(socket: &Path) -> Vec<Value> {
                 expected.insert("app_build");
                 assert!(build.as_u64().is_some());
             }
+            if let Some(startup) = fields.get("startup") {
+                expected.insert("startup");
+                assert_eq!(record["event"], "failure");
+                assert_eq!(startup.as_object().unwrap().len(), 6);
+                assert!(matches!(
+                    startup["selection"].as_str(),
+                    Some("preferred" | "default" | "fallback")
+                ));
+                for key in [
+                    "selected_ms",
+                    "node_ready_ms",
+                    "engine_ready_ms",
+                    "attached_ms",
+                    "first_frame_ms",
+                ] {
+                    assert!(startup[key].is_u64() || startup[key].is_null());
+                }
+            }
             if let Some(error) = fields.get("system_error") {
                 expected.insert("system_error");
                 assert_eq!(error.as_object().unwrap().len(), 2);
@@ -727,12 +750,14 @@ fn quit_during_release(cli: &Path) {
     let response: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(response["data"]["trigger_retained"], false);
     let events = response["data"]["events"].as_array().unwrap();
-    assert_eq!(events.len(), 2);
-    assert_eq!(events[0]["event"], "stop_requested");
-    assert_eq!(events[0]["source"], "control");
-    assert_eq!(events[0]["attempt"], record["attempt"]);
-    assert_eq!(events[0]["generation"], record["generation"]);
-    assert_eq!(&events[1..], &records);
+    assert_eq!(events.len(), 3);
+    assert_eq!(events[0]["event"], "capture_started");
+    assert_eq!(events[1]["event"], "stop_requested");
+    assert_eq!(events[1]["source"], "control");
+    assert_eq!(events[1]["attempt"], record["attempt"]);
+    assert_eq!(events[1]["generation"], record["generation"]);
+    assert!(events[2]["startup"]["first_frame_ms"].is_u64());
+    assert_eq!(&events[2..], &records);
     let restarted_socket = Server::bind(&socket).unwrap();
     assert_eq!(journal(&socket), records);
     drop(restarted_socket);
@@ -1245,6 +1270,10 @@ pub fn isolated_audio_start_regression(
     let position = |event| rows.iter().position(|row| row["event"] == event).unwrap();
     let fault = position("failure");
     let release = position("released");
+    let progress = &rows[fault]["startup"];
+    assert_eq!(progress["selection"], failure["startup"]["selection"]);
+    assert!(progress["node_ready_ms"].is_null());
+    assert!(progress["first_frame_ms"].is_null());
     assert!(fault < release);
     assert_eq!(rows[fault], finished[0]);
     assert_eq!(rows[release], finished[1]);
@@ -1269,7 +1298,7 @@ pub fn isolated_audio_start_regression(
             Some(c.message.as_str()),
             failure["fault"]["message"].as_str()
         );
-        assert!(c.message.contains("系统尚未返回输入节点"));
+        assert!(c.message.contains("等待输入节点超时"));
         assert_eq!(
             c.overlay_snapshot().stage,
             Some(Stage::CaptureFailed(AudioStage::InputNode))
@@ -1319,6 +1348,9 @@ pub fn isolated_audio_start_regression(
         next_attempt.as_str()
     );
     owner.with_controller(|c| assert_eq!(c.state.generation(), next_generation));
+    let startup = &recording["data"]["audio_capture"]["startup"];
+    assert!(startup["first_frame_ms"].is_u64());
+    assert!(startup["attached_ms"].as_u64() <= startup["first_frame_ms"].as_u64());
     owner.cancel_action(sel!(cancel:), None);
     phase(&fixture, Phase::Idle);
     released(&fixture);
@@ -1369,7 +1401,7 @@ pub fn isolated_audio_start_regression(
     assert_eq!(race_rows[1]["lane_held"], false);
     assert!(race_rows[1]["elapsed_ms"].as_u64() >= race_rows[0]["elapsed_ms"].as_u64());
     owner.with_controller(|c| {
-        assert!(c.message.contains("系统尚未返回输入节点"));
+        assert!(c.message.contains("等待输入节点超时"));
         assert_eq!(
             c.overlay_snapshot().stage,
             Some(Stage::CaptureFailed(AudioStage::InputNode))
@@ -1628,17 +1660,23 @@ pub fn isolated_audio_start_regression(
     let trace = fixture.call(&["dictation", "trace", attempt], 0);
     assert_eq!(trace["data"]["trace_id"], attempt);
     let rows = trace["data"]["events"].as_array().unwrap();
-    assert_eq!(rows.len(), 2);
     for row in rows {
         assert_eq!(row["attempt"], attempt);
         assert_eq!(row["generation"], generation);
     }
-    assert_eq!(rows[0]["event"], "stop_requested");
-    assert_eq!(rows[0]["source"], "control");
-    assert_eq!(rows[1]["event"], "capture_sealed");
-    assert_eq!(rows[1]["outcome"], "completed");
-    assert!(rows[1]["first_frame_ms"].is_u64());
-    assert!(rows[1]["summary"]["observed_frames"].as_u64().unwrap() > 0);
+    let event = |name| rows.iter().find(|row| row["event"] == name).unwrap();
+    assert_eq!(event("stop_requested")["source"], "control");
+    let progress = event("capture_progress");
+    assert_eq!(progress["selection"], "preferred");
+    assert_eq!(
+        progress["first_frame_ms"],
+        capture["startup"]["first_frame_ms"]
+    );
+    assert!(progress["first_frame_ms"].is_u64());
+    let sealed = event("capture_sealed");
+    assert_eq!(sealed["outcome"], "completed");
+    assert!(sealed["first_frame_ms"].is_u64());
+    assert!(sealed["summary"]["observed_frames"].as_u64().unwrap() > 0);
     assert_eq!(
         fixture.call(&["dictation", "trace", &raced_attempt], 0),
         gui_trace
