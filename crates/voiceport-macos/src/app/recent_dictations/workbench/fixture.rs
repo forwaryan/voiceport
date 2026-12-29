@@ -562,7 +562,10 @@ pub(in crate::app) fn capture_pages(mtm: MainThreadMarker, output: &Path) {
         controls.position.stringValue().to_string(),
         "第 1 / 1 页  ·  共 13 条"
     );
-    assert_eq!(controls.list.frame().size.height, 290.);
+    assert_eq!(
+        controls.list.frame().size.height,
+        page.bounds().size.height - LIST_TOP_INSET - LIST_BOTTOM_INSET
+    );
     assert_eq!(controls.list_document.frame().size.height, 13. * ROW_PITCH);
     let first_title = row_title(controls, 0);
     let row_view: &NSView = &controls.rows[0];
@@ -619,8 +622,16 @@ pub(in crate::app) fn capture_pages(mtm: MainThreadMarker, output: &Path) {
     assert_eq!(controls.rows[0].state(), NSControlStateValueOn);
     set_hovered(hover_row, false);
     assert!(controls.text.string().to_string().starts_with("第 13 条"));
-    assert_eq!(controls.list.frame().size.height, 182.);
-    assert_eq!(controls.detail.frame().size.height, 66.);
+    assert_eq!(
+        controls.list.frame().size.height,
+        page.bounds().size.height
+            - LIST_TOP_INSET
+            - LIST_BOTTOM_INSET
+            - DETAIL_BODY_HEIGHT
+            - DETAIL_HEADER_HEIGHT
+            - DETAIL_GAP
+    );
+    assert_eq!(controls.detail.frame().size.height, DETAIL_BODY_HEIGHT);
     assert_eq!(controls.context.frame().size.height, 30.);
     assert!(controls.list.frame().origin.y >= controls.context.frame().max().y + 8.);
     assert_eq!(controls.context.maximumNumberOfLines(), 2);
@@ -664,6 +675,56 @@ pub(in crate::app) fn capture_pages(mtm: MainThreadMarker, output: &Path) {
     );
     controls.context.setStringValue(&original_context);
     capture_view(window, &content, &output.join("history-2.png"));
+    let shell = owner.ivars().workbench.get().unwrap();
+    let result = owner.ivars().dictation_result.get().unwrap().view();
+    let original_size = content.bounds().size;
+    let selected = page.ivars().selection.borrow().clone();
+    let body = controls.text.string().to_string();
+    let range = NSRange::new(0, 3);
+    controls.text.setSelectedRange(range);
+    for size in [
+        window.contentMinSize(),
+        NSSize::new(1080., 640.),
+        original_size,
+    ] {
+        window.setContentSize(size);
+        content.layoutSubtreeIfNeeded();
+        assert_eq!(page.frame(), shell.settings_bounds());
+        assert_eq!(result.bounds(), shell.page_bounds());
+        assert_eq!(*page.ivars().selection.borrow(), selected);
+        assert_eq!(controls.text.string().to_string(), body);
+        assert_eq!(NSText::selectedRange(&controls.text), range);
+        assert_eq!(controls.copy.title().to_string(), "复制全文");
+        assert!(controls.copy.isEnabled());
+        assert!(controls.copy.frame().min().y > controls.detail.frame().max().y);
+        assert!(controls.search.frame().max().x < controls.quick_filters[0].frame().min().x);
+        assert!(
+            controls.quick_filters[0].frame().max().x < controls.quick_filters[1].frame().min().x
+        );
+        assert!(
+            controls.quick_filters[1].frame().max().x < controls.application_filter.frame().min().x
+        );
+        if page.bounds().size.width >= SPLIT_WIDTH {
+            assert!(controls.list.frame().max().x < controls.detail.frame().min().x);
+            assert_eq!(
+                controls.list.frame().min().y,
+                controls.detail.frame().min().y
+            );
+            let copy_frame = controls.copy.frame();
+            let list_frame = controls.list.frame();
+            click(&controls.expand);
+            assert_eq!(controls.copy.frame(), copy_frame);
+            assert_eq!(controls.list.frame(), list_frame);
+            assert!(!controls.metadata.isHidden());
+            click(&controls.expand);
+            assert_eq!(controls.copy.frame(), copy_frame);
+            assert_eq!(controls.list.frame(), list_frame);
+        } else {
+            assert!(controls.list.frame().min().y > controls.copy.frame().max().y);
+            assert_eq!(controls.detail.frame().size.height, DETAIL_BODY_HEIGHT);
+        }
+    }
+    assert_eq!(row_title(controls, 0), first_title);
     std::mem::swap(
         owner.ivars().controller.borrow_mut().as_mut().unwrap(),
         &mut source.controller,
@@ -687,7 +748,15 @@ pub(in crate::app) fn capture_pages(mtm: MainThreadMarker, output: &Path) {
         new_title.starts_with("新到达的听写") && new_title.contains("未投递"),
         "{new_title:?}"
     );
-    assert_eq!(controls.list.frame().size.height, 182.);
+    assert_eq!(
+        controls.list.frame().size.height,
+        page.bounds().size.height
+            - LIST_TOP_INSET
+            - LIST_BOTTOM_INSET
+            - DETAIL_BODY_HEIGHT
+            - DETAIL_HEADER_HEIGHT
+            - DETAIL_GAP
+    );
     assert_eq!(controls.list_document.frame().size.height, 14. * ROW_PITCH);
     capture_view(window, &content, &output.join("history-4.png"));
     let clip = controls.list.contentView();
@@ -742,7 +811,10 @@ pub(in crate::app) fn capture_pages(mtm: MainThreadMarker, output: &Path) {
     capture_view(window, &content, &output.join("history-5.png"));
     click(&controls.rows[10]);
     assert!(controls.detail.isHidden() && page.ivars().selection.borrow().is_none());
-    assert_eq!(controls.list.frame().size.height, 290.);
+    assert_eq!(
+        controls.list.frame().size.height,
+        page.bounds().size.height - LIST_TOP_INSET - LIST_BOTTOM_INSET
+    );
     set_hovered(&controls.rows[10], true);
     page.scroll_list_to_top();
     assert!(
@@ -1285,7 +1357,10 @@ pub(in crate::app) fn capture_pages(mtm: MainThreadMarker, output: &Path) {
         controls.position.stringValue().to_string(),
         "第 1 / 1 页  ·  共 14 条"
     );
-    assert_eq!(controls.list.frame().size.height, 290.);
+    assert_eq!(
+        controls.list.frame().size.height,
+        page.bounds().size.height - LIST_TOP_INSET - LIST_BOTTOM_INSET
+    );
 
     {
         // Simulate a stale resolved entry (for example an app installed or
@@ -1695,6 +1770,20 @@ pub(in crate::app) fn run(mtm: MainThreadMarker, output: &Path) {
         "a".repeat(16 * 1024 + 1)
     );
     assert!(!controls.copy.isHidden());
+    let long_body = "a".repeat(16 * 1024 + 1);
+    let expected = page.ivars().selection.borrow().clone();
+    page.setFrameSize(NSSize::new(800., 480.));
+    assert_eq!(*page.ivars().selection.borrow(), expected);
+    assert!(controls.list.frame().max().x < controls.detail.frame().min().x);
+    assert!(
+        page.copy_with(&source.controller, &controls.copy, |text| text == long_body)
+            .is_some()
+    );
+    assert_eq!(controls.feedback.stringValue().to_string(), "已复制");
+    page.setFrameSize(frame.size);
+    assert!(!controls.copy.isEnabled());
+    assert_eq!(controls.feedback.stringValue().to_string(), "已复制");
+    assert_eq!(controls.text.string().to_string(), long_body);
     with_controller(&owner, &mut source, || {
         click(&controls.next);
         assert_eq!(page.ivars().page.get(), 1);
@@ -1705,13 +1794,21 @@ pub(in crate::app) fn run(mtm: MainThreadMarker, output: &Path) {
         );
         assert!(controls.previous.isEnabled() && !controls.next.isEnabled());
         assert!(controls.detail.isHidden() && controls.text.string().is_empty());
+        assert!(controls.copy.isHidden() && controls.feedback.stringValue().is_empty());
         click(&controls.rows[0]);
         assert_eq!(controls.text.string().to_string(), "第一条🙂");
+        assert!(controls.copy.isEnabled());
         click(&controls.previous);
         assert_eq!(page.ivars().page.get(), 0);
         assert_eq!(page.ivars().entries.borrow().len(), PAGE_SIZE);
         assert!(controls.detail.isHidden());
-        choose_delivery(&page, 4);
+        click(&controls.next);
+        assert_eq!(page.ivars().page.get(), 1);
+        click(&controls.rows[0]);
+        click(&controls.quick_filters[0]);
+        assert_eq!(page.ivars().page.get(), 0);
+        assert_eq!(page.ivars().entries.borrow().len(), PAGE_SIZE);
+        assert!(controls.detail.isHidden() && controls.copy.isHidden());
         controls.search.setStringValue(ns_string!("第二条"));
         apply_filter(&controls.search);
         click(&controls.rows[0]);
@@ -1850,7 +1947,14 @@ pub(in crate::app) fn run(mtm: MainThreadMarker, output: &Path) {
     assert!(controls.context.isHidden());
     with_controller(&owner, &mut source, || {
         controls.search.setStringValue(ns_string!("相同听写"));
-        choose_delivery(&page, 4);
+        apply_filter(&controls.search);
+        click(&controls.quick_filters[0]);
+        assert_eq!(
+            page.ivars().delivery_choice.get(),
+            Some(HistoryDelivery::NotSent)
+        );
+        assert!(controls.quick_filters[0].ivars().active.get());
+        assert_eq!(page.ivars().entries.borrow().len(), 2);
         for (bundle, origin) in [
             ("com.example.Notes", "合成 HTTP 来源"),
             ("com.example.Editor", "ChatGPT"),
@@ -2363,6 +2467,7 @@ pub(in crate::app) fn run(mtm: MainThreadMarker, output: &Path) {
         assert!(row_title(controls, 0).contains("无法确认是否完整写入"));
         click(&controls.quick_filters[1]);
         assert_eq!(page.ivars().delivery_choice.get(), None);
+        assert!(!controls.quick_filters[1].ivars().active.get());
         for (filter, label) in [(2, "未写入"), (3, "无法确认是否完整写入")] {
             choose_delivery(&page, filter);
             assert!(row_title(controls, 0).contains(label));

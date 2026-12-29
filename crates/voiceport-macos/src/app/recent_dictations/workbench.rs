@@ -20,14 +20,12 @@ const ROW_LABEL_X: f64 = 12.;
 const PREVIEW_BYTES: usize = 256;
 const LIST_TOP_INSET: f64 = 102.;
 const LIST_BOTTOM_INSET: f64 = 16.;
-const DETAIL_BODY_Y: f64 = 16.;
-const DETAIL_BODY_HEIGHT: f64 = 66.;
-const EXPANDED_BODY_HEIGHT: f64 = 116.;
+const SPLIT_WIDTH: f64 = 760.;
+const COLUMN_GAP: f64 = 16.;
+const DETAIL_BODY_HEIGHT: f64 = 116.;
+const EXPANDED_BODY_HEIGHT: f64 = 166.;
 const METADATA_HEIGHT: f64 = 60.;
 const DETAIL_FIELD_GAP: f64 = 4.;
-const METADATA_Y: f64 = DETAIL_BODY_Y + EXPANDED_BODY_HEIGHT + DETAIL_FIELD_GAP;
-const EXPANDED_HEADER_Y: f64 = METADATA_Y + METADATA_HEIGHT + DETAIL_FIELD_GAP;
-const DETAIL_HEADER_Y: f64 = 86.;
 const DETAIL_HEADER_HEIGHT: f64 = 30.;
 const DETAIL_GAP: f64 = 8.;
 const ALL_APPLICATIONS: &str = "所有应用";
@@ -213,12 +211,99 @@ fn application_search_matches(query: &str, title: &str, subtitle: Option<&str>) 
         || subtitle.is_some_and(|subtitle| subtitle.to_lowercase().contains(&query))
 }
 
-fn detail_header_y(expanded: bool) -> f64 {
-    if expanded {
-        EXPANDED_HEADER_Y
-    } else {
-        DETAIL_HEADER_Y
+struct HistoryLayout {
+    list: NSRect,
+    detail: NSRect,
+    metadata: NSRect,
+    context: NSRect,
+    expand: NSRect,
+    copy: NSRect,
+    feedback: NSRect,
+}
+
+impl HistoryLayout {
+    fn new(size: NSSize, top_inset: f64, selected: bool, expanded: bool) -> Self {
+        let split = size.width >= SPLIT_WIDTH;
+        let top = size.height - top_inset;
+        let bottom = LIST_BOTTOM_INSET;
+        let available = top - bottom;
+        let width = size.width - 2. * PAGE_MARGIN;
+        let list_width = if split { (width * 0.4).floor() } else { width };
+        let left = if split {
+            PAGE_MARGIN + list_width + COLUMN_GAP
+        } else {
+            PAGE_MARGIN
+        };
+        let right = size.width - PAGE_MARGIN;
+        let detail_width = right - left;
+        let info_height = if expanded {
+            METADATA_HEIGHT
+        } else if split {
+            DETAIL_HEADER_HEIGHT
+        } else {
+            0.
+        };
+        let info_space = if info_height > 0. {
+            info_height + DETAIL_FIELD_GAP
+        } else {
+            0.
+        };
+        let body_height = if split {
+            available - DETAIL_HEADER_HEIGHT - info_space
+        } else {
+            let desired = if expanded {
+                EXPANDED_BODY_HEIGHT
+            } else {
+                DETAIL_BODY_HEIGHT
+            };
+            desired.min(available - DETAIL_HEADER_HEIGHT - info_space - DETAIL_GAP - ROW_PITCH)
+        };
+        let header_y = bottom + body_height + info_space;
+        let list_y = if selected && !split {
+            header_y + DETAIL_HEADER_HEIGHT + DETAIL_GAP
+        } else {
+            bottom
+        };
+        let copy = rect(right - 90., header_y + 2., 90., 26.);
+        let expand = rect(copy.min().x - 94., header_y + 2., 90., 26.);
+        let feedback = rect(expand.min().x - 154., header_y + 6., 148., 18.);
+        let context = if split {
+            rect(
+                left,
+                header_y - info_space,
+                detail_width,
+                DETAIL_HEADER_HEIGHT,
+            )
+        } else {
+            rect(
+                left,
+                header_y,
+                feedback.min().x - left - 6.,
+                DETAIL_HEADER_HEIGHT,
+            )
+        };
+        Self {
+            list: rect(PAGE_MARGIN, list_y, list_width, top - list_y),
+            detail: rect(left, bottom, detail_width, body_height),
+            metadata: rect(
+                left,
+                bottom + body_height + DETAIL_FIELD_GAP,
+                detail_width,
+                METADATA_HEIGHT,
+            ),
+            context,
+            expand,
+            copy,
+            feedback,
+        }
     }
+}
+
+fn application_context(entry: &RecentDictationMetadata) -> String {
+    entry.application_bundle_id.as_deref().map_or_else(
+        || UNKNOWN_APPLICATION.to_owned(),
+        |id| format!("应用：{id}"),
+    )
 }
 
 fn context_text(application: &str, source: &str, font: &NSFont, width: f64) -> String {
@@ -1112,6 +1197,12 @@ fn verify_expanded_detail(mtm: MainThreadMarker) {
     println!("workbench recent dictations: expanded metadata, selection, copy guard and cleanup");
 }
 
+struct RowContent {
+    preview: String,
+    bundle: Option<String>,
+    date_and_status: String,
+}
+
 struct Controls {
     previous: Retained<NSButton>,
     next: Retained<NSButton>,
@@ -1137,6 +1228,7 @@ struct Controls {
     panel_empty: Retained<NSTextField>,
     delivery_rows: [DeliveryRow; 6],
     empty: Retained<NSTextField>,
+    detail_hint: Retained<NSTextField>,
     list: Retained<NSScrollView>,
     list_document: Retained<RowList>,
     rows: [Retained<NSButton>; PAGE_SIZE],
@@ -1166,6 +1258,7 @@ pub(in crate::app) struct Ivars {
     owner: Weak<Delegate>,
     controls: OnceCell<Controls>,
     entries: RefCell<Vec<RecentDictationMetadata>>,
+    row_contents: RefCell<Vec<RowContent>>,
     selection: RefCell<Option<String>>,
     copy_attempted: Cell<bool>,
     page: Cell<usize>,
@@ -1196,6 +1289,24 @@ define_class!(
     pub(in crate::app) struct HistoryPage;
 
     impl HistoryPage {
+        #[unsafe(method(resizeSubviewsWithOldSize:))]
+        fn resize_subviews(&self, old_size: NSSize) {
+            let _: () = unsafe { msg_send![super(self), resizeSubviewsWithOldSize: old_size] };
+            if self.ivars().controls.get().is_some() {
+                self.sync_filter_chrome();
+                self.layout_rows();
+                self.layout_panel_rows(false);
+                if let Some(index) = self.controls().rows.iter().position(|row| {
+                    !row.isHidden() && row.state() == NSControlStateValueOn
+                }) {
+                    if let Some(entry) = self.ivars().entries.borrow().get(index) {
+                        self.update_context(entry);
+                    }
+                    self.reveal_row(&self.controls().rows[index]);
+                }
+            }
+        }
+
         #[unsafe(method(viewDidHide))]
         fn view_did_hide(&self) {
             let _: () = unsafe { msg_send![super(self), viewDidHide] };
@@ -1460,6 +1571,7 @@ impl HistoryPage {
             owner: Weak::from_retained(&owner.retain()),
             controls: OnceCell::new(),
             entries: RefCell::new(Vec::new()),
+            row_contents: RefCell::new(Vec::new()),
             selection: RefCell::new(None),
             copy_attempted: Cell::new(false),
             page: Cell::new(0),
@@ -1537,10 +1649,14 @@ impl HistoryPage {
         let delivery_x = width - PAGE_MARGIN - DELIVERY_FILTER_WIDTH;
         let application_x = delivery_x - FILTER_BUTTON_GAP - APPLICATION_FILTER_WIDTH;
         let filter_font = NSFont::systemFontOfSize_weight(12., unsafe { NSFontWeightMedium });
-        let mut quick_x = application_x;
+        let quick_width = QUICK_FILTERS
+            .iter()
+            .map(|(_, _, width)| width + FILTER_BUTTON_GAP)
+            .sum::<f64>();
+        let mut quick_x = application_x - quick_width;
+        let search_width = (quick_x - SEARCH_FILTER_GAP - PAGE_MARGIN).max(80.);
         let quick_filters = std::array::from_fn(|index| {
             let (_, title, width) = QUICK_FILTERS[index];
-            quick_x -= FILTER_BUTTON_GAP + width;
             let button = PillButton::new(
                 mtm,
                 rect(quick_x, height - 91., width, FILTER_BUTTON_HEIGHT),
@@ -1548,6 +1664,9 @@ impl HistoryPage {
             );
             button.setAutoresizingMask(top | NSAutoresizingMaskOptions::ViewMinXMargin);
             button.setAccessibilityLabel(Some(&NSString::from_str(title)));
+            button.setAccessibilityIdentifier(Some(&NSString::from_str(&format!(
+                "voiceport.workbench.history.quick-{index}"
+            ))));
             unsafe {
                 button.setTarget(Some(&*page));
                 button.setAction(Some(sel!(toggleQuickDeliveryFilter:)));
@@ -1562,9 +1681,9 @@ impl HistoryPage {
             label.setAlignment(NSTextAlignment::Center);
             label.setStringValue(&NSString::from_str(title));
             page.addSubview(&button);
+            quick_x += FILTER_BUTTON_GAP + width;
             button
         });
-        let search_width = (quick_x - SEARCH_FILTER_GAP - PAGE_MARGIN).max(80.);
         let search = NSSearchField::initWithFrame(
             NSSearchField::alloc(mtm),
             rect(
@@ -1721,7 +1840,7 @@ impl HistoryPage {
         list.setHasVerticalScroller(true);
         list.setAutohidesScrollers(true);
         list.setBorderType(NSBorderType::NoBorder);
-        list.setAutoresizingMask(top | wide);
+        list.setAutoresizingMask(NSAutoresizingMaskOptions::empty());
         let list_document: Retained<RowList> = unsafe {
             msg_send![
                 RowList::alloc(mtm),
@@ -1737,7 +1856,9 @@ impl HistoryPage {
         page.addSubview(&list);
         let empty = owner.label(&page, "", rect(16., height - 130., width - 32., 24.), 13.);
         empty.setTextColor(Some(&NSColor::secondaryLabelColor()));
-        empty.setAutoresizingMask(top | wide);
+        let detail_hint = owner.caption(&page, "选择一条听写查看正文", NSRect::ZERO);
+        detail_hint.setAlignment(NSTextAlignment::Center);
+        detail_hint.setHidden(true);
         let rows = std::array::from_fn(|index| {
             let row = RowButton::new(
                 mtm,
@@ -1778,12 +1899,8 @@ impl HistoryPage {
                 &NSColor::secondaryLabelColor(),
             )
         });
-        let context = owner.caption(
-            &page,
-            "",
-            rect(16., DETAIL_HEADER_Y, width - 364., DETAIL_HEADER_HEIGHT),
-        );
-        context.setAutoresizingMask(wide | NSAutoresizingMaskOptions::ViewMaxYMargin);
+        let layout = HistoryLayout::new(frame.size, LIST_TOP_INSET, false, false);
+        let context = owner.caption(&page, "", layout.context);
         context.setMaximumNumberOfLines(2);
         context.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
         context.setUsesSingleLineMode(false);
@@ -1795,22 +1912,15 @@ impl HistoryPage {
             "展开详情",
             sel!(toggleWorkbenchDictationDetail:),
             "expand-detail",
-            rect(width - 340., 88., 90., 26.),
-        );
-        expand.setAutoresizingMask(
-            NSAutoresizingMaskOptions::ViewMinXMargin | NSAutoresizingMaskOptions::ViewMaxYMargin,
+            layout.expand,
         );
         expand.setAccessibilityExpanded(false);
         expand.setHidden(true);
-        let (detail, text) = page.detail_text(
-            owner,
-            rect(16., DETAIL_BODY_Y, width - 32., DETAIL_BODY_HEIGHT),
-            13.,
-            ns_string!("这条听写的正文"),
-        );
+        let (detail, text) =
+            page.detail_text(owner, layout.detail, 13., ns_string!("这条听写的正文"));
         let (metadata, metadata_text) = page.detail_text(
             owner,
-            rect(16., METADATA_Y, width - 32., METADATA_HEIGHT),
+            layout.metadata,
             11.,
             ns_string!("完整应用和实际来源"),
         );
@@ -1818,18 +1928,12 @@ impl HistoryPage {
             "复制全文",
             sel!(copyWorkbenchDictation:),
             "copy",
-            rect(width - 100., 88., 84., 26.),
+            layout.copy,
         );
         copy.setAccessibilityLabel(Some(ns_string!("复制全文")));
-        copy.setAutoresizingMask(
-            NSAutoresizingMaskOptions::ViewMinXMargin | NSAutoresizingMaskOptions::ViewMaxYMargin,
-        );
         copy.setHidden(true);
-        let feedback = owner.caption(&page, "", rect(width - 248., 92., 140., 18.));
+        let feedback = owner.caption(&page, "", layout.feedback);
         feedback.setAlignment(NSTextAlignment::Right);
-        feedback.setAutoresizingMask(
-            NSAutoresizingMaskOptions::ViewMinXMargin | NSAutoresizingMaskOptions::ViewMaxYMargin,
-        );
         let panel: Retained<FilterPanel> = unsafe {
             msg_send![
                 FilterPanel::alloc(mtm),
@@ -2015,6 +2119,7 @@ impl HistoryPage {
             panel_empty,
             delivery_rows,
             empty,
+            detail_hint,
             list,
             list_document,
             rows,
@@ -2129,7 +2234,7 @@ impl HistoryPage {
         let mtm = self.mtm();
         let wide = NSAutoresizingMaskOptions::ViewWidthSizable;
         let detail = NSScrollView::initWithFrame(NSScrollView::alloc(mtm), frame);
-        detail.setAutoresizingMask(wide | NSAutoresizingMaskOptions::ViewMaxYMargin);
+        detail.setAutoresizingMask(NSAutoresizingMaskOptions::empty());
         detail.setHasVerticalScroller(true);
         detail.setAutohidesScrollers(true);
         detail.setBorderType(NSBorderType::BezelBorder);
@@ -2170,60 +2275,52 @@ impl HistoryPage {
         controls.metadata.setHidden(!expanded);
         controls.expand.setTitle(title);
         controls.expand.setAccessibilityExpanded(expanded);
-        let mut body = controls.detail.frame();
-        body.size.height = if expanded {
-            EXPANDED_BODY_HEIGHT
-        } else {
-            DETAIL_BODY_HEIGHT
-        };
-        let header_y = detail_header_y(expanded);
-        if controls.detail.frame() != body {
-            controls.detail.setFrame(body);
-        }
-        for view in [
-            &*controls.context as &NSView,
-            &controls.expand,
-            &controls.copy,
-            &controls.feedback,
-        ] {
-            let mut frame = view.frame();
-            frame.origin.y = header_y + (DETAIL_HEADER_HEIGHT - frame.size.height) / 2.;
-            if view.frame() != frame {
-                view.setFrame(frame);
-            }
-        }
     }
 
     fn layout_rows(&self) {
         let controls = self.controls();
-        let bounds = self.bounds().size;
+        let size = self.bounds().size;
         let top_inset = self.list_top_inset();
-        let height = if controls.detail.isHidden() {
-            bounds.height - top_inset - LIST_BOTTOM_INSET
-        } else {
-            let header_y = detail_header_y(!controls.metadata.isHidden());
-            bounds.height - top_inset - header_y - DETAIL_HEADER_HEIGHT - DETAIL_GAP
-        };
-        let frame = rect(
-            16.,
-            bounds.height - top_inset - height,
-            bounds.width - 32.,
-            height,
-        );
-        if controls.list.frame() != frame {
-            controls.list.setFrame(frame);
-        }
-        let empty_frame = rect(
-            16.,
-            bounds.height - top_inset - 28.,
-            bounds.width - 32.,
-            24.,
-        );
-        if controls.empty.frame() != empty_frame {
-            controls.empty.setFrame(empty_frame);
+        let selected = !controls.detail.isHidden();
+        let layout = HistoryLayout::new(size, top_inset, selected, !controls.metadata.isHidden());
+        for (view, frame) in [
+            (&*controls.list as &NSView, layout.list),
+            (&controls.detail, layout.detail),
+            (&controls.metadata, layout.metadata),
+            (&controls.context, layout.context),
+            (&controls.expand, layout.expand),
+            (&controls.copy, layout.copy),
+            (&controls.feedback, layout.feedback),
+            (
+                &controls.empty,
+                rect(
+                    PAGE_MARGIN,
+                    layout.list.max().y - 28.,
+                    layout.list.size.width,
+                    24.,
+                ),
+            ),
+            (
+                &controls.detail_hint,
+                rect(
+                    layout.detail.min().x,
+                    layout.list.max().y - 28.,
+                    layout.detail.size.width,
+                    24.,
+                ),
+            ),
+        ] {
+            if view.frame() != frame {
+                view.setFrame(frame);
+            }
         }
         let count = controls.rows.iter().filter(|row| !row.isHidden()).count();
+        controls
+            .detail_hint
+            .setHidden(size.width < SPLIT_WIDTH || selected || count == 0);
+        let height = layout.list.size.height;
         let width = controls.list.contentSize().width;
+        let resized = controls.list_document.frame().size.width != width;
         let document = rect(0., 0., width, (count as f64 * ROW_PITCH).max(height));
         if controls.list_document.frame() != document {
             controls.list_document.setFrame(document);
@@ -2234,6 +2331,9 @@ impl HistoryPage {
                 row.setFrame(frame);
             }
         }
+        if resized {
+            self.render_row_labels();
+        }
         let max_y = (document.size.height - height).max(0.);
         let clip = controls.list.contentView();
         let origin = clip.bounds().origin;
@@ -2242,6 +2342,46 @@ impl HistoryPage {
             controls.list.reflectScrolledClipView(&clip);
         }
         self.sync_scroll_hover();
+    }
+
+    fn render_row_labels(&self) {
+        let controls = self.controls();
+        let cache = self.ivars().application_cache.borrow();
+        let contents = self.ivars().row_contents.borrow();
+        let font = NSFont::systemFontOfSize(13.);
+        let meta_font = NSFont::systemFontOfSize(11.);
+        for (index, content) in contents.iter().enumerate() {
+            let row = &controls.rows[index];
+            let width = row.bounds().size.width - ROW_TEXT_INSET;
+            let preview = fit_preview(&content.preview, &font, width);
+            let bundle = content.bundle.as_deref();
+            let title = bundle
+                .and_then(|id| cache.get(id))
+                .map(|app| app.title.clone())
+                .unwrap_or_else(|| fallback_application_title(bundle));
+            let title_width = width - text_width(&content.date_and_status, &meta_font);
+            let fitted = fit_preview(&title, &meta_font, title_width);
+            set_label_text(&controls.row_previews[index], &preview);
+            set_label_text(
+                &controls.row_metas[index],
+                &format!("{fitted}{}", content.date_and_status),
+            );
+            let label = format!("{}，{title}{}", content.preview, content.date_and_status);
+            row.setAccessibilityLabel(Some(&NSString::from_str(&label)));
+        }
+    }
+
+    fn update_context(&self, entry: &RecentDictationMetadata) {
+        let controls = self.controls();
+        let application = application_context(entry);
+        let source = entry.source.as_deref().unwrap_or("来源未知");
+        let context = context_text(
+            &application,
+            source,
+            &NSFont::systemFontOfSize(11.),
+            controls.context.bounds().size.width,
+        );
+        set_label_text(&controls.context, &context);
     }
 
     fn scroll_list_to_top(&self) {
@@ -3464,37 +3604,29 @@ impl HistoryPage {
                 .map(|summary| summary.id.as_str())
                 .collect();
             let previews = c.history_previews(&ids, PREVIEW_BYTES);
+            let mut contents = iv.row_contents.borrow_mut();
+            contents.clear();
             for (index, row) in controls.rows.iter().enumerate() {
-                let summary = summaries.get(index);
-                if summary != entries.get(index) {
-                    if let Some(summary) = summary {
-                        let (date, status) = row_presentation(summary);
-                        let summary_text = preview_text(
+                if let Some(summary) = summaries.get(index) {
+                    let (date, status) = row_presentation(summary);
+                    contents.push(RowContent {
+                        preview: preview_text(
                             summary,
                             previews.get(index).and_then(|preview| preview.as_deref()),
-                        );
-                        let width = row.bounds().size.width - ROW_TEXT_INSET;
-                        let preview =
-                            fit_preview(&summary_text, &NSFont::systemFontOfSize(13.), width);
-                        let application = summary.application_bundle_id.as_deref();
-                        let cache = iv.application_cache.borrow();
-                        let title = application
-                            .and_then(|id| cache.get(id))
-                            .map(|app| app.title.clone())
-                            .unwrap_or_else(|| fallback_application_title(application));
-                        let meta = format!("{title} · {date} · {status}");
-                        controls.row_previews[index].setStringValue(&NSString::from_str(&preview));
-                        controls.row_metas[index].setStringValue(&NSString::from_str(&meta));
-                        let label = format!("{summary_text}，{meta}");
-                        row.setAccessibilityLabel(Some(&NSString::from_str(&label)));
-                    } else {
-                        controls.row_previews[index].setStringValue(ns_string!(""));
-                        controls.row_metas[index].setStringValue(ns_string!(""));
-                        row.setAccessibilityLabel(None);
-                    }
+                        ),
+                        bundle: summary.application_bundle_id.clone(),
+                        date_and_status: format!(" · {date} · {status}"),
+                    });
+                    row.setHidden(false);
+                } else {
+                    controls.row_previews[index].setStringValue(ns_string!(""));
+                    controls.row_metas[index].setStringValue(ns_string!(""));
+                    row.setAccessibilityLabel(None);
+                    row.setHidden(true);
                 }
-                row.setHidden(summary.is_none());
             }
+            drop(contents);
+            self.render_row_labels();
             if let Some(id) = focused_id {
                 if let Some(index) = summaries.iter().position(|summary| &summary.id == id) {
                     self.focus(&controls.rows[index]);
@@ -3550,12 +3682,11 @@ impl HistoryPage {
         // A receipt-only update leaves the visible text, selection and copy feedback intact.
         if controls.detail.isHidden() {
             let entry = &entries[index];
-            let application = entry.application_bundle_id.as_deref().map_or_else(
-                || UNKNOWN_APPLICATION.to_owned(),
-                |id| format!("应用：{id}"),
+            let mut full_context = format!(
+                "{}\n实际来源：{}",
+                application_context(entry),
+                entry.source.as_deref().unwrap_or("来源未知")
             );
-            let source = entry.source.as_deref().unwrap_or("来源未知");
-            let mut full_context = format!("{application}\n实际来源：{source}");
             let attempt = &entry.attempt;
             if let Some(version) = &attempt.app_version {
                 full_context.push_str(&format!("\nVoicePort {}", version.as_str()));
@@ -3569,16 +3700,9 @@ impl HistoryPage {
             if let Some((session, generation)) = attempt.session.zip(attempt.generation) {
                 full_context.push_str(&format!("\n会话 {session} · 尝试 {generation}"));
             }
-            let width = controls.context.bounds().size.width;
-            let context = NSString::from_str(&context_text(
-                &application,
-                source,
-                &NSFont::systemFontOfSize(11.),
-                width,
-            ));
-            controls.context.setStringValue(&context);
             let full_context = NSString::from_str(&full_context);
             controls.context.setToolTip(Some(&full_context));
+            self.update_context(entry);
             controls.metadata_text.setString(&full_context);
             controls.context.setHidden(false);
             controls.expand.setHidden(false);
@@ -3658,6 +3782,7 @@ impl HistoryPage {
             .collect();
         self.ivars().application_cache.borrow_mut().clear();
         self.refresh_applications(total, &applications);
+        self.render_row_labels();
         self.sync_filter_chrome();
     }
 
@@ -3793,6 +3918,7 @@ impl HistoryPage {
         let controls = self.controls();
         self.ivars().clear_feedback.borrow_mut().take();
         self.ivars().entries.borrow_mut().clear();
+        self.ivars().row_contents.borrow_mut().clear();
         for (index, row) in controls.rows.iter().enumerate() {
             controls.row_previews[index].setStringValue(ns_string!(""));
             controls.row_metas[index].setStringValue(ns_string!(""));
@@ -3802,6 +3928,9 @@ impl HistoryPage {
         self.clear_row_hover();
         controls.more.setEnabled(false);
         controls.clear.setEnabled(false);
+        for button in &controls.quick_filters {
+            button.setEnabled(false);
+        }
         controls.previous.setEnabled(false);
         controls.next.setEnabled(false);
         controls.position.setStringValue(ns_string!(""));
@@ -4067,10 +4196,37 @@ mod tests {
     }
 
     #[test]
-    fn expanded_detail_leaves_a_visible_row_with_filters_at_minimum_height() {
-        let available = 408. - FILTERED_LIST_TOP_INSET - DETAIL_GAP - DETAIL_HEADER_HEIGHT;
-        assert!(available - detail_header_y(true) >= ROW_PITCH);
-        assert_eq!(detail_header_y(false), 86.);
+    fn narrow_detail_leaves_a_visible_row_with_filters_at_minimum_height() {
+        let size = NSSize::new(516., 408.);
+        let compact = HistoryLayout::new(size, FILTERED_LIST_TOP_INSET, true, false);
+        let expanded = HistoryLayout::new(size, FILTERED_LIST_TOP_INSET, true, true);
+        assert_eq!(compact.detail.size.height, DETAIL_BODY_HEIGHT);
+        assert!(expanded.detail.size.height > compact.detail.size.height);
+        assert!(expanded.list.size.height >= ROW_PITCH);
+        assert!(expanded.list.min().y >= expanded.copy.max().y + DETAIL_GAP);
+        assert!(expanded.metadata.min().y > expanded.detail.max().y);
+        assert!(expanded.context.max().x < expanded.feedback.min().x);
+    }
+
+    #[test]
+    fn split_keeps_list_and_copy_fixed_when_detail_opens_or_expands() {
+        for top in [LIST_TOP_INSET, FILTERED_LIST_TOP_INSET] {
+            let size = NSSize::new(SPLIT_WIDTH, 408.);
+            let empty = HistoryLayout::new(size, top, false, false);
+            let selected = HistoryLayout::new(size, top, true, false);
+            let expanded = HistoryLayout::new(size, top, true, true);
+            assert_eq!(empty.list, selected.list);
+            assert_eq!(selected.list, expanded.list);
+            assert_eq!(selected.copy, expanded.copy);
+            assert_eq!(selected.copy.max().x, size.width - PAGE_MARGIN);
+            assert!(selected.list.max().x < selected.detail.min().x);
+            assert!(selected.context.min().y > selected.detail.max().y);
+            assert!(selected.context.max().y <= selected.copy.min().y);
+            assert!(expanded.metadata.min().y > expanded.detail.max().y);
+            assert!(expanded.metadata.max().y <= expanded.copy.min().y);
+            assert!(expanded.feedback.min().x >= expanded.detail.min().x);
+            assert!(expanded.detail.size.height > DETAIL_BODY_HEIGHT);
+        }
     }
 
     #[test]

@@ -426,7 +426,7 @@ impl Workbench {
                 .all(|key| !std::ptr::eq(*key, view) && key.isDescendantOf(view)),
             "key views must belong to the page"
         );
-        if page == Page::Settings {
+        if matches!(page, Page::Settings | Page::History) {
             view.setFrame(self.settings_bounds());
             view.setAutoresizingMask(
                 NSAutoresizingMaskOptions::ViewWidthSizable
