@@ -514,6 +514,8 @@ struct CaptureStop {
     control_trace: Option<Trace>,
 }
 
+const TEXT_PROCESSING_LABEL: &str = " · 正文按规则发往 OpenAI";
+
 pub struct Controller {
     pub(crate) acceptance: Option<&'static crate::acceptance::Preferences>,
     pub state: Lifecycle,
@@ -2293,7 +2295,7 @@ impl Controller {
             if self.recorded_text_processing.is_some()
                 && let Some(source) = self.gui_result_context.source.as_mut()
             {
-                source.push_str(" · 正文发往 OpenAI");
+                source.push_str(TEXT_PROCESSING_LABEL);
             }
             output
         } else {
@@ -3293,7 +3295,30 @@ impl Controller {
             self.raw_transcript = None;
             return;
         }
-        let corrected = self.recorded_output.process(body).into_final();
+        let stages = self
+            .recorded_output
+            .process_completion(&text, processed.as_deref());
+        if stages.expanded
+            && let Some(source) = &mut self.gui_result_context.source
+        {
+            // Replace only our own suffix, preserving the audio destination, title
+            // and the no-history marker added after the initial announcement.
+            let suffix = if self.gui_result_context.without_history {
+                " · 本轮不留历史"
+            } else {
+                ""
+            };
+            if self.recorded_text_processing.is_some()
+                && let Some(base) = source
+                    .strip_suffix(suffix)
+                    .and_then(|s| s.strip_suffix(TEXT_PROCESSING_LABEL))
+            {
+                *source = format!("{base} · 整句在本机展开{suffix}");
+            } else {
+                source.push_str(" · 整句在本机展开");
+            }
+        }
+        let corrected = stages.into_final();
         if corrected == text {
             self.transcript = text;
             self.raw_transcript = None;

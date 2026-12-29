@@ -15,6 +15,22 @@ pub(in crate::app) mod app_rules;
 
 const APPLY: &str = "应用场景";
 
+pub(super) fn workflow_changes(
+    preferences: &Workflows,
+) -> Result<[(&'static NSString, Retained<NSString>); 2], String> {
+    let (encoded, phrases) = preferences.encode_preferences()?;
+    Ok([
+        (
+            ns_string!("dictationWorkflowsV1"),
+            NSString::from_str(&encoded),
+        ),
+        (
+            ns_string!("dictationWholePhrasesV1"),
+            NSString::from_str(&phrases),
+        ),
+    ])
+}
+
 pub(super) fn load(controller: &mut Controller, defaults: &NSUserDefaults) {
     let key = ns_string!("dictationTextProcessingV1");
     let saved = defaults.stringForKey(key);
@@ -26,7 +42,11 @@ pub(super) fn load(controller: &mut Controller, defaults: &NSUserDefaults) {
         )
     };
     let saved = defaults.stringForKey(ns_string!("dictationWorkflowsV1"));
-    match Workflows::load(saved.as_ref().map(|value| value.to_string()).as_deref()) {
+    let phrases = defaults.stringForKey(ns_string!("dictationWholePhrasesV1"));
+    match Workflows::load_preferences(
+        saved.as_ref().map(|value| value.to_string()).as_deref(),
+        phrases.as_ref().map(|value| value.to_string()).as_deref(),
+    ) {
         Ok(preferences) => controller.workflows = preferences,
         Err(error) => controller.message = error,
     }
@@ -249,7 +269,7 @@ define_class!(
             let text = fields.rules.string();
             let draft = text.to_string();
             if exchange::is_csv_editor(&draft) {
-                fields.result.setString(ns_string!("CSV 草稿请在 bundle_id 列填写预览应用的 ID。两列格式需先添加第三列。"));
+                fields.result.setString(ns_string!("CSV 草稿请在 bundle_id 列填写预览应用的 ID。两列格式需先添加第三列。整句规则请在 match 列填 whole_phrase，普通词条填 word。"));
                 return;
             }
             let separator = if draft.is_empty() || draft.ends_with('\n') { "" } else { "\n" };
@@ -383,7 +403,7 @@ impl Delegate {
                 Policy::Invalid => "设置无效，请重新选择",
                 _ => "仅本机规则",
             };
-            let detail = format!("当前：{mode}。转写来源单独选择。\n\n启用后，每次普通听写（含本机转写）会先按设置去掉原文末尾的一个结束词。正文非空时，将全部正文和整理指令发送到 OpenAI 的 {ENDPOINT}，使用 {MODEL}，可能产生费用。整理后再应用本机词典、首尾修剪和换行规则。整理失败时保留原文，停止自动输入。听写结果页选模型重试时仅显示识别原文。\n\n选择仅本机规则后停止发送文字，保留已存密钥。音频仍按转写来源处理。");
+            let detail = format!("当前：{mode}。转写来源单独选择。\n\n启用后，每次普通听写（含本机转写）会先按设置去掉原文末尾的一个结束词。整句口令命中时在本机直接展开。其他非空正文连同整理指令发送到 OpenAI 的 {ENDPOINT}，使用 {MODEL}，可能产生费用。整理后再应用本机词典、首尾修剪和换行规则。整理失败时保留原文，停止自动输入。听写结果页选模型重试时仅显示识别原文。\n\n选择仅本机规则后停止发送文字，保留已存密钥。音频仍按转写来源处理。");
             let alert = self.workflow_alert("文字处理", &detail, &["仅本机规则", "同意发送并启用 OpenAI", "取消"]);
             let key = NSSecureTextField::initWithFrame(NSSecureTextField::alloc(self.mtm()), rect(0., 0., 410., 24.));
             let hint = if current.reference().is_some() { "留空使用已存的文字密钥，输入新密钥可替换" } else { "输入 OpenAI API 密钥，保存在钥匙串" };
@@ -609,7 +629,7 @@ impl Delegate {
         let (view, preview, _run_preview) = self.dictionary_editor(&preferences);
         let alert = self.workflow_alert(
             "个人词典与输出",
-            "每行一条，例 北经 → 北京。添加应用组后，在 [Bundle ID] 下输入该应用的词条。另起一行写 [全局] 可恢复全局。相同原词优先使用应用词条。使用 CSV 时在 bundle_id 列填写应用 ID。",
+            "每行一条，例 北经 → 北京。要整句展开，请单独写一行 [整句]，下一行写 评审清单 → 检查边界、回归和证据。仅完整正文匹配才展开，标点也须一致。应用组内的同名规则优先，另起一行写 [全局] 可恢复全局。",
             &["保存并应用", "导入到草稿…", "导出已保存…", "取消"],
         );
         alert.setAccessoryView(Some(&view));
@@ -1024,17 +1044,15 @@ impl Delegate {
     ) -> Result<(), String> {
         preferences.apply_preset_output(preset);
         let save = || -> Result<(), String> {
-            let encoded = serde_json::to_string(&preferences).map_err(|_| "无法保存听写设置。")?;
+            let [words, phrases] = workflow_changes(&preferences)?;
             let changes = [
                 (
                     ns_string!("transcriptionSource"),
                     NSString::from_str(&preset.source_id),
                 ),
                 (ns_string!("language"), NSString::from_str(&preset.language)),
-                (
-                    ns_string!("dictationWorkflowsV1"),
-                    NSString::from_str(&encoded),
-                ),
+                words,
+                phrases,
             ];
             // Last fallible source check, after preparation and before **any** write.
             if &preset.source(&c.catalog)? != confirmed {
@@ -1107,13 +1125,9 @@ impl Delegate {
         c: &mut Controller,
         preferences: Workflows,
     ) -> Result<(), String> {
-        let encoded = serde_json::to_string(&preferences).map_err(|_| "无法保存听写设置。")?;
         let defaults = self.workflow_defaults();
-        unsafe {
-            defaults.setObject_forKey(
-                Some(&NSString::from_str(&encoded)),
-                ns_string!("dictationWorkflowsV1"),
-            );
+        for (key, value) in workflow_changes(&preferences)? {
+            unsafe { defaults.setObject_forKey(Some(&value), key) };
         }
         c.workflows = preferences;
         Ok(())

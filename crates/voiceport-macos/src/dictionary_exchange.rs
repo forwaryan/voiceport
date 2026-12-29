@@ -23,6 +23,7 @@ use voiceport_control::DictionaryImportMode;
 
 const HEADER: &str = "input,output";
 const SCOPED_HEADER: &str = "input,output,bundle_id";
+const PHRASE_HEADER: &str = "input,output,bundle_id,match";
 const MAX_BYTES: usize = 1024 * 1024;
 const FILE_ERROR: &str = "请选择可读取的 UTF-8 CSV 或 TXT 普通文件。";
 const SAVE_ERROR: &str = "无法导出词典。请选择一个新的 .csv 文件名。";
@@ -225,7 +226,7 @@ fn without_bom(text: &str) -> &str {
 pub(crate) fn is_csv_editor(text: &str) -> bool {
     matches!(
         without_bom(text).lines().next(),
-        Some(HEADER | SCOPED_HEADER)
+        Some(HEADER | SCOPED_HEADER | PHRASE_HEADER)
     )
 }
 
@@ -251,15 +252,27 @@ pub(crate) fn format_editor(rules: &[Rule]) -> String {
 
 pub(crate) fn format_csv(rules: &[Rule]) -> String {
     let scoped = rules.iter().any(|rule| rule.bundle_id.is_some());
-    let header = if scoped { SCOPED_HEADER } else { HEADER };
+    let phrases = rules.iter().any(|rule| rule.whole_phrase);
+    let (header, columns) = if phrases {
+        (PHRASE_HEADER, 4)
+    } else if scoped {
+        (SCOPED_HEADER, 3)
+    } else {
+        (HEADER, 2)
+    };
     let mut csv = format!("{header}\n");
     for rule in rules {
         let fields = [
             rule.input.as_str(),
             &rule.output,
             rule.bundle_id.as_deref().unwrap_or_default(),
+            if rule.whole_phrase {
+                "whole_phrase"
+            } else {
+                "word"
+            },
         ];
-        for (index, field) in fields.iter().take(if scoped { 3 } else { 2 }).enumerate() {
+        for (index, field) in fields.iter().take(columns).enumerate() {
             if index > 0 {
                 csv.push(',');
             }
@@ -295,25 +308,17 @@ fn csv_field(chars: &mut Peekable<Chars<'_>>) -> Option<String> {
     Some(field)
 }
 
-fn csv_record(chars: &mut Peekable<Chars<'_>>) -> Option<Rule> {
-    let input = csv_field(chars)?;
-    chars.next_if_eq(&',')?;
-    let output = csv_field(chars)?;
-    let bundle_id = if chars.next_if_eq(&',').is_some() {
-        Some(csv_field(chars)?)
-    } else {
-        None
-    };
+fn csv_record(chars: &mut Peekable<Chars<'_>>, columns: usize) -> Option<Vec<String>> {
+    let mut fields = vec![csv_field(chars)?];
+    while fields.len() < columns && chars.next_if_eq(&',').is_some() {
+        fields.push(csv_field(chars)?);
+    }
     match chars.next() {
         None | Some('\n') => {}
         Some('\r') if chars.next_if_eq(&'\n').is_some() => {}
         _ => return None,
     }
-    Some(Rule {
-        input,
-        output,
-        bundle_id,
-    })
+    Some(fields)
 }
 
 fn parse_csv(text: &str) -> Result<Vec<Rule>, String> {
@@ -321,31 +326,50 @@ fn parse_csv(text: &str) -> Result<Vec<Rule>, String> {
         return Err("词典 CSV 最多可读取 1 MiB。".into());
     }
     let mut chars = without_bom(text).chars().peekable();
-    let scoped = match csv_record(&mut chars) {
-        Some(header) if header.input == "input" && header.output == "output" => {
-            match header.bundle_id.as_deref() {
-                None => false,
-                Some("bundle_id") => true,
-                _ => return Err(format!("词典 CSV 的标题应为 {HEADER} 或 {SCOPED_HEADER}。")),
-            }
+    let header = csv_record(&mut chars, 4).unwrap_or_default();
+    let columns = match header.join(",").as_str() {
+        HEADER if header.len() == 2 => 2,
+        SCOPED_HEADER if header.len() == 3 => 3,
+        PHRASE_HEADER if header.len() == 4 => 4,
+        _ => {
+            return Err(format!(
+                "词典 CSV 的标题应为 {HEADER}、{SCOPED_HEADER} 或 {PHRASE_HEADER}。"
+            ));
         }
-        _ => return Err(format!("词典 CSV 的标题应为 {HEADER} 或 {SCOPED_HEADER}。")),
     };
     let mut rules = Vec::new();
     while chars.peek().is_some() {
         if rules.len() == RULE_LIMIT {
             return Err(format!("词典最多可保存 {RULE_LIMIT} 条规则。"));
         }
-        let mut rule = csv_record(&mut chars)
-            .filter(|rule| rule.bundle_id.is_some() == scoped)
+        let fields = csv_record(&mut chars, columns)
+            .filter(|fields| fields.len() == columns)
             .ok_or_else(|| {
                 format!(
                     "CSV 第 {} 条规则须与标题列数一致，引号使用双引号转义。",
                     rules.len() + 1
                 )
             })?;
-        rule.bundle_id = rule.bundle_id.filter(|id| !id.is_empty());
-        rules.push(rule);
+        let mut fields = fields.into_iter();
+        let input = fields.next().unwrap();
+        let output = fields.next().unwrap();
+        let bundle_id = fields.next().filter(|id| !id.is_empty());
+        let whole_phrase = match fields.next().as_deref() {
+            None | Some("word") => false,
+            Some("whole_phrase") => true,
+            _ => {
+                return Err(format!(
+                    "CSV 第 {} 条规则的 match 须为 word 或 whole_phrase。",
+                    rules.len() + 1
+                ));
+            }
+        };
+        rules.push(Rule {
+            input,
+            output,
+            bundle_id,
+            whole_phrase,
+        });
     }
     Dictionary::compile(&rules)?;
     Ok(rules)

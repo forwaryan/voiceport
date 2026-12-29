@@ -152,6 +152,36 @@ pub fn isolated_dictionary_exchange_regression(mtm: MainThreadMarker, cli: &Path
     );
     assert_eq!(persisted().unwrap(), changed);
     assert_eq!(shown()["rules"], "changed → another edit");
+    let rules = "[整句]\n评审清单 → 检查边界和回归\n北经 → 北京";
+    let set = ["dictionary", "set", "on", "--stdin"];
+    fixture.call_with_input(&set, rules, 0);
+    assert_eq!(shown()["rules"], rules);
+    let legacy = persisted().unwrap();
+    assert_eq!(legacy["rules"].as_array().unwrap().len(), 1);
+    assert_eq!(legacy["rules"][0]["input"], "北经");
+    let mut reopened = Controller::new();
+    super::super::super::dictation_workflows::load(&mut reopened, &defaults.store);
+    assert_eq!(reopened.workflows.rules, parse_rules(rules).unwrap());
+    let page = call(&["dictionary", "show", "--offset", "0"], 0);
+    assert_eq!(page["data"]["rules"][0]["whole_phrase"], true);
+    assert!(page["data"]["rules"][1].get("whole_phrase").is_none());
+    let saved = persisted().unwrap();
+    fixture.call_with_input(&set, "[整句]\n评审清单 → 检查\u{2028}回归", 2);
+    assert_eq!(persisted().unwrap(), saved);
+    for preview in [
+        &["dictionary", "preview", "--stdin"][..],
+        &["dictionary", "output", "preview", "--stdin"],
+    ] {
+        for (raw, expected) in [
+            ("评审清单", "检查边界和回归"),
+            ("请发评审清单", "请发评审清单"),
+            ("在北经", "在北京"),
+        ] {
+            let reply = fixture.call_with_input(preview, raw, 0);
+            assert_eq!(reply["data"]["text"], expected);
+        }
+    }
+    println!("PASS whole phrase CLI: set, show, paged readback, invalid rule, both previews");
     verify_large_readback(&fixture, &folder);
     #[cfg(target_arch = "aarch64")]
     {
@@ -248,6 +278,7 @@ fn verify_large_readback(fixture: &Fixture<'_>, folder: &Path) {
             input: format!("词{index:03}{}", "🦀".repeat(124)),
             output: "🦀".repeat(512),
             bundle_id: None,
+            whole_phrase: false,
         })
         .collect();
     let csv = folder.join("maximum.csv");

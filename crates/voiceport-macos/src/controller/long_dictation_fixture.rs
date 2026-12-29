@@ -15,6 +15,51 @@ fn long_dictation() {
         },
     };
 
+    for (route, raw, expected) in [
+        ("editor", "评审清单", "检查边界和回归"),
+        ("terminal", "评审清单", "检查边界和回归"),
+        ("xterm", "评审清单", "检查边界和回归"),
+        ("xterm", "请发评审清单", "请发评审清单"),
+        ("blocked", "评审清单", "检查边界和回归"),
+    ] {
+        let receiver = match route {
+            "editor" => AcceptanceFixture::orca_receiver(false),
+            "terminal" => AcceptanceFixture::orca_receiver(true),
+            _ => AcceptanceFixture::orca_terminal_without_echo(),
+        };
+        let clipboard = receiver.readback().2;
+        let mut c = Controller::new();
+        c.workflows.dictionary_enabled = true;
+        c.workflows.rules = crate::dictation_dictionary::parse_rules(
+            "[整句]\n评审清单 → 检查边界和回归",
+        ).unwrap();
+        let (generation, _) = c.prepare_start_with(StartProfile::gui(None), true, |delivery| {
+            receiver.capture_into(delivery)
+        }).unwrap();
+        c.capture_started(generation, false, None, None);
+        c.update_dictation_partial(generation, "评审清单".into());
+        assert_eq!(receiver.readback().1, 0);
+        c.workflows.rules.clear();
+        assert!(c.state.transcribe());
+        if route == "blocked" {
+            receiver.change_focus();
+        }
+        super::dictation_workflow_tests::complete(&mut c, generation, raw);
+        assert_eq!(c.transcript, expected);
+        assert_eq!(c.raw_transcript.as_deref(), (raw != expected).then_some(raw));
+        let (received, posts, after_clipboard) = receiver.readback();
+        assert_eq!(after_clipboard, clipboard);
+        if route == "blocked" {
+            assert_eq!((received.as_str(), posts), ("", 0));
+            assert_eq!(c.delivery.receipt().state, DeliveryState::NotSent);
+            assert!(c.has_unretrieved_dictation_text());
+        } else {
+            assert_eq!((received.as_str(), posts), (expected, 1), "{route}");
+            assert_eq!(c.delivery.receipt().submitted_operations, 1);
+        }
+    }
+    println!("PASS whole phrase: frozen rules, editor, terminal, xterm, non-match, blocked recovery");
+
     let scope = tempfile::Builder::new()
         .permissions(std::fs::Permissions::from_mode(0o700))
         .tempdir_in("/private/tmp")

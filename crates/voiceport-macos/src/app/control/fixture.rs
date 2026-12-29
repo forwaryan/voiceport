@@ -94,12 +94,16 @@ impl Fixture<'_> {
     }
 
     fn spawn(&self, words: &[&str]) -> Child {
+        self.spawn_with_stdin(words, Stdio::null())
+    }
+
+    fn spawn_with_stdin(&self, words: &[&str], stdin: Stdio) -> Child {
         Command::new(self.cli)
             .arg("--json")
             .arg("--socket")
             .arg(&self.socket)
             .args(words)
-            .stdin(Stdio::null())
+            .stdin(stdin)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
@@ -107,7 +111,21 @@ impl Fixture<'_> {
     }
 
     fn call(&self, words: &[&str], expected: i32) -> Value {
-        let mut child = self.spawn(words);
+        self.read_reply(self.spawn(words), words, expected)
+    }
+
+    fn call_with_input(&self, words: &[&str], input: &str, expected: i32) -> Value {
+        let mut child = self.spawn_with_stdin(words, Stdio::piped());
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(input.as_bytes())
+            .unwrap();
+        self.read_reply(child, words, expected)
+    }
+
+    fn read_reply(&self, mut child: Child, words: &[&str], expected: i32) -> Value {
         // A bounded control response can still exceed a child pipe's capacity.
         let mut stdout = child.stdout.take().unwrap();
         let mut stderr = child.stderr.take().unwrap();
