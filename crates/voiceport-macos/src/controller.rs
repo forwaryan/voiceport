@@ -90,6 +90,13 @@ impl Job {
         failed_retry::Deadline::check(self.retry_deadline.as_ref(), &self.cancel)
     }
 
+    fn plugin_dispatch(&self) -> crate::plugin_runtime::Dispatch<'_> {
+        crate::plugin_runtime::Dispatch {
+            cancel: &self.cancel,
+            retry_deadline: self.retry_deadline.as_ref(),
+        }
+    }
+
     fn start(&self) -> Result<(), String> {
         self.check_retry_deadline()?;
         self.trace_started();
@@ -172,14 +179,14 @@ impl Worker {
                                     plugin.execute(
                                         crate::plugin_runtime::sample(),
                                         &job.language,
-                                        &job.cancel,
+                                        job.plugin_dispatch(),
                                         &job.custody,
                                     )
                                 } else {
                                     plugin.transcribe(
                                         job.recording.as_ref().ok_or("录音已不可用。")?.path(),
                                         &job.language,
-                                        &job.cancel,
+                                        job.plugin_dispatch(),
                                         &job.custody,
                                     )
                                 };

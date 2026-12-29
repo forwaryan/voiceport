@@ -15,7 +15,12 @@ pub(crate) fn execute(
     crate::plugin_runtime::check(cancel)?;
     match source {
         SessionSource::Plugin(plugin) => plugin
-            .execute(crate::plugin_runtime::sample(), language, cancel, custody)
+            .execute(
+                crate::plugin_runtime::sample(),
+                language,
+                crate::plugin_runtime::Dispatch::without_deadline(cancel),
+                custody,
+            )
             .map(|_| ()),
         SessionSource::Local(model) => {
             crate::local_runtime::probe(&model, language, cancel).map_err(Failure::from)
