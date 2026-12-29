@@ -269,8 +269,7 @@ impl Operation {
                 "Only the retained failed recording of this CLI operation can be retried.",
             );
         }
-        c.retry();
-        if self.generation == c.state.generation() {
+        if !c.retry() {
             return err("invalid_state", "Recording could not be retried.");
         }
         self.id = uuid::Uuid::new_v4().to_string();

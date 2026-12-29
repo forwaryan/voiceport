@@ -601,7 +601,9 @@ fn failed_recording_playback_stops_before_release_retry_and_replacement() {
                 c.discard_gui_recording(generation, &expected),
                 Some("已放弃本轮录音，无法再重试。")
             ),
-            "retry" => c.retry(),
+            "retry" => {
+                c.retry();
+            }
             "cancel" => c.cancel(),
             "replace" => {
                 rig.begin_without_history(false);

@@ -228,16 +228,21 @@ fn recover_dictation(
             data,
         );
     }
-    if let Some(token) = fragment {
-        c.transcribe_fragment(token);
+    let started = if let Some(token) = fragment {
+        c.transcribe_fragment(token)
     } else {
-        c.retry();
-    }
-    let generation = c.state.generation();
+        c.retry()
+    };
+    let attempt = c.gui_dictation_receipt();
+    // Cancelling a rejected dispatch invalidates its generation in the lifecycle.
+    // Report the attempt's identity alongside its receipt, even on failure.
+    let generation = attempt
+        .as_ref()
+        .map_or(c.state.generation(), |r| r.generation);
     let state = phase(c.state.phase);
     let receipt = json!({"retry_of_generation": plan.generation, "generation": generation, "state": state,
-        "receipt": c.gui_dictation_receipt()});
-    if generation == plan.generation || c.state.phase == Phase::Failed {
+        "receipt": attempt});
+    if !started {
         return job_failure(
             "invalid_state",
             "The recording could not start transcription. Review its status in VoicePort.",
@@ -245,6 +250,55 @@ fn recover_dictation(
         );
     }
     Response::ok(receipt)
+}
+
+#[test]
+fn gui_retry_reports_only_a_job_that_reached_the_queue() {
+    use crate::controller::failed_retry::fixture::collision;
+    for expired in [false, true] {
+        let mut fixture = collision();
+        let plan = FragmentPlan::read_gui_retry(&fixture.controller).unwrap();
+        let path = fixture
+            .controller
+            .gui_failed_recording()
+            .unwrap()
+            .1
+            .path()
+            .to_owned();
+        if expired {
+            fixture.expire_after_validation();
+        }
+        let response = recover_dictation(
+            &mut fixture.controller,
+            Some(plan),
+            None,
+            true,
+            true,
+            true,
+            false,
+        );
+        let generation = fixture.generation + 1;
+        if expired {
+            assert_eq!(
+                response.error.as_ref().map(|error| error.code.as_str()),
+                Some("invalid_state")
+            );
+            assert_eq!(response.data["state"], "idle");
+            assert_eq!(response.data["receipt"]["transcription"], "cancelled");
+            assert_eq!(fixture.controller.state.generation(), generation + 1);
+            fixture.assert_no_job();
+            assert!(!path.exists() && !fixture.controller.has_retained_recording());
+        } else {
+            assert!(response.error.is_none());
+            assert_eq!(response.data["state"], "transcribing");
+            assert_eq!(response.data["receipt"]["transcription"], "pending");
+            fixture.assert_job_started(generation);
+            assert!(path.exists());
+        }
+        assert_eq!(response.data["retry_of_generation"], fixture.generation);
+        assert_eq!(response.data["generation"], generation);
+        assert_eq!(response.data["receipt"]["generation"], generation);
+    }
 }
 
 #[test]
