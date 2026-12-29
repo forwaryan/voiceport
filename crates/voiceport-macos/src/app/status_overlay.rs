@@ -907,15 +907,12 @@ impl Panel {
             self.label.setStringValue(&text);
             self.label.setAccessibilityLabel(Some(&text));
             let limit = end - 37. - 40.;
-            if self.label.fittingSize().width > limit && wait.is_some() {
-                // Keep the phase readable on very narrow screens. The full
-                // elapsed time remains available to accessibility clients.
-                self.label
-                    .setStringValue(&NSString::from_str(if stage == Stage::Transcribing {
-                        "正在识别"
-                    } else {
-                        "正在写入目标应用"
-                    }));
+            if self.label.fittingSize().width > limit
+                && let Some(wait) = wait
+            {
+                // Drop only the elapsed time; preparation and readback are
+                // distinct from active delivery. AX keeps the complete label.
+                self.label.setStringValue(&NSString::from_str(wait.reason));
             }
             let label_width = (self.label.fittingSize().width.ceil() + 4.).min(limit);
             self.label.setFrame(rect(37., y, label_width, 18.));

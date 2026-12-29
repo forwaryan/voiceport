@@ -369,7 +369,7 @@ struct GuiDiagnostics {
     overlay_settled: Option<Instant>,
     overlay_focus_lost: bool,
     overlay_live_preview: bool,
-    device_preview_failed: bool,
+    device_preview_ended: bool,
 }
 
 impl GuiDiagnostics {
@@ -1064,6 +1064,7 @@ impl Controller {
             || snapshot.focus_guard
             || self.capture_suspends_preview()
             || self.first_run_trial().is_some()
+            || snapshot.hint == Some(TargetHint::Protected)
             || self.delivery.target_hint(false) == TargetHint::Protected
         {
             return None;
@@ -3501,10 +3502,10 @@ impl Controller {
             self.retained_gui_result = None;
             self.raw_transcript = None;
         }
-        self.gui_diagnostics.device_preview_failed = self.capture_preview_status.is_some();
+        self.gui_diagnostics.device_preview_ended = self.capture_preview_status.is_some();
         self.gui_diagnostics.overlay_live_preview = self.recorded_source.streaming()
             || (preview
-                && !self.gui_diagnostics.device_preview_failed
+                && !self.gui_diagnostics.device_preview_ended
                 && self.recorded_source.uses_system_speech());
         self.gui_traces
             .record(generation, TraceEvent::CaptureStarted);
@@ -3953,7 +3954,7 @@ impl Controller {
                 }
                 AudioEvent::Partial(text)
                     if self.state.phase == Phase::Recording
-                        && !self.gui_diagnostics.device_preview_failed =>
+                        && !self.gui_diagnostics.device_preview_ended =>
                 {
                     self.update_dictation_partial(generation, text);
                 }
@@ -3961,10 +3962,10 @@ impl Controller {
                     self.capture_preview_status = Some(text);
                 }
                 AudioEvent::Status(text) if self.state.phase == Phase::Recording => {
-                    // Speech can fail after sending a partial, including while a
+                    // Speech can finish after sending a partial, including while a
                     // second callback is still in flight. Keep the result and
                     // delivery history intact but retire this round’s preview.
-                    self.gui_diagnostics.device_preview_failed = true;
+                    self.gui_diagnostics.device_preview_ended = true;
                     self.gui_diagnostics.overlay_live_preview = false;
                     self.preview_status = text;
                 }
@@ -7588,11 +7589,31 @@ pub(crate) mod tests {
             c.capture_started(generation, true, None, None);
             generation
         };
+        let mut protected = Controller::new();
+        begin(&mut protected);
+        protected
+            .delivery
+            .block_menu_delivery(crate::delivery::model::Failure::SecureInput);
+        assert_eq!(
+            protected.delivery.target_hint(false),
+            crate::status_overlay::TargetHint::Protected
+        );
+        assert_eq!(
+            protected.overlay_preview(protected.overlay_snapshot()),
+            None
+        );
         let g = begin(&mut c);
         let send = c.events_tx.clone();
         send.send((g, AudioEvent::Partial("本轮".into()))).unwrap();
         c.poll();
         assert_eq!(c.overlay_preview(c.overlay_snapshot()), Some("本轮"));
+        assert_eq!(
+            c.overlay_preview(crate::status_overlay::Snapshot {
+                hint: Some(crate::status_overlay::TargetHint::PanelOnly),
+                ..c.overlay_snapshot()
+            }),
+            Some("本轮")
+        );
         send.send((g, AudioEvent::Status("预览失败".into())))
             .unwrap();
         send.send((g, AudioEvent::Partial("迟到".into()))).unwrap();
@@ -7607,8 +7628,13 @@ pub(crate) mod tests {
             .unwrap();
         c.poll();
         assert_eq!(c.overlay_preview(c.overlay_snapshot()), Some("新轮"));
-        c.delivery
-            .block_menu_delivery(crate::delivery::model::Failure::SecureInput);
+        send.send((next, AudioEvent::Status("预览已结束".into())))
+            .unwrap();
+        send.send((next, AudioEvent::Partial("迟到".into())))
+            .unwrap();
+        c.poll();
+        assert_eq!(c.state.phase, Phase::Recording);
+        assert_eq!(c.transcript, "新轮");
         assert_eq!(c.overlay_preview(c.overlay_snapshot()), None);
         c.cancel();
         let (generation, _) = c

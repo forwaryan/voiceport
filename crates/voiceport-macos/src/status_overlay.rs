@@ -93,7 +93,7 @@ impl Outcome {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Wait {
     seconds: u64,
-    reason: &'static str,
+    pub(crate) reason: &'static str,
 }
 
 impl Wait {

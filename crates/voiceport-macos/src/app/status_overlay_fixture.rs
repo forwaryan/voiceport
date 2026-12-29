@@ -724,17 +724,22 @@ impl Inspection {
                 focus_guard: false,
                 origin_pid: Some(1),
             };
-            wait.show_wait(
-                Duration::from_secs(123456),
-                false,
-                voiceport_control::DeliveryState::Waiting,
-            );
-            panel.configure(frame, Stage::Delivering, None, Some(name), wait.wait);
-            assert_eq!(
-                panel.label.accessibilityLabel().unwrap().to_string(),
-                wait.wait.unwrap().text()
-            );
-            assert!(panel.label.fittingSize().width <= panel.label.frame().size.width);
+            use voiceport_control::DeliveryState;
+            for (preparing, delivery, expected) in [
+                (true, DeliveryState::Waiting, "正在准备目标"),
+                (false, DeliveryState::AwaitingConfirmation, "等待原框确认"),
+                (false, DeliveryState::Waiting, "正在写入目标应用"),
+            ] {
+                wait.show_wait(Duration::from_secs(123456), preparing, delivery);
+                panel.configure(frame, Stage::Delivering, None, Some(name), wait.wait);
+                let full = wait.wait.unwrap().text();
+                assert_eq!(panel.label.accessibilityLabel().unwrap().to_string(), full);
+                assert_eq!(
+                    panel.label.stringValue().to_string(),
+                    if width == MIN_WIDTH { expected } else { &full }
+                );
+                assert!(panel.label.fittingSize().width <= panel.label.frame().size.width);
+            }
             for outcome in [
                 Outcome::Written,
                 Outcome::Copy,
