@@ -449,7 +449,7 @@ define_class!(
             if self.settings_locked() || self.ivars().quitting.get() { return; }
             let mut expected = None;
             self.with_controller(|c| {
-                if let Some((current, recording)) = c.gui_failed_recording()
+                if let Some((current, recording)) = c.gui_failed_recording().or_else(|| c.comparison_offer())
                     && current == generation
                 {
                     expected = Some(std::sync::Arc::downgrade(recording));
@@ -1507,7 +1507,16 @@ impl Delegate {
                     None => format!("{state} · {rule}"),
                 }
             });
-            page.refresh_with_traces(
+            let comparison = if self.settings_locked() || self.ivars().quitting.get() {
+                None
+            } else if c.comparison_offer().is_some() {
+                Some(dictation_page::ComparisonAction::ChooseSecond)
+            } else if c.comparison().is_some() && idle {
+                Some(dictation_page::ComparisonAction::Show)
+            } else {
+                None
+            };
+            page.refresh_with_comparison(
                 dictation_page::Snapshot {
                     attempt: receipt
                         .as_ref()
@@ -1564,7 +1573,8 @@ impl Delegate {
                         playback_failed: c.playback_failed(),
                         can_discard: !self.settings_locked()
                             && !self.ivars().quitting.get()
-                            && c.gui_failed_recording().is_some(),
+                            && (c.gui_failed_recording().is_some()
+                                || c.comparison_offer().is_some()),
                         retry_kept: c.retry_kept(),
                         can_retry: !self.settings_locked()
                             && !self.ivars().quitting.get()
@@ -1573,6 +1583,7 @@ impl Delegate {
                 },
                 c.failed_preview().is_some(),
                 |generation| c.trace_id(generation),
+                comparison,
             );
         }
         if let Some(control) = self.ivars().automatic.get() {

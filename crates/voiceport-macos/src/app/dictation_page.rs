@@ -22,6 +22,12 @@ pub(crate) struct TranscriptOrigin {
     pub(crate) incomplete: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ComparisonAction {
+    ChooseSecond,
+    Show,
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct Activity<'a> {
     pub(super) title: Option<&'a str>,
@@ -533,6 +539,25 @@ fn set_label(label: &NSTextField, text: &str) {
     }
 }
 
+pub(super) fn highlight_changes(text: &NSTextView, ranges: &[std::ops::Range<usize>]) {
+    let Some(storage) = (unsafe { text.textStorage() }) else {
+        return;
+    };
+    let color = NSColor::systemYellowColor().colorWithAlphaComponent(0.36);
+    storage.beginEditing();
+    for range in ranges {
+        // The ranges are measured in UTF-16 against the exact string installed above.
+        unsafe {
+            storage.addAttribute_value_range(
+                NSBackgroundColorAttributeName,
+                &color,
+                objc2_foundation::NSRange::new(range.start, range.len()),
+            );
+        }
+    }
+    storage.endEditing();
+}
+
 fn set_title(button: &NSButton, text: &str) {
     let text = NSString::from_str(text);
     if *button.title() != *text {
@@ -829,8 +854,9 @@ impl Page {
         let delivery = attempt.map(|receipt| format!("投递 · {}", delivery_summary(receipt)));
         set_label(&self.delivery, delivery.as_deref().unwrap_or(""));
         let previous_source = previous.map(|result| {
-            let prefix = if needs_inspection(result.receipt) || waiting_for_delivery(result.receipt)
-            {
+            let prefix = if attempt.is_some_and(|r| r.session == result.receipt.session) {
+                "第一稿来源"
+            } else if needs_inspection(result.receipt) || waiting_for_delivery(result.receipt) {
                 "请先检查上一轮输入框 · 来源"
             } else {
                 "上一轮来源"
@@ -890,11 +916,22 @@ impl Page {
         self.refresh_with_traces(s, false, |_| None);
     }
 
+    #[cfg(any(test, debug_assertions))]
     pub(super) fn refresh_with_traces(
         &self,
         s: Snapshot<'_>,
         failed_preview: bool,
         trace_id: impl Fn(u64) -> Option<TraceId>,
+    ) {
+        self.refresh_with_comparison(s, failed_preview, trace_id, None);
+    }
+
+    pub(super) fn refresh_with_comparison(
+        &self,
+        s: Snapshot<'_>,
+        failed_preview: bool,
+        trace_id: impl Fn(u64) -> Option<TraceId>,
+        comparison: Option<ComparisonAction>,
     ) {
         let attempt = s.attempt.map(|details| details.receipt);
         let text_details = s.text_details();
@@ -916,7 +953,7 @@ impl Page {
             })
             .and_then(Recovery::from_result);
         self.update_recovery_button(recovery);
-        self.update_retry_button(&s, attempt);
+        self.update_retry_button(&s, attempt, comparison);
         let recovering_writeback = current_round
             && !failed_preview
             && is_final
@@ -934,6 +971,17 @@ impl Page {
             recovering_writeback,
         );
 
+        if let Some(action) = comparison {
+            set_label(
+                &self.guidance,
+                match action {
+                    ComparisonAction::ChooseSecond => {
+                        "第一稿已完成。请选择第二个模型并确认去向，原期限不续期。"
+                    }
+                    ComparisonAction::Show => "两次识别原文可对照，选择一稿手动复制。",
+                },
+            );
+        }
         let can_edit = is_final
             && !incomplete
             && text_receipt
@@ -949,7 +997,14 @@ impl Page {
             self.result.setString(&NSString::from_str(s.original));
             set_label(&self.feedback, "");
         }
-        let name = if previous.is_some() && self.editing.get() {
+        let first_draft = previous
+            .zip(attempt)
+            .is_some_and(|(text, current)| text.receipt.session == current.session);
+        let name = if first_draft && self.editing.get() {
+            "第一稿副本"
+        } else if first_draft {
+            "第一稿 · 识别原文"
+        } else if previous.is_some() && self.editing.get() {
             "上一轮副本"
         } else if previous.is_some() && incomplete {
             "上一轮正文（不完整）"
@@ -967,6 +1022,10 @@ impl Page {
             "实时预览（非最终文字）"
         } else if !is_final {
             "保留预览（非最终文字）"
+        } else if comparison == Some(ComparisonAction::ChooseSecond) {
+            "第一稿 · 识别原文"
+        } else if comparison == Some(ComparisonAction::Show) {
+            "重试稿 · 识别原文"
         } else if current_round {
             "本轮转写正文"
         } else {
@@ -1041,8 +1100,10 @@ impl Page {
         set_title(
             &self.copy,
             match (self.editing.get(), previous.is_some()) {
+                (true, true) if first_draft => "复制第一稿副本",
                 (true, true) => "复制上一轮副本",
                 (true, false) => "复制编辑副本",
+                (false, true) if first_draft => "复制第一稿",
                 (false, true) => "复制上一轮正文",
                 (false, false) if failed_preview => "复制失败预览",
                 (false, false) if recovering_writeback => "复制全文",
@@ -1071,7 +1132,12 @@ impl Page {
             };
             let detail = if let (Some(previous), Some(latest)) = (previous, s.attempt) {
                 format!(
-                    "上一轮正文的投递详情\n{}\n\n最近一次尝试 · {}\n{}",
+                    "{}的投递详情\n{}\n\n最近一次尝试 · {}\n{}",
+                    if first_draft {
+                        "第一稿"
+                    } else {
+                        "上一轮正文"
+                    },
                     details(previous, None),
                     transcription_text(latest.receipt),
                     details(latest, recovery)
@@ -1116,7 +1182,12 @@ impl Page {
         }
     }
 
-    fn update_retry_button(&self, s: &Snapshot<'_>, attempt: Option<&GuiDictationReceipt>) {
+    fn update_retry_button(
+        &self,
+        s: &Snapshot<'_>,
+        attempt: Option<&GuiDictationReceipt>,
+        comparison: Option<ComparisonAction>,
+    ) {
         let fragment = s.activity.can_transcribe_fragment;
         let can_retry = s.activity.can_retry
             && attempt.is_some_and(|r| r.generation == s.active_generation && retry_allowed(r));
@@ -1127,12 +1198,16 @@ impl Page {
                         origin.generation == r.generation && !origin.final_text
                     })
             });
-        let available = fragment || complete;
+        let available = fragment || complete || comparison.is_some();
         self.retry_generation
             .set(available.then_some(s.active_generation));
         set_title(
             &self.retry,
-            if fragment {
+            if comparison == Some(ComparisonAction::ChooseSecond) {
+                "选第二个模型…"
+            } else if comparison == Some(ComparisonAction::Show) {
+                "对照两稿…"
+            } else if fragment {
                 "转写片段"
             } else if s.activity.retry_kept {
                 "选模型重试…"
@@ -1143,12 +1218,21 @@ impl Page {
         let discard = attempt.filter(|r| {
             s.activity.can_discard
                 && r.generation == s.active_generation
-                && r.transcription == TranscriptionState::Failed
+                && (r.transcription == TranscriptionState::Failed
+                    || comparison == Some(ComparisonAction::ChooseSecond))
                 && !waiting_for_delivery(r)
         });
         self.discard_generation.set(discard.map(|r| r.generation));
         let retry_changed = show_action(&self.retry, available, &self.open_file);
         let discard_changed = show_action(&self.discard, discard.is_some(), &self.open_file);
+        set_title(
+            &self.discard,
+            if comparison == Some(ComparisonAction::ChooseSecond) {
+                "结束对照…"
+            } else {
+                "放弃本轮录音…"
+            },
+        );
         let can_play = can_retry && discard.is_some();
         set_title(
             &self.playback,

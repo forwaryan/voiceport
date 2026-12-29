@@ -49,6 +49,15 @@ impl Lifecycle {
         if self.phase != Phase::Failed || !self.retry_available {
             return None;
         }
+        self.next_transcription()
+    }
+    pub fn retry_for_comparison(&mut self) -> Option<u64> {
+        if self.phase != Phase::Ready || self.retry_available {
+            return None;
+        }
+        self.next_transcription()
+    }
+    fn next_transcription(&mut self) -> Option<u64> {
         self.generation = self.generation.checked_add(1)?;
         self.phase = Phase::Transcribing;
         Some(self.generation)

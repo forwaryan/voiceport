@@ -46,8 +46,16 @@ pub(crate) fn changes(first: &str, second: &str) -> Changes {
             b.next();
             continue;
         }
-        let remove = a.clone().take(32).position(|g| g == new).unwrap_or(usize::MAX);
-        let insert = b.clone().take(32).position(|g| g == old).unwrap_or(usize::MAX);
+        let remove = a
+            .clone()
+            .take(32)
+            .position(|g| g == new)
+            .unwrap_or(usize::MAX);
+        let insert = b
+            .clone()
+            .take(32)
+            .position(|g| g == old)
+            .unwrap_or(usize::MAX);
         if remove <= insert {
             mark(&mut changes.first, &mut left, a.next().unwrap());
         }
@@ -66,17 +74,15 @@ pub(crate) fn changes(first: &str, second: &str) -> Changes {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-
     #[test]
     fn chinese_edits_and_complex_graphemes_use_whole_utf16_ranges() {
         let first = "明天👩🏽‍💻去北京，e\u{301}。";
         let second = "明天👨‍💻去上海，é。";
-        let diff = changes(first, second);
+        let diff = super::changes(first, second);
         assert_eq!(diff.first, [2..9, 10..12, 13..15]);
         assert_eq!(diff.second, [2..7, 8..10, 11..12]);
-        let diff = changes("🇨🇳\r\n你好", "🇨🇳\r\n您好！");
-        assert_eq!(diff.first, [6..7]);
+        let diff = super::changes("🇨🇳\r\n你好", "🇨🇳\r\n您好！");
+        assert_eq!(diff.first.as_slice(), std::slice::from_ref(&(6..7)));
         assert_eq!(diff.second, [6..7, 8..9]);
     }
 
@@ -84,9 +90,15 @@ mod tests {
     fn long_insertions_and_replacements_keep_both_ends() {
         let first = "早".repeat(50_000) + "旧" + &"晚".repeat(50_000);
         let second = "早".repeat(50_000) + &"新".repeat(20_000) + &"晚".repeat(50_000);
-        let diff = changes(&first, &second);
-        assert_eq!(diff.first, [50_000..50_001]);
-        assert_eq!(diff.second, [50_000..70_000]);
-        assert!(changes(&first, &first).first.is_empty());
+        let diff = super::changes(&first, &second);
+        assert_eq!(
+            diff.first.as_slice(),
+            std::slice::from_ref(&(50_000..50_001))
+        );
+        assert_eq!(
+            diff.second.as_slice(),
+            std::slice::from_ref(&(50_000..70_000))
+        );
+        assert!(super::changes(&first, &first).first.is_empty());
     }
 }

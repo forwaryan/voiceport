@@ -552,6 +552,7 @@ pub struct Controller {
     discovery: Option<Receiver<Catalog>>,
     catalog_refresh_failed: bool,
     failed_retry: Option<failed_retry::Retention>,
+    comparison: Option<failed_retry::Comparison>,
     recorded_source: SessionSource,
     recorded_app_assets: Option<Arc<AppModelAssets>>,
     partial: PartialSlot,
@@ -753,6 +754,7 @@ impl Controller {
             text_processing: Default::default(),
             recorded_text_processing: None,
             failed_retry: None,
+            comparison: None,
             recorded_output: Arc::default(),
             recorded_menu: None,
             message: "聚焦输入框，按快捷键开始听写。".into(),
@@ -1442,6 +1444,7 @@ impl Controller {
         }
     }
     fn begin_gui_receipt(&mut self, generation: u64, automatic: bool) {
+        self.comparison = None;
         self.shortcut_watch = None;
         let context = std::mem::take(&mut self.gui_result_context);
         if let Some(receipt) = self.gui_dictation_receipt()
@@ -1578,6 +1581,16 @@ impl Controller {
                 );
             }
             if transcription == TranscriptionState::Failed {
+                if let Some(window) = &mut self.failed_retry {
+                    if window.stage == failed_retry::ComparisonStage::Second {
+                        self.state.retry_available = false;
+                        if self.active.is_none() {
+                            self.discard_recording();
+                        }
+                        return;
+                    }
+                    window.stage = failed_retry::ComparisonStage::Ordinary;
+                }
                 self.offer_gui_recovery(generation);
             }
         }
@@ -2358,6 +2371,7 @@ impl Controller {
         self.discard_recording();
         self.interrupted_recording = None;
         self.latest_output.clear_notice();
+        self.comparison = None;
         self.transcript.clear();
         self.visible_transcript = None;
         self.retained_gui_result = None;
@@ -2752,7 +2766,9 @@ impl Controller {
         generation: u64,
         expected: &std::sync::Weak<Recording>,
     ) -> Option<&'static str> {
-        let (current, recording) = self.gui_failed_recording()?;
+        let (current, recording) = self
+            .gui_failed_recording()
+            .or_else(|| self.comparison_offer())?;
         if current != generation || !expected.ptr_eq(&Arc::downgrade(recording)) {
             return None;
         }
@@ -2862,9 +2878,28 @@ impl Controller {
         }
         let gui = self.current_gui_receipt().is_some();
         let previous = self.state.generation();
-        let Some(generation) = self.state.retry() else {
+        let second = self
+            .failed_retry
+            .as_ref()
+            .is_some_and(|window| window.stage == failed_retry::ComparisonStage::Second);
+        let next = if second {
+            self.state.retry_for_comparison()
+        } else {
+            self.state.retry()
+        };
+        let Some(generation) = next else {
+            if second {
+                self.discard_recording();
+            }
             return false;
         };
+        if second && let Some(receipt) = self.gui_dictation_receipt() {
+            self.retained_gui_result = Some(RetainedGuiResult {
+                diagnostics: self.gui_diagnostics.projection(&receipt),
+                receipt,
+                context: std::mem::take(&mut self.gui_result_context),
+            });
+        }
         if let Some(window) = &mut self.failed_retry {
             window.begin_attempt(selection, &mut self.gui_result_context);
         }
@@ -2891,7 +2926,7 @@ impl Controller {
                 capture_first_frame: self.gui_diagnostics.timings.capture_first_frame,
                 ..StageTimings::default()
             };
-            if !incomplete {
+            if !incomplete && !second {
                 self.retry_recent_dictation(previous, generation);
             }
         }
@@ -3163,6 +3198,13 @@ impl Controller {
                     }
                 } else {
                     self.state.phase = Phase::Failed;
+                    if self
+                        .failed_retry
+                        .as_ref()
+                        .is_some_and(|window| window.stage == failed_retry::ComparisonStage::Second)
+                    {
+                        self.discard_recording();
+                    }
                     self.state.retry_available = self.recording.is_some();
                     if self.current_gui_receipt().is_some_and(|receipt| {
                         receipt.generation == block.generation
@@ -3184,6 +3226,7 @@ impl Controller {
     }
     pub fn cancel(&mut self) {
         self.playback.stop();
+        self.comparison = None;
         if self.cancel_repaste() {
             return;
         }
@@ -3290,6 +3333,25 @@ impl Controller {
         self.copied_final_generation = None;
         self.copied_raw_generation = None;
         if self.selected_retry_source().is_some() {
+            if self
+                .failed_retry
+                .as_ref()
+                .is_some_and(|window| window.stage == failed_retry::ComparisonStage::Second)
+                && let Some(first) = self.retained_gui_result()
+                && let Some(current) = self.gui_receipt.as_ref()
+                && first.receipt.session == current.session
+                && first.receipt.generation != current.generation
+                && !text.trim().is_empty()
+            {
+                self.comparison = Some(failed_retry::Comparison {
+                    session: current.session,
+                    first_generation: first.receipt.generation,
+                    first_source: first.context.source_id.clone(),
+                    second_generation: current.generation,
+                    first: std::mem::take(&mut self.transcript),
+                });
+            }
+            self.retained_gui_result = None;
             self.transcript = text;
             self.raw_transcript = None;
             return;
@@ -4096,7 +4158,18 @@ impl Controller {
                             self.message = self.delivery_status.clone();
                         }
                         self.cancel_capture(TraceOutcome::Completed);
-                        self.discard_recording();
+                        if has_text
+                            && !incomplete
+                            && processing_failure.is_none()
+                            && let Some(window) = &mut self.failed_retry
+                            && window.stage == failed_retry::ComparisonStage::First
+                            && !window.expired()
+                        {
+                            window.stage = failed_retry::ComparisonStage::Waiting;
+                            self.message = "第一稿已完成，可在剩余时间内选择第二个模型。".into();
+                        } else {
+                            self.discard_recording();
+                        }
                         if let Some(failure) = processing_failure {
                             self.gui_traces.record(
                                 completion.generation,
