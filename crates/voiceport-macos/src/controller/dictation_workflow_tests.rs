@@ -795,6 +795,40 @@ fn synthetic_receiver() -> std::rc::Rc<std::cell::RefCell<recent_dictations::fix
     }))
 }
 
+#[test]
+fn scoped_dictionary_only_binds_active_frontmost_rules() {
+    use crate::dictation_dictionary::parse_rules;
+    let target = editor();
+    for without_history in [false, true] {
+        for (scope, paused, enabled, bound, result) in [
+            ("com.example.Editor", true, true, false, "global"),
+            ("com.example.Editor", false, true, true, "local"),
+            ("com.example.Other", false, true, false, "global"),
+            ("com.example.Editor", false, false, false, "vp"),
+        ] {
+            let mut c = Controller::new();
+            c.automatic = true;
+            c.workflows.dictionary_enabled = enabled;
+            c.workflows.rules =
+                parse_rules(&format!("vp → global\n[{scope}]\nvp → local")).unwrap();
+            c.workflows.rules[1].paused = paused;
+            let origin = if without_history {
+                GuiStartOrigin::FrontmostWithoutHistory
+            } else {
+                GuiStartOrigin::Frontmost
+            };
+            let mut captured = false;
+            c.prepare_gui_start(origin, Some(&target), |_, expected, _| {
+                captured = true;
+                assert_eq!(expected, bound.then_some(&target), "scope={scope}, paused={paused}, enabled={enabled}, without_history={without_history}");
+                Ok(())
+            }, |_| None).unwrap();
+            assert!(captured);
+            assert_eq!(c.recorded_output.process_final("vp").final_text(), result);
+        }
+    }
+}
+
 #[cfg(debug_assertions)]
 #[test]
 fn scoped_dictionary_binds_frontmost_identity_before_input_capture() {
