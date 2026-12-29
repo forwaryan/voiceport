@@ -598,12 +598,7 @@ impl Page {
             });
         match plan {
             Ok(plan) => {
-                let label = plan.target.destination.label();
-                let language = voiceport_core::language::LANGUAGES
-                    .iter()
-                    .find(|(code, _)| *code == plan.target.language)
-                    .map_or("自动检测", |(_, name)| name);
-                let detail = format!("音频去向：{label} · {language}");
+                let detail = plan.target.confirmation_detail();
                 set_label(&self.destination, &detail);
                 self.destination
                     .setToolTip(Some(&NSString::from_str(&detail)));

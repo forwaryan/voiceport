@@ -297,7 +297,7 @@ fn source_selection(app: &NSApplication, input: &Path) {
     assert_eq!(page.start.title().to_string(), "同意发送并转写");
     assert_eq!(
         page.destination.stringValue().to_string(),
-        format!("音频去向：{tail_origin}（本机服务，可能转发） · English")
+        format!("来源标识：tail\n音频去向：{tail_origin}（本机服务，可能转发） · English")
     );
     assert!(page.start.isEnabled());
 

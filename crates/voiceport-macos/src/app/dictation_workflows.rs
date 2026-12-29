@@ -975,7 +975,8 @@ impl Delegate {
         .join("、");
         let output = if output.is_empty() { "关闭" } else { &output };
         let mut details = format!(
-            "来源：{source_title}\n识别语言：{language_title}\n个人词典：{dictionary}\n输出规则：{output}\n\n{}",
+            "来源：{source_title}\n来源标识：{}\n识别语言：{language_title}\n个人词典：{dictionary}\n输出规则：{output}\n\n{}",
+            preset.source_id,
             destination.details(),
         );
         if preferences.app_rules.enabled {
