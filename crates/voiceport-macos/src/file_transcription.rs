@@ -84,6 +84,22 @@ pub(crate) struct Target {
     pub destination: Destination,
 }
 
+impl Target {
+    pub(crate) fn confirmation_detail(&self) -> String {
+        let label = self.destination.label();
+        let language = voiceport_core::language::LANGUAGES
+            .iter()
+            .find(|(code, _)| *code == self.language)
+            .map_or("自动检测", |(_, name)| name);
+        let detail = format!("音频去向：{label} · {language}");
+        if self.destination.requires_confirmation() {
+            format!("来源标识：{}\n{detail}", self.source)
+        } else {
+            detail
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum State {
@@ -214,6 +230,10 @@ struct Snapshot {
 }
 
 impl Input {
+    pub(crate) fn same_selection(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.file, &other.file)
+    }
+
     pub(crate) fn open(path: &Path) -> Result<Self, Error> {
         if !path.is_absolute() {
             return Err(INVALID_FILE);

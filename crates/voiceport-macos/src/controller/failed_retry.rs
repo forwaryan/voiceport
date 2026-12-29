@@ -278,7 +278,7 @@ pub(crate) mod fixture {
     pub(crate) struct Collision {
         pub(crate) controller: Controller,
         pub(crate) generation: u64,
-        queue: Receiver<Job>,
+        pub(super) queue: Receiver<Job>,
         _folder: tempfile::TempDir,
     }
 
@@ -286,6 +286,28 @@ pub(crate) mod fixture {
         pub(crate) fn assert_no_job(&self) {
             assert!(matches!(self.queue.try_recv(), Err(TryRecvError::Empty)));
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn same_origin() -> Collision {
+        let mut fixture = collision();
+        let entries = &mut fixture.controller.catalog.entries;
+        let mut other = entries
+            .iter()
+            .find(|entry| entry.id == "custom")
+            .unwrap()
+            .clone();
+        other.id = "other".into();
+        let Ok(SessionSource::Plugin(plugin)) = &mut other.source else {
+            unreachable!();
+        };
+        plugin.source.id = other.id.clone();
+        plugin.source.config.insert(
+            "endpoint".into(),
+            "https://example.invalid/other-path?key=synthetic".into(),
+        );
+        entries.push(other);
+        fixture
     }
 
     pub(crate) fn collision() -> Collision {
@@ -486,6 +508,57 @@ mod tests {
         assert_eq!(c.source_id, WHISPER);
         assert_eq!(c.language, "en");
         assert!(c.selected_retry_source().is_none());
+    }
+
+    #[test]
+    fn same_origin_retry_checks_the_selected_snapshot_and_deadline() {
+        for id in ["custom", "other"] {
+            let mut fixture = fixture::same_origin();
+            let generation = fixture.generation;
+            let select = |c: &mut Controller| {
+                c.retry_choices(generation)
+                    .into_iter()
+                    .find(|choice| choice.id == id)
+                    .unwrap()
+            };
+            let c = &mut fixture.controller;
+            let stale = select(c);
+            let entry = c
+                .catalog
+                .entries
+                .iter_mut()
+                .find(|entry| entry.id == id)
+                .unwrap();
+            let Ok(SessionSource::Plugin(plugin)) = &mut entry.source else {
+                unreachable!();
+            };
+            plugin.source.config.insert(
+                "endpoint".into(),
+                "https://example.invalid/changed?key=synthetic".into(),
+            );
+            assert!(!c.retry_choice(stale));
+            fixture.assert_no_job();
+            let c = &mut fixture.controller;
+            let choice = select(c);
+            let expected = choice.source.clone();
+            assert!(c.retry_choice(choice));
+            let job = fixture.queue.try_recv().unwrap();
+            let SessionSource::Plugin(actual) = job.source else {
+                unreachable!();
+            };
+            let SessionSource::Plugin(expected) = expected else {
+                unreachable!();
+            };
+            assert_eq!(actual.source, expected.source);
+            assert_eq!(actual.source.id, id);
+            fixture.assert_no_job();
+
+            let mut expired = fixture::same_origin();
+            let choice = select(&mut expired.controller);
+            expired.controller.failed_retry.as_mut().unwrap().until = Instant::now();
+            assert!(!expired.controller.retry_choice(choice));
+            expired.assert_no_job();
+        }
     }
 
     #[test]
