@@ -1,8 +1,8 @@
 //! Compact, content-free summaries of retained trace journals for local viewers.
 use super::{
     CaptureEvent, CaptureFailure, CaptureStage, CopyKind, DeliveryCheck, DeliveryGuard,
-    DeliveryTarget, DictationBlockReason, Event, Evidence, Outcome, Record, ResultKind, TraceId,
-    TranscriptionFailure, TranscriptionState,
+    DeliveryTarget, DictationBlockReason, Event, Evidence, Outcome, Record, ResultKind,
+    TextProcessingFailure, TraceId, TranscriptionFailure, TranscriptionState,
     operations::{
         Event as OperationEvent, Outcome as OperationOutcome, Record as OperationRecord,
         Stage as OperationStage,
@@ -28,6 +28,8 @@ pub struct Entry {
     pub reason: Option<&'static str>,
     pub target: Option<&'static str>,
     pub transcription_failure: Option<TranscriptionFailure>,
+    pub copy: Option<(CopyKind, Outcome)>,
+    pub text_processing_http_status: Option<u16>,
 }
 
 impl Entry {
@@ -44,12 +46,14 @@ impl Entry {
             reason: None,
             target: None,
             transcription_failure: None,
+            copy: None,
+            text_processing_http_status: None,
         }
     }
 }
 
 pub fn dictation(records: &[Record]) -> Vec<Entry> {
-    let mut entries: Vec<(usize, Entry)> = Vec::new();
+    let mut entries: Vec<(usize, u64, Entry)> = Vec::new();
     let mut index: HashMap<TraceId, usize> = HashMap::new();
     for (position, record) in records.iter().enumerate() {
         if matches!(
@@ -65,12 +69,23 @@ pub fn dictation(records: &[Record]) -> Vec<Entry> {
         let slot = *index.entry(record.attempt).or_insert_with(|| {
             entries.push((
                 position,
+                record.generation,
                 Entry::new(record.attempt, "dictation", "dictation"),
             ));
             entries.len() - 1
         });
-        entries[slot].0 = position;
-        let entry = &mut entries[slot].1;
+        let (latest, generation, entry) = &mut entries[slot];
+        // A result can still be copied after a newer retry has started.
+        if record.generation < *generation {
+            continue;
+        }
+        if record.generation > *generation {
+            *generation = record.generation;
+            let started = entry.started_unix_ms;
+            *entry = Entry::new(record.attempt, "dictation", "dictation");
+            entry.started_unix_ms = started;
+        }
+        *latest = position;
         entry.elapsed_ms = entry.elapsed_ms.max(record.elapsed_ms);
         match record.evidence {
             Evidence::Operation(event) => apply_dictation_event(entry, event),
@@ -101,7 +116,7 @@ pub fn dictation(records: &[Record]) -> Vec<Entry> {
         entry.failed |= entry.transcription_failure.is_some();
     }
     entries.sort_by_key(|entry| std::cmp::Reverse(entry.0));
-    entries.into_iter().map(|(_, entry)| entry).collect()
+    entries.into_iter().map(|(_, _, entry)| entry).collect()
 }
 
 fn apply_dictation_event(entry: &mut Entry, event: Event) {
@@ -146,6 +161,10 @@ fn apply_dictation_event(entry: &mut Entry, event: Event) {
             reason: Some(DictationBlockReason::CaptureFailed),
             ..
         } if entry.stage == "capture_failure" => {}
+        Event::CaptureSealed {
+            outcome: Outcome::Completed,
+            ..
+        } if entry.stage == "text_processing" => {}
         Event::CaptureSealed { outcome, .. } => {
             entry.stage = "capture_sealed";
             entry.outcome = outcome_name(outcome);
@@ -158,9 +177,10 @@ fn apply_dictation_event(entry: &mut Entry, event: Event) {
             entry.failed = false;
             entry.reason = None;
         }
-        // Cancellation can settle on the controller before the worker journals
-        // its retry. Keep that evidence without reopening the cancelled attempt.
-        Event::ConnectionRetry { .. } if entry.outcome == "cancelled" => {}
+        // The controller can cancel transcription and settle delivery before
+        // the worker journals its retry. Keep the evidence without reopening it.
+        Event::ConnectionRetry { .. }
+            if entry.outcome == "cancelled" || entry.stage == "delivery" => {}
         Event::ConnectionRetry { .. } => {
             entry.stage = "connection_retry";
             entry.outcome = "retrying";
@@ -198,6 +218,31 @@ fn apply_dictation_event(entry: &mut Entry, event: Event) {
             entry.failed = false;
             entry.reason = None;
         }
+        Event::TextProcessingFailed { failure } => {
+            entry.stage = "text_processing";
+            entry.outcome = "failed";
+            entry.failed = true;
+            entry.text_processing_http_status = None;
+            entry.reason = Some(match failure {
+                TextProcessingFailure::Http { http_status } => {
+                    entry.text_processing_http_status = Some(http_status);
+                    "http"
+                }
+                TextProcessingFailure::Timeout => "timeout",
+                TextProcessingFailure::Transport => "transport",
+                TextProcessingFailure::Refused => "refused",
+                TextProcessingFailure::InvalidResponse => "invalid_response",
+                TextProcessingFailure::Credentials => "credentials",
+                TextProcessingFailure::InputLimit => "input_limit",
+                TextProcessingFailure::CaptureUnconfirmed => "capture_unconfirmed",
+                TextProcessingFailure::Cancelled => "cancelled",
+                TextProcessingFailure::Local => "local",
+            });
+        }
+        // A zero-write receipt describes the fallback to the panel.
+        Event::Delivery { observation, .. }
+            if entry.stage == "text_processing"
+                && observation.receipt.submitted_operations == 0 => {}
         Event::DeliveryStarted => {
             entry.stage = "delivery_started";
             entry.outcome = "delivering";
@@ -221,6 +266,12 @@ fn apply_dictation_event(entry: &mut Entry, event: Event) {
             }
         }
         Event::Copied { kind, outcome } => {
+            entry.copy = Some((kind, outcome));
+            // A clipboard failure and a later successful retry both belong to
+            // the copy action. Neither resolves an earlier delivery or processing fault.
+            if entry.failed && matches!(entry.stage, "delivery" | "text_processing") {
+                return;
+            }
             entry.stage = "copied";
             entry.outcome = outcome_name(outcome);
             entry.failed = outcome == Outcome::Failed;

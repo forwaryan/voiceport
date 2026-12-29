@@ -762,6 +762,7 @@ fn stage_label(entry: &Entry) -> String {
         "transcription_started" => "开始转写",
         "transcription" => "转写",
         "result_ready" => "结果就绪",
+        "text_processing" => "文字整理",
         "delivery_started" => "开始投递",
         "delivery" => "投递",
         "copied" => "复制",
@@ -830,6 +831,14 @@ fn stage_label(entry: &Entry) -> String {
         };
         return format!("听写 · 转写{phase}");
     }
+    if entry.failed && matches!(entry.stage, "delivery" | "text_processing") {
+        use voiceport_control::trace::Outcome;
+        match entry.copy {
+            Some((_, Outcome::Completed)) => return format!("{stage} · 已复制"),
+            Some((_, Outcome::Failed)) => return format!("{stage} · 复制失败"),
+            _ => {}
+        }
+    }
     format!("{kind} · {stage}")
 }
 
@@ -850,6 +859,9 @@ fn result_label(entry: &Entry) -> String {
             Some(status) => format!("{reason} · HTTP {status}"),
             None => reason.into(),
         };
+    }
+    if let Some(status) = entry.text_processing_http_status {
+        return format!("失败 · HTTP {status}");
     }
     let outcome = match entry.outcome {
         "completed" => "完成",
@@ -953,6 +965,13 @@ fn reason_label(reason: &str) -> &str {
         "parse" => "解析失败",
         "cli" => "CLI 失败",
         "unknown" => "未知原因",
+        "transport" => "通信中断",
+        "refused" => "服务拒绝",
+        "invalid_response" => "响应无效",
+        "credentials" => "密钥不可用",
+        "input_limit" => "输入超限",
+        "capture_unconfirmed" => "录音未确认",
+        "local" => "本机处理",
         "worker_unavailable" => "后台不可用",
         "interrupted" => "已中断",
         "preparation" => "准备失败",
@@ -1541,6 +1560,8 @@ pub(in crate::app) fn isolated_regression(mtm: MainThreadMarker) {
         reason: failed.then_some("first_frame"),
         target: None,
         transcription_failure: None,
+        copy: None,
+        text_processing_http_status: None,
     };
     let (a, b, c, d) = (
         entry(1, 300, false),
@@ -1771,6 +1792,8 @@ mod tests {
             reason: failed.then_some("network"),
             target: None,
             transcription_failure: None,
+            copy: None,
+            text_processing_http_status: None,
         }
     }
 
@@ -1795,6 +1818,163 @@ mod tests {
         });
         assert_eq!(stage_label(&row), "听写 · 转写响应");
         assert_eq!(result_label(&row), "认证或权限失败 · HTTP 403");
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn history_reopens_the_same_trace_with_delivery_error_and_latest_copy() {
+        use crate::controller::recent_dictations::fixture::{
+            SyntheticDictations, open_private_history,
+        };
+        use std::os::unix::fs::PermissionsExt;
+        use voiceport_control::{
+            DeliveryState,
+            trace::{CopyKind, Journal, Outcome, history},
+        };
+        let profile = tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir_in("/private/tmp")
+            .unwrap();
+        let sources = profile.path().join("sources.json");
+        let socket = profile.path().join("control.sock");
+        let root = profile.path().join("diagnostics");
+        let journal = Journal::for_socket_in(&socket, &root).with_app_build(Some(73));
+        let mut rig = SyntheticDictations::new();
+        open_private_history(&mut rig.controller, &sources);
+        rig.set_focus_safe(true);
+        let generation = rig.settle_synthetic_delivery(journal.clone(), DeliveryState::Uncertain);
+        let c = &mut rig.controller;
+        let id = c.trace_id(generation).unwrap();
+        let receipt = c.gui_dictation_receipt().unwrap().delivery;
+        assert_eq!(
+            (receipt.submitted_operations, receipt.confirmed_operations),
+            (2, 1)
+        );
+        let check_filter = |journal: &Journal, copy, label: &str| {
+            let entries = history::dictation(&journal.records().unwrap());
+            let (errors, _) = select_rows(&entries, true);
+            assert_eq!(errors.len(), 1);
+            let row = &errors[0];
+            assert_eq!(row.trace_id, id);
+            assert_eq!(row.stage, "delivery");
+            assert_eq!(row.outcome, "uncertain");
+            assert_eq!(row.reason, Some("focus_element_changed"));
+            assert_eq!(row.copy, copy);
+            assert_eq!(stage_label(row), label);
+            assert_eq!(result_label(row), "结果不明 · 原控件改变");
+        };
+        check_filter(&journal, None, "听写 · 投递");
+        assert_eq!(
+            c.copy_latest_with(|_| false).error.unwrap().code,
+            "clipboard_error"
+        );
+        check_filter(
+            &journal,
+            Some((CopyKind::Final, Outcome::Failed)),
+            "投递 · 复制失败",
+        );
+        assert!(
+            c.copy_latest_with(|text| text == "合成终稿")
+                .error
+                .is_none()
+        );
+        assert_eq!(c.gui_dictation_receipt().unwrap().delivery, receipt);
+        let copied = Some((CopyKind::Final, Outcome::Completed));
+        check_filter(&journal, copied, "投递 · 已复制");
+        assert!(c.finish_recent_dictation_saves());
+        drop(rig);
+        let mut reopened = crate::controller::Controller::new();
+        open_private_history(&mut reopened, &sources);
+        let entries = reopened.list_recent_dictations(10);
+        assert_eq!(entries.len(), 1);
+        let saved = &entries[0];
+        assert_eq!(saved.attempt.trace_id, Some(id));
+        assert_eq!(saved.attempt.generation, Some(generation));
+        assert_eq!(saved.delivery, receipt);
+        let journal = Journal::for_socket_in(&socket, &root);
+        let events = journal
+            .query(saved.attempt.trace_id.unwrap())
+            .unwrap()
+            .events;
+        assert!(events.iter().all(|row| row.generation == generation));
+        assert!(!serde_json::to_string(&events).unwrap().contains("合成终稿"));
+        check_filter(&journal, copied, "投递 · 已复制");
+    }
+
+    #[test]
+    fn copied_delivery_errors_remain_visible_in_the_errors_filter() {
+        let mut rows = Vec::new();
+        for (outcome, reason) in [
+            ("partially_sent", "user_input"),
+            ("uncertain", "readback"),
+            ("stopped", "focus_element_changed"),
+        ] {
+            let mut row = sample_entry(
+                "dictation",
+                "dictation",
+                "delivery",
+                outcome,
+                true,
+                Some(reason),
+            );
+            use voiceport_control::trace::{CopyKind, Outcome};
+            row.copy = Some((CopyKind::Final, Outcome::Failed));
+            assert_eq!(stage_label(&row), "投递 · 复制失败");
+            assert_eq!(select_rows(std::slice::from_ref(&row), true).0.len(), 1);
+            row.copy = Some((CopyKind::Final, Outcome::Completed));
+            assert_eq!(stage_label(&row), "投递 · 已复制");
+            assert!(result_label(&row).contains(reason_label(reason)));
+            rows.push(row);
+        }
+        rows.push(sample_entry(
+            "dictation",
+            "dictation",
+            "copied",
+            "completed",
+            false,
+            Some("final"),
+        ));
+        assert_eq!(select_rows(&rows, false).0.len(), 4);
+        assert_eq!(select_rows(&rows, true).0, rows[..3]);
+    }
+
+    #[test]
+    fn text_processing_errors_are_filterable_after_copy() {
+        let mut entries = Vec::new();
+        for (reason, status, expected) in [
+            ("http", Some(503), "失败 · HTTP 503"),
+            ("timeout", None, "失败 · 超时"),
+            ("refused", None, "失败 · 服务拒绝"),
+        ] {
+            let mut row = sample_entry(
+                "dictation",
+                "dictation",
+                "text_processing",
+                "failed",
+                true,
+                Some(reason),
+            );
+            row.text_processing_http_status = status;
+            assert_eq!(stage_label(&row), "听写 · 文字整理");
+            assert_eq!(result_label(&row), expected);
+            use voiceport_control::trace::{CopyKind, Outcome};
+            row.copy = Some((CopyKind::Final, Outcome::Failed));
+            assert_eq!(stage_label(&row), "文字整理 · 复制失败");
+            assert_eq!(select_rows(std::slice::from_ref(&row), true).0.len(), 1);
+            row.copy = Some((CopyKind::Final, Outcome::Completed));
+            assert_eq!(stage_label(&row), "文字整理 · 已复制");
+            assert_eq!(result_label(&row), expected);
+            entries.push(row);
+        }
+        entries.push(sample_entry(
+            "dictation",
+            "dictation",
+            "result_ready",
+            "final",
+            false,
+            None,
+        ));
+        assert_eq!(select_rows(&entries, true).0, entries[..3]);
     }
 
     #[test]
@@ -1850,6 +2030,8 @@ mod tests {
             reason,
             target: None,
             transcription_failure: None,
+            copy: None,
+            text_processing_http_status: None,
         }
     }
 
@@ -1863,6 +2045,7 @@ mod tests {
             "transcription_started",
             "transcription",
             "result_ready",
+            "text_processing",
             "delivery_started",
             "delivery",
             "copied",

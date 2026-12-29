@@ -127,9 +127,53 @@ fn dictation_trace_exports_typed_records_without_a_running_app() {
 
     // Keep process spawning separate from journal writes. A concurrent CLI
     // launch can leave the nonblocking journal lock briefly busy on macOS.
+    check_text_processing_trace(&socket);
     check_legacy_and_unverified_rows(&scope.path().join("legacy.sock"));
     check_update_trace(&socket);
     check_operations_trace(&socket);
+}
+
+fn check_text_processing_trace(socket: &Path) {
+    use voiceport_control::TranscriptionState;
+    use voiceport_control::trace::{CopyKind, Outcome, ResultKind, TextProcessingFailure};
+    for (failure, reason) in [
+        (TextProcessingFailure::Http { http_status: 503 }, "http"),
+        (TextProcessingFailure::Timeout, "timeout"),
+        (TextProcessingFailure::Refused, "refused"),
+    ] {
+        let trace = Trace::new(9, Some(Journal::for_socket(socket)));
+        trace.record(Event::Transcription {
+            state: TranscriptionState::Completed,
+            reason: None,
+            failure: None,
+            duration_ms: None,
+        });
+        trace.record(Event::ResultReady {
+            kind: ResultKind::Final,
+        });
+        trace.record(Event::TextProcessingFailed { failure });
+        trace.record(Event::Copied {
+            kind: CopyKind::Final,
+            outcome: Outcome::Completed,
+        });
+        let id = trace.id().to_string();
+        drop(trace);
+        let response = query(socket, &id, 0);
+        let events = response["data"]["events"].as_array().unwrap();
+        assert_eq!(events.len(), 4);
+        assert!(events.iter().all(|row| row["generation"] == 9));
+        assert_eq!(events[0]["state"], "completed");
+        assert_eq!(events[1]["event"], "result_ready");
+        assert_eq!(events[2]["event"], "text_processing_failed");
+        assert_eq!(events[2]["reason"], reason);
+        if reason == "http" {
+            assert_eq!(events[2]["http_status"], 503);
+        } else {
+            assert!(events[2].get("http_status").is_none());
+        }
+        assert_eq!(events[3]["event"], "copied");
+        assert_eq!(events[3]["outcome"], "completed");
+    }
 }
 
 fn check_update_trace(socket: &Path) {

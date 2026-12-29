@@ -40,6 +40,8 @@ App 退出后可以继续查询。`not_found`（退出 6）表示这个实例的
 
 ## 用证据定位
 
+诊断列表按 Trace ID 显示最新代次，旧结果的迟到复制仍可按原代次导出。同一代次的投递结算为部分写入、写入不明或停写未提交时，复制全文后仍可在「仅错误」看到原状态和守卫原因，阶段同时显示「已复制」。复制失败时显示「复制失败」，再次复制成功后显示「已复制」。两次复制都保留原投递或整理故障。正常投递后复制失败会进入「仅错误」，再次复制成功后显示复制完成。复制事件独立于目标写入，提交和确认次数以 `delivery` 为准。
+
 在听写结果页成功复制失败预览后，查询该次 `manual_copy` 的 `copy` 事件。`source` 是原听写 Trace ID，用它查询转写失败的阶段和原因。手工选择正文的复制事件可能没有 `source`。
 
 1. 保存这次 Trace ID 和选择的实例，用同一 ID 读回事件。按 `generation` 看各次尝试，优先找第一条带失败/超时观测的阶段。保留后续事件。采集失败可能先报告超时，随后才观察到同一轮录音槽释放；打开或启动准备超时会先记录故障，再立即记录同一轮释放，顺序始终是 `failure`（`lane_held=true`）在前、`released`（`lane_held=false`）在后，旧线程迟到返回不会漏记或改写。
@@ -48,11 +50,20 @@ App 退出后可以继续查询。`not_found`（退出 6）表示这个实例的
 4. 最后一条结算的 `delivery` 显示提交、确认、停写标志与观察到的守卫。`confirmed` 表示全部提交操作都已读回。`submitted` 只确认请求已提交。`partiallySent` 与 `uncertain` 需要在目标位置检查。若 `keyboard_final` 显示 2 次提交、1 次确认且 `check=readback`，说明第二次写入提交后未成功确认。`check=menu_focus_restore` 标明停在菜单回到原输入位置的检查，`menu_restore_expired` 表示回切超过时限。`focus_application_changed` 和 `focus_element_changed` 分别表示观测到了不同的应用或元素，`focus_read_cannot_complete` 表示焦点查询返回 AX 无法完成，`focus_unknown` 表示现有证据无法细分。守卫只说明实际观测，发起原因仍需独立证据。已有写入不明时请先检查原输入框；主动复制产生的 `copied` 可按同一个 ID 和代次读回。[投递回执与恢复](INPUT_DELIVERY.md)
 5. 经授权后，用合成短句在隔离目标里走原快捷键或快捷面板流程。保留稳定对照与失败复现的两个 ID。修复后用同样的入口、条件和合成句再取新的 ID，比较首次异常阶段、边界、先后时序、提交/确认计数以及手动复制。需要验证用户原输入框接收时，由操作者查看目标。查询 Trace 本身无需读取目标、正文或剪贴板。
 
+## 云端文字整理失败
+
+在「仅错误」查找「文字整理」，或按 Trace ID 与 `generation` 查询 `event=text_processing_failed`。这条事件表示语音识别已完成，面板保留原文，自动输入已停止。`transcription.state=completed` 和 `result_ready` 仍可读回。复制原文后，列表保留失败原因并标明「已复制」，导出中另有 `copied`。本轮不留历史也有这些诊断记录。
+
+- `reason=http` 附 `http_status`，例如 503。`timeout` 表示超时，`transport` 表示其他通信错误。`refused` 表示服务拒绝或内容过滤，`invalid_response` 表示响应无效、不完整、超限或含有密钥。
+- `credentials` 表示密钥不可用或已变更，`input_limit` 表示正文为空或超限，`capture_unconfirmed` 表示未确认完整录音，`cancelled` 表示已取消，`local` 表示本机准备失败。
+
+只记录固定原因和可用的 HTTP 状态码。整理成功、纯结束词、本机处理和手动换模型跳过整理均无此失败事件。旧日志缺少该事件时，无法从零写入回执推断整理结果。
+
 ## 转写失败的来源和阶段
 
 在同一 Trace ID 下按 `generation` 查找 `event=transcription`、`state=failed`。普通听写和手动重试各自记录失败。CLI 独立听写沿用采集 Trace ID，失败时 `dictation result` 也给出 `data.trace_id` 和 `data.transcription_failure`。手动重试使用新操作 ID 和代次。系统 → 诊断记录显示最近一次转写失败的来源、阶段和原因，保留录音后仍可按「仅错误」筛选。重试后查看原失败请按 ID 导出事件。
 
-普通 GUI 听写在 ChatGPT 建立连接超时后再次连接时，原代次增加 `event=connection_retry`，其中 `failure` 记录首次 `chatgpt/connect/timeout`，`duration_ms` 是首次等待和重试准备耗时。该事件表示已请求重试，结果以同代次后续 `transcription` 为准。成功时仍只有一个最终结果，失败时保留最后一次失败原因。重启后可按原 ID 读回留存的事件。
+普通 GUI 听写在 ChatGPT 建立连接超时后再次连接时，原代次增加 `event=connection_retry`，其中 `failure` 记录首次 `chatgpt/connect/timeout`，`duration_ms` 是首次等待和重试准备耗时。该事件表示已请求重试，结果以同代次后续 `transcription` 为准。若取消和停写已先结算，迟到的重试事件仍可导出，诊断列表保留停写错误，不再显示重试中。成功时仍只有一个最终结果，失败时保留最后一次失败原因。重启后可按原 ID 读回留存的事件。
 
 文件转写遇到插件错误时，用 `file status` 的 `data.trace_id` 查询 `event=finished`。外层 `reason=transcription_error` 表示任务失败。插件提供分类时，`failure` 也使用下列字段。例如 `stage=connect`、`reason=connection` 表示连接失败，`stage=response`、`reason=http`、`http_status=503` 表示已收到 503 响应。缺少 `failure` 时无法从这条事件细分插件原因。
 

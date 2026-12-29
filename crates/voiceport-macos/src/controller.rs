@@ -54,8 +54,9 @@ use voiceport_control::{
     GuiDictationDiagnostics, GuiDictationReceipt, TranscriptionState,
     trace::{
         Event as TraceEvent, Outcome as TraceOutcome, OverlayHideReason, ResultKind, StopSource,
-        Trace, TraceId, TranscriptionFailure, TranscriptionReason as FailureReason,
-        TranscriptionSource as FailureSource, TranscriptionStage as FailureStage,
+        TextProcessingFailure, Trace, TraceId, TranscriptionFailure,
+        TranscriptionReason as FailureReason, TranscriptionSource as FailureSource,
+        TranscriptionStage as FailureStage,
         operations::{
             self, CopyRoute, Operation as OperationKind, Outcome as OperationOutcome,
             Reason as OperationReason, Stage as OperationStage,
@@ -103,8 +104,8 @@ impl Job {
             u64,
             &str,
             &CancellationToken,
-        ) -> Result<String, String>,
-    ) -> Option<Result<String, String>> {
+        ) -> Result<String, TextProcessingFailure>,
+    ) -> Option<Result<String, TextProcessingFailure>> {
         self.output.prepare_text(raw, |body| {
             self.text_processing
                 .take()
@@ -119,7 +120,7 @@ impl Job {
     }
 }
 struct Completion {
-    processed: Option<Result<String, String>>,
+    processed: Option<Result<String, TextProcessingFailure>>,
     generation: u64,
     elapsed: Option<Duration>,
     result: Result<String, Failure>,
@@ -3875,14 +3876,14 @@ impl Controller {
                         let incomplete = self.fragment_generation(completion.generation);
                         self.gui_result_context.text_issue = None;
                         let processing_failure = match completion.processed {
-                            Some(Err(message)) => {
+                            Some(Err(failure)) => {
                                 self.allow_delivery = false;
                                 self.delivery.retain_preview();
                                 self.transcript = text;
                                 self.raw_transcript = None;
                                 self.copied_final_generation = None;
                                 self.copied_raw_generation = None;
-                                Some(message)
+                                Some(failure)
                             }
                             result => {
                                 self.apply_dictation_final(text, result.and_then(Result::ok));
@@ -3954,7 +3955,8 @@ impl Controller {
                             (false, true) => "最终转写完成。",
                         }
                         .into();
-                        if let Some(message) = processing_failure {
+                        if let Some(failure) = processing_failure {
+                            let message = crate::text_processing::failure_message(failure);
                             self.message = format!("{message} 已保留转写原文，未自动输入。");
                             self.delivery_status = self.message.clone();
                             self.gui_result_context.text_issue = Some(self.message.clone());
@@ -3971,6 +3973,12 @@ impl Controller {
                         }
                         self.cancel_capture(TraceOutcome::Completed);
                         self.discard_recording();
+                        if let Some(failure) = processing_failure {
+                            self.gui_traces.record(
+                                completion.generation,
+                                TraceEvent::TextProcessingFailed { failure },
+                            );
+                        }
                     }
                     (None, Err(error)) => {
                         self.report_transcription_failure(&error, completion.elapsed);
@@ -7360,6 +7368,11 @@ pub(crate) mod tests {
         ] {
             let mut c = transcribing();
             c.active = None;
+            let (_dir, journal) = dictation_workflow_tests::trace_scope();
+            let initial = c.state.generation();
+            c.gui_traces.bind(journal.clone());
+            c.gui_traces.begin(initial, Origin::Shortcut, false);
+            c.begin_gui_receipt(initial, false);
             c.recording = Some(recording.clone());
             c.recorded_source = local_source();
             c.text_processing = policy.clone();
@@ -7427,6 +7440,17 @@ pub(crate) mod tests {
             );
             assert_eq!(c.visible_transcript.is_some(), !expected.is_empty());
             assert!(c.gui_result_context.text_issue.is_none());
+            let events = journal
+                .query(c.trace_id(generation).unwrap())
+                .unwrap()
+                .events;
+            assert!(!events.iter().any(|row| matches!(
+                row.evidence,
+                voiceport_control::trace::Evidence::Operation(
+                    TraceEvent::TextProcessingFailed { .. }
+                )
+            )));
+            assert!(!voiceport_control::trace::history::dictation(&events)[0].failed);
         }
         assert_eq!(calls, ["北经。听写结束。", "北经。"]);
     }

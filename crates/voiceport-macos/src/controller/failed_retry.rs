@@ -703,6 +703,12 @@ mod tests {
     fn manual_choice_reuses_sealed_audio_and_language_once_without_delivery_or_processing() {
         let (_folder, mut rig, generation, queue) = failed();
         let c = &mut rig.controller;
+        let (_dir, journal) = dictation_workflow_tests::trace_scope();
+        c.gui_traces.bind(journal.clone());
+        c.gui_traces.begin(generation, Origin::Window, false);
+        let (policy, snapshot) = crate::text_processing::synthetic_policy();
+        c.text_processing = policy;
+        c.recorded_text_processing = Some(snapshot);
         let preferred = c.source_id.clone();
         c.workflows.output_rules.stop_phrase = Some(crate::dictation_output::StopPhrase::Chinese);
         c.recorded_output =
@@ -746,6 +752,13 @@ mod tests {
         assert_eq!(receipt.delivery.submitted_operations, 0);
         assert_eq!(receipt.block_reason, Some(BlockReason::RetryPanelOnly));
         assert!(!path.exists() && !c.has_recent_dictations());
+        let events = journal.query(c.trace_id(next).unwrap()).unwrap().events;
+        assert!(events.iter().any(|row| row.generation == next));
+        assert!(!events.iter().any(|row| matches!(
+            row.evidence,
+            voiceport_control::trace::Evidence::Operation(TraceEvent::TextProcessingFailed { .. })
+        )));
+        assert!(!voiceport_control::trace::history::dictation(&events)[0].failed);
     }
 
     #[test]
@@ -900,7 +913,12 @@ mod tests {
             assert_eq!(rig.controller.transcript == "synthetic", !expired);
             assert!(!rig.controller.has_retained_recording());
             assert!(!rig.controller.has_recent_dictations());
-            assert_eq!(processed.unwrap().is_ok(), !expired);
+            let expected = if expired {
+                Err(TextProcessingFailure::Cancelled)
+            } else {
+                Ok("processed".into())
+            };
+            assert_eq!(processed, Some(expected));
         }
     }
 

@@ -275,10 +275,9 @@ impl SyntheticDictations {
     pub(crate) fn fail_text_processing(&mut self, generation: u64, text: &str) {
         self.completions
             .send(Completion {
-                processed: self
-                    .controller
-                    .recorded_output
-                    .prepare_text(text, |_| Some(Err("服务不可用。".into()))),
+                processed: self.controller.recorded_output.prepare_text(text, |_| {
+                    Some(Err(TextProcessingFailure::Http { http_status: 503 }))
+                }),
                 generation,
                 elapsed: None,
                 result: Ok(text.into()),

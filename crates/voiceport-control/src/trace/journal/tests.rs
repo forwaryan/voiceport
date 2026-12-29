@@ -202,6 +202,25 @@ fn legacy_transcription_failure_remains_unknown_and_private_fields_are_not_repla
 }
 
 #[test]
+fn text_processing_export_accepts_only_fixed_reasons_and_status() {
+    let (dir, socket) = scope();
+    let journal = Journal::for_socket_in(&socket, &diagnostics(&dir));
+    let attempt = Trace::new(1, Some(journal.clone()));
+    let mut row = serde_json::json!({
+        "schema": 1, "attempt": attempt.id(), "generation": 1, "elapsed_ms": 4,
+        "event": "text_processing_failed", "reason": "http", "http_status": 503,
+        "response": "synthetic-private", "url": "synthetic-private", "key": "synthetic-private"
+    });
+    journal.append(&row).unwrap();
+    row["reason"] = serde_json::json!("synthetic-private");
+    journal.append(row).unwrap();
+    let export = serde_json::to_value(journal.query(attempt.id()).unwrap()).unwrap();
+    assert_eq!(export["events"].as_array().unwrap().len(), 1);
+    assert_eq!(export["events"][0]["http_status"], 503);
+    assert!(!export.to_string().contains("synthetic-private"));
+}
+
+#[test]
 fn stop_and_overlay_diagnostics_preserve_schema_one_and_operation_history() {
     use crate::trace::{Outcome, OverlayHideReason};
     let (dir, socket) = scope();
