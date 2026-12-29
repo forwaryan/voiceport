@@ -1452,7 +1452,13 @@ pub(in crate::app) fn capture_pages(mtm: MainThreadMarker, output: &Path) {
     let clear_index = menu.indexOfItem(&controls.clear);
     assert_eq!(clear_index, 1);
     let target: &AnyObject = page;
-    assert_eq!(controls.clear.target().as_deref(), Some(target));
+    assert!(
+        controls
+            .clear
+            .target()
+            .as_deref()
+            .is_some_and(|actual| std::ptr::eq(actual, target))
+    );
     let confirm = &page.ivars().fixture_clear_confirmation;
     confirm.set(Some(|alert| {
         let scope = alert.informativeText().to_string();
