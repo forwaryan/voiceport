@@ -3450,6 +3450,7 @@ impl Controller {
         self.poll_with_start_gate(|_| true);
     }
 
+    #[cfg(any(test, debug_assertions))]
     pub(crate) fn poll_with_start_gate(&mut self, start_allowed: impl FnMut(u64) -> bool) {
         self.poll_with_mute(start_allowed, None);
     }

@@ -49,7 +49,7 @@ impl Session {
     }
 }
 
-pub(super) struct Registration {
+pub(in crate::app) struct Registration {
     session: Session,
     key: Shortcut,
     native: GlobalHotKey,
@@ -107,6 +107,10 @@ impl Registration {
             key,
             native,
         })
+    }
+
+    pub(super) fn generation(&self) -> u64 {
+        self.session.generation
     }
 
     pub(super) fn check(&self, c: &Controller, generation: Option<u64>) {

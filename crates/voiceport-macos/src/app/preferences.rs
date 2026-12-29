@@ -79,7 +79,7 @@ impl Delegate {
         page.addSubview(&scroll);
         let groups = [
             (
-                258.,
+                300.,
                 "听写与快捷键",
                 ns_string!("voiceport.settings.dictation"),
                 Self::build_dictation_preferences as fn(&Self, &NSView),
@@ -97,7 +97,7 @@ impl Delegate {
                 Self::build_output_preferences,
             ),
             (
-                216.,
+                174.,
                 "来源与模型",
                 ns_string!("voiceport.settings.sources"),
                 Self::build_source_preferences,
@@ -139,6 +139,8 @@ impl Delegate {
         background.setAutoresizingMask(Resize::ViewWidthSizable);
         let heading_width = if id == ns_string!("voiceport.settings.dictation") {
             width - 204.
+        } else if id == ns_string!("voiceport.settings.sources") {
+            width - 272.
         } else {
             width - 32.
         };
@@ -164,7 +166,7 @@ impl Delegate {
         let cue = self.label(
             section,
             "录音就绪提示音",
-            rect(right - 160., 229., 110., 20.),
+            rect(right - 160., 271., 110., 20.),
             13.,
         );
         pin_right(&cue);
@@ -172,7 +174,7 @@ impl Delegate {
         cue.setToolTip(Some(hint));
         let ready = NSSwitch::initWithFrame(
             NSSwitch::alloc(self.mtm()),
-            rect(right - 42., 225., 42., 28.),
+            rect(right - 42., 267., 42., 28.),
         );
         pin_right(&ready);
         ready.setToolTip(Some(hint));
@@ -187,18 +189,18 @@ impl Delegate {
         section.addSubview(&ready);
         let _ = self.ivars().recording_ready_cue_switch.set(ready);
 
-        self.label(section, "快捷键模式", rect(16., 210., 275., 20.), 13.);
+        self.label(section, "快捷键模式", rect(16., 252., 275., 20.), 13.);
         self.caption(
             section,
             "切换模式：录音中按空格结束。按住说话：松开结束。",
-            rect(16., 193., caption_width, 17.),
+            rect(16., 235., caption_width, 17.),
         )
         .setAutoresizingMask(Resize::ViewWidthSizable);
         let mode = self.popup(
             section,
             &["按一下切换（默认）", "按住说话"],
             sel!(selectShortcutMode:),
-            rect(popup_x, 192., POPUP_WIDTH, 30.),
+            rect(popup_x, 234., POPUP_WIDTH, 30.),
         );
         pin_right(&mode);
         mode.setAccessibilityLabel(Some(ns_string!("快捷键模式")));
@@ -206,13 +208,13 @@ impl Delegate {
         mode.selectItemAtIndex(self.ivars().shortcut_mode.get().index());
         let _ = self.ivars().shortcut_mode_control.set(mode);
 
-        self.label(section, "听写快捷键", rect(16., 160., 96., 20.), 13.);
+        self.label(section, "听写快捷键", rect(16., 202., 96., 20.), 13.);
         let help = self.button(
             section,
             "快捷键帮助…",
             sel!(showShortcutHelp:),
             108.,
-            160.,
+            202.,
             110.,
         );
         help.setAccessibilityIdentifier(Some(ns_string!("voiceport.settings.shortcut.help")));
@@ -220,7 +222,7 @@ impl Delegate {
         let feedback = self.caption(
             section,
             "选择预设，或点自定义后试按组合键。",
-            rect(16., 130., caption_width, 30.),
+            rect(16., 172., caption_width, 30.),
         );
         feedback.setAutoresizingMask(Resize::ViewWidthSizable);
         let _ = self.ivars().shortcut_feedback.set(feedback);
@@ -228,41 +230,55 @@ impl Delegate {
             section,
             &["⌃⌥空格", "⌃⇧空格", "自定义…"],
             sel!(cycleShortcut:),
-            rect(popup_x, 148., POPUP_WIDTH, 30.),
+            rect(popup_x, 190., POPUP_WIDTH, 30.),
         );
         pin_right(&shortcut);
         shortcut.setAccessibilityLabel(Some(ns_string!("听写快捷键")));
         shortcut.setAccessibilityIdentifier(Some(ns_string!("voiceport.settings.shortcut")));
         let _ = self.ivars().shortcut.set(shortcut);
 
-        self.label(section, "复制本轮文字", rect(16., 110., 170., 20.), 13.);
+        self.label(section, "复制本轮文字", rect(16., 152., 170., 20.), 13.);
         let copy = self.popup(
             section,
             &["未设置", "自定义…"],
             sel!(selectCopyCurrentShortcut:),
-            rect(popup_x, 97., POPUP_WIDTH, 30.),
+            rect(popup_x, 139., POPUP_WIDTH, 30.),
         );
         pin_right(&copy);
         copy.setAccessibilityLabel(Some(ns_string!("复制本轮文字快捷键")));
         copy.setAccessibilityIdentifier(Some(ns_string!("voiceport.settings.copyCurrentShortcut")));
         let _ = self.ivars().copy_current_control.set(copy);
-        let feedback = self.caption(section, "", rect(16., 93., caption_width, 17.));
+        let feedback = self.caption(section, "", rect(16., 135., caption_width, 17.));
         feedback.setAutoresizingMask(Resize::ViewWidthSizable);
         let _ = self.ivars().copy_current_feedback.set(feedback);
-        self.label(section, "最近听写", rect(16., 68., 170., 20.), 13.);
+        self.label(section, "最近听写", rect(16., 110., 170., 20.), 13.);
         let recent = self.popup(
             section,
             &["未设置", "自定义…"],
             sel!(selectRecentShortcut:),
-            rect(popup_x, 55., POPUP_WIDTH, 30.),
+            rect(popup_x, 97., POPUP_WIDTH, 30.),
         );
         pin_right(&recent);
         recent.setAccessibilityLabel(Some(ns_string!("最近听写快捷键")));
         recent.setAccessibilityIdentifier(Some(ns_string!("voiceport.settings.recentShortcut")));
         let _ = self.ivars().recent_shortcut_control.set(recent);
-        let feedback = self.caption(section, "", rect(16., 51., caption_width, 17.));
+        let feedback = self.caption(section, "", rect(16., 93., caption_width, 17.));
         feedback.setAutoresizingMask(Resize::ViewWidthSizable);
         let _ = self.ivars().recent_shortcut_feedback.set(feedback);
+        self.label(section, "临时静音", rect(16., 68., 170., 20.), 13.);
+        let mute = self.popup(
+            section,
+            &["未设置", "自定义…"],
+            sel!(selectMuteShortcut:),
+            rect(popup_x, 55., POPUP_WIDTH, 30.),
+        );
+        pin_right(&mute);
+        mute.setAccessibilityLabel(Some(ns_string!("临时静音快捷键")));
+        mute.setAccessibilityIdentifier(Some(ns_string!("voiceport.settings.muteShortcut")));
+        let _ = self.ivars().mute_shortcut_control.set(mute);
+        let feedback = self.caption(section, "", rect(16., 51., caption_width, 17.));
+        feedback.setAutoresizingMask(Resize::ViewWidthSizable);
+        let _ = self.ivars().mute_shortcut_feedback.set(feedback);
         self.refresh_optional_shortcuts(false);
 
         self.label(section, "识别语言", rect(16., 30., 275., 20.), 13.);
@@ -553,7 +569,7 @@ impl Delegate {
         let current = self.label(
             section,
             "当前来源：正在读取…",
-            rect(16., 152., width - 32., 22.),
+            rect(16., 114., width - 32., 22.),
             13.,
         );
         current.setAutoresizingMask(Resize::ViewWidthSizable);
@@ -568,13 +584,22 @@ impl Delegate {
             section,
             "打开转写来源…",
             sel!(showSources:),
-            16.,
-            118.,
+            width - 254.,
+            137.,
             132.,
         );
+        pin_right(&sources);
         sources.setAccessibilityIdentifier(Some(ns_string!("voiceport.settings.source.open")));
         let _ = self.ivars().open_sources.set(sources);
-        let models = self.button(section, "语音模型…", sel!(manageModels:), 154., 118., 100.);
+        let models = self.button(
+            section,
+            "语音模型…",
+            sel!(manageModels:),
+            width - 116.,
+            137.,
+            100.,
+        );
+        pin_right(&models);
         models.setAccessibilityIdentifier(Some(ns_string!("voiceport.models.open")));
         let _ = self.ivars().manage_models.set(models);
         self.build_fallback_panel(section);
@@ -715,10 +740,14 @@ pub(super) fn assert_layout(delegate: &Delegate, page: &NSView) -> Retained<NSSc
     let recent = iv.recent_shortcut_control.get().unwrap();
     assert_eq!(identifier(recent), "voiceport.settings.recentShortcut");
     assert_eq!(recent.action(), Some(sel!(selectRecentShortcut:)));
+    let mute = iv.mute_shortcut_control.get().unwrap();
+    assert_eq!(identifier(mute), "voiceport.settings.muteShortcut");
+    assert_eq!(mute.action(), Some(sel!(selectMuteShortcut:)));
     for popup in [
         iv.shortcut.get().unwrap(),
         copy,
         recent,
+        mute,
         iv.language.get().unwrap(),
     ] {
         assert_eq!(popup.frame().origin.x, mode.frame().origin.x);
