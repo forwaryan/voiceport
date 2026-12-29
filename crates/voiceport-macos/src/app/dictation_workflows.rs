@@ -26,7 +26,11 @@ pub(super) fn load(controller: &mut Controller, defaults: &NSUserDefaults) {
         )
     };
     let saved = defaults.stringForKey(ns_string!("dictationWorkflowsV1"));
-    match Workflows::load(saved.as_ref().map(|value| value.to_string()).as_deref()) {
+    let phrases = defaults.stringForKey(ns_string!("dictationWholePhrasesV1"));
+    match Workflows::load_preferences(
+        saved.as_ref().map(|value| value.to_string()).as_deref(),
+        phrases.as_ref().map(|value| value.to_string()).as_deref(),
+    ) {
         Ok(preferences) => controller.workflows = preferences,
         Err(error) => controller.message = error,
     }
@@ -1024,7 +1028,7 @@ impl Delegate {
     ) -> Result<(), String> {
         preferences.apply_preset_output(preset);
         let save = || -> Result<(), String> {
-            let encoded = serde_json::to_string(&preferences).map_err(|_| "无法保存听写设置。")?;
+            let (encoded, phrases) = preferences.encode_preferences()?;
             let changes = [
                 (
                     ns_string!("transcriptionSource"),
@@ -1034,6 +1038,10 @@ impl Delegate {
                 (
                     ns_string!("dictationWorkflowsV1"),
                     NSString::from_str(&encoded),
+                ),
+                (
+                    ns_string!("dictationWholePhrasesV1"),
+                    NSString::from_str(&phrases),
                 ),
             ];
             // Last fallible source check, after preparation and before **any** write.
@@ -1107,9 +1115,13 @@ impl Delegate {
         c: &mut Controller,
         preferences: Workflows,
     ) -> Result<(), String> {
-        let encoded = serde_json::to_string(&preferences).map_err(|_| "无法保存听写设置。")?;
+        let (encoded, phrases) = preferences.encode_preferences()?;
         let defaults = self.workflow_defaults();
         unsafe {
+            defaults.setObject_forKey(
+                Some(&NSString::from_str(&phrases)),
+                ns_string!("dictationWholePhrasesV1"),
+            );
             defaults.setObject_forKey(
                 Some(&NSString::from_str(&encoded)),
                 ns_string!("dictationWorkflowsV1"),

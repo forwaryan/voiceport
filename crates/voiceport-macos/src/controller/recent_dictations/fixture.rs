@@ -286,6 +286,22 @@ impl SyntheticDictations {
         self.poll();
     }
 
+    #[cfg(test)]
+    pub(super) fn finish_with_cloud_text(&mut self, generation: u64, raw: &str, cloud: &str) {
+        self.completions
+            .send(Completion {
+                processed: self
+                    .controller
+                    .recorded_output
+                    .prepare_text(raw, |_| Some(Ok(cloud.into()))),
+                generation,
+                elapsed: None,
+                result: Ok(raw.into()),
+            })
+            .unwrap();
+        self.poll();
+    }
+
     pub(crate) fn finish_with_timing(
         &mut self,
         generation: u64,

@@ -38,6 +38,53 @@ impl Workflows {
         Ok(preferences)
     }
 
+    // V1 readers ignore unknown fields on a rule. Keep snippets out of their
+    // word list entirely, and preserve the row order for previews and export.
+    pub(crate) fn encode_preferences(&self) -> Result<(String, String), String> {
+        Dictionary::compile(&self.rules)?;
+        let mut legacy = self.clone();
+        legacy.rules.retain(|rule| !rule.whole_phrase);
+        let phrases: Vec<_> = self
+            .rules
+            .iter()
+            .enumerate()
+            .filter(|(_, rule)| rule.whole_phrase)
+            .collect();
+        let encode_error = |_| "无法保存听写设置。".to_string();
+        Ok((
+            serde_json::to_string(&legacy).map_err(encode_error)?,
+            serde_json::to_string(&phrases).map_err(encode_error)?,
+        ))
+    }
+
+    pub(crate) fn load_preferences(
+        legacy: Option<&str>,
+        phrases: Option<&str>,
+    ) -> Result<Self, String> {
+        let mut settings = Self::load(legacy)?;
+        let Some(phrases) = phrases else {
+            return Ok(settings);
+        };
+        let invalid = || "无法读取整句规则。".to_string();
+        let rows: Vec<(usize, Rule)> = serde_json::from_str(phrases).map_err(|_| invalid())?;
+        if settings.rules.len() + rows.len() > crate::dictation_dictionary::RULE_LIMIT {
+            return Err(invalid());
+        }
+        let mut next = 0;
+        for (index, rule) in rows {
+            if !rule.whole_phrase
+                || index < next
+                || index >= crate::dictation_dictionary::RULE_LIMIT
+            {
+                return Err(invalid());
+            }
+            settings.rules.insert(index.min(settings.rules.len()), rule);
+            next = index + 1;
+        }
+        Dictionary::compile(&settings.rules)?;
+        Ok(settings)
+    }
+
     pub(crate) fn needs_application_target(&self) -> bool {
         self.app_rules.enabled
             || self.dictionary_enabled && self.rules.iter().any(|rule| rule.bundle_id.is_some())
@@ -217,6 +264,63 @@ mod tests {
         unavailable.source_id = CHATGPT.into();
         unavailable.language = "unsupported-language".into();
         assert!(unavailable.source(&catalog).is_err());
+    }
+
+    #[test]
+    fn whole_phrase_survives_legacy_reader_and_resave_without_substring_expansion() {
+        use super::*;
+        #[derive(serde::Serialize, serde::Deserialize)]
+        struct LegacyRule {
+            input: String,
+            output: String,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            bundle_id: Option<String>,
+        }
+        #[derive(serde::Serialize, serde::Deserialize)]
+        struct LegacyWorkflows {
+            dictionary_enabled: bool,
+            rules: Vec<LegacyRule>,
+        }
+        let settings = Workflows {
+            dictionary_enabled: true,
+            rules: crate::dictation_dictionary::parse_rules(
+                "[整句]\n评审清单 → 检查边界\n北经 → 北京\n[com.example.Chat]\n[整句]\n签名 → 谢谢",
+            )
+            .unwrap(),
+            ..Default::default()
+        };
+        let (legacy, phrases) = settings.encode_preferences().unwrap();
+        let mut old: LegacyWorkflows = serde_json::from_str(&legacy).unwrap();
+        assert_eq!(old.rules.len(), 1);
+        let old_settings = Workflows::load(Some(&legacy)).unwrap();
+        let old_output = old_settings.output_for_session(true, Default::default());
+        assert_eq!(
+            old_output.process_final("请发评审清单").final_text(),
+            "请发评审清单"
+        );
+        assert_eq!(old_output.process_final("在北经").final_text(), "在北京");
+        old.rules[0].output = "新词".into();
+        let saved = serde_json::to_string(&old).unwrap();
+        let restored = Workflows::load_preferences(Some(&saved), Some(&phrases)).unwrap();
+        assert_eq!(restored.rules[0], settings.rules[0]);
+        assert_eq!(restored.rules[1].output, "新词");
+        assert_eq!(restored.rules[2], settings.rules[2]);
+        let output = restored.output_for_session(true, Default::default());
+        assert_eq!(output.process_final("评审清单").final_text(), "检查边界");
+        assert_eq!(
+            output.process_final("请发评审清单").final_text(),
+            "请发评审清单"
+        );
+        assert_eq!(
+            Workflows::load_preferences(Some(&legacy), None)
+                .unwrap()
+                .rules,
+            old_settings.rules
+        );
+        assert!(
+            Workflows::load_preferences(Some(&legacy), Some(r#"[[0,{"input":"a","output":"b"}]]"#))
+                .is_err()
+        );
     }
 
     #[test]

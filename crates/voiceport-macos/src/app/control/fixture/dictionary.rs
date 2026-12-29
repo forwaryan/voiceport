@@ -156,6 +156,12 @@ pub fn isolated_dictionary_exchange_regression(mtm: MainThreadMarker, cli: &Path
     let set = ["dictionary", "set", "on", "--stdin"];
     fixture.call_with_input(&set, rules, 0);
     assert_eq!(shown()["rules"], rules);
+    let legacy = persisted().unwrap();
+    assert_eq!(legacy["rules"].as_array().unwrap().len(), 1);
+    assert_eq!(legacy["rules"][0]["input"], "北经");
+    let mut reopened = Controller::new();
+    super::super::super::dictation_workflows::load(&mut reopened, &defaults.store);
+    assert_eq!(reopened.workflows.rules, parse_rules(rules).unwrap());
     let page = call(&["dictionary", "show", "--offset", "0"], 0);
     assert_eq!(page["data"]["rules"][0]["whole_phrase"], true);
     assert!(page["data"]["rules"][1].get("whole_phrase").is_none());

@@ -2,6 +2,57 @@ use super::*;
 
 #[cfg(debug_assertions)]
 #[test]
+fn whole_phrase_result_and_persisted_history_report_the_actual_text_destination() {
+    use crate::controller::TEXT_PROCESSING_LABEL;
+    use fixture::{SyntheticDictations, open_private_history};
+    use std::os::unix::fs::PermissionsExt;
+    let profile = tempfile::Builder::new()
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir_in("/private/tmp")
+        .unwrap();
+    let sources = profile.path().join("sources.json");
+    let mut rig = SyntheticDictations::new();
+    open_private_history(&mut rig.controller, &sources);
+    rig.set_focus_safe(true);
+    rig.controller.workflows.dictionary_enabled = true;
+    rig.controller.workflows.rules =
+        crate::dictation_dictionary::parse_rules("[整句]\n评审清单 → 检查边界").unwrap();
+    let mut expected = Vec::new();
+    for (raw, expanded) in [("评审清单", true), ("请发评审清单", false)] {
+        let (generation, _) = rig.begin(true, false);
+        let c = &mut rig.controller;
+        c.recorded_text_processing = Some(crate::text_processing::synthetic_policy().1);
+        let source = c.gui_result_context.source.as_mut().unwrap();
+        *source = format!("本机识别{TEXT_PROCESSING_LABEL}");
+        rig.finish_with_cloud_text(generation, raw, "评审清单");
+        let c = &rig.controller;
+        let label = c.gui_result_context.source.as_ref().unwrap();
+        assert!(label.starts_with("本机识别"));
+        assert_eq!(label.contains("整句在本机展开"), expanded);
+        assert_eq!(label.contains("OpenAI"), !expanded);
+        assert_eq!(
+            c.transcript,
+            if expanded {
+                "检查边界"
+            } else {
+                "评审清单"
+            }
+        );
+        expected.push(label.clone());
+    }
+    assert!(rig.controller.finish_recent_dictation_saves());
+    drop(rig);
+    let mut reopened = Controller::new();
+    open_private_history(&mut reopened, &sources);
+    let rows = reopened.list_recent_dictations(10);
+    assert_eq!(rows.len(), 2);
+    for (row, label) in rows.iter().zip(expected.iter().rev()) {
+        assert_eq!(row.source.as_ref(), Some(label));
+    }
+}
+
+#[cfg(debug_assertions)]
+#[test]
 fn without_history_skips_memory_storage_and_overview_but_keeps_manual_recovery() {
     use fixture::{SyntheticDictations, open_private_history};
     use std::os::unix::fs::PermissionsExt;

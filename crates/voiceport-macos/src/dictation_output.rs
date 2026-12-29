@@ -37,6 +37,7 @@ pub(crate) struct OutputPipeline {
 pub(crate) struct OutputStages<'a> {
     pub(crate) original: &'a str,
     pub(crate) after_dictionary: Cow<'a, str>,
+    pub(crate) expanded: bool,
     formatted: Option<String>,
 }
 
@@ -129,6 +130,7 @@ impl OutputPipeline {
             return OutputStages {
                 original,
                 after_dictionary: Cow::Owned(snippet.to_owned()),
+                expanded: true,
                 formatted: None,
             };
         }
@@ -155,6 +157,7 @@ impl OutputPipeline {
         OutputStages {
             original,
             after_dictionary,
+            expanded: false,
             formatted,
         }
     }
