@@ -2,6 +2,9 @@
 use super::*;
 use std::sync::Weak;
 
+#[path = "failed_retry/diff.rs"]
+pub(crate) mod diff;
+
 #[derive(Clone)]
 pub(crate) struct Deadline {
     until: Instant,
@@ -9,7 +12,24 @@ pub(crate) struct Deadline {
     test_now: Option<Arc<dyn Fn() -> Instant + Send + Sync>>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ComparisonStage {
+    Ordinary,
+    First,
+    Waiting,
+    Second,
+}
+
+pub(crate) struct Comparison {
+    pub(super) session: u64,
+    pub(super) first_generation: u64,
+    pub(super) second_generation: u64,
+    pub(crate) first: String,
+    pub(crate) first_source: String,
+}
+
 pub(super) struct Retention {
+    pub(super) stage: ComparisonStage,
     pub(super) deadline: Deadline,
     kept: bool,
     selected: Option<SessionSource>,
@@ -24,6 +44,7 @@ impl Retention {
                 #[cfg(test)]
                 test_now: None,
             },
+            stage: ComparisonStage::Ordinary,
             kept: false,
             selected: None,
             original_context: None,
@@ -97,16 +118,59 @@ pub(crate) struct Choice {
     pub(crate) language: String,
     pub(crate) id: String,
     generation: u64,
+    pub(crate) second: bool,
     pub(crate) until: Instant,
     recording: Weak<Recording>,
 }
 
 impl Controller {
+    pub(crate) fn comparison(&self) -> Option<&Comparison> {
+        let pair = self.comparison.as_ref()?;
+        let receipt = self.gui_receipt.as_ref()?;
+        (receipt.session == pair.session && receipt.generation == pair.second_generation
+            && self.state.accepts(pair.second_generation)
+            && receipt.transcription == TranscriptionState::Completed
+            && matches!(self.visible_transcript, Some(VisibleTranscript::Final(g)) if g == pair.second_generation)
+            && self.raw_transcript.is_none() && !self.transcript.trim().is_empty()
+            && !pair.first.trim().is_empty()).then_some(pair)
+    }
+
+    pub(crate) fn copy_comparison(
+        &mut self,
+        generation: u64,
+        first: bool,
+        write: impl FnOnce(&str) -> bool,
+    ) -> Option<bool> {
+        use voiceport_control::trace::{CopyKind, Outcome};
+        let pair = self
+            .comparison()
+            .filter(|pair| pair.second_generation == generation)?;
+        let (source, text) = if first {
+            (pair.first_generation, pair.first.as_str())
+        } else {
+            (generation, self.transcript.as_str())
+        };
+        let copied = write(text);
+        if copied && !first {
+            self.copied_final_generation = Some(generation);
+        }
+        self.trace_copy(
+            source,
+            CopyKind::Final,
+            if copied {
+                Outcome::Completed
+            } else {
+                Outcome::Failed
+            },
+        );
+        Some(copied)
+    }
+
     pub(super) fn selected_retry_source(&self) -> Option<&SessionSource> {
         self.failed_retry.as_ref()?.selected.as_ref()
     }
 
-    pub(super) fn poll_failed_retry(&mut self) {
+    pub(crate) fn poll_failed_retry(&mut self) {
         if !self.failed_retry.as_ref().is_some_and(Retention::expired) {
             return;
         }
@@ -150,14 +214,50 @@ impl Controller {
         }
     }
 
+    pub(crate) fn comparison_offer(&self) -> Option<(u64, &Arc<Recording>)> {
+        let window = self.failed_retry.as_ref()?;
+        let receipt = self.gui_dictation_receipt()?;
+        if window.stage != ComparisonStage::Waiting
+            || window.expired()
+            || !window.kept
+            || window.selected.is_none()
+            || self.busy()
+            || self.active.is_some()
+            || self.cleanup.is_some()
+            || self.state.phase != Phase::Ready
+            || !self.state.accepts(receipt.generation)
+            || receipt.session == receipt.generation
+            || receipt.transcription != TranscriptionState::Completed
+            || receipt.block_reason != Some(BlockReason::RetryPanelOnly)
+            || receipt.delivery.state != voiceport_control::DeliveryState::NotSent
+            || receipt.delivery.submitted_operations != 0
+            || receipt.delivery.confirmed_operations != 0
+            || !matches!(self.visible_transcript, Some(VisibleTranscript::Final(g)) if g == receipt.generation)
+            || self.transcript.trim().is_empty()
+            || self.raw_transcript.is_some()
+            || self.gui_result_context.text_issue.is_some()
+            || self.allow_delivery
+        {
+            return None;
+        }
+        Some((receipt.generation, self.recording.as_ref()?))
+    }
+
+    fn picker_recording(&self) -> Option<(u64, &Arc<Recording>, bool)> {
+        if let Some((generation, recording)) = self.comparison_offer() {
+            return Some((generation, recording, true));
+        }
+        let (generation, recording) = self.gui_failed_recording()?;
+        self.complete_failure()
+            .then_some((generation, recording, false))
+    }
+
     pub(crate) fn retry_choices(&mut self, generation: u64) -> Vec<Choice> {
-        let Some((current, recording)) = self.gui_failed_recording() else {
+        self.poll_failed_retry();
+        let Some((current, recording, second)) = self.picker_recording() else {
             return Vec::new();
         };
-        if generation != current
-            || !self.complete_failure()
-            || recording.verify_playback_file().is_err()
-        {
+        if generation != current || recording.verify_playback_file().is_err() {
             return Vec::new();
         }
         let recording = Arc::downgrade(recording);
@@ -184,6 +284,9 @@ impl Controller {
             .iter()
             .filter_map(|entry| {
                 let source = entry.current().ok()?;
+                if second && entry.id == self.gui_result_context.source_id {
+                    return None;
+                }
                 if let SessionSource::Local(model) = source
                     && !model.kind.supports_language(&self.recorded_language)
                 {
@@ -195,6 +298,7 @@ impl Controller {
                     language: self.recorded_language.clone(),
                     id: entry.id.clone(),
                     generation,
+                    second,
                     until: window.deadline.until,
                     recording: recording.clone(),
                 })
@@ -211,13 +315,18 @@ impl Controller {
     }
 
     pub(crate) fn retry_choice(&mut self, choice: Choice) -> bool {
+        self.retry_choice_with_comparison(choice, false)
+    }
+
+    pub(crate) fn retry_choice_with_comparison(&mut self, choice: Choice, compare: bool) -> bool {
         self.poll_failed_retry();
-        let Some((current, recording)) = self.gui_failed_recording() else {
+        let Some((current, recording, second)) = self.picker_recording() else {
             return false;
         };
         if current != choice.generation
             || !choice.recording.ptr_eq(&Arc::downgrade(recording))
-            || !self.complete_failure()
+            || choice.second != second
+            || (second && choice.id == self.gui_result_context.source_id)
             || choice.language != self.recorded_language
             || !self.catalog.entries.iter().any(|entry| {
                 entry.id == choice.id
@@ -235,7 +344,7 @@ impl Controller {
                 return false;
             }
         };
-        if !self.can_retry_recording() || recording.verify_playback_file().is_err() {
+        if recording.verify_playback_file().is_err() || self.picker_recording().is_none() {
             return false;
         }
         let mut context =
@@ -248,6 +357,16 @@ impl Controller {
         {
             title.push_str(" · 本轮不留历史");
         }
+        let Some(window) = self.failed_retry.as_mut() else {
+            return false;
+        };
+        window.stage = if second {
+            ComparisonStage::Second
+        } else if compare {
+            ComparisonStage::First
+        } else {
+            ComparisonStage::Ordinary
+        };
         self.retry_retained(false, Some((source, context)))
     }
 }
@@ -477,6 +596,304 @@ mod tests {
 
     fn ids(choices: &[Choice]) -> Vec<&str> {
         choices.iter().map(|choice| choice.id.as_str()).collect()
+    }
+
+    fn first_draft() -> (
+        tempfile::TempDir,
+        SyntheticDictations,
+        Receiver<Job>,
+        Instant,
+    ) {
+        let (dir, mut rig, generation, queue) = failed();
+        let c = &mut rig.controller;
+        let first = c.retry_choices(generation).remove(0);
+        let deadline = first.until;
+        assert!(c.retry_choice_with_comparison(first, true));
+        let job = queue.try_recv().unwrap();
+        let next = job.generation;
+        drop(job);
+        rig.finish(next, " 你好👩🏽‍💻\n");
+        assert!(queue.try_recv().is_err());
+        assert!(rig.controller.comparison().is_none());
+        assert_eq!(rig.controller.comparison_offer().unwrap().0, next);
+        (dir, rig, queue, deadline)
+    }
+
+    #[test]
+    fn comparison_requires_two_separately_confirmed_raw_results_and_exact_copy_receipts() {
+        let (_folder, mut rig, queue, deadline) = first_draft();
+        let c = &mut rig.controller;
+        let first = c.state.generation();
+        let previous = c.gui_dictation_receipt().unwrap();
+        let (_dir, journal) = dictation_workflow_tests::trace_scope();
+        c.gui_traces.bind(journal.clone());
+        c.gui_traces.begin(first, Origin::Window, false);
+        let mut choices = c.retry_choices(first);
+        assert_eq!(ids(&choices), ["cloud"]);
+        let choice = choices.remove(0);
+        assert_eq!(choice.until, deadline);
+        let stale = c.retry_choices(first).remove(0);
+        assert!(c.retry_choice(choice));
+        assert!(!c.retry_choice(stale));
+        let job = queue.try_recv().unwrap();
+        assert_eq!(job.retry_deadline.as_ref().unwrap().until, deadline);
+        assert!(job.text_processing.is_none() && job.output.is_identity());
+        let generation = job.generation;
+        let path = job.recording.as_ref().unwrap().path().to_owned();
+        drop(job);
+        assert!(c.comparison().is_none() && !c.allow_delivery);
+        rig.finish(generation, "您好👩🏽‍💻\n");
+        let c = &mut rig.controller;
+        assert!(!path.exists() && !c.has_retained_recording());
+        assert!(c.retry_choices(generation).is_empty());
+        let receipt = c.gui_dictation_receipt().unwrap();
+        assert_eq!(receipt.session, previous.session);
+        assert_eq!(receipt.delivery, previous.delivery);
+        assert_eq!(c.comparison().unwrap().first, " 你好👩🏽‍💻\n");
+        assert!(c.list_recent_dictations(10).is_empty() && !c.has_latest_result());
+        assert_eq!(
+            c.copy_comparison(generation, true, |s| s == " 你好👩🏽‍💻\n"),
+            Some(true)
+        );
+        assert_ne!(c.copied_final_generation, Some(generation));
+        assert_eq!(c.copy_comparison(generation, false, |_| false), Some(false));
+        assert_ne!(c.copied_final_generation, Some(generation));
+        assert_eq!(
+            c.copy_comparison(generation, false, |s| s == "您好👩🏽‍💻\n"),
+            Some(true)
+        );
+        assert_eq!(c.copied_final_generation, Some(generation));
+        assert_eq!(c.copy_comparison(first, true, |_| panic!("stale")), None);
+        let events = journal
+            .query(c.trace_id(generation).unwrap())
+            .unwrap()
+            .events;
+        let copies: Vec<_> = events
+            .into_iter()
+            .filter_map(|row| match row.evidence {
+                voiceport_control::trace::Evidence::Operation(TraceEvent::Copied {
+                    kind,
+                    outcome,
+                }) => Some((row.generation, kind, outcome)),
+                _ => None,
+            })
+            .collect();
+        use voiceport_control::trace::{CopyKind, Outcome};
+        assert_eq!(
+            copies,
+            [
+                (first, CopyKind::Final, Outcome::Completed),
+                (generation, CopyKind::Final, Outcome::Failed),
+                (generation, CopyKind::Final, Outcome::Completed)
+            ]
+        );
+        // The fixture has no streaming capture worker. Start a panel-only, non-streaming capture.
+        c.source_id = "cloud".into();
+        let (next, _) = rig.begin_without_history(false);
+        assert_ne!(next, generation);
+        assert!(rig.controller.comparison.is_none());
+        assert_eq!(
+            rig.controller
+                .copy_comparison(generation, false, |_| panic!("cross-round")),
+            None
+        );
+    }
+
+    fn completed_pair() -> (tempfile::TempDir, SyntheticDictations, Receiver<Job>, u64) {
+        let (dir, mut rig, queue, _) = first_draft();
+        let c = &mut rig.controller;
+        let choice = c.retry_choices(c.state.generation()).remove(0);
+        assert!(c.retry_choice(choice));
+        let old = queue.try_recv().unwrap().generation;
+        rig.finish(old, "second");
+        assert!(rig.controller.supplement().is_none());
+        (dir, rig, queue, old)
+    }
+
+    #[test]
+    fn rejected_gui_start_keeps_only_the_previous_visible_second_draft() {
+        let (_dir, mut rig, queue, old) = completed_pair();
+        let c = &mut rig.controller;
+        c.reject_start("synthetic rejection");
+        assert_ne!(c.state.generation(), old);
+        assert!(c.comparison.is_none());
+        assert_eq!(c.transcript, "second");
+        assert_eq!(c.retained_gui_result().unwrap().receipt.generation, old);
+        assert_eq!(c.copy_comparison(old, true, |_| panic!("stale copy")), None);
+        rig.finish(old, "late");
+        assert!(rig.controller.comparison.is_none());
+        assert_eq!(rig.controller.transcript, "second");
+        assert!(queue.try_recv().is_err());
+    }
+
+    #[test]
+    fn pinned_start_drops_both_comparison_access_and_the_first_body_at_generation_change() {
+        for permission in ["authorized", "denied"] {
+            let (_dir, mut rig, queue, old) = completed_pair();
+            let c = &mut rig.controller;
+            assert_eq!(c.comparison().unwrap().first, " 你好👩🏽‍💻\n");
+            assert!(
+                c.start_pinned_with_permissions(
+                    SessionSource::ChatGpt,
+                    "invalid".into(),
+                    false,
+                    || panic!("rejected before allocation")
+                )
+                .is_none()
+            );
+            assert_eq!(c.state.generation(), old);
+            assert!(c.comparison().is_some());
+            let next = c
+                .start_pinned_with_permissions(SessionSource::ChatGpt, "zh".into(), false, || {
+                    (permission, "denied")
+                })
+                .unwrap();
+            assert_ne!(next, old);
+            assert!(c.comparison.is_none());
+            assert!(c.comparison_offer().is_none());
+            assert_eq!(c.copy_comparison(old, true, |_| panic!("stale copy")), None);
+            c.poll_with_capture(
+                |g| g == next,
+                |_, _, g, local| {
+                    assert_eq!(g, next);
+                    assert!(local.is_none());
+                    Ok(false)
+                },
+            );
+            rig.finish(old, "late");
+            let c = &rig.controller;
+            assert!(c.comparison.is_none() && !c.has_recent_dictations());
+            assert_eq!(c.state.generation(), next);
+            if permission == "authorized" {
+                assert_eq!(c.state.phase, Phase::Recording);
+                assert!(c.transcript.is_empty() && c.visible_transcript.is_none());
+            } else {
+                assert_eq!(c.state.phase, Phase::Failed);
+                assert_eq!(c.transcript, "second");
+            }
+            assert!(queue.try_recv().is_err());
+        }
+    }
+
+    #[test]
+    fn comparison_keeps_one_eligible_history_entry_and_never_persists_the_pair() {
+        let target = ApplicationTarget {
+            pid: 17,
+            bundle: "com.example.Synthetic".into(),
+        };
+        let (_dir, mut rig, generation, queue) = fixture::pending_for_target(Some(&target));
+        fail_preview(&mut rig, generation);
+        let c = &mut rig.controller;
+        let choice = c.retry_choices(generation).remove(0);
+        assert!(c.retry_choice_with_comparison(choice, true));
+        let first = queue.try_recv().unwrap().generation;
+        rig.finish(first, "first");
+        let c = &mut rig.controller;
+        let choice = c.retry_choices(first).remove(0);
+        assert!(c.retry_choice(choice));
+        let second = queue.try_recv().unwrap().generation;
+        rig.finish(second, "second");
+        let c = &rig.controller;
+        let history = c.list_recent_dictations(10);
+        assert_eq!(history.len(), 1);
+        assert_eq!(
+            c.read_recent_dictation(&history[0].id).as_deref(),
+            Some("first")
+        );
+        assert_eq!(c.latest_result().unwrap().text, "second");
+        assert_eq!(c.comparison().unwrap().first, "first");
+    }
+
+    #[test]
+    fn comparison_cancel_and_expiry_release_the_same_lease_at_each_stage() {
+        for stage in 0..3 {
+            for expire in [false, true] {
+                let (_folder, mut rig, generation, queue) = failed();
+                let c = &mut rig.controller;
+                let choice = c.retry_choices(generation).remove(0);
+                let deadline = choice.until;
+                let path = c.recording.as_ref().unwrap().path().to_owned();
+                assert!(c.retry_choice_with_comparison(choice, true));
+                let mut job = queue.try_recv().unwrap();
+                if stage > 0 {
+                    let next = job.generation;
+                    drop(job);
+                    rig.finish(next, "first");
+                    let choice = rig.controller.retry_choices(next).remove(0);
+                    if stage == 1 {
+                        let c = &mut rig.controller;
+                        if expire {
+                            c.failed_retry.as_mut().unwrap().deadline.test_now =
+                                Some(Arc::new(move || deadline));
+                            assert!(!c.retry_choice(choice));
+                        } else {
+                            assert!(c.discard_gui_recording(next, &choice.recording).is_some());
+                            assert!(!c.retry_choice(choice));
+                        }
+                        assert_eq!(c.transcript, "first");
+                        assert!(!path.exists() && c.comparison().is_none());
+                        assert!(queue.try_recv().is_err());
+                        continue;
+                    }
+                    assert!(rig.controller.retry_choice(choice));
+                    job = queue.try_recv().unwrap();
+                }
+                let c = &mut rig.controller;
+                if expire {
+                    c.failed_retry.as_mut().unwrap().deadline.test_now =
+                        Some(Arc::new(move || deadline));
+                    c.poll();
+                } else {
+                    c.cancel();
+                }
+                assert!(job.cancel.is_cancelled() && path.exists());
+                let next = job.generation;
+                drop(job);
+                rig.finish(next, "late");
+                let c = &rig.controller;
+                assert!(
+                    !path.exists() && c.comparison().is_none() && c.comparison_offer().is_none()
+                );
+                assert_ne!(c.transcript, "late");
+            }
+        }
+    }
+
+    #[test]
+    fn comparison_never_uses_empty_or_failed_text_and_repeated_attempts_start_fresh() {
+        let (_dir, mut rig, generation, queue) = failed();
+        let c = &mut rig.controller;
+        let choice = c.retry_choices(generation).remove(0);
+        let deadline = choice.until;
+        assert!(c.retry_choice_with_comparison(choice, true));
+        let next = queue.try_recv().unwrap().generation;
+        fail_preview(&mut rig, next);
+        let c = &mut rig.controller;
+        let choice = c.retry_choices(next).remove(0);
+        assert_eq!(choice.until, deadline);
+        assert!(c.retry_choice(choice));
+        let next = queue.try_recv().unwrap().generation;
+        rig.finish(next, "ordinary");
+        assert!(!rig.controller.has_retained_recording() && rig.controller.comparison().is_none());
+        for body in ["", "  \n"] {
+            let (_dir, mut rig, queue, _) = first_draft();
+            let c = &mut rig.controller;
+            let choice = c.retry_choices(c.state.generation()).remove(0);
+            assert!(c.retry_choice(choice));
+            let next = queue.try_recv().unwrap().generation;
+            rig.finish(next, body);
+            assert!(
+                rig.controller.comparison().is_none() && !rig.controller.has_retained_recording()
+            );
+        }
+        let (_dir, mut rig, queue, _) = first_draft();
+        let c = &mut rig.controller;
+        let choice = c.retry_choices(c.state.generation()).remove(0);
+        assert!(c.retry_choice(choice));
+        let next = queue.try_recv().unwrap().generation;
+        fail_preview(&mut rig, next);
+        assert!(rig.controller.comparison().is_none() && !rig.controller.has_retained_recording());
+        assert_eq!(rig.controller.transcript, " 你好👩🏽‍💻\n");
     }
 
     #[test]

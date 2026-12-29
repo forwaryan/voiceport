@@ -58,6 +58,10 @@ impl SessionSource {
 impl GuiResultContext {
     /// The delivery label can describe a later foreground app. Only the frozen ID
     /// identifies the dictionary scope and is safe to show at confirmation.
+    pub(crate) fn source_id(&self) -> &str {
+        &self.source_id
+    }
+
     pub(crate) fn correction_target(&self) -> Result<&str, String> {
         self.target_bundle_id
             .as_deref()

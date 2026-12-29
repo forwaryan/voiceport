@@ -879,6 +879,14 @@ impl Controller {
         }
         let candidate = self.recent_dictations.latest_candidate == Some(generation)
             && self.state.accepts(generation);
+        // An eligible first draft already consumed the recording's sole history entry.
+        // The current result can follow the second draft without adding another entry.
+        if let Some(pair) = self.comparison()
+            && self.recent_dictations.latest_visible == Some(pair.first_generation)
+            && self.history_focus_safe()
+        {
+            self.recent_dictations.latest_visible = Some(generation);
+        }
         let existing = self.recent_dictations.index_for_generation(generation);
         if !candidate && existing.is_none() {
             return;

@@ -174,7 +174,7 @@ impl Controller {
         }
     }
 
-    fn trace_copy(&self, generation: u64, kind: CopyKind, outcome: Outcome) {
+    pub(super) fn trace_copy(&self, generation: u64, kind: CopyKind, outcome: Outcome) {
         self.gui_traces
             .record(generation, Event::Copied { kind, outcome });
     }

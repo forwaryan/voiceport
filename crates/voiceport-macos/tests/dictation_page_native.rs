@@ -726,6 +726,62 @@ fn main() {
             !retry_detail.contains("转写：50 ms"),
             "wrong-generation diagnostics were injected"
         );
+        let comparison = Snapshot {
+            attempt: Some(ResultDetails {
+                receipt: &retry,
+                ..attempt
+            }),
+            retained: None,
+            active_generation: 20,
+            origin: Some(TranscriptOrigin {
+                generation: 20,
+                final_text: true,
+                incomplete: false,
+            }),
+            original: "甲👩🏽‍💻乙",
+            raw_available: false,
+            can_open_raw: true,
+            shortcut: "",
+            activity: Activity {
+                can_discard: true,
+                ..activity
+            },
+        };
+        page.refresh_with_comparison(
+            comparison,
+            false,
+            trace_id,
+            Some(dictation_page::ComparisonAction::ChooseSecond),
+        );
+        assert_eq!(page.retry.title().to_string(), "选第二个模型…");
+        assert_eq!(page.retry_generation(&page.retry), Some(20));
+        assert_eq!(page.discard_generation(&page.discard), Some(20));
+        assert!(page.playback.isHidden());
+        page.refresh_with_comparison(
+            comparison,
+            false,
+            trace_id,
+            Some(dictation_page::ComparisonAction::Show),
+        );
+        assert_eq!(page.retry.title().to_string(), "对照两稿…");
+        assert!(page.discard.isHidden());
+        let text = NSTextView::initWithFrame(NSTextView::alloc(mtm), NSRect::ZERO);
+        text.setString(&NSString::from_str(comparison.original));
+        dictation_page::highlight_changes(&text, std::slice::from_ref(&(1..8)));
+        let storage = unsafe { text.textStorage() }.unwrap();
+        for index in 0..9 {
+            let highlighted = unsafe {
+                storage.attribute_atIndex_effectiveRange(
+                    NSBackgroundColorAttributeName,
+                    index,
+                    std::ptr::null_mut(),
+                )
+            };
+            assert_eq!(highlighted.is_some(), (1..8).contains(&index));
+        }
+        assert_eq!(text.string().to_string(), comparison.original);
+        page.refresh(comparison);
+        assert!(page.retry.isHidden());
         let failed = GuiDictationReceipt {
             transcription: TranscriptionState::Failed,
             block_reason: Some(DictationBlockReason::TranscriptionFailed),
