@@ -83,6 +83,7 @@ unsafe extern "C" {
 unsafe extern "C" {
     fn CGEventSourceKeyState(state: i32, key: u16) -> bool;
     fn CGEventSourceFlagsState(state: i32) -> u64;
+    fn CGEventSourceSecondsSinceLastEventType(state: i32, event: u32) -> f64;
 }
 
 pub(crate) fn key_is_down(key: u16) -> bool {
@@ -98,6 +99,23 @@ pub(crate) fn mute_chord_down(shortcut: Shortcut) -> bool {
         CGEventSourceKeyState(source, chord.key_code)
             && CGEventSourceFlagsState(source) & chord.modifiers == chord.modifiers
     })
+}
+
+/// A completed keystroke can be invisible to both current key state and Carbon.
+/// Consult only aggregate keyboard timing, never the contents of other keys.
+pub(crate) fn keyboard_idle_seconds() -> f64 {
+    let mut idle = f64::MAX;
+    for source in [0, 1] {
+        // KeyDown, KeyUp, FlagsChanged. A modifier can complete a chord.
+        for event in [10, 11, 12] {
+            let age = unsafe { CGEventSourceSecondsSinceLastEventType(source, event) };
+            if !age.is_finite() || age < 0. {
+                return 0.;
+            }
+            idle = idle.min(age);
+        }
+    }
+    idle
 }
 
 pub(crate) fn mute_key_up(shortcut: Shortcut) -> bool {

@@ -704,6 +704,8 @@ mod tests {
         entered.recv_timeout(WAIT).unwrap();
         let mute = capture.hold_mute().unwrap();
         let stroke = Stroke::fixture_stroke(1);
+        mute.simulate_keyboard_idle(f64::MAX);
+        mute.listener_ready();
         backend.deliver_pcm(48_000., 960, 0.01);
         mute.press(stroke);
         backend.deliver_pcm(48_000., 960, 0.85);

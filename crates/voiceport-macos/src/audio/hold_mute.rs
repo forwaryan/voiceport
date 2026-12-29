@@ -14,6 +14,7 @@ pub(crate) enum MuteState {
 enum Gate {
     #[default]
     Open,
+    AwaitingListener,
     AwaitingPress,
     Held(Stroke),
     ResumedAfter(u64),
@@ -24,6 +25,9 @@ enum Gate {
 struct Admission {
     gate: Gate,
     key: Option<Shortcut>,
+    last_unregistered_check: Option<u64>,
+    #[cfg(test)]
+    keyboard_idle: Option<f64>,
 }
 
 #[derive(Clone, Default)]
@@ -33,6 +37,15 @@ impl HoldMute {
     pub(crate) fn arm(&self, key: Shortcut) {
         if let Ok(mut admission) = self.0.lock() {
             admission.key = Some(key);
+        }
+    }
+
+    /// Reject queued input from before the verified listener took ownership.
+    pub(crate) fn listener_ready(&self) {
+        if let Ok(mut admission) = self.0.lock()
+            && matches!(admission.gate, Gate::Open | Gate::AwaitingListener)
+        {
+            admission.gate = Gate::ResumedAfter(super::devices::audio_host_time());
         }
     }
 
@@ -46,7 +59,7 @@ impl HoldMute {
             return MuteState::Interrupted;
         };
         match admission.gate {
-            Gate::Open | Gate::ResumedAfter(_) => MuteState::Open,
+            Gate::Open | Gate::AwaitingListener | Gate::ResumedAfter(_) => MuteState::Open,
             Gate::AwaitingPress | Gate::Held(_) => MuteState::Held,
             Gate::Interrupted => MuteState::Interrupted,
         }
@@ -55,9 +68,10 @@ impl HoldMute {
     pub(crate) fn press(&self, stroke: Stroke) {
         if let Ok(mut admission) = self.0.lock() {
             match admission.gate {
-                Gate::Open | Gate::AwaitingPress | Gate::ResumedAfter(_) => {
-                    admission.gate = Gate::Held(stroke)
-                }
+                Gate::Open
+                | Gate::AwaitingListener
+                | Gate::AwaitingPress
+                | Gate::ResumedAfter(_) => admission.gate = Gate::Held(stroke),
                 Gate::Held(active) if active != stroke => admission.gate = Gate::Interrupted,
                 Gate::Held(_) | Gate::Interrupted => {}
             }
@@ -78,72 +92,137 @@ impl HoldMute {
         }
     }
 
-    /// AVAudioTime describes the first sample. Drop the entire boundary buffer,
-    /// including callbacks queued during a hold but delivered after release.
-    pub(super) fn admits(&self, first_sample: Option<u64>) -> bool {
-        self.admits_with(first_sample, crate::hotkey::mute_chord_down)
+    #[cfg(test)]
+    pub(super) fn next_sample(&self) -> u64 {
+        let Gate::ResumedAfter(cutoff) = self.0.lock().unwrap().gate else {
+            panic!("matching release should resume");
+        };
+        super::devices::next_tick(cutoff)
+    }
+
+    #[cfg(all(test, debug_assertions))]
+    pub(super) fn simulate_keyboard_idle(&self, seconds: f64) {
+        self.0.lock().unwrap().keyboard_idle = Some(seconds);
+    }
+
+    /// AVAudioTime describes the first sample. Check the whole interval before
+    /// any conversion, writer, speech request or local queue can see the PCM.
+    pub(super) fn admits(
+        &self,
+        first_sample: Option<u64>,
+        buffer: &super::AVAudioPCMBuffer,
+    ) -> bool {
+        let duration = unsafe { f64::from(buffer.frameLength()) / buffer.format().sampleRate() };
+        self.admits_with(
+            first_sample,
+            duration,
+            crate::hotkey::mute_chord_down,
+            crate::hotkey::keyboard_idle_seconds,
+        )
     }
 
     fn admits_with(
         &self,
         first_sample: Option<u64>,
+        duration: f64,
         pressed: impl FnOnce(Shortcut) -> bool,
+        idle_seconds: impl FnOnce() -> f64,
     ) -> bool {
         let Ok(mut admission) = self.0.lock() else {
             return false;
         };
-        if matches!(admission.gate, Gate::Open | Gate::ResumedAfter(_))
+        #[cfg(test)]
+        let simulated = admission.keyboard_idle;
+        #[cfg(not(test))]
+        let simulated: Option<f64> = None;
+        if simulated.is_none()
+            && matches!(
+                admission.gate,
+                Gate::Open | Gate::AwaitingListener | Gate::ResumedAfter(_)
+            )
             && admission.key.is_some_and(pressed)
         {
             // A missing down edge must never let a later key-up reopen the gate.
             admission.gate = Gate::AwaitingPress;
         }
-        match admission.gate {
-            Gate::Open => true,
-            Gate::AwaitingPress | Gate::Held(_) | Gate::Interrupted => false,
-            Gate::ResumedAfter(cutoff) => match first_sample {
-                Some(time) if time <= super::devices::audio_host_time() => time > cutoff,
-                _ => {
-                    admission.gate = Gate::Interrupted;
-                    false
-                }
-            },
+        let cutoff = match admission.gate {
+            Gate::Open if admission.key.is_none() => return true,
+            Gate::Open => 0,
+            Gate::AwaitingListener | Gate::AwaitingPress | Gate::Held(_) | Gate::Interrupted => {
+                return false;
+            }
+            Gate::ResumedAfter(cutoff) => cutoff,
+        };
+        let now = super::devices::audio_host_time();
+        let Some(first) = first_sample.filter(|&time| time <= now) else {
+            admission.gate = Gate::Interrupted;
+            return false;
+        };
+        if first <= cutoff {
+            return false;
         }
+        if admission.key.is_none() {
+            return true;
+        }
+        // Bracket the event queries with the host clock. A delayed query can
+        // only enlarge the interval that must have been free of key activity.
+        let elapsed = unsafe { objc2_avf_audio::AVAudioTime::secondsForHostTime(now - first) };
+        if !duration.is_finite() || duration < 0. || elapsed < duration {
+            return false;
+        }
+        // Until registration, a gap between successive observations leaves
+        // the intervening input unverified. Only a verified listener or a
+        // matching press/release can reopen admission after that gap.
+        if matches!(admission.gate, Gate::Open)
+            && admission
+                .last_unregistered_check
+                .replace(now)
+                .is_some_and(|last| first > last)
+        {
+            admission.gate = Gate::AwaitingListener;
+            return false;
+        }
+        let idle = simulated.unwrap_or_else(idle_seconds);
+        let end = super::devices::audio_host_time();
+        let Some(ticks) = end.checked_sub(first) else {
+            admission.gate = Gate::Interrupted;
+            return false;
+        };
+        let lookback = unsafe { objc2_avf_audio::AVAudioTime::secondsForHostTime(ticks) };
+        idle > lookback
     }
 }
 
 #[cfg(test)]
 mod tests {
-    fn next_sample(gate: &super::HoldMute) -> u64 {
-        let super::Gate::ResumedAfter(cutoff) = gate.0.lock().unwrap().gate else {
-            panic!("matching release should resume");
-        };
-        // Consecutive Mach clock reads can return the same tick.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
-        loop {
-            let now = super::super::devices::audio_host_time();
-            if now > cutoff {
-                return now;
-            }
-            assert!(std::time::Instant::now() < deadline);
-            std::hint::spin_loop();
-        }
-    }
-
     #[test]
     fn mute_physical_press_before_carbon_blocks_audio_and_missing_edges_never_reopen() {
         use super::*;
         let gate = HoldMute::default();
-        assert!(gate.admits_with(None, |_| panic!("unconfigured key")));
+        assert!(gate.admits_with(None, 0., |_| panic!("unconfigured key"), || f64::MAX));
         gate.arm(Shortcut::REPASTE);
-        assert!(!gate.admits_with(None, |key| key == Shortcut::REPASTE));
-        assert!(!gate.admits_with(None, |_| false));
+        assert!(!gate.admits_with(None, 0., |key| key == Shortcut::REPASTE, || f64::MAX));
+        assert!(!gate.admits_with(None, 0., |_| false, || f64::MAX));
         let stroke = Stroke::fixture_stroke(1);
         gate.release(stroke);
-        assert!(!gate.admits_with(None, |_| false));
+        assert!(!gate.admits_with(None, 0., |_| false, || f64::MAX));
         gate.press(stroke);
         gate.release(stroke);
-        assert!(gate.admits_with(Some(next_sample(&gate)), |_| false));
+        assert!(gate.admits_with(Some(gate.next_sample()), 0., |_| false, || f64::MAX));
+    }
+
+    #[test]
+    fn mute_boundary_requires_a_complete_quiet_interval() {
+        use super::*;
+        let gate = HoldMute::default();
+        gate.arm(Shortcut::REPASTE);
+        let before = super::super::devices::audio_host_time();
+        gate.listener_ready();
+        assert!(!gate.admits_with(Some(before), 0., |_| false, || f64::MAX));
+        let first = gate.next_sample();
+        assert!(!gate.admits_with(Some(first), 0.02, |_| false, || f64::MAX));
+        assert!(!gate.admits_with(Some(first), 0., |_| false, || 0.));
+        assert!(gate.admits_with(Some(first), 0., |_| false, || f64::MAX));
     }
 
     #[test]
@@ -151,23 +230,23 @@ mod tests {
         use super::*;
         let gate = HoldMute::default();
         let stroke = Stroke::fixture_stroke(1);
-        assert!(gate.admits(None));
+        assert!(gate.admits_with(None, 0., |_| false, || f64::MAX));
         gate.press(stroke);
         gate.press(stroke);
         gate.release(Stroke::fixture_stroke(2));
         assert_eq!(gate.state(), MuteState::Held);
         let during = super::super::devices::audio_host_time();
-        assert!(!gate.admits(Some(during)));
+        assert!(!gate.admits_with(Some(during), 0., |_| false, || f64::MAX));
         gate.release(stroke);
         let Gate::ResumedAfter(cutoff) = gate.0.lock().unwrap().gate else {
             panic!("matching release should resume");
         };
-        assert!(!gate.admits(Some(cutoff)));
-        assert!(gate.admits(Some(next_sample(&gate))));
-        assert!(!gate.admits(Some(during)));
+        assert!(!gate.admits_with(Some(cutoff), 0., |_| false, || f64::MAX));
+        assert!(gate.admits_with(Some(gate.next_sample()), 0., |_| false, || f64::MAX));
+        assert!(!gate.admits_with(Some(during), 0., |_| false, || f64::MAX));
         assert_eq!(gate.state(), MuteState::Open);
         gate.release(stroke);
-        assert!(!gate.admits(Some(during)));
+        assert!(!gate.admits_with(Some(during), 0., |_| false, || f64::MAX));
     }
 
     #[test]
@@ -178,7 +257,7 @@ mod tests {
             let gate = HoldMute::default();
             gate.press(stroke);
             gate.release(stroke);
-            assert!(!gate.admits(time));
+            assert!(!gate.admits_with(time, 0., |_| false, || f64::MAX));
             assert_eq!(gate.state(), MuteState::Interrupted);
         }
         let gate = HoldMute::default();
@@ -188,7 +267,12 @@ mod tests {
         gate.press(Stroke::fixture_stroke(2));
         gate.release(Stroke::fixture_stroke(2));
         assert_eq!(gate.state(), MuteState::Interrupted);
-        assert!(!gate.admits(Some(super::super::devices::audio_host_time())));
-        assert!(HoldMute::default().admits(None));
+        assert!(!gate.admits_with(
+            Some(super::super::devices::audio_host_time()),
+            0.,
+            |_| false,
+            || f64::MAX
+        ));
+        assert!(HoldMute::default().admits_with(None, 0., |_| false, || f64::MAX));
     }
 }

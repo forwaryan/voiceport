@@ -1107,6 +1107,20 @@ pub(super) fn audio_host_time() -> u64 {
     unsafe { libc::mach_absolute_time() }
 }
 
+#[cfg(any(test, debug_assertions))]
+// Consecutive Mach clock reads can return the same tick.
+pub(in crate::audio) fn next_tick(cutoff: u64) -> u64 {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+    loop {
+        let now = audio_host_time();
+        if now > cutoff {
+            return now;
+        }
+        assert!(std::time::Instant::now() < deadline);
+        std::hint::spin_loop();
+    }
+}
+
 struct NativeInput {
     engine: Retained<AVAudioEngine>,
     node: Retained<AVAudioInputNode>,

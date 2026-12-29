@@ -102,6 +102,7 @@ impl Registration {
             session.mute.interrupt();
             return None;
         }
+        session.mute.listener_ready();
         Some(Self {
             session,
             key,
