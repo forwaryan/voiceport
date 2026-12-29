@@ -70,6 +70,7 @@ impl LocalDisk {
                     let status = gguf::probe(orca_root, definition);
                     needs_verification |= matches!(status, Ok(None));
                     return ModelDisk {
+                        needs_engine: false,
                         installation: Installation::Missing,
                         source: status
                             .and_then(|model| model.ok_or(gguf::PENDING))
@@ -91,7 +92,20 @@ impl LocalDisk {
                     })
                     .discover(definition.directory, definition.kind)
                 });
+                // An invalid engine and damaged weights both fail discovery. Only
+                // offer engine-only repair when the fixed model files are intact.
+                let needs_engine = !engine_ready
+                    && std::env::consts::ARCH == "aarch64"
+                    && installation == Installation::Incompatible
+                    && definition.validate_assets(&paths.model(definition)).is_ok()
+                    && crate::local_models::validate_runtime_for(
+                        &paths.runtime_for_kind(definition.kind),
+                        std::env::consts::ARCH,
+                        definition.kind,
+                    )
+                    .is_err();
                 ModelDisk {
+                    needs_engine,
                     installation,
                     source: source
                         .map(SessionSource::Local)
@@ -128,6 +142,7 @@ fn catalog_source<'a>(catalog: &'a Catalog, id: &str) -> Option<&'a Result<Sessi
 }
 
 pub(super) struct ModelDisk {
+    needs_engine: bool,
     pub installation: Installation,
     source: Result<SessionSource, String>,
 }
@@ -143,6 +158,7 @@ pub(super) enum PrimaryAction {
 
 #[derive(PartialEq, Eq)]
 pub(super) struct ModelView {
+    pub needs_engine: bool,
     pub installation: Installation,
     pub primary: PrimaryAction,
     pub reason: Cow<'static, str>,
@@ -170,6 +186,7 @@ impl ModelDisk {
             Err(error) => (PrimaryAction::Reinstall, error.clone().into()),
         };
         ModelView {
+            needs_engine: self.needs_engine,
             installation: self.installation,
             primary,
             reason,
@@ -382,6 +399,7 @@ mod tests {
 
         let missing = probe(&pending);
         assert_eq!(missing.primary, PrimaryAction::Reinstall);
+        assert!(missing.needs_engine);
         assert_eq!(missing.recommendation_status(false), "当前不可用");
         assert_eq!(missing.recommendation_status(true), "当前不可用");
 
@@ -402,6 +420,7 @@ mod tests {
         std::fs::remove_file(paths.model(d).join(d.assets[0].name)).unwrap();
         let damaged = probe(&catalog);
         assert_eq!(damaged.primary, PrimaryAction::Reinstall);
+        assert!(!damaged.needs_engine);
         assert_eq!(damaged.recommendation_status(false), "当前不可用");
     }
 
