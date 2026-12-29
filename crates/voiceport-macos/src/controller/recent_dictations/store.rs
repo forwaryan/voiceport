@@ -315,20 +315,43 @@ impl Store {
     }
 
     pub(super) fn load(&self) -> io::Result<Index> {
-        let directory = match self.open_directory() {
-            Err(e) if self.directory_id.get().is_none() && e.kind() == io::ErrorKind::NotFound => {
-                return Ok(Index::default());
-            }
-            result => result?,
+        let Some(directory) = self.index_directory()? else {
+            return Ok(Index::default());
         };
         let migration = if self.has_legacy() {
             self.import()
         } else {
             Ok(())
         };
-        let (db, id) = match self.snapshot(&directory) {
+        let mut index = self.read_index(&directory)?;
+        if index.clear_id.is_none() {
+            migration?;
+        } else {
+            index.legacy_pending = migration.is_err();
+        }
+        Ok(index)
+    }
+
+    fn index_directory(&self) -> io::Result<Option<File>> {
+        match self.open_directory() {
+            Err(e) if self.directory_id.get().is_none() && e.kind() == io::ErrorKind::NotFound => {
+                Ok(None)
+            }
+            result => result.map(Some),
+        }
+    }
+
+    // Opening a picker must not trigger legacy migration or write the profile.
+    pub(super) fn picker_index(&self) -> io::Result<Index> {
+        match self.index_directory()? {
+            Some(directory) => self.read_index(&directory),
+            None => Ok(Index::default()),
+        }
+    }
+
+    fn read_index(&self, directory: &File) -> io::Result<Index> {
+        let (db, id) = match self.snapshot(directory) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                migration?;
                 return Ok(Index::default());
             }
             other => other?,
@@ -363,7 +386,7 @@ impl Store {
         Ok(Index {
             entries,
             clear_id: Some(id),
-            legacy_pending: migration.is_err(),
+            legacy_pending: false,
         })
     }
 
@@ -464,6 +487,19 @@ impl Store {
         limit: usize,
     ) -> io::Result<Option<(String, usize)>> {
         self.database(false)?.text_chunk(id, offset, limit)
+    }
+
+    pub(super) fn preview_reader(
+        &self,
+    ) -> io::Result<impl Fn(&Entry, usize) -> io::Result<Option<String>>> {
+        let dir = self.open_directory()?;
+        let (db, epoch) = self.snapshot(&dir)?;
+        Ok(move |entry: &Entry, limit| {
+            if entry.clear_id.as_ref() != Some(&epoch) {
+                return Ok(None);
+            }
+            checked_preview(&db, &entry.metadata.id, limit)
+        })
     }
 
     pub(super) fn previews(&self, ids: &[&str], limit: usize) -> Vec<Option<String>> {
@@ -674,7 +710,13 @@ fn merge_legacy(db: &Database, entry: &Entry, replay: bool) -> io::Result<()> {
 const PREVIEW_READ_BYTES: usize = 4 * 1024;
 
 fn preview_from_store(db: &Database, id: &str, limit: usize) -> Option<String> {
-    let (part, total) = db.text_chunk(id, 0, PREVIEW_READ_BYTES).ok().flatten()?;
+    checked_preview(db, id, limit).ok().flatten()
+}
+
+fn checked_preview(db: &Database, id: &str, limit: usize) -> io::Result<Option<String>> {
+    let Some((part, total)) = db.text_chunk(id, 0, PREVIEW_READ_BYTES)? else {
+        return Ok(None);
+    };
     let complete = part.len() >= total;
     let text = if complete {
         part.as_str()
@@ -687,7 +729,7 @@ fn preview_from_store(db: &Database, id: &str, limit: usize) -> Option<String> {
             .map_or(0, |(index, _)| index);
         &part[..end]
     };
-    preview_from_text(text, limit, complete)
+    Ok(preview_from_text(text, limit, complete))
 }
 
 fn new_id() -> String {

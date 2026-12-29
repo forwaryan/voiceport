@@ -268,55 +268,18 @@ impl RecentDictations {
         let Some(store) = &self.store else {
             return;
         };
-        let mut index = match store.load() {
+        let index = match store.load() {
             Ok(index) => index,
             Err(error) => {
                 self.index_error = Some(error.kind());
                 return;
             }
         };
-        // Recover startup contention or a newly published legacy snapshot. Keep
-        // live generations and unsaved work, never a row deleted by a peer.
-        if !self.entries.is_empty() || !self.removed.is_empty() {
-            let mut local = std::collections::HashMap::new();
-            self.entries.retain(|entry| {
-                if entry.clear_id.is_none() {
-                    return true;
-                }
-                if entry.clear_id != index.clear_id {
-                    return false;
-                }
-                if entry.awaiting_delivery || entry.pending_save == Some(SaveEntry::Insert) {
-                    return true;
-                }
-                if entry.generation.is_some() || entry.pending_save.is_some() {
-                    local.insert(entry.metadata.id.clone(), entry.clone());
-                }
-                false
-            });
-            let pending: HashSet<_> = self.entries.iter().map(|e| &e.metadata.id).collect();
-            index.entries.retain_mut(|entry| {
-                if self.removed.contains(&entry.metadata.id) || pending.contains(&entry.metadata.id)
-                {
-                    return false;
-                }
-                if let Some(mut live) = local.remove(&entry.metadata.id) {
-                    if live.pending_save.is_some() {
-                        live.repasted |= entry.repasted;
-                        *entry = live;
-                    } else {
-                        entry.generation = live.generation;
-                    }
-                }
-                true
-            });
-        }
-        if self.entries.is_empty() {
-            self.entries = index.entries;
-        } else {
-            self.entries.append(&mut index.entries);
-            order(&mut self.entries);
-        }
+        self.merge_index(index);
+    }
+
+    fn merge_index(&mut self, mut index: store::Index) {
+        merge_entries(&mut self.entries, &self.removed, &mut index);
         self.load_failed |= self.entries.iter().any(|entry| entry.clear_id.is_none());
         self.legacy_pending = index.legacy_pending;
         self.index_error = None;
@@ -566,6 +529,50 @@ fn host_clock_nanos() -> u64 {
         time.tv_sec as u64 * 1_000_000_000 + time.tv_nsec as u64
     } else {
         0
+    }
+}
+
+fn merge_entries(entries: &mut VecDeque<Entry>, removed: &[String], index: &mut store::Index) {
+    // Recover startup contention or a newly published legacy snapshot. Keep
+    // live generations and unsaved work, never a row deleted by a peer.
+    if !entries.is_empty() || !removed.is_empty() {
+        let mut local = std::collections::HashMap::new();
+        entries.retain(|entry| {
+            if entry.clear_id.is_none() {
+                return true;
+            }
+            if entry.clear_id != index.clear_id {
+                return false;
+            }
+            if entry.awaiting_delivery || entry.pending_save == Some(SaveEntry::Insert) {
+                return true;
+            }
+            if entry.generation.is_some() || entry.pending_save.is_some() {
+                local.insert(entry.metadata.id.clone(), entry.clone());
+            }
+            false
+        });
+        let pending: HashSet<_> = entries.iter().map(|e| &e.metadata.id).collect();
+        index.entries.retain_mut(|entry| {
+            if removed.contains(&entry.metadata.id) || pending.contains(&entry.metadata.id) {
+                return false;
+            }
+            if let Some(mut live) = local.remove(&entry.metadata.id) {
+                if live.pending_save.is_some() {
+                    live.repasted |= entry.repasted;
+                    *entry = live;
+                } else {
+                    entry.generation = live.generation;
+                }
+            }
+            true
+        });
+    }
+    if entries.is_empty() {
+        *entries = std::mem::take(&mut index.entries);
+    } else {
+        entries.append(&mut index.entries);
+        order(entries);
     }
 }
 
