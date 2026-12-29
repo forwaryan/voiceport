@@ -270,7 +270,7 @@ impl HistoryLayout {
         let context = if split {
             rect(
                 left,
-                header_y - info_space,
+                bottom + body_height + DETAIL_FIELD_GAP,
                 detail_width,
                 DETAIL_HEADER_HEIGHT,
             )
