@@ -7,9 +7,13 @@ use crate::{
     controller::{Controller, failed_retry::Choice},
     local_models::SessionSource,
 };
-use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, rc::Retained};
-use objc2_app_kit::{NSAccessibility, NSAlert, NSAlertSecondButtonReturn, NSPopUpButton};
-use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
+use block2::RcBlock;
+use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, Message, rc::Retained};
+use objc2_app_kit::{
+    NSAccessibility, NSAlert, NSAlertSecondButtonReturn, NSModalPanelRunLoopMode, NSPopUpButton,
+};
+use objc2_foundation::{NSPoint, NSRect, NSRunLoop, NSSize, NSString, NSTimer};
+use std::{ptr::NonNull, time::Instant};
 
 fn confirmation(
     source: &SessionSource,
@@ -77,6 +81,57 @@ fn confirmation_alert(mtm: MainThreadMarker, choice: &Choice) -> Option<Retained
     Some(alert)
 }
 
+fn retention_notice(until: Instant, now: Instant) -> String {
+    if now >= until {
+        return "本轮录音已到期，无法再重试。".into();
+    }
+    let seconds = (until - now).as_secs();
+    let remaining = match seconds {
+        0 => "不足 1 秒".into(),
+        1..=59 => format!("{seconds} 秒"),
+        _ => format!("{} 分 {} 秒", seconds / 60, seconds % 60),
+    };
+    format!("录音剩余保留时间 {remaining}。到期将中止重试，失败不会续期。")
+}
+
+fn update_deadline(
+    alert: &NSAlert,
+    picker: Option<&NSPopUpButton>,
+    details: &str,
+    until: Instant,
+    now: Instant,
+) {
+    let text = format!("{details}\n\n{}", retention_notice(until, now));
+    if alert.informativeText().to_string() != text {
+        alert.setInformativeText(&NSString::from_str(&text));
+        let enabled = now < until;
+        alert.buttons().objectAtIndex(1).setEnabled(enabled);
+        if let Some(picker) = picker {
+            picker.setEnabled(enabled);
+        }
+        alert.layout();
+    }
+}
+
+fn run_with_deadline(alert: &NSAlert, picker: Option<&NSPopUpButton>, until: Instant) -> bool {
+    let details = alert.informativeText().to_string();
+    let panel = alert.retain();
+    let picker = picker.map(Message::retain);
+    let update =
+        move || update_deadline(&panel, picker.as_deref(), &details, until, Instant::now());
+    update();
+    let tick = RcBlock::new(move |_: NonNull<NSTimer>| update());
+    // The modal run loop invokes the block on the main thread until the alert closes.
+    let timer = unsafe {
+        let timer = NSTimer::timerWithTimeInterval_repeats_block(0.25, true, &tick);
+        NSRunLoop::currentRunLoop().addTimer_forMode(&timer, NSModalPanelRunLoopMode);
+        timer
+    };
+    let accepted = alert.runModal() == NSAlertSecondButtonReturn;
+    timer.invalidate();
+    accepted && Instant::now() < until
+}
+
 fn discard_retry(c: &mut Controller, generation: u64) -> Option<&'static str> {
     let (current, recording) = c.gui_failed_recording()?;
     if current != generation {
@@ -93,20 +148,18 @@ impl Delegate {
         choices.retain(|choice| {
             confirmation(&choice.source, &choice.title, &choice.language).is_some()
         });
-        if choices.is_empty() {
+        let Some(until) = choices.first().map(|choice| choice.until) else {
             self.retry_feedback("录音或转写来源已不可用，请检查本轮状态。");
             return;
-        }
+        };
         let picker = retry_picker(self.mtm(), &choices);
         let alert = NSAlert::new(self.mtm());
         alert.setMessageText(&NSString::from_str("选择本轮重试来源"));
-        alert.setInformativeText(&NSString::from_str(
-            "本机临时保留 5 分钟，重试失败不会延长。取消将清理录音。",
-        ));
+        alert.setInformativeText(&NSString::from_str("取消将清理本机录音。"));
         alert.setAccessoryView(Some(&picker));
         alert.addButtonWithTitle(&NSString::from_str("取消并清理"));
         alert.addButtonWithTitle(&NSString::from_str("查看去向"));
-        if alert.runModal() != NSAlertSecondButtonReturn {
+        if !run_with_deadline(&alert, Some(&picker), until) {
             self.cancel_failed_retry(generation);
             return;
         }
@@ -117,7 +170,7 @@ impl Delegate {
         let Some(confirm) = confirmation_alert(self.mtm(), &choice) else {
             return;
         };
-        if confirm.runModal() != NSAlertSecondButtonReturn {
+        if !run_with_deadline(&confirm, None, choice.until) {
             self.cancel_failed_retry(generation);
             return;
         }
@@ -158,6 +211,22 @@ pub(super) fn isolated_regression(mtm: MainThreadMarker) {
     let generation = fixture.generation;
     let choices = fixture.controller.retry_choices(generation);
     let control = retry_picker(mtm, &choices);
+    let alert = NSAlert::new(mtm);
+    alert.setAccessoryView(Some(&control));
+    alert.addButtonWithTitle(&NSString::from_str("取消并清理"));
+    let next = alert.addButtonWithTitle(&NSString::from_str("查看去向"));
+    let until = choices[0].until;
+    update_deadline(
+        &alert,
+        Some(&control),
+        "",
+        until,
+        until - std::time::Duration::from_millis(1),
+    );
+    assert!(control.isEnabled() && next.isEnabled());
+    update_deadline(&alert, Some(&control), "", until, until);
+    assert!(!control.isEnabled() && !next.isEnabled());
+    assert!(alert.buttons().objectAtIndex(0).isEnabled());
     assert_eq!(control.numberOfItems(), 4);
     assert_eq!(
         control.titleOfSelectedItem().unwrap().to_string(),
@@ -250,6 +319,22 @@ pub(super) fn isolated_regression(mtm: MainThreadMarker) {
     println!(
         "native failed retry: duplicate titles, stable IDs, destinations, cancellation and stale choices passed"
     );
+}
+
+#[test]
+fn retry_notice_tracks_the_same_deadline_at_each_stage() {
+    use std::time::Duration;
+    let start = Instant::now();
+    let until = start + Duration::from_secs(300);
+    for (elapsed, expected) in [
+        (Duration::ZERO, "5 分 0 秒"),
+        (Duration::from_secs(241), "59 秒"),
+        (Duration::from_millis(299_999), "不足 1 秒"),
+    ] {
+        let text = retention_notice(until, start + elapsed);
+        assert!(text.contains(expected) && text.contains("到期将中止重试"));
+    }
+    assert!(retention_notice(until, until).contains("已到期"));
 }
 
 #[test]
