@@ -207,7 +207,7 @@ impl Delegate {
 
     fn retry_feedback(&self, message: &str) {
         if let Some(page) = self.ivars().dictation_result.get() {
-            page.show_discard_feedback(message);
+            page.show_feedback(message);
         }
     }
 }

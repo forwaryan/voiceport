@@ -10,6 +10,7 @@ pub(crate) struct GuiResultContext {
     pub(crate) source: Option<String>,
     pub(super) source_id: String,
     pub(crate) target: Option<String>,
+    pub(crate) target_bundle_id: Option<String>,
     pub(crate) without_history: bool,
     pub(super) app_rule: Option<String>,
     pub(super) app_local_title: Option<String>,
@@ -55,6 +56,14 @@ impl SessionSource {
 }
 
 impl GuiResultContext {
+    /// The delivery label can describe a later foreground app. Only the frozen ID
+    /// identifies the dictionary scope and is safe to show at confirmation.
+    pub(crate) fn correction_target(&self) -> Result<&str, String> {
+        self.target_bundle_id
+            .as_deref()
+            .ok_or_else(|| "本轮缺少原目标应用的 Bundle ID，无法保存纠错。".into())
+    }
+
     pub(super) fn at_start(
         source: &SessionSource,
         language: &str,
@@ -115,4 +124,19 @@ pub(crate) struct RetainedGuiResult {
     pub(crate) receipt: GuiDictationReceipt,
     pub(crate) diagnostics: GuiDictationDiagnostics,
     pub(crate) context: GuiResultContext,
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn correction_target_never_pairs_an_unverified_delivery_name_with_the_original_id() {
+        let mut context = super::GuiResultContext {
+            target: Some("应用 B".into()),
+            target_bundle_id: Some("com.example.A".into()),
+            ..Default::default()
+        };
+        assert_eq!(context.correction_target().unwrap(), "com.example.A");
+        context.target_bundle_id = None;
+        assert!(context.correction_target().is_err());
+    }
 }
