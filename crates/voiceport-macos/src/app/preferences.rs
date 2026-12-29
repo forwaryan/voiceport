@@ -79,7 +79,7 @@ impl Delegate {
         page.addSubview(&scroll);
         let groups = [
             (
-                300.,
+                258.,
                 "听写与快捷键",
                 ns_string!("voiceport.settings.dictation"),
                 Self::build_dictation_preferences as fn(&Self, &NSView),
@@ -137,10 +137,15 @@ impl Delegate {
         background.setCornerRadius(8.);
         background.setAccessibilityElement(false);
         background.setAutoresizingMask(Resize::ViewWidthSizable);
+        let heading_width = if id == ns_string!("voiceport.settings.dictation") {
+            width - 204.
+        } else {
+            width - 32.
+        };
         let heading = self.label(
             &section,
             title,
-            rect(16., height - 30., width - 32., 22.),
+            rect(16., height - 30., heading_width, 22.),
             15.,
         );
         heading.setFont(Some(&NSFont::systemFontOfSize_weight(15., unsafe {
@@ -154,17 +159,23 @@ impl Delegate {
         let right = section.bounds().size.width - 16.;
         let popup_x = right - POPUP_WIDTH;
         let caption_width = popup_x - 28.;
-        self.label(section, "录音就绪提示音", rect(16., 248., 280., 20.), 13.);
-        self.caption(
+        // Keep the cue alongside the heading so the added shortcut does not
+        // push the model controls below the large window's top viewport.
+        let cue = self.label(
             section,
-            "收到首个音频帧时播放系统提示音。",
-            rect(16., 231., 295., 17.),
+            "录音就绪提示音",
+            rect(right - 160., 229., 110., 20.),
+            13.,
         );
+        pin_right(&cue);
+        let hint = ns_string!("收到首个音频帧时播放系统提示音。");
+        cue.setToolTip(Some(hint));
         let ready = NSSwitch::initWithFrame(
             NSSwitch::alloc(self.mtm()),
-            rect(right - 42., 235., 42., 28.),
+            rect(right - 42., 225., 42., 28.),
         );
         pin_right(&ready);
+        ready.setToolTip(Some(hint));
         ready.setState(status_overlay::checked(self.recording_ready_cue_enabled()));
         unsafe {
             ready.setTarget(Some(self));
@@ -187,7 +198,7 @@ impl Delegate {
             section,
             &["按一下切换（默认）", "按住说话"],
             sel!(selectShortcutMode:),
-            rect(popup_x, 196., POPUP_WIDTH, 30.),
+            rect(popup_x, 192., POPUP_WIDTH, 30.),
         );
         pin_right(&mode);
         mode.setAccessibilityLabel(Some(ns_string!("快捷键模式")));
@@ -195,13 +206,13 @@ impl Delegate {
         mode.selectItemAtIndex(self.ivars().shortcut_mode.get().index());
         let _ = self.ivars().shortcut_mode_control.set(mode);
 
-        self.label(section, "听写快捷键", rect(16., 161., 96., 20.), 13.);
+        self.label(section, "听写快捷键", rect(16., 160., 96., 20.), 13.);
         let help = self.button(
             section,
             "快捷键帮助…",
             sel!(showShortcutHelp:),
             108.,
-            161.,
+            160.,
             110.,
         );
         help.setAccessibilityIdentifier(Some(ns_string!("voiceport.settings.shortcut.help")));
@@ -209,7 +220,7 @@ impl Delegate {
         let feedback = self.caption(
             section,
             "选择预设，或点自定义后试按组合键。",
-            rect(16., 131., caption_width, 30.),
+            rect(16., 130., caption_width, 30.),
         );
         feedback.setAutoresizingMask(Resize::ViewWidthSizable);
         let _ = self.ivars().shortcut_feedback.set(feedback);
