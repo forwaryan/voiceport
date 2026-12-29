@@ -13,7 +13,7 @@ use browse::{Browse, Order, preview_from_index};
 use voiceport_control::ModelPreview;
 mod presentation;
 mod references;
-use presentation::ROW_HEIGHT;
+use presentation::{ROW_HEIGHT, RecommendedAction};
 
 struct Row {
     index: usize,
@@ -39,6 +39,16 @@ struct LocalView {
     working: Option<&'static str>,
     cancelling: bool,
     engine_ready: bool,
+}
+
+impl LocalView {
+    fn recommended_action(&self) -> Option<(&'static str, RecommendedAction)> {
+        let model = crate::model_library::recommend(&self.language, self.browse.preview)?;
+        let index = MODELS.iter().position(|d| d.id == model.id)?;
+        let action =
+            presentation::recommended_action(&self.rows[index], self.source_id == model.id)?;
+        Some((model.id, action))
+    }
 }
 
 pub(super) struct State {
@@ -108,6 +118,32 @@ define_class!(
         }
     }
     impl Manager {
+        #[unsafe(method(modelRecommended:))]
+        fn recommendation_action(&self, sender: &NSButton) {
+            let button = &self.ivars().recommendation.get().unwrap().button;
+            if !std::ptr::eq(&**button, sender) || !button.isEnabled() { return; }
+            let Some(shown) = self.recommended_action() else { return; };
+            if !self.recheck_local() { return; }
+            if !button.isEnabled() || self.recommended_action() != Some(shown) {
+                self.notice("推荐模型状态已更新，请确认后重试。");
+                return;
+            }
+            let (id, action) = shown;
+            let Some(model) = MODELS.iter().find(|d| d.id == id) else { return; };
+            match action {
+                RecommendedAction::InstallEngine => self.start(model, Operation::Engine),
+                RecommendedAction::Download | RecommendedAction::Repair => self.start(model, Operation::Download),
+                RecommendedAction::Use => {
+                    let manager = self.retain();
+                    let owner = &manager.ivars().owner;
+                    if owner.ivars().quitting.get() { return; }
+                    manager.window().performClose(None);
+                    if manager.ivars().closed.get() && !owner.ivars().quitting.get() {
+                        owner.request_dictation_source(id);
+                    }
+                }
+            }
+        }
         #[unsafe(method(modelPrimary:))]
         fn primary_action(&self, sender: &NSButton) {
             let Some(d) = self.definition(sender) else { return; };
@@ -222,6 +258,14 @@ impl Manager {
         } else {
             owner.open_source_manager();
         }
+    }
+
+    fn recommended_action(&self) -> Option<(&'static str, RecommendedAction)> {
+        self.ivars()
+            .local_view
+            .borrow()
+            .as_ref()?
+            .recommended_action()
     }
 
     fn recheck_local(&self) -> bool {
@@ -468,13 +512,17 @@ impl Manager {
     }
     fn render_local(&self, view: &LocalView) {
         self.set_current(&view.current_title);
-        self.ivars().recommendation.get().unwrap().render(view);
         let engine = self.ivars().engine.get().unwrap();
         let root = crate::model_library::protected_root(self.ivars().orca_root.as_deref());
         if let Err(reason) = root {
             self.notice(reason);
         }
         let can_write = view.ready && root.is_ok();
+        self.ivars()
+            .recommendation
+            .get()
+            .unwrap()
+            .render(view, can_write);
         engine.setEnabled(can_write && !view.engine_ready);
         engine.setTitle(if view.engine_ready {
             ns_string!("识别引擎已安装")
@@ -934,13 +982,15 @@ mod tests {
     fn short_screen_uses_scrollable_page_without_filter_overlap() {
         for content_height in [1., 383., 503., 623., 740.] {
             let layout = page_height(content_height);
-            let filter_bottom = layout - 194.;
+            let filter_top = layout - 184.;
+            let filter_bottom = layout - 248.;
             let recommendation = presentation::recommendation_frame(620., layout);
             let recommendation_top = recommendation.origin.y + recommendation.size.height;
             let list = presentation::list_frame(620., layout);
             let list_top = list.origin.y + list.size.height;
-            assert!(recommendation_top < filter_bottom);
-            assert!(list_top < recommendation.origin.y);
+            assert!(recommendation_top < layout - 120.);
+            assert!(filter_top < recommendation.origin.y);
+            assert!(list_top < filter_bottom);
             assert!(list.origin.y >= 76., "list must not cover the task footer");
             assert!(
                 list.size.height >= ROW_HEIGHT * 2.,

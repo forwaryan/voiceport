@@ -91,16 +91,46 @@ pub(super) fn list_frame(width: f64, height: f64) -> NSRect {
 }
 
 pub(super) fn recommendation_frame(width: f64, height: f64) -> NSRect {
-    rect(24., height - 246., width - 48., 46.)
+    rect(24., height - 174., width - 48., 46.)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum RecommendedAction {
+    InstallEngine,
+    Download,
+    Repair,
+    Use,
+}
+
+impl RecommendedAction {
+    fn title(self) -> &'static str {
+        match self {
+            Self::InstallEngine => "安装识别引擎",
+            Self::Download => "下载模型",
+            Self::Repair => "更新 / 重装",
+            Self::Use => "设为当前来源",
+        }
+    }
+}
+
+pub(super) fn recommended_action(model: &ModelView, selected: bool) -> Option<RecommendedAction> {
+    match model.primary {
+        PrimaryAction::Use if !selected => Some(RecommendedAction::Use),
+        PrimaryAction::Download => Some(RecommendedAction::Download),
+        PrimaryAction::Reinstall if model.needs_engine => Some(RecommendedAction::InstallEngine),
+        PrimaryAction::Reinstall => Some(RecommendedAction::Repair),
+        _ => None,
+    }
 }
 
 pub(super) struct Recommendation {
+    pub button: Retained<NSButton>,
     title: Retained<NSTextField>,
     detail: Retained<NSTextField>,
 }
 
 impl Recommendation {
-    fn build(owner: &Delegate, view: &NSView, frame: NSRect) -> Self {
+    fn build(manager: &Manager, owner: &Delegate, view: &NSView, frame: NSRect) -> Self {
         let container = NSView::initWithFrame(NSView::alloc(owner.mtm()), frame);
         view.addSubview(&container);
         surface(
@@ -108,16 +138,29 @@ impl Recommendation {
             &container,
             rect(0., 0., frame.size.width, frame.size.height),
         );
-        let width = frame.size.width - 24.;
+        let width = frame.size.width - 162.;
         let title = owner.label(&container, "", rect(12., 23., width, 18.), 12.);
         title.setAccessibilityIdentifier(Some(ns_string!("voiceport.models.recommendation")));
         let detail = owner.caption(&container, "", rect(12., 5., width, 16.));
         detail
             .setAccessibilityIdentifier(Some(ns_string!("voiceport.models.recommendation.detail")));
-        Self { title, detail }
+        let button = manager.button(
+            &container,
+            "下载模型",
+            sel!(modelRecommended:),
+            rect(frame.size.width - 142., 7., 132., 32.),
+        );
+        button
+            .setAccessibilityIdentifier(Some(ns_string!("voiceport.models.recommendation.action")));
+        button.setEnabled(false);
+        Self {
+            title,
+            detail,
+            button,
+        }
     }
 
-    pub(super) fn render(&self, view: &LocalView) {
+    pub(super) fn render(&self, view: &LocalView, can_write: bool) {
         let language =
             voiceport_core::language::LANGUAGES[voiceport_core::language::index(&view.language)].1;
         let preview = |mode| match mode {
@@ -125,15 +168,19 @@ impl Recommendation {
             ModelPreview::Live => "实时预览",
             ModelPreview::AfterStop => "停止后出字",
         };
+        let mut action = None;
         let (title, detail) =
             match crate::model_library::recommend(&view.language, view.browse.preview) {
                 Some(model) => {
                     let index = MODELS.iter().position(|d| d.id == model.id).unwrap();
-                    let status = view.rows[index].recommendation_status(view.source_id == model.id);
+                    let row = &view.rows[index];
+                    let selected = view.source_id == model.id;
+                    let status = row.recommendation_status(selected);
+                    action = recommended_action(row, selected);
                     (
                         format!("本地推荐 · {} · {status}", model.name),
                         format!(
-                            "听写语言：{language} · {} · 兼容模型中下载量最小（{}）",
+                            "{language} · {} · 兼容模型中下载量最小（{}）",
                             preview(model.preview()),
                             model_size(model.bytes())
                         ),
@@ -144,6 +191,13 @@ impl Recommendation {
                     format!("听写语言：{language} · {}", preview(view.browse.preview)),
                 ),
             };
+        self.button.setHidden(action.is_none());
+        self.button.setEnabled(
+            view.ready && action.is_some_and(|a| can_write || a == RecommendedAction::Use),
+        );
+        if let Some(action) = action {
+            self.button.setTitle(&NSString::from_str(action.title()));
+        }
         self.title.setStringValue(&NSString::from_str(&title));
         self.title.setToolTip(Some(&NSString::from_str(&title)));
         self.detail.setStringValue(&NSString::from_str(&detail));
@@ -434,9 +488,13 @@ pub(super) fn build(manager: &Manager, owner: &Delegate) {
     manager.ivars().engine.set(engine).ok();
     divider(owner, &view, rect(24., height - 120., width - 48., 0.5));
 
+    let recommendation =
+        Recommendation::build(manager, owner, &view, recommendation_frame(width, height));
+    manager.ivars().recommendation.set(recommendation).ok();
+
     let tabs = NSSegmentedControl::initWithFrame(
         NSSegmentedControl::alloc(owner.mtm()),
-        rect(24., height - 158., 172., 28.),
+        rect(24., height - 212., 172., 28.),
     );
     tabs.setSegmentCount(2);
     tabs.setLabel_forSegment(ns_string!("全部模型"), 0);
@@ -449,16 +507,16 @@ pub(super) fn build(manager: &Manager, owner: &Delegate) {
         tabs.setAction(Some(sel!(modelFilter:)));
     }
     view.addSubview(&tabs);
-    let summary = owner.caption(&view, "", rect(206., height - 153., width - 456., 22.));
+    let summary = owner.caption(&view, "", rect(206., height - 207., width - 456., 22.));
     manager.ivars().summary.set(summary).ok();
     owner.caption(
         &view,
         "听写语言",
-        rect(width - 250., height - 152., 58., 22.),
+        rect(width - 250., height - 206., 58., 22.),
     );
     let language = NSPopUpButton::initWithFrame_pullsDown(
         NSPopUpButton::alloc(owner.mtm()),
-        rect(width - 190., height - 158., 166., 28.),
+        rect(width - 190., height - 212., 166., 28.),
         false,
     );
     for (_, title) in voiceport_core::language::LANGUAGES {
@@ -476,7 +534,7 @@ pub(super) fn build(manager: &Manager, owner: &Delegate) {
 
     let browse_bar = NSView::initWithFrame(
         NSView::alloc(owner.mtm()),
-        rect(24., height - 194., width - 48., 28.),
+        rect(24., height - 248., width - 48., 28.),
     );
     view.addSubview(&browse_bar);
     let popup = |frame, label: &str, identifier: &str| {
@@ -522,9 +580,6 @@ pub(super) fn build(manager: &Manager, owner: &Delegate) {
     manager.ivars().browse_language.set(filter).ok();
     manager.ivars().browse_preview.set(preview).ok();
     manager.ivars().browse_order.set(order).ok();
-
-    let recommendation = Recommendation::build(owner, &view, recommendation_frame(width, height));
-    manager.ivars().recommendation.set(recommendation).ok();
 
     let frame = list_frame(width, height);
     let scroll = NSScrollView::initWithFrame(NSScrollView::alloc(owner.mtm()), frame);
@@ -615,6 +670,38 @@ pub(super) fn build(manager: &Manager, owner: &Delegate) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recommendation_actions_follow_installation_and_selection() {
+        let mut row = ModelView {
+            installation: Installation::Missing,
+            primary: PrimaryAction::Download,
+            reason: "".into(),
+            needs_engine: false,
+        };
+        assert_eq!(
+            recommended_action(&row, false),
+            Some(RecommendedAction::Download)
+        );
+        row.primary = PrimaryAction::Reinstall;
+        assert_eq!(
+            recommended_action(&row, false),
+            Some(RecommendedAction::Repair)
+        );
+        row.needs_engine = true;
+        assert_eq!(
+            recommended_action(&row, false),
+            Some(RecommendedAction::InstallEngine)
+        );
+        row.primary = PrimaryAction::AwaitCatalog;
+        assert_eq!(recommended_action(&row, false), None);
+        row.primary = PrimaryAction::Use;
+        assert_eq!(
+            recommended_action(&row, false),
+            Some(RecommendedAction::Use)
+        );
+        assert_eq!(recommended_action(&row, true), None);
+    }
 
     #[test]
     fn whisper_tiny_describes_background_recognition_without_live_preview() {
