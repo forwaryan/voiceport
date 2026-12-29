@@ -687,6 +687,7 @@ pub struct ChunkedInput<T: Target> {
     last_check: DeliveryCheck,
     receipt: DeliveryReceipt,
     pub(super) progress: DeliveryProgress,
+    pub(super) payload_digest: Option<ring::digest::Digest>,
     pacing: KeyboardPacing,
 }
 
@@ -715,6 +716,7 @@ impl<T: Target> ChunkedInput<T> {
                 confirmed_utf16: Some(0),
                 ..Default::default()
             },
+            payload_digest: None,
             pacing,
         })
     }
@@ -781,6 +783,9 @@ impl<T: Target> ChunkedInput<T> {
             if total > MAX_FIELD {
                 return Err(Failure::Content);
             }
+            // Bind the actual keyboard payload before the first submission.
+            self.payload_digest =
+                Some(ring::digest::digest(&ring::digest::SHA256, text.as_bytes()));
             self.queue
                 .extend(self.pacing.chunks(&text).into_iter().map(str::to_owned));
             self.submitted = true;

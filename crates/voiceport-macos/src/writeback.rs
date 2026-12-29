@@ -3,6 +3,82 @@ use voiceport_control::{
     TranscriptionState, trace::DeliveryProgress,
 };
 
+use unicode_segmentation::UnicodeSegmentation;
+
+/// A split of the current final text, available only for a stopped keyboard
+/// delivery. ChunkedInput confirms the entire preceding prefix before each post.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Supplement<'a> {
+    pub(crate) confirmed: &'a str,
+    pub(crate) remaining: &'a str,
+}
+
+impl<'a> Supplement<'a> {
+    pub(crate) fn preview(self) -> String {
+        let context = |text: &str, before: bool| {
+            let mut parts = text.graphemes(true);
+            let mut excerpt = Vec::new();
+            for _ in 0..8 {
+                let Some(part) = (if before {
+                    parts.next_back()
+                } else {
+                    parts.next()
+                }) else {
+                    break;
+                };
+                excerpt.push(if part.len() > 32 { "…" } else { part });
+            }
+            if parts.next().is_some() {
+                excerpt.push("…");
+            }
+            if before {
+                excerpt.reverse();
+            }
+            excerpt.concat().replace(' ', "␣")
+        };
+        format!(
+            "已确认「{}」\n未提交「{}」",
+            context(self.confirmed, true),
+            context(self.remaining, false)
+        )
+    }
+
+    pub(crate) fn from_keyboard(
+        text: &'a str,
+        payload: ring::digest::Digest,
+        receipt: DeliveryReceipt,
+        progress: DeliveryProgress,
+    ) -> Option<Self> {
+        let confirmed = progress.confirmed_utf16?;
+        let total = progress.expected_utf16?;
+        if !receipt.stopped
+            || receipt.state != DeliveryState::PartiallySent
+            || receipt.confirmed_operations == 0
+            || receipt.confirmed_operations != receipt.submitted_operations
+            || confirmed == 0
+            || confirmed != progress.submitted_utf16
+            || confirmed >= total
+            || total != text.encode_utf16().count()
+            || payload.as_ref()
+                != ring::digest::digest(&ring::digest::SHA256, text.as_bytes()).as_ref()
+        {
+            return None;
+        }
+        let mut units = 0;
+        for (offset, grapheme) in text.grapheme_indices(true) {
+            if units == confirmed {
+                let (confirmed, remaining) = text.split_at(offset);
+                return Some(Self {
+                    confirmed,
+                    remaining,
+                });
+            }
+            units += grapheme.encode_utf16().count();
+        }
+        None
+    }
+}
+
 /// Counts describe the delivery payload. A terminal can submit units without
 /// supporting readback, so its confirmed length stays unknown.
 pub(crate) fn writeback_counts(

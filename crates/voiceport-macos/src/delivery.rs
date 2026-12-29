@@ -117,6 +117,8 @@ pub struct Delivery {
     route: Option<DeliveryRoute>,
     clipboard_capture: Option<ClipboardCapture>,
     progress: Option<DeliveryProgress>,
+    // Local to this capture. Never include the payload identity in traces or history.
+    keyboard_payload: Option<ring::digest::Digest>,
     receipt: model::DeliveryReceipt,
     final_accepted: bool,
     keyboard_timer_owned: bool,
@@ -141,6 +143,7 @@ impl Delivery {
             route: None,
             clipboard_capture: None,
             progress: None,
+            keyboard_payload: None,
             receipt: model::DeliveryReceipt::default(),
             final_accepted: false,
             keyboard_timer_owned: false,
@@ -223,6 +226,16 @@ impl Delivery {
         self.begin_with_capture(|| Ok(native::Captured::Ordinary(target)))
     }
 
+    #[cfg(debug_assertions)]
+    pub(crate) fn begin_fixture_keyboard(&mut self, target: Box<dyn Target>) -> Result<(), String> {
+        self.begin_with_capture(|| {
+            Ok(native::Captured::Keyboard(
+                target,
+                model::KeyboardPacing::Chunked,
+            ))
+        })
+    }
+
     #[cfg(any(test, debug_assertions))]
     pub(crate) fn begin_fixture_terminal(
         &mut self,
@@ -259,6 +272,7 @@ impl Delivery {
         self.route = None;
         self.clipboard_capture = None;
         self.progress = None;
+        self.keyboard_payload = None;
         self.receipt = model::DeliveryReceipt::default();
         self.final_accepted = false;
         let result = capture().and_then(|capture| self.accept_capture(capture));
@@ -415,6 +429,21 @@ impl Delivery {
 
     /// Content-free evidence retained after completion or failure. Submitted
     /// clipboard/terminal events are never presented as confirmed field text.
+    pub(crate) fn supplement<'a>(
+        &self,
+        final_text: &'a str,
+    ) -> Option<crate::writeback::Supplement<'a>> {
+        if self.has_pending() || self.method() != Some("keyboard_final") {
+            return None;
+        }
+        crate::writeback::Supplement::from_keyboard(
+            final_text,
+            self.keyboard_payload?,
+            self.receipt(),
+            self.progress?,
+        )
+    }
+
     pub fn receipt(&self) -> model::DeliveryReceipt {
         let mut receipt = self
             .session
@@ -643,6 +672,7 @@ impl Delivery {
                 } else {
                     input.submit(text)
                 };
+                self.keyboard_payload = input.payload_digest;
                 self.failure_check = result.is_err().then(|| input.last_check());
                 self.receipt = input.receipt();
                 self.progress = Some(input.progress);
