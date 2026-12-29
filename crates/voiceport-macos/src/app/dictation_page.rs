@@ -422,6 +422,8 @@ pub(super) struct Page {
     pub(super) correction: Retained<NSButton>,
     pub(super) edit: Retained<NSButton>,
     pub(super) copy: Retained<NSButton>,
+    pub(super) copy_remaining: Retained<NSButton>,
+    supplement_preview: Retained<NSTextField>,
     pub(super) raw_original: Retained<NSButton>,
     pub(super) recovery: Retained<NSButton>,
     toggle: Retained<NSButton>,
@@ -680,6 +682,18 @@ impl Page {
             top(208.),
             137.,
         );
+        let copy_remaining = make(
+            "复制剩余",
+            sel!(copyDictationRemaining:),
+            "voiceport.dictation.copy-remaining",
+            trailing(435.),
+            top(174.),
+            137.,
+        );
+        copy_remaining.setHidden(true);
+        copy_remaining.setEnabled(false);
+        let supplement_preview = label(mtm, area, "", rect(2., top(174.), width - 149., 34.), 12.);
+        supplement_preview.setHidden(true);
         let (result_scroll, result) = text_area(
             mtm,
             owner,
@@ -746,6 +760,8 @@ impl Page {
             correction,
             edit,
             copy,
+            copy_remaining,
+            supplement_preview,
             raw_original,
             recovery,
             toggle,
@@ -768,7 +784,7 @@ impl Page {
 
     // Link document views themselves, not the NSScrollView wrappers. Native
     // AppKit still decides which disabled/hidden views are valid key targets.
-    pub(super) fn key_views(&self) -> [&NSView; 14] {
+    pub(super) fn key_views(&self) -> [&NSView; 15] {
         [
             &self.open_file,
             &self.recovery,
@@ -779,6 +795,7 @@ impl Page {
             &self.raw_original,
             &self.edit,
             &self.copy,
+            &self.copy_remaining,
             &self.result,
             &self.diagnostic,
             &self.correction,
@@ -1199,6 +1216,53 @@ impl Page {
             return None;
         }
         self.discard_generation.get()
+    }
+
+    pub(super) fn update_supplement(&self, split: Option<crate::writeback::Supplement<'_>>) {
+        let visible = split.is_some();
+        let preview = split.map(|s| s.preview()).unwrap_or_default();
+        set_label(&self.supplement_preview, &preview);
+        self.supplement_preview.setHidden(!visible);
+        if show_action(&self.copy_remaining, visible, &self.copy) {
+            let mut frame = self.result_scroll.frame();
+            let row = if visible {
+                &self.copy_remaining
+            } else {
+                &self.copy
+            };
+            frame.size.height = row.frame().min().y - frame.min().y - 4.;
+            self.result_scroll.setFrame(frame);
+            self.layout_text_panes();
+        }
+    }
+
+    pub(super) fn copy_remaining(
+        &self,
+        sender: &NSButton,
+        generation: u64,
+        split: Option<crate::writeback::Supplement<'_>>,
+        write: impl FnOnce(&str) -> bool,
+    ) {
+        if !std::ptr::eq(sender, &*self.copy_remaining)
+            || !sender.isEnabled()
+            || sender.isHidden()
+            || self.editing.get()
+            || !self
+                .origin
+                .get()
+                .is_some_and(|o| o.generation == generation && o.final_text && !o.incomplete)
+        {
+            return;
+        }
+        if let Some(split) = split
+            && self.supplement_preview.stringValue().to_string() == split.preview()
+        {
+            self.show_feedback(if write(split.remaining) {
+                "已复制剩余文字。"
+            } else {
+                "复制失败。"
+            });
+        }
     }
 
     pub(super) fn show_feedback(&self, message: &str) {

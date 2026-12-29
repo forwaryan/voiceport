@@ -114,6 +114,7 @@ pub fn isolated_writeback_regression(
     assert_eq!(page.copy(|body| body == text), Some((1, text.to_owned())));
     assert_eq!(page.guidance.stringValue().to_string(), guidance);
     quick_panel::verify_writeback(&d, &receipt, observation.progress, expected, text);
+    quick_panel::verify_supplement(&d, page);
     assert!(!window.isVisible() && !app.isActive());
     window.close();
     if app.activationPolicy() != policy {
@@ -540,6 +541,18 @@ define_class!(
         #[unsafe(method(correctDictationWord:))]
         fn correct_dictation_word(&self, _sender: Option<&AnyObject>) {
             self.workflow_dialog(|| self.correct_selected_word());
+        }
+        #[unsafe(method(copyDictationRemaining:))]
+        fn copy_dictation_remaining(&self, sender: &NSButton) {
+            if let Some(page) = self.ivars().dictation_result.get()
+                && !self.ivars().quitting.get()
+            {
+                self.with_controller(|c| {
+                    page.copy_remaining(sender, c.state.generation(), c.supplement(), |text| {
+                        self.copy_dictation_text(text)
+                    });
+                });
+            }
         }
         #[unsafe(method(copyDictationResult:))]
         fn copy_dictation_result(&self, _sender: Option<&AnyObject>) {
@@ -1590,6 +1603,11 @@ impl Delegate {
                 c.failed_preview().is_some(),
                 |generation| c.trace_id(generation),
             );
+            page.update_supplement(if idle && !self.ivars().quitting.get() {
+                c.supplement()
+            } else {
+                None
+            });
         }
         if let Some(control) = self.ivars().automatic.get() {
             let state = if c.automatic {
