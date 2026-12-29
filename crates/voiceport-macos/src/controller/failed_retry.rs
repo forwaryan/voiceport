@@ -5,7 +5,7 @@ use std::sync::Weak;
 pub(super) struct Retention {
     until: Instant,
     #[cfg(test)]
-    test_now: Option<Instant>,
+    test_now: Option<Box<dyn Fn() -> Instant + Send + Sync>>,
     kept: bool,
     selected: Option<SessionSource>,
     original_context: Option<GuiResultContext>,
@@ -42,8 +42,8 @@ impl Retention {
 
     fn now(&self) -> Instant {
         #[cfg(test)]
-        if let Some(now) = self.test_now {
-            return now;
+        if let Some(now) = &self.test_now {
+            return now();
         }
         Instant::now()
     }
@@ -614,14 +614,15 @@ mod tests {
         let c = &mut rig.controller;
         let path = c.recording.as_ref().unwrap().path().to_owned();
         let start = Instant::now();
-        c.failed_retry.as_mut().unwrap().test_now = Some(start);
+        c.failed_retry.as_mut().unwrap().test_now = Some(Box::new(move || start));
         let first = c.retry_choices(generation).remove(0);
         assert_eq!(first.until, start + Duration::from_secs(300));
-        c.failed_retry.as_mut().unwrap().test_now = Some(first.until - Duration::from_millis(1));
+        c.failed_retry.as_mut().unwrap().test_now =
+            Some(Box::new(move || first.until - Duration::from_millis(1)));
         let reopened = c.retry_choices(generation).remove(0);
         assert_eq!(reopened.until, first.until);
         assert!(path.exists());
-        c.failed_retry.as_mut().unwrap().test_now = Some(first.until);
+        c.failed_retry.as_mut().unwrap().test_now = Some(Box::new(move || first.until));
         assert!(!c.retry_choice(reopened));
         assert!(!path.exists() && !c.has_retained_recording());
         assert!(queue.try_recv().is_err());
@@ -658,6 +659,48 @@ mod tests {
         }
     }
     #[test]
+    fn completion_rechecks_expiry_within_one_poll_before_releasing_the_job() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        for crosses_deadline in [false, true] {
+            let (_folder, mut rig, generation, queue) = failed();
+            let c = &mut rig.controller;
+            let choice = c.retry_choices(generation).remove(0);
+            let until = choice.until;
+            assert!(c.retry_choice(choice));
+            let job = queue.try_recv().unwrap();
+            let path = job.recording.as_ref().unwrap().path().to_owned();
+            let generation = job.generation;
+            let cancel = job.cancel.clone();
+            drop(job);
+            let first_read = AtomicBool::new(true);
+            c.failed_retry.as_mut().unwrap().test_now = Some(Box::new(move || {
+                if first_read.swap(false, Ordering::Relaxed) || !crosses_deadline {
+                    until - Duration::from_millis(1)
+                } else {
+                    until
+                }
+            }));
+            rig.finish(generation, "retry result");
+            let c = &rig.controller;
+            assert!(c.active.is_none() && !path.exists() && !c.has_retained_recording());
+            assert_eq!(cancel.is_cancelled(), crosses_deadline);
+            assert_eq!(
+                matches!(c.visible_transcript, Some(VisibleTranscript::Final(id)) if id == generation),
+                !crosses_deadline
+            );
+            assert_eq!(c.transcript == "retry result", !crosses_deadline);
+            assert_eq!(
+                c.gui_dictation_receipt().unwrap().transcription,
+                if crosses_deadline {
+                    TranscriptionState::Cancelled
+                } else {
+                    TranscriptionState::Completed
+                }
+            );
+        }
+    }
+
+    #[test]
     fn expiry_during_retry_cancels_and_waits_for_worker_release() {
         let (_folder, mut rig, generation, queue) = failed();
         let c = &mut rig.controller;
@@ -667,7 +710,7 @@ mod tests {
         let job = queue.try_recv().unwrap();
         let path = job.recording.as_ref().unwrap().path().to_owned();
         let next = job.generation;
-        c.failed_retry.as_mut().unwrap().test_now = Some(choice_deadline);
+        c.failed_retry.as_mut().unwrap().test_now = Some(Box::new(move || choice_deadline));
         c.poll();
         assert!(job.cancel.is_cancelled() && path.exists());
         assert_eq!(c.state.phase, Phase::Stopping);

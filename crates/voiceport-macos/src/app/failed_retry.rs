@@ -94,19 +94,31 @@ fn retention_notice(until: Instant, now: Instant) -> String {
     format!("录音剩余保留时间 {remaining}。到期将中止重试，失败不会续期。")
 }
 
-fn run_with_deadline(alert: &NSAlert, until: Instant) -> bool {
+fn update_deadline(
+    alert: &NSAlert,
+    picker: Option<&NSPopUpButton>,
+    details: &str,
+    until: Instant,
+    now: Instant,
+) {
+    let text = format!("{details}\n\n{}", retention_notice(until, now));
+    if alert.informativeText().to_string() != text {
+        alert.setInformativeText(&NSString::from_str(&text));
+        let enabled = now < until;
+        alert.buttons().objectAtIndex(1).setEnabled(enabled);
+        if let Some(picker) = picker {
+            picker.setEnabled(enabled);
+        }
+        alert.layout();
+    }
+}
+
+fn run_with_deadline(alert: &NSAlert, picker: Option<&NSPopUpButton>, until: Instant) -> bool {
     let details = alert.informativeText().to_string();
     let panel = alert.retain();
-    let update = move || {
-        let alert = &panel;
-        let now = Instant::now();
-        let text = format!("{details}\n\n{}", retention_notice(until, now));
-        if alert.informativeText().to_string() != text {
-            alert.setInformativeText(&NSString::from_str(&text));
-            alert.buttons().objectAtIndex(1).setEnabled(now < until);
-            alert.layout();
-        }
-    };
+    let picker = picker.map(Message::retain);
+    let update =
+        move || update_deadline(&panel, picker.as_deref(), &details, until, Instant::now());
     update();
     let tick = RcBlock::new(move |_: NonNull<NSTimer>| update());
     // The modal run loop invokes the block on the main thread until the alert closes.
@@ -147,7 +159,7 @@ impl Delegate {
         alert.setAccessoryView(Some(&picker));
         alert.addButtonWithTitle(&NSString::from_str("取消并清理"));
         alert.addButtonWithTitle(&NSString::from_str("查看去向"));
-        if !run_with_deadline(&alert, until) {
+        if !run_with_deadline(&alert, Some(&picker), until) {
             self.cancel_failed_retry(generation);
             return;
         }
@@ -158,7 +170,7 @@ impl Delegate {
         let Some(confirm) = confirmation_alert(self.mtm(), &choice) else {
             return;
         };
-        if !run_with_deadline(&confirm, choice.until) {
+        if !run_with_deadline(&confirm, None, choice.until) {
             self.cancel_failed_retry(generation);
             return;
         }
@@ -199,6 +211,22 @@ pub(super) fn isolated_regression(mtm: MainThreadMarker) {
     let generation = fixture.generation;
     let choices = fixture.controller.retry_choices(generation);
     let control = retry_picker(mtm, &choices);
+    let alert = NSAlert::new(mtm);
+    alert.setAccessoryView(Some(&control));
+    alert.addButtonWithTitle(&NSString::from_str("取消并清理"));
+    let next = alert.addButtonWithTitle(&NSString::from_str("查看去向"));
+    let until = choices[0].until;
+    update_deadline(
+        &alert,
+        Some(&control),
+        "",
+        until,
+        until - std::time::Duration::from_millis(1),
+    );
+    assert!(control.isEnabled() && next.isEnabled());
+    update_deadline(&alert, Some(&control), "", until, until);
+    assert!(!control.isEnabled() && !next.isEnabled());
+    assert!(alert.buttons().objectAtIndex(0).isEnabled());
     assert_eq!(control.numberOfItems(), 4);
     assert_eq!(
         control.titleOfSelectedItem().unwrap().to_string(),
