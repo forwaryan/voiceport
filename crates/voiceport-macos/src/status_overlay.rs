@@ -19,6 +19,8 @@ pub(crate) enum CaptureStage {
     Starting,
     FirstFrame,
     Recording,
+    Muted,
+    MuteInterrupted,
     Recovering,
     Resumed,
     Disconnected,
@@ -32,6 +34,8 @@ impl CaptureStage {
             Self::Starting => "正在启动录音",
             Self::FirstFrame => "正在等待首个音频帧",
             Self::Recording | Self::Resumed => "正在录音",
+            Self::Muted => "已静音 · 松开恢复",
+            Self::MuteInterrupted => "已静音 · 空格结束",
             Self::Recovering => "正在恢复麦克风",
             Self::Disconnected => "麦克风已断开",
             Self::Finalizing => "正在停止麦克风",
@@ -140,6 +144,7 @@ impl TargetHint {
 
 #[derive(Clone, Copy)]
 pub(crate) struct Snapshot {
+    pub mute: crate::audio::MuteState,
     pub hint: Option<TargetHint>,
     pub focus: Option<crate::delivery::Geometry>,
     pub focus_guard: bool,
@@ -150,6 +155,33 @@ pub(crate) struct Snapshot {
 }
 
 impl Snapshot {
+    // Mute is reversible within a recording. Keep it out of the ordered
+    // lifecycle used to reject stale stage updates.
+    pub(crate) fn display_stage(self) -> Option<Stage> {
+        use crate::audio::MuteState;
+        match (self.stage, self.mute) {
+            (
+                Some(Stage::Capture(
+                    CaptureStage::Recording
+                    | CaptureStage::Resumed
+                    | CaptureStage::FirstFrame
+                    | CaptureStage::Recovering,
+                )),
+                MuteState::Held,
+            ) => Some(Stage::Capture(CaptureStage::Muted)),
+            (
+                Some(Stage::Capture(
+                    CaptureStage::Recording
+                    | CaptureStage::Resumed
+                    | CaptureStage::FirstFrame
+                    | CaptureStage::Recovering,
+                )),
+                MuteState::Interrupted,
+            ) => Some(Stage::Capture(CaptureStage::MuteInterrupted)),
+            _ => self.stage,
+        }
+    }
+
     pub(crate) fn show_result(&mut self, receipt: &GuiDictationReceipt) {
         if receipt.generation == self.generation {
             self.stage = Outcome::from_receipt(receipt).map(Stage::Result);
@@ -214,6 +246,7 @@ impl Snapshot {
             hint: None,
             focus: None,
             focus_guard: false,
+            mute: crate::audio::MuteState::Open,
         }
     }
 }

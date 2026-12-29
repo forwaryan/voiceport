@@ -553,7 +553,7 @@ pub(super) enum FirstFrameStep {
 }
 
 pub(super) type PublishFirstFrame<'a> = Option<&'a dyn Fn(FirstFrameStep) -> bool>;
-type Consumer = dyn Fn(&AVAudioPCMBuffer, PublishFirstFrame<'_>) + Send + Sync;
+type Consumer = dyn Fn(&AVAudioPCMBuffer, PublishFirstFrame<'_>, Option<u64>) + Send + Sync;
 
 // The first configuration notification can suspend a tap that has yet to
 // deliver a frame. Revalidation is one-shot; other invalidations are permanent.
@@ -702,11 +702,12 @@ impl TapGate {
         ) {
             return;
         }
+        let host_time = host_time();
         // A native callback can deliver buffered PCM captured while admission
         // was suspended. Require a fresh timestamp and the verified format.
         if state != Self::STARTING
             && let Some(verified) = self.verified.get()
-            && (host_time().is_none_or(|time| time <= verified.host_time)
+            && (host_time.is_none_or(|time| time <= verified.host_time)
                 || *unsafe { buffer.format() } != *expected_format)
         {
             return;
@@ -719,7 +720,7 @@ impl TapGate {
                 if !nonempty {
                     if !self.expire_initial_at(now()) && self.state.load(Ordering::Acquire) == state
                     {
-                        consume(buffer, None);
+                        consume(buffer, None, host_time);
                     }
                     return;
                 }
@@ -762,6 +763,7 @@ impl TapGate {
                                 ),
                             }
                         }),
+                        host_time,
                     );
                 }
                 let _ = self.state.compare_exchange(
@@ -796,7 +798,7 @@ impl TapGate {
                 .compare_exchange(state, next, Ordering::AcqRel, Ordering::Acquire)
                 .is_ok()
             {
-                consume(buffer, None);
+                consume(buffer, None, host_time);
             }
         }
     }
@@ -1101,7 +1103,7 @@ fn tap_now() -> Instant {
 
 // AVAudioTime host ticks use the system's Mach clock.
 #[allow(deprecated)]
-fn audio_host_time() -> u64 {
+pub(super) fn audio_host_time() -> u64 {
     unsafe { libc::mach_absolute_time() }
 }
 
@@ -1415,7 +1417,7 @@ impl OpenInput {
             accepting,
             false,
             || {},
-            move |buffer, _| consume(buffer),
+            move |buffer, _, _| consume(buffer),
         )
     }
 
@@ -1429,7 +1431,7 @@ impl OpenInput {
         accepting: impl Fn() -> bool + Send + Sync + 'static,
         initial_recording: bool,
         on_attached: impl FnOnce(),
-        consume: impl Fn(&AVAudioPCMBuffer, PublishFirstFrame<'_>) + Send + Sync + 'static,
+        consume: impl Fn(&AVAudioPCMBuffer, PublishFirstFrame<'_>, Option<u64>) + Send + Sync + 'static,
     ) -> Result<(), OpenError> {
         check()?;
         if let Some(watch) = &self.default_watch {
@@ -1472,11 +1474,15 @@ impl OpenInput {
                 .set(Instant::now() + super::worker::WAIT)
                 .unwrap();
         }
-        *slot = Some(Box::new(move |buffer, publish| {
+        *slot = Some(Box::new(move |buffer, publish, host_time| {
             if accepting() {
                 match publish {
-                    Some(publish) => consume(buffer, Some(&|step| accepting() && publish(step))),
-                    None => consume(buffer, None),
+                    Some(publish) => consume(
+                        buffer,
+                        Some(&|step| accepting() && publish(step)),
+                        host_time,
+                    ),
+                    None => consume(buffer, None, host_time),
                 }
             }
         }));
@@ -1770,7 +1776,7 @@ mod tests {
         let gate = TapGate::default();
         let callbacks = Arc::new(AtomicUsize::new(0));
         let observed = callbacks.clone();
-        *gate.consumer.lock().unwrap() = Some(Box::new(move |_, _| {
+        *gate.consumer.lock().unwrap() = Some(Box::new(move |_, _, _| {
             observed.fetch_add(1, Ordering::Relaxed);
         }));
 
@@ -1819,7 +1825,7 @@ mod tests {
             tap: Arc::downgrade(&gate),
         };
         let consumer = sink.clone();
-        *gate.consumer.lock().unwrap() = Some(Box::new(move |buffer, publish| {
+        *gate.consumer.lock().unwrap() = Some(Box::new(move |buffer, publish, _| {
             consumer.consume_pcm(buffer, true, publish);
         }));
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -1928,7 +1934,7 @@ mod tests {
             gate.initial_deadline.set(deadline).unwrap();
             let frames = Arc::new(AtomicU32::new(0));
             let observed = frames.clone();
-            *gate.consumer.lock().unwrap() = Some(Box::new(move |pcm, admit| {
+            *gate.consumer.lock().unwrap() = Some(Box::new(move |pcm, admit, _| {
                 let length = unsafe { pcm.frameLength() };
                 if length != 0 && admit.unwrap()(FirstFrameStep::Publish) {
                     observed.fetch_add(length, Ordering::Release);
@@ -1956,7 +1962,7 @@ mod tests {
         let (resume, wait_resume) = mpsc::channel();
         let (accepted, wait_result) = mpsc::channel();
         let wait_resume = Mutex::new(wait_resume);
-        *gate.consumer.lock().unwrap() = Some(Box::new(move |_, admit| {
+        *gate.consumer.lock().unwrap() = Some(Box::new(move |_, admit, _| {
             let admit = admit.unwrap();
             entered.send(()).unwrap();
             wait_resume
@@ -2005,7 +2011,7 @@ mod tests {
             let gate = TapGate::default();
             let frames = Arc::new(AtomicUsize::new(0));
             let observed = frames.clone();
-            *gate.consumer.lock().unwrap() = Some(Box::new(move |buffer, _| {
+            *gate.consumer.lock().unwrap() = Some(Box::new(move |buffer, _, _| {
                 observed.fetch_add(unsafe { buffer.frameLength() } as usize, Ordering::Relaxed);
             }));
             gate.configuration_changed();
@@ -2314,7 +2320,7 @@ mod tests {
         let frames = Arc::new(AtomicUsize::new(0));
         let monitor = |gate: &TapGate| {
             let frames = frames.clone();
-            *gate.consumer.lock().unwrap() = Some(Box::new(move |_, _| {
+            *gate.consumer.lock().unwrap() = Some(Box::new(move |_, _, _| {
                 frames.fetch_add(1, Ordering::Relaxed);
             }));
         };

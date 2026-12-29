@@ -214,7 +214,10 @@ enum Command {
 // Stop immediately closes tap admission while preserving the admitted audio
 // for finalization. Cancel closes it without producing a usable recording.
 #[derive(Clone, Default)]
-pub(super) struct Activity(Arc<AtomicU8>);
+pub(super) struct Activity {
+    state: Arc<AtomicU8>,
+    pub(super) mute: super::HoldMute,
+}
 impl Activity {
     const ACCEPTING: u8 = 0;
     const STOPPING: u8 = 1;
@@ -222,7 +225,7 @@ impl Activity {
     const INTERRUPTED: u8 = 3;
 
     fn close_interrupted(&self) -> Result<(), String> {
-        self.0
+        self.state
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |state| {
                 (state != Self::CANCELLED).then_some(Self::INTERRUPTED)
             })
@@ -231,15 +234,15 @@ impl Activity {
     }
 
     pub fn accepting(&self) -> bool {
-        self.0.load(Ordering::Acquire) == Self::ACCEPTING
+        self.state.load(Ordering::Acquire) == Self::ACCEPTING
     }
 
     fn stopping(&self) -> bool {
-        self.0.load(Ordering::Acquire) == Self::STOPPING
+        self.state.load(Ordering::Acquire) == Self::STOPPING
     }
 
     fn cancelled(&self) -> bool {
-        self.0.load(Ordering::Acquire) == Self::CANCELLED
+        self.state.load(Ordering::Acquire) == Self::CANCELLED
     }
 }
 
@@ -315,7 +318,7 @@ impl Capture {
     pub fn abandon(&mut self) {
         self.abandon = true;
         self.activity
-            .0
+            .state
             .store(Activity::CANCELLED, Ordering::Release);
     }
 
@@ -334,7 +337,7 @@ impl Capture {
     }
 
     pub fn stop(&self) -> Result<(), String> {
-        match self.activity.0.compare_exchange(
+        match self.activity.state.compare_exchange(
             Activity::ACCEPTING,
             Activity::STOPPING,
             Ordering::AcqRel,
@@ -346,7 +349,9 @@ impl Capture {
         }
         match self.commands.try_send(Command::Stop) {
             Ok(()) => Ok(()),
-            Err(_) if self.activity.0.load(Ordering::Acquire) == Activity::INTERRUPTED => Ok(()),
+            Err(_) if self.activity.state.load(Ordering::Acquire) == Activity::INTERRUPTED => {
+                Ok(())
+            }
             Err(_) => Err("录音线程已结束，请重新开始。".into()),
         }
     }
@@ -383,7 +388,7 @@ impl Capture {
             // Revoke the session before reporting. Do not let a worker try to
             // recover a tap that the Controller just expired.
             self.activity
-                .0
+                .state
                 .store(Activity::CANCELLED, Ordering::Release);
             true
         } else {
@@ -397,8 +402,17 @@ impl Capture {
             .is_some_and(|frames| frames.take() && self.activity.accepting() && !self.input_lost())
     }
 
+    pub(crate) fn hold_mute(&self) -> Option<super::HoldMute> {
+        self.activity
+            .accepting()
+            .then(|| self.activity.mute.clone())
+    }
+
     pub fn level(&self) -> Option<u8> {
-        if !self.activity.accepting() || self.input_lost() {
+        if !self.activity.accepting()
+            || self.input_lost()
+            || self.activity.mute.state() != super::MuteState::Open
+        {
             return None;
         }
         self.meter.as_ref()?.read()
@@ -408,7 +422,7 @@ impl Capture {
 impl Drop for Capture {
     fn drop(&mut self) {
         self.activity
-            .0
+            .state
             .store(Activity::CANCELLED, Ordering::Release);
         let recording = self
             .pending_recording

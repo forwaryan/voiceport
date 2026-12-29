@@ -38,6 +38,8 @@ use diagnostics::{
 #[path = "audio_devices.rs"]
 pub(crate) mod devices;
 use devices::{FirstFrameStep, InitialInput, OpenError, OpenInput, PublishFirstFrame, Route};
+mod hold_mute;
+pub(crate) use hold_mute::{HoldMute, MuteState};
 #[path = "audio_level.rs"]
 pub(crate) mod level;
 #[path = "audio_recovery_pcm.rs"]
@@ -294,6 +296,7 @@ impl Recorder {
             let diagnostics = CaptureObservation::new(capture_started);
             self.published_level = Some(diagnostics.published_level());
             let sink = Arc::new(Sink {
+                mute: activity.mute.clone(),
                 first_frame: Default::default(),
                 state: Mutex::new(SinkState {
                     format: format.clone(),
@@ -892,6 +895,7 @@ impl CaptureMeter {
 }
 
 struct Sink {
+    mute: HoldMute,
     first_frame: Arc<AtomicU8>,
     state: Mutex<SinkState>,
     events: Arc<Events>,
@@ -934,7 +938,13 @@ impl Sink {
             accepting,
             initial_recording,
             || {},
-            move |buffer, publish| {
+            move |buffer, publish, host_time| {
+                if !sink.mute.admits(host_time) {
+                    if let Ok(mut state) = sink.state.lock() {
+                        state.diagnostics.clear_live_level();
+                    }
+                    return;
+                }
                 if let Some(bridge) = &bridge {
                     sink.consume_replacement(bridge, buffer, publish);
                 } else {
@@ -1813,6 +1823,7 @@ pub(crate) mod stop_failure_fixture {
             active: AtomicBool::new(true),
         });
         let sink = Arc::new(Sink {
+            mute: HoldMute::default(),
             first_frame: Default::default(),
             state: Mutex::new(SinkState {
                 format,
@@ -2042,6 +2053,7 @@ mod tests {
         recording.secure_audio_file().unwrap();
         let (sender, receiver) = std::sync::mpsc::channel();
         let sink = Arc::new(Sink {
+            mute: HoldMute::default(),
             first_frame: Default::default(),
             state: Mutex::new(SinkState {
                 format: format.clone(),
@@ -2503,6 +2515,7 @@ mod tests {
         let (sender, receiver) = std::sync::mpsc::channel();
         let (local, incoming) = crate::local_audio::channel();
         let sink = Sink {
+            mute: HoldMute::default(),
             first_frame: Default::default(),
             state: Mutex::new(SinkState {
                 format,
@@ -2583,6 +2596,7 @@ mod tests {
         }
         let (sender, events) = std::sync::mpsc::channel();
         let sink = Sink {
+            mute: HoldMute::default(),
             first_frame: Default::default(),
             state: Mutex::new(SinkState {
                 format,
@@ -2635,6 +2649,7 @@ mod tests {
         writer.file = None; // Inject an unavailable native writer, no device required.
         let (sender, receiver) = std::sync::mpsc::channel();
         let sink = Sink {
+            mute: HoldMute::default(),
             first_frame: Default::default(),
             state: Mutex::new(SinkState {
                 format,

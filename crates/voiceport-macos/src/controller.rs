@@ -994,6 +994,9 @@ impl Controller {
             self.capture_stage(),
         );
         snapshot.focus_guard = focus_guard;
+        if let Some(mute) = self.hold_mute(snapshot.generation) {
+            snapshot.mute = mute.state();
+        }
         if attempt.is_some_and(|r| self.state.accepts(r.generation)) {
             if matches!(self.state.phase, Phase::Ready | Phase::Failed)
                 && self
@@ -1060,7 +1063,9 @@ impl Controller {
         if !self.gui_diagnostics.overlay_live_preview
             || !self.state.accepts(snapshot.generation)
             || self.state.phase != Phase::Recording
-            || !snapshot.stage.is_some_and(|stage| stage.shows_level())
+            || !snapshot
+                .display_stage()
+                .is_some_and(|stage| stage.shows_level())
             || snapshot.focus_guard
             || self.capture_suspends_preview()
             || self.first_run_trial().is_some()
@@ -1364,6 +1369,14 @@ impl Controller {
                 receipt.session == generation && receipt.generation == generation
             }))
         .then_some(generation)
+    }
+
+    pub(crate) fn hold_mute(&self, generation: u64) -> Option<crate::audio::HoldMute> {
+        let capture = self.capture.as_ref()?;
+        if self.space_stop_generation() != Some(generation) || capture.generation != generation {
+            return None;
+        }
+        capture.hold_mute()
     }
 
     pub(crate) fn opening_microphone(&self) -> bool {
