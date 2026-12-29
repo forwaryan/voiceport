@@ -620,7 +620,7 @@ pub(super) fn journal(socket: &Path) -> Vec<Value> {
     let metadata = std::fs::symlink_metadata(path).unwrap();
     assert!(metadata.is_file());
     assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
-    assert!(metadata.len() <= 64 * 1024);
+    assert!(metadata.len() <= 1024 * 1024);
     std::fs::read_to_string(path)
         .unwrap()
         .split_inclusive('\n')
@@ -637,9 +637,15 @@ pub(super) fn journal(socket: &Path) -> Vec<Value> {
                 "origin",
                 "stage",
                 "elapsed_ms",
+                "app_version",
                 "lane_held",
                 "outcome",
             ]);
+            assert_eq!(record["app_version"], env!("CARGO_PKG_VERSION"));
+            if let Some(build) = fields.get("app_build") {
+                expected.insert("app_build");
+                assert!(build.as_u64().is_some());
+            }
             if let Some(startup) = fields.get("startup") {
                 expected.insert("startup");
                 assert_eq!(record["event"], "failure");

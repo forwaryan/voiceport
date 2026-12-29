@@ -101,10 +101,28 @@ pub(crate) struct Journal {
     order: Mutex<()>,
 }
 
+fn bundle_build() -> Option<u32> {
+    use objc2_foundation::{NSBundle, NSString, ns_string};
+    let bundle = NSBundle::mainBundle();
+    let read = |key: &NSString| {
+        bundle
+            .objectForInfoDictionaryKey(key)?
+            .downcast::<NSString>()
+            .ok()
+    };
+    if read(ns_string!("CFBundleShortVersionString"))?.to_string() != env!("CARGO_PKG_VERSION") {
+        return None;
+    }
+    read(ns_string!("CFBundleVersion"))?
+        .to_string()
+        .parse()
+        .ok()
+}
+
 impl Journal {
     pub(crate) fn for_socket(socket: &Path) -> Arc<Self> {
         Arc::new(Self {
-            file: TraceJournal::for_socket(socket),
+            file: TraceJournal::for_socket(socket).with_app_build(bundle_build()),
             order: Mutex::new(()),
         })
     }

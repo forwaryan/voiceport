@@ -259,20 +259,29 @@ fn rotates_with_a_fixed_byte_bound_and_preserves_the_previous_batch() {
     let first = Trace::new(1, Some(journal.clone()));
     trigger(&first);
     let traffic = Trace::new(2, Some(journal.clone()));
-    while !journal.previous.exists() {
+    for _ in 0..(DICTATION_BATCH_LIMIT / 100) {
+        if journal.previous.exists() {
+            break;
+        }
         traffic.record(Event::StopRequested {
             source: StopSource::Unknown,
         });
         assert!(!traffic.write_failed());
     }
     assert!(journal.query(first.id()).unwrap().trigger_retained);
-    for _ in 0..1000 {
+    let first_batch = fs::metadata(&journal.previous).unwrap().len();
+    assert!(first_batch > BATCH_LIMIT);
+    let reopened = Journal::for_socket_in(&socket, &diagnostics(&dir));
+    let retained = reopened.query(traffic.id()).unwrap().events;
+    assert_eq!(retained.len(), journal.records().unwrap().len() - 1);
+    assert!(retained.len() > 1000);
+    for _ in 0..(DICTATION_BATCH_LIMIT / 100) {
         traffic.record(Event::StopRequested {
             source: StopSource::Unknown,
         });
     }
-    assert!(fs::metadata(journal.current_path()).unwrap().len() <= BATCH_LIMIT);
-    assert!(fs::metadata(&journal.previous).unwrap().len() <= BATCH_LIMIT);
+    assert!(fs::metadata(journal.current_path()).unwrap().len() <= DICTATION_BATCH_LIMIT);
+    assert!(fs::metadata(&journal.previous).unwrap().len() <= DICTATION_BATCH_LIMIT);
     assert_eq!(journal.query(first.id()).unwrap_err().exit_code(), 6);
     assert!(!journal.query(traffic.id()).unwrap().trigger_retained);
 }
@@ -449,4 +458,30 @@ fn dictation_query_and_records_merge_legacy_and_persistent_events_in_order() {
         Evidence::Operation(Event::CancelRequested)
     ));
     assert_eq!(journal.records().unwrap().len(), 3);
+}
+
+#[test]
+fn version_is_captured_at_write_time_and_old_rows_stay_unknown() {
+    let (dir, socket) = scope();
+    let root = diagnostics(&dir);
+    let journal = Journal::for_socket_in(&socket, &root).with_app_build(Some(73));
+    let trace = Trace::new(1, Some(journal.clone()));
+    let mut old = serde_json::json!({
+        "schema": 1, "attempt": trace.id(), "generation": 1,
+        "elapsed_ms": 0, "event": "cancel_requested"
+    });
+    journal.append(&old).unwrap();
+    old["app_version"] = "private text".into();
+    journal.append(&old).unwrap();
+    trigger(&trace);
+    let report = Journal::for_socket_in(&socket, &root)
+        .query(trace.id())
+        .unwrap();
+    let rows = serde_json::json!(report.events);
+    assert_eq!(report.events.len(), 2);
+    assert!(rows[0].get("app_version").is_none());
+    assert!(rows[0].get("app_build").is_none());
+    assert_eq!(rows[1]["app_version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(rows[1]["app_build"], 73);
+    assert!(!rows.to_string().contains("private text"));
 }

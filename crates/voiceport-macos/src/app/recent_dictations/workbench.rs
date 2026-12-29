@@ -3482,7 +3482,20 @@ impl HistoryPage {
                 |id| format!("应用：{id}"),
             );
             let source = entry.source.as_deref().unwrap_or("来源未知");
-            let full_context = format!("{application}\n实际来源：{source}");
+            let mut full_context = format!("{application}\n实际来源：{source}");
+            let attempt = &entry.attempt;
+            if let Some(version) = &attempt.app_version {
+                full_context.push_str(&format!("\nVoicePort {}", version.as_str()));
+                if let Some(build) = attempt.app_build {
+                    full_context.push_str(&format!(" · 构建 {build}"));
+                }
+            }
+            if let Some(id) = attempt.trace_id {
+                full_context.push_str(&format!("\nTrace ID：{id}"));
+            }
+            if let Some((session, generation)) = attempt.session.zip(attempt.generation) {
+                full_context.push_str(&format!("\n会话 {session} · 尝试 {generation}"));
+            }
             let width = controls.context.bounds().size.width;
             let context = NSString::from_str(&context_text(
                 &application,
@@ -3860,6 +3873,7 @@ mod tests {
 
     fn summary(text_available: bool) -> RecentDictationMetadata {
         RecentDictationMetadata {
+            attempt: Default::default(),
             id: "id".to_owned(),
             created_at_unix_ms: 0,
             text_available,

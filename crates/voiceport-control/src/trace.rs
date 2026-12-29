@@ -408,12 +408,16 @@ pub enum Evidence {
     Capture(CaptureRecord),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Record {
     pub schema: u8,
     pub attempt: TraceId,
     pub generation: u64,
     pub elapsed_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_version: Option<update::Version>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_build: Option<u32>,
     #[serde(flatten)]
     pub evidence: Evidence,
 }

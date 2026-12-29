@@ -10,7 +10,10 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 use unicode_segmentation::UnicodeSegmentation;
-use voiceport_control::{DeliveryReceipt, DeliveryState, HistoryDelivery};
+use voiceport_control::{
+    DeliveryReceipt, DeliveryState, HistoryDelivery,
+    trace::{ResultKind, Trace, TraceId, update::Version},
+};
 
 #[path = "recent_dictations/search.rs"]
 pub(crate) mod search;
@@ -65,9 +68,50 @@ fn preview_from_text(text: &str, limit: usize, complete: bool) -> Option<String>
     Some(preview)
 }
 
+/// Persistent provenance only. The in-memory generation on Entry is process-local.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct HistoryAttempt {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trace_id: Option<TraceId>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub generation: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub app_version: Option<Version>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub app_build: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub result: Option<ResultKind>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub original_delivery: Option<DeliveryReceipt>,
+}
+
+impl HistoryAttempt {
+    fn new(receipt: &super::GuiDictationReceipt, trace: Option<&Trace>) -> Self {
+        let retry = receipt.session != receipt.generation;
+        Self {
+            trace_id: trace.map(Trace::id),
+            session: Some(receipt.session),
+            generation: Some(receipt.generation),
+            app_version: env!("CARGO_PKG_VERSION").to_owned().try_into().ok(),
+            app_build: trace.and_then(Trace::app_build),
+            result: Some(if retry {
+                ResultKind::Retry
+            } else {
+                ResultKind::Final
+            }),
+            original_delivery: retry.then_some(receipt.delivery),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct RecentDictationMetadata {
+    #[serde(flatten)]
+    pub attempt: HistoryAttempt,
     pub id: String,
     pub created_at_unix_ms: u64,
     pub text_available: bool,
@@ -389,11 +433,11 @@ impl RecentDictations {
     fn record(
         &mut self,
         text: &str,
-        receipt: &super::GuiDictationReceipt,
-        prior_write: Option<WriteRisk>,
+        mut receipt: super::GuiDictationReceipt,
         awaiting_delivery: bool,
         source: Option<&str>,
         recognition_ms: Option<u64>,
+        trace: Option<&Trace>,
     ) {
         let generation = receipt.generation;
         let Some(candidate) = self
@@ -406,6 +450,8 @@ impl RecentDictations {
         if text.trim().is_empty() {
             return;
         }
+        let attempt = HistoryAttempt::new(&receipt, trace);
+        let prior_write = history_delivery(&mut receipt);
         let text = Some(text.to_owned());
         let elapsed = SystemTime::UNIX_EPOCH.elapsed().unwrap_or_default();
         #[cfg(debug_assertions)]
@@ -425,10 +471,11 @@ impl RecentDictations {
                 created_at_unix_ms,
                 text_available: text.is_some(),
                 delivery: receipt.delivery,
-                method: receipt.method.clone(),
-                failure_stage: receipt.failure_stage.clone(),
+                method: receipt.method,
+                failure_stage: receipt.failure_stage,
                 application_bundle_id: candidate.application_bundle_id,
                 source: source.map(str::to_owned),
+                attempt,
             },
             completion_order: Some(completion_order),
             recording_ms: candidate.recording_ms,
@@ -849,18 +896,11 @@ impl Controller {
             }
             return;
         }
-        let prior_write = original_write_risk(&receipt);
         // A late delivery check can still reject a sensitive target. Keep tentative
         // entries in memory until the original delivery settles.
         let awaiting_delivery = self.delivery.has_pending();
-        if receipt.block_reason == Some(BlockReason::RetryPanelOnly) {
-            // The recovery card carries the original attempt's delivery evidence.
-            // History associates the receipt with the generation that produced its text.
-            receipt.delivery = DeliveryReceipt::default();
-            receipt.method = None;
-            receipt.failure_stage = None;
-        }
         if let Some(index) = existing {
+            let prior_write = history_delivery(&mut receipt);
             let entry = &mut self.recent_dictations.entries[index];
             let settled_now = entry.awaiting_delivery && !awaiting_delivery;
             let metadata = &mut entry.metadata;
@@ -902,11 +942,11 @@ impl Controller {
             history.latest_visible = Some(generation);
             history.record(
                 &self.transcript,
-                &receipt,
-                prior_write,
+                receipt,
                 awaiting_delivery,
                 self.gui_result_context.source.as_deref(),
                 super::millis(self.gui_diagnostics.timings.transcription),
+                self.gui_traces.get(generation),
             );
         } else {
             self.discard_recent_dictation_candidate();
@@ -975,11 +1015,22 @@ impl WriteRisk {
 
     pub(crate) fn warning(self) -> &'static str {
         match self {
-            Self::Partial => "已部分写入，请先检查输入框",
-            Self::Uncertain => "写入无法确认，请先检查输入框",
+            Self::Partial => "已部分写入，请先核对原输入框，再按需补写",
+            Self::Uncertain => "写入无法确认，请先核对原输入框，再按需补写",
             Self::PossibleDuplicate => "粘贴可能重复，请先检查输入框",
         }
     }
+}
+
+fn history_delivery(receipt: &mut super::GuiDictationReceipt) -> Option<WriteRisk> {
+    let prior_write = original_write_risk(receipt);
+    if receipt.block_reason == Some(BlockReason::RetryPanelOnly) {
+        // The original delivery belongs to the failed attempt, not the retry text.
+        receipt.delivery = DeliveryReceipt::default();
+        receipt.method = None;
+        receipt.failure_stage = None;
+    }
+    prior_write
 }
 
 fn original_write_risk(gui: &super::GuiDictationReceipt) -> Option<WriteRisk> {
