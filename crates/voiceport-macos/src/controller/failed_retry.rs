@@ -241,6 +241,7 @@ impl Controller {
         let mut context =
             GuiResultContext::at_start(&source, &choice.language, &self.catalog, &choice.id, false);
         context.target = self.gui_result_context.target.clone();
+        context.target_bundle_id = self.gui_result_context.target_bundle_id.clone();
         context.without_history = self.gui_result_context.without_history;
         if context.without_history
             && let Some(title) = &mut context.source
@@ -272,8 +273,17 @@ pub(crate) mod fixture {
     }
 
     pub(super) fn pending() -> (tempfile::TempDir, SyntheticDictations, u64, Receiver<Job>) {
+        pending_for_target(None)
+    }
+
+    pub(super) fn pending_for_target(
+        target: Option<&ApplicationTarget>,
+    ) -> (tempfile::TempDir, SyntheticDictations, u64, Receiver<Job>) {
         let mut rig = SyntheticDictations::new();
-        let (generation, _) = rig.begin_without_history(false);
+        let (generation, _) = match target {
+            Some(app) => rig.begin_with_rule_target(true, false, Some(app)),
+            None => rig.begin_without_history(false),
+        };
         let folder = tempfile::tempdir().unwrap();
         let storage = crate::storage::Storage::at(
             folder
@@ -526,6 +536,8 @@ mod tests {
     fn successive_failures_rank_against_each_attempt_and_cli_restores_the_scene() {
         let (_folder, mut rig, mut generation, queue) = scene_failure();
         let original = rig.controller.recorded_source.clone();
+        let bundle = Some("com.example.Editor".to_owned());
+        rig.controller.gui_result_context.target_bundle_id = bundle.clone();
         for (expected, selected) in [
             ([WHISPER_TURBO, WHISPER, "cloud", SENSEVOICE], WHISPER_TURBO),
             ([SENSEVOICE, WHISPER, "cloud", WHISPER_TURBO], WHISPER),
@@ -542,6 +554,7 @@ mod tests {
             let job = queue.try_recv().unwrap();
             assert_eq!(job.language, "ja");
             assert_eq!(c.gui_result_context.source_id, selected);
+            assert_eq!(c.gui_result_context.target_bundle_id, bundle);
             assert_eq!(c.recorded_source, original);
             generation = job.generation;
             drop(job);
@@ -558,6 +571,7 @@ mod tests {
         assert_eq!(job.source, original);
         assert_eq!(job.language, "ja");
         assert_eq!(c.gui_result_context.source_id, SENSEVOICE);
+        assert_eq!(c.gui_result_context.target_bundle_id, bundle);
         assert_eq!(c.source_id, WHISPER);
         assert_eq!(c.language, "en");
         assert!(c.selected_retry_source().is_none());
@@ -697,6 +711,64 @@ mod tests {
         assert!(job.text_processing.is_some() && Arc::ptr_eq(&job.output, &pipeline));
         assert_eq!(c.gui_result_context.source, original_context);
         assert!(!c.allow_delivery);
+    }
+
+    #[test]
+    fn manual_retry_correction_uses_only_the_original_application() {
+        const A: &str = "com.example.Editor";
+        const B: &str = "com.example.Chat";
+        for original in [Some(A), None] {
+            let mut frontmost = ApplicationTarget {
+                pid: 42,
+                bundle: A.into(),
+            };
+            let (_folder, mut rig, generation, queue) =
+                fixture::pending_for_target(original.map(|_| &frontmost));
+            fail_preview(&mut rig, generation);
+            assert_eq!(
+                rig.controller
+                    .gui_result_context
+                    .target_bundle_id
+                    .as_deref(),
+                original
+            );
+            frontmost.bundle = B.into();
+            let choice = rig.controller.retry_choices(generation).remove(0);
+            assert!(rig.controller.retry_choice(choice));
+            let job = queue.try_recv().unwrap();
+            assert!(job.source.is_local() && job.output.is_identity());
+            let next = job.generation;
+            drop(job);
+            rig.finish(next, "北经");
+            let c = &mut rig.controller;
+            let receipt = c.gui_dictation_receipt().unwrap();
+            assert_eq!(receipt.generation, next);
+            assert_eq!(receipt.transcription, TranscriptionState::Completed);
+            assert_eq!(receipt.delivery.submitted_operations, 0);
+            let target = c.gui_result_context.target_bundle_id.as_deref();
+            assert_eq!(target, original);
+            let correction = crate::dictation_correction::add_correction(
+                &c.workflows.rules,
+                target,
+                &c.transcript,
+                Some("北京"),
+            );
+            if original.is_none() {
+                assert!(correction.is_err());
+                assert!(c.workflows.rules.is_empty());
+                continue;
+            }
+            c.workflows.rules = correction.unwrap().unwrap();
+            assert_eq!(c.workflows.rules[0].bundle_id.as_deref(), Some(A));
+            for (app, expected) in [
+                (Some(A), "北京"),
+                (Some(frontmost.bundle.as_str()), "北经"),
+                (None, "北经"),
+            ] {
+                let pipeline = c.workflows.output_for_target(true, Default::default(), app);
+                assert_eq!(pipeline.process("北经").final_text(), expected);
+            }
+        }
     }
 
     #[test]
