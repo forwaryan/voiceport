@@ -28,76 +28,40 @@ pub(crate) fn verify_read_only_refresh() {
     }];
     let mut visibility = Visibility::default();
     let mut bounds = Bounds::default();
-    let mut edge = EdgeWarning::default();
     let mut tick = 0;
-    let now = Instant::now();
     crate::controller::stop_failure_regression::refusal_refresh(false, |snapshot| {
         let stage = visibility.observe(snapshot, true);
         if tick < 2 {
             let geometry = snapshot.focus.expect("passive field identity");
             assert!(!bounds.refresh_geometry(geometry, |r| Some(convert_rect(900., r))));
             assert!(bounds.caret.is_none() && bounds.marker.is_none());
-            let field = bounds.field.unwrap();
             assert_eq!(
-                field,
-                rect(0., 0., 1440., if tick == 0 { 900. } else { 860. })
+                bounds.field,
+                Some(rect(0., 0., 1440., if tick == 0 { 900. } else { 860. }))
             );
-            let frame = edge
-                .frame(
-                    &screens,
-                    bounds,
-                    NSPoint::ZERO,
-                    stage.unwrap(),
-                    snapshot.hint,
-                    now + Duration::from_secs(tick * 3),
-                )
-                .unwrap();
-            assert_eq!(frame, rect(553., 872., 334., 24.));
             assert_eq!(
-                panel_frame(&screens, bounds, NSPoint::ZERO, snapshot.hint).is_some(),
-                tick == 1
+                panel_frame(&screens, bounds, NSPoint::ZERO, false),
+                (tick == 1).then_some(rect(553., 872., WIDTH, SLIM_HEIGHT))
             );
         } else {
             assert!(stage.is_none() && snapshot.focus.is_none());
-            edge.end();
         }
         tick += 1;
     });
     assert_eq!(tick, 4);
-    println!(
-        "gui-delivery: read-only edge, normal layout after resize, focus dismissal and release passed"
-    );
-
-    // With snapshot.focus present the anchor skips the unbound AX fallback.
-    // Start with empty bounds, just as on the first frame of a new generation.
     let check_exclusion = |snapshot: Snapshot| {
         let field = rect(520., 818., 400., 82.);
         let geometry = snapshot.focus.unwrap();
         assert!(!geometry.matched && geometry.caret.is_none() && geometry.window.is_none());
         let mut bounds = Bounds::default();
-        let unsafe_frame = panel_frame(&screens, bounds, NSPoint::ZERO, snapshot.hint).unwrap();
-        assert_eq!(overlap(unsafe_frame, field), 19706.);
+        let initial = panel_frame(&screens, bounds, NSPoint::ZERO, false).unwrap();
+        assert!(overlap(initial, field) > 0.);
         assert!(!bounds.refresh_geometry(geometry, |r| Some(convert_rect(900., r))));
         assert_eq!(bounds.field, Some(field));
         assert!(bounds.caret.is_none() && bounds.marker.is_none());
-        let frame = EdgeWarning::default()
-            .frame(
-                &screens,
-                bounds,
-                NSPoint::ZERO,
-                snapshot.stage.unwrap(),
-                snapshot.hint,
-                now,
-            )
-            .unwrap();
-        assert_eq!(frame, rect(1092., 827., 334., 59.));
-        assert_eq!(overlap(frame, field), 0.);
+        assert!(panel_frame(&screens, bounds, NSPoint::ZERO, false).is_none());
     };
     crate::controller::stop_failure_regression::window_refusal_refresh(check_exclusion);
-    println!(
-        "gui-delivery: window-only refusal avoided anonymous field on first and later frames, geometry only when enabled, cancel clean"
-    );
-
     let mut visibility = Visibility::default();
     let mut frames = 0;
     crate::controller::stop_failure_regression::refusal_refresh(true, |snapshot| {
@@ -112,405 +76,121 @@ pub(crate) fn verify_read_only_refresh() {
     });
     assert_eq!(frames, 4);
     println!(
-        "gui-delivery: same-tick Partial and missing field kept exclusion only, no overlap or revival"
+        "gui-delivery: read-only, anonymous field, same-tick Partial, focus dismissal and release passed"
     );
 }
 
 #[test]
-fn status_overlay_compact_warning_clears_large_read_only_fields() {
-    let visible = rect(0., 0., 1440., 900.);
-    let screens = [Screen {
-        frame: visible,
-        visible,
-    }];
-    for hint in [TargetHint::Unavailable, TargetHint::Field] {
-        for (height, expected) in [(835., HEIGHT), (860., SLIM_HEIGHT)] {
-            let bounds = Bounds {
-                field: Some(rect(0., 0., 1440., height)),
-                ..Bounds::default()
-            };
-            let frame = panel_frame(&screens, bounds, NSPoint::ZERO, Some(hint)).unwrap();
-            assert_eq!(frame.size, NSSize::new(HINT_WIDTH, expected));
-            assert!(frame.origin.y >= height + 8. && top(frame) <= top(visible));
-        }
-        let full = Bounds {
-            field: Some(visible),
-            ..Bounds::default()
-        };
-        assert!(panel_frame(&screens, full, NSPoint::ZERO, Some(hint)).is_none());
-    }
-    // Position hints ignore an oversized focused AX frame and stay at the top center.
-    for height in [835., 860., 900.] {
-        let bounds = Bounds {
-            field: Some(rect(0., 0., 1440., height)),
-            ..Bounds::default()
-        };
-        let frame = panel_frame(
-            &screens,
-            bounds,
-            NSPoint::ZERO,
-            Some(TargetHint::Unconfirmed),
-        )
-        .unwrap();
-        assert_eq!(frame, rect(553., 827., HINT_WIDTH, HINT_HEIGHT));
-    }
-    assert!(TargetHint::Unavailable.compact().contains("无法自动写入"));
-}
-
-#[test]
-fn status_overlay_edge_warning_is_short_lived_and_preserves_exclusions() {
-    let visible = rect(0., 0., 1440., 900.);
-    let other = rect(-1440., 0., 1440., 900.);
+fn status_overlay_stays_centered_below_the_menu_bar_on_the_target_screen() {
     let screens = [
         Screen {
-            frame: other,
-            visible: other,
-        },
-        Screen {
-            frame: visible,
-            visible,
-        },
-    ];
-    let pointer = NSPoint::new(-100., 400.);
-    let now = Instant::now();
-    let recording = Stage::Capture(CaptureStage::Recording);
-    let warning = TargetHint::Unavailable;
-    let hint = Some(warning);
-    assert_eq!(warning.compact(), "无法自动写入，可复制结果");
-    let bounds = Bounds {
-        field: Some(rect(0., 0., 1440., 900.)),
-        ..Bounds::default()
-    };
-    assert!(panel_frame(&screens, bounds, pointer, hint).is_none());
-    let mut edge = EdgeWarning::default();
-    let first = edge
-        .frame(&screens, bounds, pointer, Stage::Preparing, hint, now)
-        .unwrap();
-    assert_eq!(first, rect(553., 872., 334., 24.));
-    let caret = rect(720., 873., 0., 18.);
-    let marker = rect(1200., 878., 10., 10.);
-    let protected = Bounds {
-        caret: Some(caret),
-        marker: Some(marker),
-        ..bounds
-    };
-    let safe = edge
-        .frame(
-            &screens,
-            protected,
-            pointer,
-            recording,
-            hint,
-            now + Duration::from_secs(1),
-        )
-        .unwrap();
-    assert_eq!(safe, rect(4., 872., 334., 24.));
-    assert_eq!(
-        overlap(safe, padded(caret)) + overlap(safe, padded(marker)),
-        0.
-    );
-    assert!(
-        edge.frame(&screens, bounds, pointer, recording, hint, now + MARK_TIME)
-            .is_none()
-    );
-    assert!(
-        edge.frame(
-            &screens,
-            bounds,
-            pointer,
-            recording,
-            hint,
-            now + MARK_TIME + MARK_TIME
-        )
-        .is_none()
-    );
-    for field in [None, Some(rect(0., 0., 1440., 860.))] {
-        let clear = Bounds {
-            field,
-            window: Some(visible),
-            ..Bounds::default()
-        };
-        let normal = panel_frame(&screens, clear, pointer, hint).unwrap();
-        assert_eq!(
-            edge.frame(&screens, clear, pointer, recording, hint, now + MARK_TIME),
-            Some(normal)
-        );
-    }
-    let mut next = EdgeWarning::default();
-    assert!(
-        next.frame(&screens, bounds, pointer, recording, hint, now)
-            .is_some()
-    );
-    assert!(
-        next.frame(&screens, bounds, pointer, Stage::Transcribing, None, now)
-            .is_none()
-    );
-    assert!(
-        next.frame(&screens, bounds, pointer, recording, hint, now)
-            .is_none()
-    );
-    for other in [
-        None,
-        Some(TargetHint::Field),
-        Some(TargetHint::Protected),
-        Some(TargetHint::PanelOnly),
-    ] {
-        assert!(
-            EdgeWarning::default()
-                .frame(&screens, bounds, pointer, recording, other, now)
-                .is_none()
-        );
-    }
-    let unconfirmed = Some(TargetHint::Unconfirmed);
-    let pinned = rect(553., 827., HINT_WIDTH, HINT_HEIGHT);
-    assert_eq!(
-        panel_frame(&screens, bounds, pointer, unconfirmed),
-        Some(pinned)
-    );
-    assert_eq!(
-        EdgeWarning::default().frame(&screens, bounds, pointer, recording, unconfirmed, now),
-        Some(pinned)
-    );
-}
-
-#[test]
-fn status_overlay_uses_narrow_sides_and_avoids_standalone_caret_and_dot() {
-    let visible = rect(0., 0., 1440., 900.);
-    let screens = [Screen {
-        frame: visible,
-        visible,
-    }];
-    for (x, side) in [(250., 14.), (0., 1246.)] {
-        let field = rect(x, 0., 1190., 900.);
-        let bounds = Bounds {
-            field: Some(field),
-            ..Bounds::default()
-        };
-        let frame = panel_frame(
-            &screens,
-            bounds,
-            NSPoint::ZERO,
-            Some(TargetHint::Unavailable),
-        )
-        .unwrap();
-        assert_eq!(frame, rect(side, 827., 180., 59.));
-        assert_eq!(overlap(frame, padded(field)), 0.);
-    }
-    let caret = rect(720., 841., 0., 18.);
-    let dot = marker_frame(&screens, Some(caret), None).unwrap();
-    assert_eq!(dot, rect(715., 862., 10., 10.));
-    let mut last = Bounds::default();
-    assert!(last.update_input(None, Some(caret)));
-    // The next observation has no AXSize and no longer asks for the caret.
-    assert!(!last.update_input(None, None));
-    assert_eq!(last.caret, Some(caret));
-    let frame = panel_frame(&screens, last, NSPoint::ZERO, None).unwrap();
-    assert_eq!(overlap(frame, rect(712., 833., 17., 34.)), 0.);
-    let pinned = panel_frame(&screens, last, NSPoint::ZERO, Some(TargetHint::Unconfirmed)).unwrap();
-    assert_eq!(pinned, rect(553., 827., HINT_WIDTH, HINT_HEIGHT));
-    assert!(last.update_input(Some(rect(0., 0., 200., 80.)), None));
-    assert!(last.caret.is_none());
-    for (line, marker) in [
-        (Some(caret), Some(dot)),
-        (Some(caret), None),
-        (None, Some(dot)),
-    ] {
-        let bounds = Bounds {
-            caret: line,
-            marker,
-            ..Bounds::default()
-        };
-        let frame = panel_frame(&screens, bounds, NSPoint::ZERO, Some(TargetHint::Field)).unwrap();
-        assert_eq!(frame, rect(1092., 827., 334., 59.));
-        assert_eq!(overlap(frame, rect(712., 833., 17., 34.)), 0.);
-        assert_eq!(overlap(frame, dot), 0.);
-    }
-}
-
-#[test]
-fn status_overlay_prefers_target_screen_and_leaves_the_input_clear() {
-    let screens = [
-        Screen {
-            frame: rect(0., 0., 900., 600.),
-            visible: rect(0., 20., 900., 552.),
+            frame: rect(0., 0., 1512., 982.),
+            visible: rect(0., 61., 1512., 888.),
         },
         Screen {
             frame: rect(-800., 200., 800., 550.),
             visible: rect(-800., 200., 800., 522.),
         },
     ];
-    let field = rect(-620., 600., 500., 120.);
-    // Pointer on the primary display, two fields on the secondary one.
-    let other = rect(-620., 380., 500., 120.);
-    for target in [field, other] {
-        let caret = rect(-370., target.origin.y + 32., 0., 18.);
-        let dot = marker_frame(&screens, Some(caret), Some(target)).unwrap();
-        assert_eq!(dot.origin.x + 5., caret.origin.x);
-        assert_eq!(dot.origin.y, top(caret) + 3.);
-        let fallback = marker_frame(&screens, None, Some(target)).unwrap();
-        assert_eq!(overlap(fallback, target), 0.);
-        let hud = place_sized(
-            &screens,
-            Bounds {
-                field: Some(target),
-                ..Bounds::default()
-            },
-            NSPoint::new(400., 400.),
-            NSSize::new(HINT_WIDTH, HINT_HEIGHT),
-        )
-        .unwrap();
-        assert!(hud.origin.x < 0. && overlap(hud, target) == 0.);
-    }
-    assert!(marker_frame(&screens, None, None).is_none());
-    let caret_only = Bounds {
-        caret: Some(rect(-370., 632., 0., 18.)),
-        window: Some(screens[0].frame),
-        ..Bounds::default()
-    };
-    assert!(
-        place(&screens, caret_only, NSPoint::new(400., 400.))
-            .unwrap()
-            .origin
-            .x
-            < 0.
+    let pointer = NSPoint::new(800., 400.);
+    let field = rect(-620., 380., 500., 120.);
+    let caret = rect(-370., 412., 0., 18.);
+    let marker = marker_frame(&screens, Some(caret), Some(field)).unwrap();
+    assert_eq!(marker.origin.x + 5., caret.origin.x);
+    assert_eq!(marker.origin.y, top(caret) + 3.);
+    assert_eq!(
+        overlap(marker_frame(&screens, None, Some(field)).unwrap(), field),
+        0.
     );
-    let frame = place(
-        &screens,
+    assert!(marker_frame(&screens, None, None).is_none());
+    let expected = rect(-567., 672., WIDTH, HEIGHT);
+    for bounds in [
         Bounds {
             field: Some(field),
-            ..Bounds::default()
+            caret: Some(caret),
+            marker: Some(marker),
+            ..Default::default()
         },
-        NSPoint::new(400., 400.),
-    )
-    .unwrap();
-    assert_eq!(overlap(frame, screens[1].visible), WIDTH * HEIGHT);
-    assert_eq!(overlap(frame, field), 0.);
-    assert_eq!(frame.origin.y, screens[1].visible.origin.y + MARGIN);
-    assert_eq!(
-        place(
-            &screens,
-            Bounds {
-                field: Some(screens[1].visible),
-                ..Bounds::default()
-            },
-            NSPoint::ZERO
-        ),
-        None
-    );
-    let window = rect(-720., 300., 500., 300.);
-    let by_window = place(
-        &screens,
         Bounds {
-            field: None,
-            window: Some(window),
-            ..Bounds::default()
+            caret: Some(caret),
+            window: Some(screens[0].frame),
+            ..Default::default()
         },
-        NSPoint::ZERO,
-    )
-    .unwrap();
-    assert!(by_window.origin.x < 0.);
-    let by_pointer = place(&screens, Bounds::default(), NSPoint::new(-500., 440.)).unwrap();
-    assert!(by_pointer.origin.x < 0.);
-    assert!(place(&[], Bounds::default(), NSPoint::ZERO).is_none());
+        Bounds {
+            window: Some(rect(-720., 300., 500., 300.)),
+            ..Default::default()
+        },
+    ] {
+        assert_eq!(
+            panel_frame(&screens, bounds, pointer, false),
+            Some(expected)
+        );
+    }
+    let empty = Bounds::default();
+    assert_eq!(
+        panel_frame(&screens, empty, NSPoint::new(-500., 440.), false),
+        Some(expected)
+    );
+    assert_eq!(
+        panel_frame(&screens, empty, pointer, false),
+        Some(rect(589., 899., WIDTH, HEIGHT))
+    );
+    assert_eq!(
+        panel_frame(&screens, empty, pointer, true),
+        Some(rect(589., 855., WIDTH, 80.))
+    );
+    assert_eq!(panel_frame(&[], empty, pointer, false), None);
 }
 
 #[test]
-fn status_overlay_location_hints_stay_top_center_across_screens() {
-    // Visible area excludes the 33 pt menu bar and 61 pt Dock on the primary screen.
-    let frame = rect(0., 0., 1512., 982.);
-    let visible = rect(0., 61., 1512., 888.);
-    let screens = [Screen { frame, visible }];
-    // Scrolled Terminal AXTextArea extends above its window and past the screen top.
-    let field = convert_rect(
-        982.,
-        core_graphics::geometry::CGRect::new(
-            &core_graphics::geometry::CGPoint::new(400., -2162.105),
-            &core_graphics::geometry::CGSize::new(783., 3062.105),
-        ),
+fn status_overlay_narrow_and_obstructed_screens_keep_the_centerline() {
+    let layout = |width, height, bounds, expanded| {
+        let visible = rect(0., 0., width, height);
+        panel_frame(
+            &[Screen {
+                frame: visible,
+                visible,
+            }],
+            bounds,
+            NSPoint::ZERO,
+            expanded,
+        )
+    };
+    let empty = Bounds::default();
+    assert_eq!(
+        layout(300., 760., empty, false),
+        Some(rect(14., 710., 272., HEIGHT))
     );
-    let bounds = Bounds {
-        field: Some(field),
-        ..Bounds::default()
-    };
-    for hint in [TargetHint::Located, TargetHint::Unconfirmed] {
-        let hud = panel_frame(&screens, bounds, NSPoint::new(800., 400.), Some(hint)).unwrap();
-        assert_eq!(hud, rect(589., 876., HINT_WIDTH, HINT_HEIGHT));
-        assert_eq!(
-            hud.origin.x + hud.size.width / 2.,
-            visible.origin.x + visible.size.width / 2.
-        );
-        assert_eq!(top(hud), top(visible) - MARGIN);
-        assert_eq!(overlap(hud, rect(0., 949., 1512., 33.)), 0.);
-    }
-    // A full-width scrolled terminal previously left no non-overlapping slot
-    // and hid the panel entirely.
-    let wide = Bounds {
-        field: Some(rect(0., 82., 1490., 3062.)),
-        ..Bounds::default()
-    };
-    for hint in [TargetHint::Located, TargetHint::Unconfirmed] {
-        assert_eq!(
-            panel_frame(&screens, wide, NSPoint::new(800., 400.), Some(hint)),
-            Some(rect(589., 876., HINT_WIDTH, HINT_HEIGHT))
-        );
-    }
-    let other = Screen {
-        frame: rect(-800., 200., 800., 550.),
-        visible: rect(-800., 200., 800., 522.),
-    };
-    let screens = [
-        Screen {
-            frame: rect(0., 0., 900., 600.),
-            visible: rect(0., 20., 900., 552.),
+    assert_eq!(
+        layout(200., 760., empty, true),
+        Some(rect(4., 732., 192., SLIM_HEIGHT))
+    );
+    assert_eq!(layout(180., 760., empty, false), None);
+    assert_eq!(
+        layout(360., 54., empty, false),
+        Some(rect(13., 26., WIDTH, SLIM_HEIGHT))
+    );
+    let mut bounds = Bounds::default();
+    assert!(bounds.update_input(None, Some(rect(720., 853., 0., 18.))));
+    assert!(!bounds.update_input(None, None));
+    assert_eq!(layout(1440., 900., bounds, false), None);
+    for blocked in [
+        Bounds {
+            field: Some(rect(0., 0., 1440., 900.)),
+            ..empty
         },
-        other,
-    ];
-    let scrolled = Bounds {
-        field: Some(rect(-620., -900., 500., 4000.)),
-        ..Bounds::default()
-    };
-    let hud = panel_frame(
-        &screens,
-        scrolled,
-        NSPoint::new(400., 400.),
-        Some(TargetHint::Located),
-    )
-    .unwrap();
-    assert_eq!(hud, rect(-567., 649., HINT_WIDTH, HINT_HEIGHT));
+        Bounds {
+            marker: Some(rect(715., 858., 10., 10.)),
+            ..empty
+        },
+    ] {
+        assert_eq!(layout(1440., 900., blocked, true), None);
+    }
+    assert!(bounds.update_input(Some(rect(0., 0., 1440., 840.)), None));
+    assert!(bounds.caret.is_none());
     assert_eq!(
-        panel_frame(
-            &screens,
-            Bounds::default(),
-            NSPoint::new(-500., 440.),
-            Some(TargetHint::Located)
-        ),
-        Some(hud)
-    );
-    let narrow = [Screen {
-        frame: rect(0., 0., 300., 760.),
-        visible: rect(0., 0., 300., 760.),
-    }];
-    assert_eq!(
-        panel_frame(
-            &narrow,
-            Bounds::default(),
-            NSPoint::ZERO,
-            Some(TargetHint::Located)
-        ),
-        Some(rect(60., 687., WIDTH, HINT_HEIGHT))
-    );
-    let slim = [Screen {
-        frame: rect(0., 0., 360., 760.),
-        visible: rect(0., 0., 360., 760.),
-    }];
-    assert_eq!(
-        panel_frame(
-            &slim,
-            Bounds::default(),
-            NSPoint::ZERO,
-            Some(TargetHint::Located)
-        ),
-        Some(rect(13., 732., HINT_WIDTH, SLIM_HEIGHT))
+        layout(1440., 900., bounds, true),
+        Some(rect(553., 850., WIDTH, HEIGHT))
     );
 }
 
@@ -855,41 +535,27 @@ struct Inspection {
 impl Inspection {
     fn new(mtm: MainThreadMarker, target_frame: NSRect) -> Self {
         // Measure the actual native labels without ordering extra test panels in.
-        for (width, height) in [
-            (WIDTH, HINT_HEIGHT),
-            (HINT_WIDTH, HEIGHT),
-            (HINT_WIDTH, SLIM_HEIGHT),
-        ] {
+        for (width, height) in [(MIN_WIDTH, SLIM_HEIGHT), (WIDTH, HEIGHT), (WIDTH, 80.)] {
             let frame = rect(0., 0., width, height);
             let mut panel = Panel::new(mtm, frame.size);
             assert!(panel.window.ignoresMouseEvents());
             assert!(!panel.window.canBecomeKeyWindow() && !panel.window.canBecomeMainWindow());
-            for (stage, hint) in [
-                (
-                    Stage::Capture(CaptureStage::FirstFrame),
-                    TargetHint::Unconfirmed,
-                ),
-                (
-                    Stage::Capture(CaptureStage::Recording),
-                    TargetHint::Unavailable,
-                ),
-                (Stage::Preparing, TargetHint::Unavailable),
-                (
-                    Stage::Capture(CaptureStage::Recording),
-                    TargetHint::Unconfirmed,
-                ),
-                (Stage::StartRejected, TargetHint::NoTarget),
-            ] {
-                panel.configure(frame, stage, None, Some(hint), None);
-                let label = panel.hint.as_ref().unwrap();
-                assert_eq!(label.stringValue().to_string(), hint.compact());
+            let name = ns_string!("很长的目标应用名称 · Very Long Application Name");
+            for (stage, _, _, _) in STAGES {
+                panel.configure(frame, stage, Some(3), Some(name), None);
                 assert_eq!(
-                    label.accessibilityLabel().unwrap().to_string(),
-                    hint.compact()
+                    panel.target.accessibilityLabel().unwrap().to_string(),
+                    name.to_string()
                 );
-                assert_eq!(overlap(panel.label.frame(), label.frame()), 0.);
-                assert!(label.fittingSize().width <= label.frame().size.width);
+                assert_eq!(overlap(panel.label.frame(), panel.target.frame()), 0.);
                 assert!(panel.label.fittingSize().width <= panel.label.frame().size.width);
+                assert_eq!(panel.target.maximumNumberOfLines(), 1);
+                assert!(
+                    panel
+                        .bars
+                        .iter()
+                        .all(|bar| overlap(panel.target.frame(), bar.frame()) == 0.)
+                );
             }
         }
         Self {
@@ -984,38 +650,22 @@ impl Inspection {
         assert_eq!(panel.label.stringValue().to_string(), text);
         assert_eq!(panel.label.accessibilityLabel().unwrap().to_string(), text);
         assert!(panel.label.fittingSize().width <= panel.label.frame().size.width);
-        let expected = match stage {
-            Stage::Preparing => Some(TargetHint::Unconfirmed),
-            Stage::Capture(CaptureStage::Opening) => Some(TargetHint::Unavailable),
-            Stage::Capture(CaptureStage::Recording) => Some(TargetHint::Field),
-            _ => None,
-        };
-        assert_eq!(
-            panel.hint.is_some(),
-            expected.is_some(),
-            "{stage:?} reduce_motion={reduce_motion}"
+        assert!(!panel.target.isHiddenOrHasHiddenAncestor());
+        let view = panel.window.contentView().unwrap();
+        let element: &AnyObject = &panel.target;
+        assert!(
+            NSAccessibility::accessibilityChildren(&*view).is_some_and(|children| children
+                .iter()
+                .any(|child| std::ptr::eq(&*child, element)))
         );
-        if let Some(expected) = expected {
-            let label = panel.hint.as_ref().expect("missing input position hint");
-            assert!(!label.isHiddenOrHasHiddenAncestor());
-            let view = panel.window.contentView().unwrap();
-            assert_eq!(
-                label.accessibilityRole().unwrap().to_string(),
-                "AXStaticText"
-            );
-            let element: &AnyObject = label;
-            assert!(
-                NSAccessibility::accessibilityChildren(&*view).is_some_and(|children| children
-                    .iter()
-                    .any(|child| std::ptr::eq(&*child, element)))
-            );
-            assert_eq!(label.stringValue().to_string(), expected.text());
-            assert_eq!(
-                label.accessibilityLabel().unwrap().to_string(),
-                expected.text()
-            );
-            assert!(label.fittingSize().width <= label.frame().size.width);
-        }
+        assert!(
+            !panel
+                .target
+                .accessibilityLabel()
+                .unwrap()
+                .to_string()
+                .is_empty()
+        );
         if stage == Stage::Capture(CaptureStage::Recording) {
             let dot = self.overlay.marker.as_ref().unwrap();
             assert!(dot.isVisible() && dot.ignoresMouseEvents());

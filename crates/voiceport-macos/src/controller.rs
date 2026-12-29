@@ -5127,10 +5127,7 @@ pub(crate) mod stop_failure_regression {
             }
             if wechat_window {
                 assert_eq!(before.0, if empty_draft { "" } else { "A|B" });
-                let hint = snapshot.hint.unwrap();
-                assert_eq!(hint.text(), "已识别微信窗口，尚未确认具体输入框", "{case}");
-                assert_eq!(hint.compact(), "微信已识别，输入框未确认", "{case}");
-                assert!(hint.pins_top_center());
+                assert_eq!(snapshot.hint, Some(TargetHint::WeChatWindow), "{case}");
             } else {
                 let hint = match case {
                     _ if editor => TargetHint::Field,
