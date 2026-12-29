@@ -71,6 +71,7 @@ struct Job {
     generation: u64,
     recording: Option<Arc<Recording>>,
     sample: bool,
+    retry_connection: bool,
     language: String,
     proxy: Option<String>,
     cancel: CancellationToken,
@@ -237,13 +238,49 @@ impl Worker {
                             TranscriptionClient::new_with_proxy(auth, job.proxy.as_deref())
                                 .map_err(preparation)?;
                         let recording = job.recording.as_ref().ok_or("录音已不可用。")?;
-                        runtime
-                            .block_on(client.transcribe_detailed(
+                        let language = (!job.language.is_empty()).then_some(job.language.as_str());
+                        let mut retried = false;
+                        let result = if job.retry_connection {
+                            let first = Instant::now();
+                            runtime.block_on(client.transcribe_with_connect_retry(
                                 recording.path(),
-                                (!job.language.is_empty()).then_some(job.language.as_str()),
+                                language,
+                                &job.cancel,
+                                || {
+                                    recording
+                                        .verify_playback_file()
+                                        .map_err(|_| voiceport_core::Error::InvalidAudio)
+                                },
+                                || {
+                                    retried = true;
+                                    if let Some(trace) = &job.trace {
+                                        trace.record(TraceEvent::ConnectionRetry {
+                                            failure: TranscriptionFailure {
+                                                source: FailureSource::Chatgpt,
+                                                stage: FailureStage::Connect,
+                                                reason: FailureReason::Timeout,
+                                                http_status: None,
+                                            },
+                                            duration_ms: millis(Some(first.elapsed())),
+                                        });
+                                    }
+                                },
+                            ))
+                        } else {
+                            runtime.block_on(client.transcribe_detailed(
+                                recording.path(),
+                                language,
                                 &job.cancel,
                             ))
-                            .map_err(|error| Failure::request(FailureSource::Chatgpt, error))
+                        };
+                        result.map_err(|error| {
+                            let mut failure = Failure::request(FailureSource::Chatgpt, error);
+                            if retried {
+                                failure.message =
+                                    format!("连接超时后已重试一次。{}", failure.message);
+                            }
+                            failure
+                        })
                     }))
                     .unwrap_or_else(|_| Err("转写任务异常结束，请手动重试。".into()));
                     let result = if job.custody.unresolved() {
@@ -1387,6 +1424,7 @@ impl Controller {
         {
             let title = match failure.reason {
                 FailureReason::Connection => "转写网络连接失败",
+                FailureReason::Timeout if failure.stage == FailureStage::Connect => "转写连接超时",
                 FailureReason::Timeout => "转写超时",
                 FailureReason::Transport => "转写通信中断",
                 FailureReason::Http => "转写服务返回错误",
@@ -2805,6 +2843,13 @@ impl Controller {
                 recording,
                 custody: custody.clone(),
                 sample: self.testing,
+                retry_connection: matches!(source, SessionSource::ChatGpt)
+                    && !self.testing
+                    && self.first_run_trial().is_none()
+                    && self.acceptance.is_none()
+                    && self.gui_receipt.as_ref().is_some_and(|receipt| {
+                        receipt.session == generation && receipt.generation == generation
+                    }),
                 language: self.recorded_language.clone(),
                 proxy: if matches!(source, SessionSource::ChatGpt) {
                     crate::proxy::https_proxy()

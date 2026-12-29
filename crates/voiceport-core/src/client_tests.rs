@@ -338,6 +338,150 @@ async fn empty_malformed_and_empty_text_responses_follow_baseline() {
 }
 
 #[tokio::test]
+async fn stalled_tls_handshake_reports_a_connection_timeout_before_post() {
+    let fixture = Fixture::new();
+    let (listener, endpoint) = listener().await;
+    let mut client = fixture.client(&endpoint);
+    client.endpoint.set_scheme("https").unwrap();
+    client.client = Client::builder()
+        .no_proxy()
+        .connect_timeout(Duration::from_millis(150))
+        .timeout(Duration::from_secs(3))
+        .build()
+        .unwrap();
+    let cancel = CancellationToken::new();
+    let (result, peer) = tokio::join!(
+        client.transcribe_detailed(&fixture.audio, None, &cancel),
+        async {
+            let (mut peer, _) = timeout(Duration::from_secs(2), listener.accept())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(peer.read_u8().await.unwrap(), 22); // TLS handshake record
+            peer
+        }
+    );
+    drop(peer);
+    assert_eq!(result, Err(RequestFailure::Connect(Error::TimedOut)));
+}
+
+#[tokio::test]
+async fn connect_retry_sends_the_original_language_and_recording_once() {
+    let fixture = Fixture::new();
+    let (listener, endpoint) = listener().await;
+    let client = fixture.client(&endpoint);
+    let cancel = CancellationToken::new();
+    let server = tokio::spawn(async move {
+        let (mut peer, _) = listener.accept().await.unwrap();
+        let request = request(&mut peer).await;
+        assert!(
+            request
+                .body
+                .windows(5)
+                .any(|bytes| bytes == [0, 255, 1, 13, 10])
+        );
+        assert!(request.body.windows(5).any(|bytes| bytes == b"zh-CN"));
+        respond(&mut peer, 200, "", br#"{"text":"synthetic"}"#).await;
+    });
+    let mut attempts = 0;
+    let mut retries = 0;
+    let result = client
+        .send_with_connect_retry(
+            &fixture.audio,
+            Some("zh-CN"),
+            &cancel,
+            || Ok(()),
+            || retries += 1,
+            async |request| {
+                attempts += 1;
+                if attempts == 1 {
+                    Err(RequestFailure::Connect(Error::TimedOut))
+                } else {
+                    client.send(request, &cancel).await
+                }
+            },
+        )
+        .await;
+    assert_eq!(result.unwrap(), "synthetic");
+    assert_eq!((attempts, retries), (2, 1));
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn connect_retry_is_bounded_and_never_repeats_an_ambiguous_post() {
+    let fixture = Fixture::new();
+    let client = fixture.client("http://127.0.0.1:1/");
+    let cancel = CancellationToken::new();
+    for (failure, expected) in [
+        (RequestFailure::Connect(Error::TimedOut), 2),
+        (RequestFailure::Connect(Error::Network), 1),
+        (RequestFailure::Request(Error::TimedOut), 1),
+        (RequestFailure::Request(Error::Network), 1),
+        (RequestFailure::Response(Error::TimedOut), 1),
+        (RequestFailure::Response(Error::Service(503)), 1),
+    ] {
+        let mut attempts = 0;
+        let mut retries = 0;
+        let result = client
+            .send_with_connect_retry(
+                &fixture.audio,
+                None,
+                &cancel,
+                || Ok(()),
+                || retries += 1,
+                async |_| {
+                    attempts += 1;
+                    Err(failure)
+                },
+            )
+            .await;
+        assert_eq!(result, Err(failure));
+        assert_eq!((attempts, retries), (expected, expected - 1));
+    }
+}
+
+#[tokio::test]
+async fn connect_retry_stops_on_cancellation_changed_account_or_invalid_recording() {
+    for expected in [
+        Error::Cancelled,
+        Error::InvalidCredentials,
+        Error::InvalidAudio,
+    ] {
+        let fixture = Fixture::new();
+        let client = fixture.client("http://127.0.0.1:1/");
+        let cancel = CancellationToken::new();
+        let mut attempts = 0;
+        let result = client
+            .send_with_connect_retry(
+                &fixture.audio,
+                None,
+                &cancel,
+                || {
+                    if expected == Error::InvalidAudio {
+                        Err(Error::InvalidAudio)
+                    } else {
+                        Ok(())
+                    }
+                },
+                || panic!("retry must not start"),
+                async |_| {
+                    attempts += 1;
+                    if expected == Error::Cancelled {
+                        cancel.cancel();
+                    }
+                    if expected == Error::InvalidCredentials {
+                        fixture.credentials("synthetic-token", "other-account");
+                    }
+                    Err(RequestFailure::Connect(Error::TimedOut))
+                },
+            )
+            .await;
+        assert_eq!(result, Err(RequestFailure::Preparation(expected)));
+        assert_eq!(attempts, 1);
+    }
+}
+
+#[tokio::test]
 async fn detailed_failure_distinguishes_invalid_credentials_from_connection_refusal() {
     let fixture = Fixture::new();
     let (listener, endpoint) = listener().await;

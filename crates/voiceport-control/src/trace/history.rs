@@ -177,6 +177,15 @@ fn apply_dictation_event(entry: &mut Entry, event: Event) {
             entry.failed = false;
             entry.reason = None;
         }
+        // Cancellation can settle on the controller before the worker journals
+        // its retry. Keep that evidence without reopening the cancelled attempt.
+        Event::ConnectionRetry { .. } if entry.outcome == "cancelled" => {}
+        Event::ConnectionRetry { .. } => {
+            entry.stage = "connection_retry";
+            entry.outcome = "retrying";
+            entry.failed = false;
+            entry.reason = Some("timeout");
+        }
         Event::RetryRequested { incomplete } => {
             entry.transcription_failure = None;
             entry.stage = "retry_requested";
