@@ -144,6 +144,60 @@ impl TranscriptionClient {
         let request = self
             .prepare(file, language, cancel)
             .map_err(RequestFailure::Preparation)?;
+        self.send(request, cancel).await
+    }
+
+    /// Only for an original GUI dictation. A connect timeout occurs before the
+    /// POST can be sent. Never repeat a request with an unknown upload outcome.
+    pub async fn transcribe_with_connect_retry(
+        &self,
+        file: &Path,
+        language: Option<&str>,
+        cancel: &CancellationToken,
+        revalidate: impl FnOnce() -> Result<()>,
+        on_retry: impl FnOnce(),
+    ) -> std::result::Result<String, RequestFailure> {
+        self.send_with_connect_retry(file, language, cancel, revalidate, on_retry, |request| {
+            self.send(request, cancel)
+        })
+        .await
+    }
+
+    async fn send_with_connect_retry(
+        &self,
+        file: &Path,
+        language: Option<&str>,
+        cancel: &CancellationToken,
+        revalidate: impl FnOnce() -> Result<()>,
+        on_retry: impl FnOnce(),
+        mut send: impl AsyncFnMut(reqwest::Request) -> std::result::Result<String, RequestFailure>,
+    ) -> std::result::Result<String, RequestFailure> {
+        let prepare = || {
+            self.prepare(file, language, cancel)
+                .map_err(RequestFailure::Preparation)
+        };
+        let first = prepare()?;
+        let account = first.headers()["chatgpt-account-id"].clone();
+        match send(first).await {
+            Err(RequestFailure::Connect(Error::TimedOut)) => {}
+            result => return result,
+        }
+        check_cancelled(cancel).map_err(RequestFailure::Preparation)?;
+        let second = prepare()?;
+        revalidate().map_err(RequestFailure::Preparation)?;
+        if second.headers()["chatgpt-account-id"] != account {
+            return Err(RequestFailure::Preparation(Error::InvalidCredentials));
+        }
+        check_cancelled(cancel).map_err(RequestFailure::Preparation)?;
+        on_retry();
+        send(second).await
+    }
+
+    async fn send(
+        &self,
+        request: reqwest::Request,
+        cancel: &CancellationToken,
+    ) -> std::result::Result<String, RequestFailure> {
         let mut response = tokio::select! {
             biased;
             _ = cancel.cancelled() => return Err(RequestFailure::Request(Error::Cancelled)),

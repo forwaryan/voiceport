@@ -94,6 +94,10 @@ impl Failure {
                 Reason::Transport,
                 "转写通信中断，请检查网络和服务状态后手动重试。".into(),
             ),
+            Error::TimedOut if stage == Stage::Connect => (
+                Reason::Timeout,
+                "连接转写服务超时，请检查网络及代理设置后手动重试。".into(),
+            ),
             Error::TimedOut => (
                 Reason::Timeout,
                 "转写请求超时，请检查网络和服务状态后手动重试。".into(),

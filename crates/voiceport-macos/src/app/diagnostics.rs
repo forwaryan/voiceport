@@ -767,6 +767,7 @@ fn stage_label(entry: &Entry) -> String {
         "copied" => "复制",
         "capture_failure" => "采集失败",
         "capture_released" => "采集释放",
+        "connection_retry" => "连接超时 · 原来源重试",
         "retry_requested" => "重试",
         "recovery_available" => "保留片段",
         "started" => "开始",
