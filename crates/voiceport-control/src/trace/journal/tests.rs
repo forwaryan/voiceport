@@ -64,6 +64,7 @@ fn persisted_capture_and_operation_records_keep_their_original_generation() {
             stage: CaptureStage::FirstFrame,
             lane_held: true,
             outcome: CaptureFailure::Timeout,
+            startup: None,
             system_error: None,
         }
     ));
@@ -79,6 +80,7 @@ fn persisted_capture_and_operation_records_keep_their_original_generation() {
                 stage: CaptureStage::Released,
                 lane_held: false,
                 outcome: CaptureFailure::Timeout,
+                startup: None,
                 system_error: None,
             }
         ));

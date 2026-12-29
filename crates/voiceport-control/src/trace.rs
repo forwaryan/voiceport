@@ -74,6 +74,8 @@ pub struct CaptureRecord {
     pub outcome: CaptureFailure,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub system_error: Option<SystemError>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub startup: Option<CaptureProgress>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -336,6 +338,25 @@ pub struct ClipboardCapture {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CaptureSelection {
+    Preferred,
+    Default,
+    Fallback,
+}
+
+/// Only the last selected candidate of the initial capture, never a device ID.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CaptureProgress {
+    pub selection: CaptureSelection,
+    pub selected_ms: u64,
+    pub node_ready_ms: Option<u64>,
+    pub engine_ready_ms: Option<u64>,
+    pub attached_ms: Option<u64>,
+    pub first_frame_ms: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum Event {
     Triggered {
@@ -357,6 +378,10 @@ pub enum Event {
     },
     CancelRequested,
     CaptureStarted,
+    CaptureProgress {
+        #[serde(flatten)]
+        progress: CaptureProgress,
+    },
     CaptureSealed {
         outcome: Outcome,
         summary: Option<CaptureSummary>,

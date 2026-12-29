@@ -224,6 +224,7 @@ fn dictation_history_marks_capture_failure_and_delivery_guard() {
             stage: CaptureStage::InputNode,
             lane_held: true,
             outcome: CaptureFailure::Timeout,
+            startup: None,
             system_error: None,
         },
     );
@@ -249,6 +250,7 @@ fn opening_failure_survives_sealing_and_either_release_order() {
             stage: CaptureStage::InputNode,
             lane_held: true,
             outcome: CaptureFailure::Timeout,
+            startup: None,
             system_error: None,
         };
         trace.capture(5, fault);
@@ -307,6 +309,7 @@ fn capture_release_preserves_the_preceding_failure() {
             stage: CaptureStage::FirstFrame,
             lane_held: true,
             outcome: CaptureFailure::Timeout,
+            startup: None,
             system_error: None,
         },
     );
@@ -318,6 +321,7 @@ fn capture_release_preserves_the_preceding_failure() {
             stage: CaptureStage::Released,
             lane_held: false,
             outcome: CaptureFailure::Timeout,
+            startup: None,
             system_error: None,
         },
     );
@@ -345,6 +349,7 @@ fn successful_release_or_transfer_keeps_no_stale_failure_reason() {
             stage: CaptureStage::Released,
             lane_held: false,
             outcome: CaptureFailure::Timeout,
+            startup: None,
             system_error: None,
         },
     );

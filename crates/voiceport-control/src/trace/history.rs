@@ -59,7 +59,9 @@ pub fn dictation(records: &[Record]) -> Vec<Entry> {
         if matches!(
             record.evidence,
             Evidence::Operation(
-                Event::OverlayHidden { .. } | Event::ClipboardTargetCaptured { .. }
+                Event::OverlayHidden { .. }
+                    | Event::ClipboardTargetCaptured { .. }
+                    | Event::CaptureProgress { .. }
             )
         ) {
             continue; // Supplementary evidence does not change the operation stage or outcome.
@@ -128,7 +130,9 @@ fn apply_dictation_event(entry: &mut Entry, event: Event) {
                 entry.started_unix_ms = unix_ms;
             }
         }
-        Event::OverlayHidden { .. } | Event::ClipboardTargetCaptured { .. } => {}
+        Event::OverlayHidden { .. }
+        | Event::ClipboardTargetCaptured { .. }
+        | Event::CaptureProgress { .. } => {}
         Event::StopRequested { .. } => {
             entry.stage = "stop_requested";
             entry.outcome = "stopping";
