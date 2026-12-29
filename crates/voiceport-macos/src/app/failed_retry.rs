@@ -83,6 +83,10 @@ fn confirmation_alert(mtm: MainThreadMarker, choice: &Choice) -> Option<Retained
     Some(alert)
 }
 
+fn picker_details(hint: &str) -> String {
+    format!("{hint}\n取消将清理本机录音。")
+}
+
 fn retention_notice(until: Instant, now: Instant) -> String {
     if now >= until {
         return "本轮录音已到期，无法再重试。".into();
@@ -146,7 +150,11 @@ fn discard_retry(c: &mut Controller, generation: u64) -> Option<&'static str> {
 impl Delegate {
     pub(super) fn choose_failed_retry(&self, generation: u64) {
         let mut choices = Vec::new();
-        self.with_controller(|c| choices = c.retry_choices(generation));
+        let mut hint = "";
+        self.with_controller(|c| {
+            choices = c.retry_choices(generation);
+            hint = c.fallback_hint();
+        });
         choices.retain(|choice| {
             confirmation(&choice.source, &choice.title, &choice.id, &choice.language).is_some()
         });
@@ -157,7 +165,7 @@ impl Delegate {
         let picker = retry_picker(self.mtm(), &choices);
         let alert = NSAlert::new(self.mtm());
         alert.setMessageText(&NSString::from_str("选择本轮重试来源"));
-        alert.setInformativeText(&NSString::from_str("取消将清理本机录音。"));
+        alert.setInformativeText(&NSString::from_str(&picker_details(hint)));
         alert.setAccessoryView(Some(&picker));
         alert.addButtonWithTitle(&NSString::from_str("取消并清理"));
         alert.addButtonWithTitle(&NSString::from_str("查看去向"));
@@ -218,15 +226,23 @@ pub(super) fn isolated_regression(mtm: MainThreadMarker) {
     alert.addButtonWithTitle(&NSString::from_str("取消并清理"));
     let next = alert.addButtonWithTitle(&NSString::from_str("查看去向"));
     let until = choices[0].until;
+    let hint = fixture.controller.fallback_hint();
+    let details = picker_details(hint);
+    alert.setInformativeText(&NSString::from_str(&details));
     update_deadline(
         &alert,
         Some(&control),
-        "",
+        &details,
         until,
         until - std::time::Duration::from_millis(1),
     );
+    let text = alert.informativeText().to_string();
+    assert!(text.contains(hint) && text.contains("不足 1 秒"));
+    assert!(!text.contains("5 分钟"));
     assert!(control.isEnabled() && next.isEnabled());
-    update_deadline(&alert, Some(&control), "", until, until);
+    update_deadline(&alert, Some(&control), &details, until, until);
+    let text = alert.informativeText().to_string();
+    assert!(text.contains(hint) && text.contains("已到期"));
     assert!(!control.isEnabled() && !next.isEnabled());
     assert!(alert.buttons().objectAtIndex(0).isEnabled());
     assert_eq!(control.numberOfItems(), 4);

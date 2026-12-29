@@ -96,6 +96,22 @@ impl Controller {
             && self.failed_preview().is_none()
     }
 
+    pub(crate) fn fallback_hint(&self) -> &'static str {
+        if self.fallback.order().is_empty() {
+            return "未配置备用模型，可手动选择可用来源。";
+        }
+        let preferred = self.fallback.candidates(
+            &self.catalog,
+            &self.gui_result_context.source_id,
+            &self.recorded_language,
+        );
+        if preferred.is_empty() {
+            "备用模型均不可用、与本轮语言不兼容或已是当前来源。请选择其他可用来源。"
+        } else {
+            "本机备用模型优先列出，请手动选择并确认去向。"
+        }
+    }
+
     pub(crate) fn retry_choices(&mut self, generation: u64) -> Vec<Choice> {
         let Some((current, recording)) = self.gui_failed_recording() else {
             return Vec::new();
@@ -398,6 +414,26 @@ mod tests {
 
     fn ids(choices: &[Choice]) -> Vec<&str> {
         choices.iter().map(|choice| choice.id.as_str()).collect()
+    }
+
+    #[test]
+    fn only_original_gui_chatgpt_job_may_retry_a_connection_timeout() {
+        let (_folder, mut rig, generation, queue) = pending();
+        let c = &mut rig.controller;
+        c.active = None; // Replace the fixture's placeholder with a production submission.
+        c.recorded_source = SessionSource::ChatGpt;
+        c.submit();
+        let first = queue.try_recv().unwrap();
+        assert!(first.retry_connection);
+        let recording = first.recording.unwrap();
+        fail_preview(&mut rig, generation);
+        let c = &mut rig.controller;
+        assert!(c.fallback_hint().contains("未配置"));
+        c.retry();
+        let manual = queue.try_recv().unwrap();
+        assert!(!manual.retry_connection);
+        assert!(Arc::ptr_eq(&recording, manual.recording.as_ref().unwrap()));
+        assert!(!c.allow_delivery);
     }
 
     #[test]
