@@ -123,6 +123,7 @@ fn exchange_round_trips_at_rule_limits_and_rejects_over_limit_merges() {
             output: "🦀".repeat(512),
             bundle_id: None,
             whole_phrase: false,
+            paused: false,
         })
         .collect();
     let csv = format_csv(&rules);
@@ -234,4 +235,34 @@ fn failed_export_clears_the_staged_inode_even_when_unlink_is_denied() {
     );
     cleanup.unwrap();
     assert!(fs::read(&path).unwrap().is_empty());
+}
+
+#[test]
+fn paused_rules_round_trip_without_changing_legacy_formats() {
+    let text = "vp → original\n[com.example.Chat]\n[暂停]\nvp → local\n[暂停]\n[整句]\n签名 → 谢谢\n下一条 → next";
+    let rules = parse_rules(text).unwrap();
+    assert_eq!(format_editor(&rules), text);
+    assert_eq!(
+        rules.iter().map(|r| r.paused).collect::<Vec<_>>(),
+        [false, true, true, false]
+    );
+    let csv = format_csv(&rules);
+    assert!(csv.starts_with(STATUS_HEADER));
+    assert_eq!(parse_editor(&csv).unwrap(), rules);
+    assert_eq!(
+        serde_json::from_str::<Vec<Rule>>(&serde_json::to_string(&rules).unwrap()).unwrap(),
+        rules
+    );
+    assert!(!parse_csv("input,output\nvp,old").unwrap()[0].paused);
+    for bad in [
+        "[暂停]",
+        "[暂停]\n[全局]\nvp → old",
+        "[暂停]\n[暂停]\nvp → old",
+        "[暂停]\nvp → old\nvp → new",
+    ] {
+        assert!(parse_rules(bad).is_err());
+    }
+    for bad in ["", "off", "true"] {
+        assert!(parse_csv(&format!("{STATUS_HEADER}\nvp,old,,word,{bad}")).is_err());
+    }
 }

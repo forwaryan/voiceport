@@ -12,6 +12,7 @@ use voiceport_control::DictionaryImportMode;
 use voiceport_core::language;
 
 pub(in crate::app) mod app_rules;
+mod dictionary;
 
 const APPLY: &str = "应用场景";
 
@@ -320,6 +321,7 @@ const STOP_PHRASES: [Option<StopPhrase>; 3] =
 
 struct DictionaryFields {
     owner: Retained<Delegate>,
+    list: dictionary::List,
     preview_id: Retained<NSTextField>,
     rules: Retained<NSTextView>,
     enable: Retained<NSButton>,
@@ -353,6 +355,16 @@ define_class!(
     struct DictionaryPreview;
 
     impl DictionaryPreview {
+        #[unsafe(method(filterDictionary:))]
+        fn filter(&self, _sender: &NSControl) {
+            self.refresh_list();
+        }
+
+        #[unsafe(method(changeDictionaryRule:))]
+        fn change(&self, sender: &NSButton) {
+            self.change_rule(sender);
+        }
+
         #[unsafe(method(addDictionaryApplication:))]
         fn add_application(&self, _sender: &NSButton) {
             let fields = self.ivars();
@@ -398,8 +410,7 @@ define_class!(
                     let pipeline = draft.output_for_target(
                         draft.dictionary_enabled, draft.output_rules, (!id.is_empty()).then_some(id),
                     );
-                    let stages = pipeline.process_final(&sample);
-                    format!("词典结果\n{}\n\n最终输出\n{}", stages.after_dictionary, stages.final_text())
+                    dictionary::preview(&draft.rules, &pipeline, &sample)
                 }
                 Err(error) => format!("检查草稿规则：{error}"),
             };
@@ -419,6 +430,7 @@ pub(super) fn isolated_dictionary_preview(mtm: MainThreadMarker) {
     let owner = Delegate::new(mtm);
     let saved = Workflows::default();
     let (_view, preview, button) = owner.dictionary_editor(&saved);
+    dictionary::check_list(&preview);
     let fields = preview.ivars();
     fields.rules.setString(ns_string!("原词 → 新词"));
     fields.sample.setString(ns_string!("  原词  "));
@@ -427,7 +439,7 @@ pub(super) fn isolated_dictionary_preview(mtm: MainThreadMarker) {
     unsafe { button.performClick(None) };
     assert_eq!(
         fields.result.string().to_string(),
-        "词典结果\n  新词  \n\n最终输出\n新词"
+        "词典结果\n  新词  \n\n最终输出\n新词\n\n命中规则\n全局 · 纠错 · 原词 → 新词"
     );
     assert!(saved.rules.is_empty());
     assert!(!fields.result.isEditable());
@@ -625,22 +637,19 @@ impl Delegate {
         Retained<DictionaryPreview>,
         Retained<NSButton>,
     ) {
-        let view = self.workflow_view(518.);
-        let enable = self.workflow_checkbox(
-            &view,
-            "启用转写后替换",
-            preferences.dictionary_enabled,
-            491.,
-        );
-        self.label(&view, "词典草稿", rect(0., 462., 220., 22.), 13.);
+        let view = NSView::initWithFrame(NSView::alloc(self.mtm()), rect(0., 0., 720., 530.));
+        let enable =
+            self.workflow_checkbox(&view, "启用个人词典", preferences.dictionary_enabled, 491.);
+
         let rules = self.workflow_text(
             &view,
             &exchange::format_editor(&preferences.rules),
             "词典草稿规则",
-            340.,
-            116.,
+            0.,
+            451.,
             true,
         );
+        let list = dictionary::List::new(self, &view);
         let trim = self.workflow_checkbox(
             &view,
             "去除首尾空白",
@@ -672,18 +681,36 @@ impl Delegate {
         preview_id.setPlaceholderString(Some(ns_string!("预览应用 Bundle ID（留空仅用全局词条）")));
         preview_id.setAccessibilityLabel(Some(ns_string!("预览应用 Bundle ID，留空仅用全局词条")));
         view.addSubview(&preview_id);
-        self.label(&view, "样例原文", rect(0., 190., 200., 22.), 13.);
-        let sample = self.workflow_text(&view, "", "输出预览样例原文", 132., 54., true);
-        self.label(&view, "最近一次草稿预览", rect(0., 107., 410., 22.), 13.);
+        self.label(&view, "样例原文", rect(430., 330., 150., 22.), 13.);
+        let panel = NSView::initWithFrame(NSView::alloc(self.mtm()), rect(430., 0., 290., 322.));
+        view.addSubview(&panel);
+        let sample = self.workflow_text(&panel, "", "输出预览样例原文", 246., 76., true);
+        self.label(&view, "最近一次草稿预览", rect(430., 216., 290., 22.), 13.);
         let result = self.workflow_text(
-            &view,
+            &panel,
             "输入样例后点「预览草稿」。",
             "草稿的词典结果与最终输出",
             0.,
-            103.,
+            208.,
             false,
         );
+        for scroll in panel.subviews().iter() {
+            scroll.setFrameSize(NSSize::new(290., scroll.frame().size.height));
+        }
+        for text in [&sample, &result] {
+            let width = text.enclosingScrollView().unwrap().contentSize().width;
+            text.setFrameSize(NSSize::new(width, text.frame().size.height));
+        }
+        for field in [&enable, &trim, &normalize] {
+            field.setFrameSize(NSSize::new(290., 26.));
+        }
+        enable.setFrameOrigin(NSPoint::new(430., 491.));
+        trim.setFrameOrigin(NSPoint::new(430., 463.));
+        normalize.setFrameOrigin(NSPoint::new(430., 435.));
+        stop_phrase.setFrame(rect(430., 398., 290., 30.));
+        preview_id.setFrame(rect(430., 364., 290., 24.));
         let preview = DictionaryPreview::alloc(self.mtm()).set_ivars(DictionaryFields {
+            list,
             owner: self.retain(),
             preview_id,
             rules,
@@ -695,21 +722,24 @@ impl Delegate {
             result,
         });
         let preview: Retained<DictionaryPreview> = unsafe { msg_send![super(preview), init] };
+        preview.ivars().list.connect(&preview);
         let add_app = self.button(
             &view,
             "添加应用组…",
             sel!(addDictionaryApplication:),
             278.,
-            459.,
+            455.,
             132.,
         );
         unsafe { add_app.setTarget(Some(&*preview)) };
+        preview.ivars().list.add_app.set(add_app).unwrap();
+        preview.refresh_list();
         let run_preview = self.button(
             &view,
             "预览草稿",
             sel!(previewDictionaryDraft:),
-            278.,
-            187.,
+            588.,
+            327.,
             132.,
         );
         unsafe { run_preview.setTarget(Some(&*preview)) };
@@ -728,7 +758,7 @@ impl Delegate {
         let (view, preview, _run_preview) = self.dictionary_editor(&preferences);
         let alert = self.workflow_alert(
             "个人词典与输出",
-            "每行一条，例 北经 → 北京。要整句展开，请单独写一行 [整句]，下一行写 评审清单 → 检查边界、回归和证据。仅完整正文匹配才展开，标点也须一致。应用组内的同名规则优先，另起一行写 [全局] 可恢复全局。",
+            "纠错替换正文中的词。常用短语须匹配完整正文，包含标点。批量编辑用「原词 → 替换」，另起一行写 [整句]、[暂停] 或 [应用 Bundle ID]，用 [全局] 返回全局。",
             &["保存并应用", "导入到草稿…", "导出已保存…", "取消"],
         );
         alert.setAccessoryView(Some(&view));
@@ -758,6 +788,7 @@ impl Delegate {
             } else {
                 return Ok(());
             };
+            preview.refresh_list();
             if let Err(error) = exchange {
                 self.workflow_alert("无法交换词典", &error, &["返回编辑"])
                     .runModal();
