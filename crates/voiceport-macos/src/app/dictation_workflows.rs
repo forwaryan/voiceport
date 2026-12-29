@@ -1143,7 +1143,7 @@ impl Delegate {
         NSView::initWithFrame(NSView::alloc(self.mtm()), rect(0., 0., 410., height))
     }
 
-    fn workflow_text(
+    pub(super) fn workflow_text(
         &self,
         view: &NSView,
         value: &str,

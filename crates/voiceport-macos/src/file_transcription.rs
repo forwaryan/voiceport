@@ -230,6 +230,10 @@ struct Snapshot {
 }
 
 impl Input {
+    pub(crate) fn same_selection(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.file, &other.file)
+    }
+
     pub(crate) fn open(path: &Path) -> Result<Self, Error> {
         if !path.is_absolute() {
             return Err(INVALID_FILE);
