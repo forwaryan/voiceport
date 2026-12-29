@@ -150,6 +150,7 @@ impl OutputPipeline {
         stages
     }
 
+    #[cfg(test)]
     pub(crate) fn process<'a>(&self, original: &'a str) -> OutputStages<'a> {
         self.process_words(original, |_| {})
     }
