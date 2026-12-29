@@ -546,8 +546,8 @@ const STAGES: [(Stage, &str, bool, usize); 9] = [
         false,
         0,
     ),
-    (Stage::Transcribing, "正在转写", false, 0),
-    (Stage::Delivering, "正在输入文字", false, 0),
+    (Stage::Transcribing, "正在识别", false, 0),
+    (Stage::Delivering, "正在写入目标应用", false, 0),
 ];
 
 #[link(name = "Security", kind = "framework")]

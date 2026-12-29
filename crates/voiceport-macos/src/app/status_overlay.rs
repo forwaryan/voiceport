@@ -871,8 +871,8 @@ impl Panel {
                         CaptureStage::Finalizing => "stop.circle",
                     },
                 ),
-                Stage::Transcribing => ("正在转写", "waveform"),
-                Stage::Delivering => ("正在输入文字", "text.cursor"),
+                Stage::Transcribing => ("正在识别", "waveform"),
+                Stage::Delivering => ("正在写入目标应用", "text.cursor"),
                 Stage::CaptureFailed(stage) => (
                     crate::audio::capture_trace::failure_title(stage),
                     "exclamationmark.triangle",
