@@ -168,18 +168,22 @@ impl Worker {
                         }
                         match &job.source {
                             SessionSource::Plugin(plugin) => {
+                                let dispatch = crate::plugin_runtime::Dispatch {
+                                    cancel: &job.cancel,
+                                    retry_deadline: job.retry_deadline.as_ref(),
+                                };
                                 return if job.sample {
                                     plugin.execute(
                                         crate::plugin_runtime::sample(),
                                         &job.language,
-                                        &job.cancel,
+                                        dispatch,
                                         &job.custody,
                                     )
                                 } else {
                                     plugin.transcribe(
                                         job.recording.as_ref().ok_or("录音已不可用。")?.path(),
                                         &job.language,
-                                        &job.cancel,
+                                        dispatch,
                                         &job.custody,
                                     )
                                 };

@@ -1,5 +1,6 @@
 //! Batch adapters run only on a worker. HTTP has no access to ChatGPT auth.
 use crate::{
+    controller::failed_retry::Deadline,
     local_audio::{MAX_SAMPLES, Resampler},
     plugin_credentials::{Keychain, Secrets},
     plugin_process::{Custody, Failure},
@@ -17,6 +18,26 @@ pub struct Snapshot {
     pub manifest: Manifest,
     pub source: Source,
     pub secrets: Option<Secrets>,
+}
+#[derive(Clone, Copy)]
+pub(crate) struct Dispatch<'a> {
+    pub cancel: &'a CancellationToken,
+    pub retry_deadline: Option<&'a Deadline>,
+}
+impl<'a> Dispatch<'a> {
+    pub(crate) fn without_deadline(cancel: &'a CancellationToken) -> Self {
+        Self {
+            cancel,
+            retry_deadline: None,
+        }
+    }
+
+    fn check(self) -> Result<(), String> {
+        match self.retry_deadline {
+            Some(deadline) => Deadline::check(Some(deadline), self.cancel),
+            None => check(self.cancel),
+        }
+    }
 }
 impl Snapshot {
     pub fn configured(store: &Store, source: &Source) -> Result<Self, String> {
@@ -43,10 +64,10 @@ impl Snapshot {
         &self,
         path: &Path,
         language: &str,
-        cancel: &CancellationToken,
+        dispatch: Dispatch<'_>,
         custody: &Custody,
     ) -> Result<String, Failure> {
-        let wav = convert(path, cancel).map_err(|message| {
+        let wav = convert_with_dispatch(path, dispatch).map_err(|message| {
             Failure::classified(
                 message,
                 self.trace_source(),
@@ -54,16 +75,16 @@ impl Snapshot {
                 Reason::Local,
             )
         })?;
-        self.execute(wav, language, cancel, custody)
+        self.execute(wav, language, dispatch, custody)
     }
     pub(crate) fn execute(
         &self,
         wav: Vec<u8>,
         language: &str,
-        cancel: &CancellationToken,
+        dispatch: Dispatch<'_>,
         custody: &Custody,
     ) -> Result<String, Failure> {
-        check(cancel)?;
+        dispatch.check()?;
         let auth = |message| {
             Failure::classified(
                 message,
@@ -92,7 +113,7 @@ impl Snapshot {
                     &config,
                     wav,
                     language,
-                    cancel,
+                    dispatch,
                     Duration::from_secs(110),
                     Duration::from_secs(30),
                 ))
@@ -102,7 +123,7 @@ impl Snapshot {
                 &config,
                 &wav,
                 language,
-                cancel,
+                dispatch.cancel,
                 Duration::from_secs(110),
                 custody,
             ),
@@ -145,10 +166,14 @@ pub fn check(cancel: &CancellationToken) -> Result<(), String> {
     }
 }
 pub fn convert(path: &Path, cancel: &CancellationToken) -> Result<Vec<u8>, String> {
+    convert_with_dispatch(path, Dispatch::without_deadline(cancel))
+}
+fn convert_with_dispatch(path: &Path, dispatch: Dispatch<'_>) -> Result<Vec<u8>, String> {
+    dispatch.check()?;
     let mut resampler = Resampler::default();
     let mut samples = vec![];
     crate::audio::read_pcm(path, |packet| {
-        check(cancel)?;
+        dispatch.check()?;
         let out = resampler.push(packet)?;
         if samples.len() + out.len() > MAX_SAMPLES {
             return Err("音频超过 180 秒。".into());
@@ -157,7 +182,7 @@ pub fn convert(path: &Path, cancel: &CancellationToken) -> Result<Vec<u8>, Strin
         Ok(())
     })?;
     samples.extend(resampler.finish()?);
-    check(cancel)?;
+    dispatch.check()?;
     wav(&samples)
 }
 pub fn wav(samples: &[f32]) -> Result<Vec<u8>, String> {
@@ -195,11 +220,11 @@ async fn http(
     config: &BTreeMap<String, String>,
     wav: Vec<u8>,
     language: &str,
-    cancel: &CancellationToken,
+    dispatch: Dispatch<'_>,
     timeout: Duration,
     read_timeout: Duration,
 ) -> Result<String, Failure> {
-    check(cancel)?;
+    dispatch.check()?;
     if wav.len() > MAX_WAV {
         return Err("音频超过大小限制。".into());
     }
@@ -257,6 +282,12 @@ async fn http(
         )
     };
     let operation = async {
+        dispatch.check()?;
+        // Retry tests stop at the send boundary, even if the simulated clock permits dispatch.
+        #[cfg(test)]
+        if dispatch.retry_deadline.is_some() {
+            return Ok("synthetic response".into());
+        }
         let mut response = request
             .send()
             .await
@@ -285,7 +316,7 @@ async fn http(
         }
         parse_response(&body).map_err(invalid)
     };
-    tokio::select! {biased; _=cancel.cancelled()=>Err("转写已取消。".into()),result=operation=>result}
+    tokio::select! {biased; _=dispatch.cancel.cancelled()=>Err("转写已取消。".into()),result=operation=>result}
 }
 fn parse_response(bytes: &[u8]) -> Result<String, String> {
     let value: serde_json::Value =

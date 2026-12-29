@@ -366,7 +366,7 @@ async fn multipart_bytes_language_bearer_and_no_chatgpt_auth() {
         &config(server.endpoint.clone()),
         sample.clone(),
         "zh",
-        &CancellationToken::new(),
+        Dispatch::without_deadline(&CancellationToken::new()),
         Duration::from_secs(2),
         Duration::from_secs(1),
     )
@@ -410,7 +410,7 @@ async fn no_key_and_auto_language_are_omitted_and_empty_text_is_valid() {
             &cfg,
             sample(),
             "",
-            &CancellationToken::new(),
+            Dispatch::without_deadline(&CancellationToken::new()),
             Duration::from_secs(2),
             Duration::from_secs(1)
         )
@@ -436,7 +436,7 @@ async fn http_failure_uses_only_transport_observations_and_status() {
             &config(server.endpoint.clone()),
             sample(),
             "",
-            &CancellationToken::new(),
+            Dispatch::without_deadline(&CancellationToken::new()),
             Duration::from_secs(2),
             Duration::from_secs(1),
         )
@@ -472,7 +472,7 @@ async fn malformed_oversize_failure_and_redirect_are_bounded() {
         response("200 OK", &vec![b'x'; MAX_RESPONSE + 1]),
     ] {
         let server = serve(bytes, Duration::ZERO);
-        let error = http(&config(server.endpoint.clone()), sample(), "", &CancellationToken::new(), Duration::from_secs(2), Duration::from_secs(1)).await.unwrap_err();
+        let error = http(&config(server.endpoint.clone()), sample(), "", Dispatch::without_deadline(&CancellationToken::new()), Duration::from_secs(2), Duration::from_secs(1)).await.unwrap_err();
         assert!(!error.message.contains("synthetic-independent-key"));
         server.request();
         server.finish().await;
@@ -488,7 +488,7 @@ async fn redirect_status_is_not_followed() {
         &config(server.endpoint.clone()),
         sample(),
         "",
-        &CancellationToken::new(),
+        Dispatch::without_deadline(&CancellationToken::new()),
         Duration::from_secs(2),
         Duration::from_secs(1),
     )
@@ -522,7 +522,7 @@ async fn undeclared_response_size_accepts_exact_limit_and_rejects_one_more_byte(
             &config(server.endpoint.clone()),
             sample(),
             "",
-            &CancellationToken::new(),
+            Dispatch::without_deadline(&CancellationToken::new()),
             // Test-only safety deadlines exceed the server's bounded 5s life.
             // Timeout/cancellation expectations have their own test below.
             Duration::from_secs(30),
@@ -569,7 +569,7 @@ async fn timeout_and_cancel_drop_network_operation() {
                 &cfg,
                 sample(),
                 "",
-                &cancel,
+                Dispatch::without_deadline(&cancel),
                 Duration::from_millis(500),
                 Duration::from_millis(200)
             ),
@@ -607,7 +607,7 @@ async fn fixture_cleanup_handles_no_request_partial_upload_and_assertion_failure
             &config(server.endpoint.clone()),
             sample(),
             "",
-            &cancel,
+            Dispatch::without_deadline(&cancel),
             Duration::from_millis(80),
             Duration::from_millis(60)
         )
@@ -768,7 +768,7 @@ async fn cloud_base_configuration_reaches_production_multipart_with_expanded_lan
             &cfg,
             sample(),
             language,
-            &CancellationToken::new(),
+            Dispatch::without_deadline(&CancellationToken::new()),
             Duration::from_secs(2),
             Duration::from_secs(1),
         )
@@ -796,7 +796,7 @@ async fn cloud_base_configuration_reaches_production_multipart_with_expanded_lan
             &config(server.endpoint.clone()),
             sample(),
             language,
-            &CancellationToken::new(),
+            Dispatch::without_deadline(&CancellationToken::new()),
             Duration::from_secs(2),
             Duration::from_secs(1),
         )

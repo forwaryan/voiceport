@@ -756,7 +756,12 @@ fn run_source(
                 .map_err(transcription_error)
         }
         SessionSource::Plugin(plugin) => plugin
-            .transcribe(path, language, cancel, custody)
+            .transcribe(
+                path,
+                language,
+                crate::plugin_runtime::Dispatch::without_deadline(cancel),
+                custody,
+            )
             .map(FileTranscript::plain)
             .map_err(Error::from_plugin),
         SessionSource::ChatGpt => {

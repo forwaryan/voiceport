@@ -1087,4 +1087,57 @@ mod tests {
         assert!(!rig.controller.has_latest_result());
         assert_ne!(rig.controller.transcript, "late result");
     }
+    #[test]
+    fn http_retry_expires_after_start_without_poll() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let mut fixture = fixture::collision();
+        let c = &mut fixture.controller;
+        let entry = c
+            .catalog
+            .entries
+            .iter_mut()
+            .find(|e| e.id == "custom")
+            .unwrap();
+        let Ok(SessionSource::Plugin(plugin)) = &mut entry.source else {
+            unreachable!()
+        };
+        plugin
+            .source
+            .config
+            .insert("model".into(), "synthetic".into());
+        let choice = c
+            .retry_choices(fixture.generation)
+            .into_iter()
+            .find(|ch| ch.id == "custom")
+            .unwrap();
+        let until = choice.until;
+        let expired = Arc::new(AtomicBool::new(false));
+        let clock = expired.clone();
+        c.failed_retry.as_mut().unwrap().deadline.test_now = Some(Arc::new(move || {
+            if clock.load(Ordering::Relaxed) {
+                until
+            } else {
+                until - Duration::from_millis(1)
+            }
+        }));
+        assert!(c.retry_choice(choice));
+        let job = fixture.queue.try_recv().unwrap();
+        job.start().unwrap();
+        expired.store(true, Ordering::Relaxed);
+        assert!(job.retry_deadline.as_ref().unwrap().expired());
+        let SessionSource::Plugin(plugin) = &job.source else {
+            unreachable!()
+        };
+        let result = plugin.execute(
+            crate::plugin_runtime::sample(),
+            &job.language,
+            crate::plugin_runtime::Dispatch {
+                cancel: &job.cancel,
+                retry_deadline: job.retry_deadline.as_ref(),
+            },
+            &job.custody,
+        );
+        assert!(result.is_err(), "reached simulated send: {result:?}");
+        assert!(job.cancel.is_cancelled());
+    }
 }
