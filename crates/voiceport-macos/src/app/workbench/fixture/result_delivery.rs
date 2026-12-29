@@ -9,7 +9,10 @@ use voiceport_control::{
 
 const BODY: &str = "这是用于验证听写与投递反馈的合成正文。\n复制和编辑操作使用隔离的合成文字。";
 
-fn snapshot<'a>(current: ResultDetails<'a>, retained: Option<ResultDetails<'a>>) -> Snapshot<'a> {
+pub(in crate::app) fn snapshot<'a>(
+    current: ResultDetails<'a>,
+    retained: Option<ResultDetails<'a>>,
+) -> Snapshot<'a> {
     Snapshot {
         attempt: Some(current),
         retained,
@@ -107,6 +110,7 @@ pub(super) fn run(mtm: MainThreadMarker) {
         let receipt: &GuiDictationReceipt = receipt;
         ResultDetails {
             receipt,
+            progress: None,
             diagnostics: None,
             source: Some("合成本机来源 · 简体中文 · 在本机处理"),
             target: receipt.automatic.then_some("合成编辑器"),

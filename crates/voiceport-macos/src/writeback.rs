@@ -1,7 +1,41 @@
 use voiceport_control::{
     DeliveryReceipt, DeliveryState, DictationBlockReason as Reason, GuiDictationReceipt,
-    TranscriptionState,
+    TranscriptionState, trace::DeliveryProgress,
 };
+
+/// Counts describe the delivery payload. A terminal can submit units without
+/// supporting readback, so its confirmed length stays unknown.
+pub(crate) fn writeback_counts(
+    receipt: DeliveryReceipt,
+    progress: Option<DeliveryProgress>,
+) -> String {
+    let display = |count: Option<usize>| count.map_or_else(|| "未知".into(), |n| n.to_string());
+    let confirmed = progress.and_then(|p| p.confirmed_utf16);
+    // Keyboard delivery waits for each readback before starting another chunk.
+    // A submitted operation awaiting readback therefore has a known boundary.
+    // Terminal operations have no readback, even for a proven submitted prefix.
+    let boundary_unknown = receipt.state == DeliveryState::Uncertain
+        && (confirmed.is_none() || receipt.submitted_operations == receipt.confirmed_operations);
+    let unconfirmed = progress.and_then(|p| {
+        p.submitted_utf16
+            .checked_sub(p.confirmed_utf16.unwrap_or(0))
+    });
+    let remaining = progress.and_then(|p| p.expected_utf16?.checked_sub(p.submitted_utf16));
+    let (unconfirmed, remaining) = if boundary_unknown {
+        let prefix = unconfirmed
+            .filter(|&n| n > 0)
+            .map_or_else(|| "未知".into(), |n| format!("未知（至少 {n}）"));
+        (prefix, "未知".into())
+    } else {
+        (display(unconfirmed), display(remaining))
+    };
+    format!(
+        "已确认 {} · 已提交但无法确认 {} · 尚未提交 {}（UTF-16 单元）",
+        display(confirmed),
+        unconfirmed,
+        remaining
+    )
+}
 
 /// User-visible outcome of a settled delivery. Operation counts alone are
 /// not proof of text in the original field.

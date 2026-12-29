@@ -1057,6 +1057,25 @@ impl Controller {
         }
         Some(receipt)
     }
+    pub(crate) fn gui_delivery_progress(
+        &self,
+        receipt: &GuiDictationReceipt,
+    ) -> Option<voiceport_control::trace::DeliveryProgress> {
+        let current = self.gui_receipt.as_ref()?;
+        if (current.session, current.generation) != (receipt.session, receipt.generation) {
+            return None;
+        }
+        let observation = if self.gui_owns_delivery {
+            self.delivery.trace_observation()
+        } else {
+            self.gui_traces.settled_delivery(receipt.generation)?
+        };
+        if observation.receipt != receipt.delivery {
+            return None;
+        }
+        observation.progress
+    }
+
     pub(crate) fn gui_dictation_diagnostics(&self) -> Option<GuiDictationDiagnostics> {
         self.gui_receipt
             .as_ref()
@@ -6828,6 +6847,7 @@ pub(crate) mod stop_failure_regression {
         case: &str,
         main_thread: MainThreadMarker,
         refresh_dismissal: impl Fn(&Controller, crate::status_overlay::Snapshot),
+        check_display: impl Fn(voiceport_control::trace::DeliveryObservation, &str),
     ) {
         assert!(MainThreadMarker::new().is_some());
         match case {
@@ -6838,7 +6858,9 @@ pub(crate) mod stop_failure_regression {
             "cli-session" => cli_start_stop_uses_pinned_policy_without_devices(),
             "orca-xterm-shortcut" => crate::delivery::AcceptanceFixture::compare_xterm_shortcut(),
             "orca-input-routes" => crate::delivery::AcceptanceFixture::verify_orca_routes(),
-            "orca-guarded-draft" => crate::delivery::AcceptanceFixture::verify_guarded_draft(),
+            "orca-guarded-draft" => {
+                crate::delivery::AcceptanceFixture::verify_guarded_draft(check_display)
+            }
             "orca-guarded-draft-pty" => crate::delivery::AcceptanceFixture::guarded_draft_pty(),
             "orca-long-dictation" => long_dictation(),
             "shortcut-terminal-hint" => shortcut_terminal_hint(refresh_dismissal),

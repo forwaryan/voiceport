@@ -12,7 +12,7 @@ use std::cell::{Cell, RefCell};
 use voiceport_control::{
     CaptureSignal, DeliveryState, DictationBlockReason as Reason, GuiDictationDiagnostics,
     GuiDictationReceipt, TranscriptionState,
-    trace::{TraceId, operations::CopyRoute},
+    trace::{DeliveryProgress, TraceId, operations::CopyRoute},
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -40,6 +40,7 @@ pub(super) struct Activity<'a> {
 #[derive(Clone, Copy)]
 pub(super) struct ResultDetails<'a> {
     pub(super) receipt: &'a GuiDictationReceipt,
+    pub(super) progress: Option<DeliveryProgress>,
     pub(super) diagnostics: Option<&'a GuiDictationDiagnostics>,
     pub(super) source: Option<&'a str>,
     pub(super) target: Option<&'a str>,
@@ -780,6 +781,7 @@ impl Page {
         previous: Option<ResultDetails<'_>>,
         recovery: Option<Recovery>,
         incomplete: bool,
+        recovering_writeback: bool,
     ) {
         let attempt = s.attempt.map(|result| result.receipt);
         let transcription = attempt.map(transcription_text);
@@ -848,6 +850,14 @@ impl Page {
             next_step(attempt)
         };
         match recovery {
+            _ if let Some(shown) = s.attempt.filter(|_| recovering_writeback) => {
+                let counts =
+                    crate::writeback::writeback_counts(shown.receipt.delivery, shown.progress);
+                set_label(
+                    &self.guidance,
+                    &format!("{counts}\n请先检查原输入框，再按需补写。"),
+                );
+            }
             _ if s.activity.playback_failed && self.playback.isEnabled() => {
                 set_label(&self.guidance, next)
             }
@@ -895,7 +905,22 @@ impl Page {
             .and_then(Recovery::from_result);
         self.update_recovery_button(recovery);
         self.update_retry_button(&s, attempt);
-        self.update_summary(&s, previous, recovery, current_round && incomplete);
+        let recovering_writeback = current_round
+            && !failed_preview
+            && is_final
+            && text_receipt.is_some_and(|r| {
+                !waiting_for_delivery(r)
+                    && crate::writeback::WritebackOutcome::for_gui(r).is_some_and(|outcome| {
+                        outcome != crate::writeback::WritebackOutcome::Written
+                    })
+            });
+        self.update_summary(
+            &s,
+            previous,
+            recovery,
+            current_round && incomplete,
+            recovering_writeback,
+        );
 
         let can_edit = is_final
             && !incomplete
@@ -999,14 +1024,6 @@ impl Page {
             && text_receipt.is_some_and(|r| {
                 r.block_reason == Some(Reason::PanelOnly)
                     && r.delivery.state == DeliveryState::NotSent
-            });
-        let recovering_writeback = current_round
-            && is_final
-            && text_receipt.is_some_and(|r| {
-                !waiting_for_delivery(r)
-                    && crate::writeback::WritebackOutcome::for_gui(r).is_some_and(|outcome| {
-                        outcome != crate::writeback::WritebackOutcome::Written
-                    })
             });
         set_title(
             &self.copy,

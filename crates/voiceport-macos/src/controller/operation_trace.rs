@@ -93,6 +93,16 @@ impl GuiTraces {
             .transcription_failure
     }
 
+    pub(super) fn settled_delivery(&self, generation: u64) -> Option<DeliveryObservation> {
+        let attempt = self
+            .attempts
+            .iter()
+            .rev()
+            .find(|a| a.trace.generation() == generation)?;
+        let (observation, settled) = attempt.delivery?;
+        settled.then_some(observation)
+    }
+
     pub(super) fn observe_delivery(
         &mut self,
         generation: u64,

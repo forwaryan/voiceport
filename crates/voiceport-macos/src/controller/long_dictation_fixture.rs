@@ -344,7 +344,13 @@ processed: None,
         let after = receiver.readback();
         assert_eq!(after.2, clipboard);
         assert_eq!(after.1, receipt.submitted_operations);
-        assert_eq!(c.gui_dictation_receipt().unwrap().delivery, receipt);
+        let gui = c.gui_dictation_receipt().unwrap();
+        assert_eq!(gui.delivery, receipt);
+        assert_eq!(c.gui_delivery_progress(&gui), observation.progress);
+        assert_eq!(c.gui_traces.settled_delivery(generation), Some(observation));
+        let mut stale = gui.clone();
+        stale.generation += 1;
+        assert_eq!(c.gui_delivery_progress(&stale), None);
         assert!(
             matches!(c.visible_transcript, Some(VisibleTranscript::Final(g)) if g == generation)
         );
@@ -484,6 +490,13 @@ processed: None,
                     (receipt.submitted_operations, receipt.confirmed_operations),
                     (at, at.saturating_sub(1))
                 );
+                if at > 0 {
+                    let confirmed = chunk_prefix(text, at - 1).encode_utf16().count();
+                    let submitted = chunk_prefix(text, at).encode_utf16().count();
+                    let remaining = text.encode_utf16().count() - submitted;
+                    let counts = crate::writeback::writeback_counts(receipt, observation.progress);
+                    assert_eq!(counts, format!("已确认 {confirmed} · 已提交但无法确认 {} · 尚未提交 {remaining}（UTF-16 单元）", submitted - confirmed));
+                }
             } else {
                 let units = text.encode_utf16().count();
                 assert!(after.0 == format!("左🙂{text}右"));

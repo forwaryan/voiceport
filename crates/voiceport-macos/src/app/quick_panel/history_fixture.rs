@@ -136,6 +136,7 @@ pub(in crate::app::quick_panel) fn run(
     let snapshot = dictation_page::Snapshot {
         attempt: Some(dictation_page::ResultDetails {
             receipt: &receipt,
+            progress: None,
             diagnostics: None,
             source: None,
             target: None,

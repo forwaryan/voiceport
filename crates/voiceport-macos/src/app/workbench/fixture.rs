@@ -1,7 +1,7 @@
 //! Offscreen AppKit checks with unshown workbench windows and synthetic state.
 use super::*;
 
-mod result_delivery;
+pub(in crate::app) mod result_delivery;
 mod result_recovery;
 
 pub(in crate::app) fn isolated_regression(mtm: MainThreadMarker) {

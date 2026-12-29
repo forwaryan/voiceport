@@ -5,24 +5,75 @@ use crate::{
     delivery::model::Failure,
 };
 
+pub(in crate::app) fn verify_writeback(
+    d: &Delegate,
+    receipt: &voiceport_control::GuiDictationReceipt,
+    progress: Option<voiceport_control::trace::DeliveryProgress>,
+    expected: &str,
+    text: &str,
+) {
+    let panel = d.build_quick_panel();
+    let mut result =
+        Presentation::from_receipt(Phase::Ready, receipt.generation, true, receipt).unwrap();
+    result.progress = progress;
+    panel.present_recovery(d, Some(result), true);
+    let visible = panel.recovery.visible.borrow();
+    let card = visible.as_ref().unwrap();
+    let detail = card.detail.stringValue().to_string();
+    assert!(detail.contains(expected) && !detail.contains(text));
+    assert!(
+        card.next
+            .stringValue()
+            .to_string()
+            .contains("先检查原输入框")
+    );
+    assert_eq!(card.copy.title().to_string(), "复制全文");
+    assert!(card.copy.isEnabled() && !panel.popover.isShown());
+    assert!(card.detail.frame().size.height >= label_height(&card.detail));
+    assert!(card.detail.frame().max().y < card.next.frame().min().y);
+}
+
 pub(super) fn check_layout(card: &Card, result: Presentation) {
     let short = card.view.frame().size.height;
     let guidance = card.next.frame();
     let copy = card.copy.frame();
     let show = card.show.frame();
+    assert!(short <= 136., "short submitted card is {short} pt");
+    assert!(!card.detail.isHidden() && card.detail.isAccessibilityElement());
     assert!(
-        short <= 112. * 2. / 3.,
-        "short submitted card is {short} pt"
+        card.detail
+            .stringValue()
+            .to_string()
+            .contains("已提交但无法确认 未知")
     );
-    assert!(card.detail.isHidden() && !card.detail.isAccessibilityElement());
-    assert!((0.0..=2.0).contains(&(guidance.min().y - copy.max().y)));
+    assert!(card.detail.frame().size.height >= label_height(&card.detail));
+    assert!(card.detail.frame().max().y < guidance.min().y);
+    assert!((0.0..=2.0).contains(&(card.detail.frame().min().y - copy.max().y)));
     assert!(copy.max().x < show.min().x && copy.size.height == 27. && show.size.height == 27.);
     assert!(card.copy.cell().unwrap().cellSize().width <= copy.size.width);
     assert!(card.show.cell().unwrap().cellSize().width <= show.size.width);
     assert_eq!(card.title.frame().max().y, card.delivery.frame().max().y);
     assert!(card.title.frame().max().x < card.delivery.frame().min().x);
 
+    let mut terminal = result;
+    terminal.progress = Some(voiceport_control::trace::DeliveryProgress {
+        expected_utf16: Some(108),
+        submitted_utf16: 20,
+        observed_prefix_utf16: Some(10),
+        ..Default::default()
+    });
+    terminal.history_status = Some("已保存到最近听写");
+    terminal.reason = Some("原输入框不可用或已改变。");
+    card.update(terminal, true, false);
+    let detail = card.detail.stringValue().to_string();
+    assert!(detail.contains("已确认 未知 · 已提交但无法确认 20 · 尚未提交 88（UTF-16 单元）"));
+    assert!(detail.contains("已保存到最近听写") && detail.contains("原输入框不可用"));
+    assert!(card.detail.frame().size.height >= label_height(&card.detail));
+    assert!(card.detail.frame().max().y < card.next.frame().min().y);
+    assert_eq!((card.copy.frame(), card.show.frame()), (copy, show));
+
     let mut long = result;
+    long.writeback_recovery = false;
     long.status = "已经提交写入请求，正在等待可编辑应用提供本次输入操作的确认结果";
     long.next = "尚未确认收到。请先检查原输入框已有的内容。如果看到本轮听写文字，请勿再次粘贴。如果没有看到文字，可以先展开本次完整转写，再决定是否复制并粘贴。";
     long.reason = Some(
@@ -43,7 +94,15 @@ pub(super) fn check_layout(card: &Card, result: Presentation) {
     card.update(result, true, false);
     assert_eq!(card.next.stringValue().to_string(), result.next);
     assert_eq!(card.view.frame().size.height, short);
-    assert!(card.detail.isHidden() && !card.detail.isAccessibilityElement());
+    assert!(!card.detail.isHidden() && card.detail.isAccessibilityElement());
+    assert!(
+        card.detail
+            .stringValue()
+            .to_string()
+            .contains("已提交但无法确认 未知")
+    );
+    assert!(card.detail.frame().size.height >= label_height(&card.detail));
+    assert!(card.detail.frame().max().y < guidance.min().y);
     println!(
         "quick-panel result layout: full long labels grew from {short} to {taller} pt and returned to {short} pt; native action frames stayed separate"
     );
@@ -108,6 +167,16 @@ pub(in crate::app::quick_panel) fn copy_current_result(mtm: MainThreadMarker) {
     assert!(!copy.isHidden() && copy.isEnabled());
     assert!(!show.isHidden() && show.isEnabled());
     assert_eq!(copy.title().to_string(), "复制全文");
+    let before_copy = panel
+        .recovery
+        .visible
+        .borrow()
+        .as_ref()
+        .unwrap()
+        .detail
+        .stringValue()
+        .to_string();
+    assert!(before_copy.contains("UTF-16 单元") && !before_copy.contains(FIRST));
     assert_eq!(board.changeCount(), initial);
     // An ordinary AppKit button click runs copyQuickText: with the body collapsed.
     unsafe { copy.performClick(None) };
@@ -122,6 +191,7 @@ pub(in crate::app::quick_panel) fn copy_current_result(mtm: MainThreadMarker) {
                 .to_string()
                 .contains("尚未保存到最近听写")
         );
+        assert_eq!(card.detail.stringValue().to_string(), before_copy);
         assert_eq!(card.feedback.stringValue().to_string(), "文字已复制");
     }
     assert!(!copy.isEnabled());
@@ -195,6 +265,7 @@ pub(in crate::app::quick_panel) fn copy_current_result(mtm: MainThreadMarker) {
     d.ivars().controller.replace(Some(rig.controller));
     render();
     let (_, second_copy) = buttons();
+    assert!(!detail().contains("UTF-16"));
     assert!(!second_copy.isHidden() && second_copy.isEnabled());
     send(&cleared_copy);
     assert_eq!(board.changeCount(), copied);
