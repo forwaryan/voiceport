@@ -358,6 +358,9 @@ struct GuiDiagnostics {
     preparation: Option<StageTimer>,
     delivery: Option<StageTimer>,
     timings: StageTimings,
+    overlay_started: Option<Instant>,
+    overlay_settled: Option<Instant>,
+    overlay_focus_lost: bool,
 }
 
 impl GuiDiagnostics {
@@ -387,6 +390,22 @@ impl GuiDiagnostics {
         {
             self.timings.delivery = started.finish(Instant::now);
         }
+    }
+
+    fn start_overlay_stage(&mut self) {
+        self.overlay_started = Some(Instant::now());
+        self.overlay_settled = None;
+    }
+
+    fn settle_overlay(&mut self) {
+        if self.overlay_started.is_some() {
+            self.overlay_settled.get_or_insert_with(Instant::now);
+        }
+    }
+
+    fn result_expired(&self) -> bool {
+        self.overlay_settled
+            .is_some_and(|at| at.elapsed() >= crate::status_overlay::RESULT_TIME)
     }
 
     fn abandon_stages(&mut self) {
@@ -925,7 +944,9 @@ impl Controller {
             let mark = matches!(self.state.phase, Phase::Permissions | Phase::Recording)
                 && self.delivery.target_hint(false) == crate::status_overlay::TargetHint::Field;
             pin.observe(now, display(), mark);
-        } else if let Some(watch) = &self.shortcut_watch {
+        } else if let Some(watch) = &self.shortcut_watch
+            && !self.gui_diagnostics.result_expired()
+        {
             watch.observe(now, display());
         }
     }
@@ -945,7 +966,8 @@ impl Controller {
             .shortcut_watch
             .as_ref()
             .filter(|_| start.is_some() && self.gui_owns_delivery);
-        let focus_guard = watch.is_some_and(|watch| watch.lost_focus())
+        let focus_guard = self.gui_diagnostics.overlay_focus_lost
+            || watch.is_some_and(|watch| watch.lost_focus())
             || (!rejected
                 && self.gui_owns_delivery
                 && (self.delivery.original_focus_unavailable()
@@ -959,6 +981,23 @@ impl Controller {
             self.capture_stage(),
         );
         snapshot.focus_guard = focus_guard;
+        if attempt.is_some_and(|r| self.state.accepts(r.generation)) {
+            if matches!(self.state.phase, Phase::Ready | Phase::Failed)
+                && self
+                    .gui_diagnostics
+                    .overlay_settled
+                    .is_some_and(|at| at.elapsed() < crate::status_overlay::RESULT_TIME)
+                && let Some(current) = self.gui_dictation_receipt()
+            {
+                snapshot.show_result(&current);
+            } else if let Some(started) = self.gui_diagnostics.overlay_started {
+                snapshot.show_wait(
+                    started.elapsed(),
+                    self.delivery.preparing_input(),
+                    self.delivery.receipt().state,
+                );
+            }
+        }
         if attempt.is_some_and(|receipt| self.state.accepts(receipt.generation))
             && matches!(self.state.phase, Phase::Failed | Phase::Stopping)
             && self
@@ -1493,7 +1532,27 @@ impl Controller {
             }
             let generation = receipt.generation;
             let reason = receipt.block_reason;
-            self.shortcut_watch = None;
+            match transcription {
+                TranscriptionState::Completed => self.gui_diagnostics.start_overlay_stage(),
+                TranscriptionState::Empty | TranscriptionState::Failed => {
+                    self.gui_diagnostics.settle_overlay()
+                }
+                _ => {}
+            }
+            // Only the passive identity check survives delivery. The weak pin
+            // cannot keep the input monitor or a writable target alive.
+            if self
+                .shortcut_watch
+                .as_ref()
+                .is_some_and(|watch| watch.lost_focus())
+            {
+                self.gui_diagnostics.overlay_focus_lost = true;
+                self.shortcut_watch = None;
+            } else if transcription == TranscriptionState::Cancelled
+                || self.gui_diagnostics.overlay_started.is_none()
+            {
+                self.shortcut_watch = None;
+            }
             let duration_ms = millis(self.gui_diagnostics.timings.transcription);
             if let Some(failure) = failure {
                 self.gui_traces
@@ -2406,6 +2465,9 @@ impl Controller {
                 }
                 self.recording = Some(recording);
                 self.state.transcribe();
+                if self.current_gui_receipt().is_some() {
+                    self.gui_diagnostics.start_overlay_stage();
+                }
                 if self.recorded_source.is_local() && self.active.is_some() {
                     let generation = self.state.generation();
                     if let Some(active) = self.active.as_mut()
@@ -2814,6 +2876,8 @@ impl Controller {
                 BlockReason::RetryPanelOnly
             });
             self.overlay_origin_pid = Self::foreground_pid();
+            self.gui_diagnostics.start_overlay_stage();
+            self.gui_diagnostics.overlay_focus_lost = false;
             self.gui_diagnostics.timings = StageTimings {
                 capture_first_frame: self.gui_diagnostics.timings.capture_first_frame,
                 ..StageTimings::default()
@@ -3157,6 +3221,7 @@ impl Controller {
         if !gui_pending && !delivery_pending {
             self.detach_gui_delivery();
         }
+        self.shortcut_watch = None;
         self.stop_failure = None;
         self.interrupted_recording = None;
         self.delivery_settle = None;
@@ -3650,6 +3715,9 @@ impl Controller {
             Option<crate::local_audio::Input>,
         ) -> Result<Option<bool>, String>,
     ) {
+        if self.gui_diagnostics.result_expired() {
+            self.shortcut_watch = None;
+        }
         self.poll_failed_retry();
         let mut playback = std::mem::take(&mut self.playback);
         playback.poll(self.gui_failed_recording());
@@ -4058,6 +4126,14 @@ impl Controller {
     }
 
     fn observe_gui_delivery(&mut self, settled: bool) {
+        if settled
+            && self.gui_receipt.as_ref().is_some_and(|receipt| {
+                self.state.accepts(receipt.generation)
+                    && receipt.transcription == TranscriptionState::Completed
+            })
+        {
+            self.gui_diagnostics.settle_overlay();
+        }
         if self.gui_owns_delivery
             && let Some(generation) = self.gui_receipt.as_ref().map(|receipt| receipt.generation)
         {
@@ -4852,6 +4928,10 @@ pub(crate) mod stop_failure_regression {
         );
         for case in [
             "editor",
+            "editor-switch-field",
+            "editor-switch-window",
+            "editor-expire",
+            "editor-next",
             "terminal",
             "terminal-late",
             "terminal-switched",
@@ -4880,7 +4960,7 @@ pub(crate) mod stop_failure_regression {
                 "clipboard-descendant-window-changed" | "clipboard-wechat-window-changed"
             );
             let stable_wechat_window = wechat_window && !late_wechat_field && !window_changed;
-            let editor = case == "editor";
+            let editor = case.starts_with("editor");
             let app = ApplicationTarget {
                 pid: crate::acceptance::tests::preferences().orca_pid,
                 bundle: if descendant || wechat_window {
@@ -4944,7 +5024,7 @@ pub(crate) mod stop_failure_regression {
                 assert!(hint.pins_top_center());
             } else {
                 let hint = match case {
-                    "editor" => TargetHint::Field,
+                    _ if editor => TargetHint::Field,
                     "missing" | "clipboard-window" => TargetHint::Unconfirmed,
                     _ => TargetHint::Located,
                 };
@@ -5104,7 +5184,7 @@ pub(crate) mod stop_failure_regression {
                     }
                     assert_eq!(paste.get(), (1, 1));
                 }
-                "editor" => {
+                _ if editor => {
                     assert_eq!(receipt.state, DeliveryState::Confirmed);
                     assert_eq!(receipt.confirmed_operations, 1);
                     assert_eq!((text.as_str(), posts), ("测", 1));
@@ -5158,6 +5238,57 @@ pub(crate) mod stop_failure_regression {
                             && observation.check == expected_guard.map(|_| DeliveryCheck::PreWrite)
                             && observation.receipt == receipt
                 )), "{case}");
+            }
+            if editor {
+                use crate::status_overlay::{Outcome, RESULT_TIME};
+                let mut view = Visibility::default();
+                assert_eq!(view.observe(snapshot, true), snapshot.stage);
+                let written = c.overlay_snapshot();
+                assert_eq!(
+                    view.observe(written, true),
+                    Some(Stage::Result(Outcome::Written))
+                );
+                assert!(c.shortcut_focus.upgrade().is_none());
+                assert!(!c.delivery.has_pending());
+                match case {
+                    "editor-switch-field" | "editor-switch-window" => {
+                        if case == "editor-switch-field" {
+                            fixture.change_focus();
+                        } else {
+                            fixture.other_window(true);
+                        }
+                        c.observe_shortcut_at(now + interval, || true);
+                        let switched = c.overlay_snapshot();
+                        assert!(switched.focus_guard, "{case}");
+                        assert_eq!(view.observe(switched, true), None);
+                        fixture.show_field(true);
+                        fixture.other_window(false);
+                        c.observe_shortcut_at(now + 2 * interval, || true);
+                        assert!(c.overlay_snapshot().focus_guard);
+                        assert_eq!(view.observe(c.overlay_snapshot(), true), None);
+                        assert_eq!(view.observe(written, true), None);
+                    }
+                    "editor-expire" => {
+                        c.gui_diagnostics.overlay_settled = Some(Instant::now() - RESULT_TIME);
+                        c.poll();
+                        assert!(c.shortcut_watch.is_none());
+                        assert_eq!(view.observe(c.overlay_snapshot(), true), None);
+                        assert_eq!(view.observe(written, true), None);
+                    }
+                    "editor-next" => {
+                        let (next, _) = c
+                            .prepare_start_with(StartProfile::gui(None), false, |_| unreachable!())
+                            .unwrap();
+                        assert!(next > generation && c.shortcut_watch.is_none());
+                        assert_eq!(
+                            view.observe(c.overlay_snapshot(), true),
+                            Some(Stage::Preparing)
+                        );
+                        assert_eq!(view.observe(written, true), Some(Stage::Preparing));
+                    }
+                    _ => {}
+                }
+                assert_eq!(fixture.readback().1, 1);
             }
             println!("shortcut-terminal-hint: {case} passed");
         }
@@ -5294,6 +5425,7 @@ pub(crate) mod stop_failure_regression {
                 Some(Stage::Capture(CaptureStage::Recording))
             );
             assert!(c.state.transcribe());
+            c.gui_diagnostics.start_overlay_stage();
             assert_eq!(c.overlay_snapshot().stage, Some(Stage::Transcribing));
             c.active = Some(ActiveJob {
                 text_receipt: None,
@@ -5686,7 +5818,14 @@ pub(crate) mod stop_failure_regression {
                     }
                     finish(&mut c, &outgoing, generation, "保留结果");
                     assert_eq!(c.transcript, "保留结果");
-                    assert!(watch.upgrade().is_none() && c.overlay_snapshot().stage.is_none());
+                    assert_eq!(watch.upgrade().is_none(), lost);
+                    let result = c.overlay_snapshot();
+                    assert_eq!(result.focus_guard, lost);
+                    assert_eq!(
+                        result.stage,
+                        (!lost).then_some(Stage::Result(crate::status_overlay::Outcome::Copy))
+                    );
+                    assert_eq!(visibility.observe(result, true), result.stage);
                     assert_eq!(c.delivery.receipt().submitted_operations, 0);
                     let (text, posts, _) = fixture.readback();
                     assert_eq!(
@@ -5943,6 +6082,8 @@ pub(crate) mod stop_failure_regression {
             finish(&mut c, &outgoing, preceding, "迟到结果");
             assert_eq!(c.gui_dictation_receipt().unwrap(), pending, "{case}");
             assert_eq!(c.overlay_snapshot().stage, Some(Stage::Transcribing));
+            c.gui_diagnostics.overlay_started = Some(Instant::now() - audio::WAIT);
+            assert_eq!(c.overlay_snapshot().wait.unwrap().text(), "正在识别 · 5 秒");
             assert!(c.transcript.is_empty());
             assert_eq!(receiver.borrow().writes, 0);
 
@@ -5965,7 +6106,15 @@ pub(crate) mod stop_failure_regression {
             }
             finish(&mut c, &outgoing, generation, result);
             assert_eq!(c.state.phase, Phase::Ready, "{case}");
-            assert_eq!(c.overlay_snapshot().stage, None);
+            use crate::status_overlay::Outcome;
+            let expected = match case {
+                "focus-change" | "menu-target-lost" => None,
+                "in-place" | "menu-final" => Some(Stage::Result(Outcome::Written)),
+                "unknown-write" => Some(Stage::Result(Outcome::Unconfirmed)),
+                "user-edit" => Some(Stage::Result(Outcome::Copy)),
+                _ => Some(Stage::Result(Outcome::Empty)),
+            };
+            assert_eq!(c.overlay_snapshot().stage, expected, "{case}");
             let receipt = c.gui_dictation_receipt().unwrap();
             assert_eq!(receipt.delivery.state, state, "{case}");
             assert_eq!(receipt.failure_stage.as_deref(), stage, "{case}");
@@ -5995,6 +6144,11 @@ pub(crate) mod stop_failure_regression {
                 .unwrap();
             finish(&mut c, &outgoing, generation, "重复结果");
             assert_eq!(c.gui_dictation_receipt().unwrap(), receipt, "{case}");
+            assert_eq!(c.overlay_snapshot().stage, expected, "{case}");
+            c.gui_diagnostics.overlay_settled =
+                Some(Instant::now() - crate::status_overlay::RESULT_TIME);
+            c.poll();
+            assert_eq!(c.overlay_snapshot().stage, None, "{case}");
             assert_eq!(&c.transcript, result);
             let receiver = receiver.borrow();
             assert_eq!(receiver.snapshot.text, target_text, "{case}");
