@@ -5,6 +5,34 @@ use crate::{
     delivery::model::Failure,
 };
 
+pub(in crate::app) fn verify_writeback(
+    d: &Delegate,
+    receipt: &voiceport_control::GuiDictationReceipt,
+    progress: Option<voiceport_control::trace::DeliveryProgress>,
+    expected: &str,
+    text: &str,
+) {
+    let panel = d.build_quick_panel();
+    let mut result =
+        Presentation::from_receipt(Phase::Ready, receipt.generation, true, receipt).unwrap();
+    result.progress = progress;
+    panel.present_recovery(d, Some(result), true);
+    let visible = panel.recovery.visible.borrow();
+    let card = visible.as_ref().unwrap();
+    let detail = card.detail.stringValue().to_string();
+    assert!(detail.contains(expected) && !detail.contains(text));
+    assert!(
+        card.next
+            .stringValue()
+            .to_string()
+            .contains("先检查原输入框")
+    );
+    assert_eq!(card.copy.title().to_string(), "复制全文");
+    assert!(card.copy.isEnabled() && !panel.popover.isShown());
+    assert!(card.detail.frame().size.height >= label_height(&card.detail));
+    assert!(card.detail.frame().max().y < card.next.frame().min().y);
+}
+
 pub(super) fn check_layout(card: &Card, result: Presentation) {
     let short = card.view.frame().size.height;
     let guidance = card.next.frame();

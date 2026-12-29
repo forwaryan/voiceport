@@ -203,7 +203,7 @@ impl Card {
         let next_changed = set_label_text(&self.next, result.next);
         let counts = result
             .writeback_recovery
-            .then(|| crate::writeback::writeback_counts(result.progress));
+            .then(|| crate::writeback::writeback_counts(result.delivery, result.progress));
         let detail = [result.reason, counts.as_deref(), result.history_status]
             .into_iter()
             .flatten()

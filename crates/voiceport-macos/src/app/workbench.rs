@@ -562,6 +562,8 @@ impl Workbench {
 #[cfg(debug_assertions)]
 mod fixture;
 #[cfg(debug_assertions)]
+pub(super) use fixture::result_delivery::snapshot;
+#[cfg(debug_assertions)]
 mod preferences_resize;
 
 #[cfg(debug_assertions)]

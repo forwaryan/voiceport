@@ -481,8 +481,9 @@ fn main() {
 
         let mixed = format!("{}🙂{}", "中".repeat(18), "文".repeat(88));
         assert_eq!(mixed.encode_utf16().count(), 108);
-        for (method, submitted, confirmed, expected, counts) in [
+        for (state, method, submitted, confirmed, expected, counts) in [
             (
+                DeliveryState::PartiallySent,
                 "keyboard_final",
                 20,
                 Some(20),
@@ -490,6 +491,7 @@ fn main() {
                 "20 · 已提交但无法确认 0 · 尚未提交 88",
             ),
             (
+                DeliveryState::Uncertain,
                 "keyboard_final",
                 40,
                 Some(20),
@@ -497,6 +499,7 @@ fn main() {
                 "20 · 已提交但无法确认 20 · 尚未提交 68",
             ),
             (
+                DeliveryState::PartiallySent,
                 "terminal",
                 20,
                 None,
@@ -504,6 +507,7 @@ fn main() {
                 "未知 · 已提交但无法确认 20 · 尚未提交 88",
             ),
             (
+                DeliveryState::NotSent,
                 "keyboard_final",
                 0,
                 Some(0),
@@ -511,20 +515,49 @@ fn main() {
                 "0 · 已提交但无法确认 0 · 尚未提交 108",
             ),
             (
+                DeliveryState::PartiallySent,
                 "terminal",
                 20,
                 None,
                 None,
                 "未知 · 已提交但无法确认 20 · 尚未提交 未知",
             ),
+            (
+                DeliveryState::Uncertain,
+                "keyboard_final",
+                20,
+                Some(20),
+                Some(108),
+                "20 · 已提交但无法确认 未知 · 尚未提交 未知",
+            ),
+            (
+                DeliveryState::Uncertain,
+                "terminal",
+                20,
+                None,
+                Some(108),
+                "未知 · 已提交但无法确认 未知（至少 20） · 尚未提交 未知",
+            ),
+            (
+                DeliveryState::Uncertain,
+                "keyboard_final",
+                20,
+                Some(0),
+                Some(108),
+                "0 · 已提交但无法确认 20 · 尚未提交 88",
+            ),
+            (
+                DeliveryState::Uncertain,
+                "keyboard_final",
+                0,
+                Some(0),
+                Some(108),
+                "0 · 已提交但无法确认 未知 · 尚未提交 未知",
+            ),
         ] {
             let stopped = GuiDictationReceipt {
                 delivery: DeliveryReceipt {
-                    state: if submitted == 0 {
-                        DeliveryState::NotSent
-                    } else {
-                        DeliveryState::PartiallySent
-                    },
+                    state,
                     submitted_operations: submitted / 20,
                     confirmed_operations: confirmed.unwrap_or(0) / 20,
                     stopped: true,

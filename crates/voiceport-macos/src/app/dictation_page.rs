@@ -850,8 +850,9 @@ impl Page {
             next_step(attempt)
         };
         match recovery {
-            _ if recovering_writeback => {
-                let counts = crate::writeback::writeback_counts(s.attempt.and_then(|d| d.progress));
+            _ if let Some(shown) = s.attempt.filter(|_| recovering_writeback) => {
+                let counts =
+                    crate::writeback::writeback_counts(shown.receipt.delivery, shown.progress);
                 set_label(
                     &self.guidance,
                     &format!("{counts}\n请先检查原输入框，再按需补写。"),

@@ -65,6 +65,59 @@ pub fn isolated_space_stop_regression(mtm: MainThreadMarker) {
     space_stop::isolated_regression(mtm);
 }
 
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn isolated_writeback_regression(
+    mtm: MainThreadMarker,
+    observation: voiceport_control::trace::DeliveryObservation,
+    text: &str,
+) {
+    use voiceport_control::{GuiDictationReceipt, TranscriptionState};
+    let app = NSApplication::sharedApplication(mtm);
+    let policy = app.activationPolicy();
+    if policy != NSApplicationActivationPolicy::Prohibited {
+        app.setActivationPolicy(NSApplicationActivationPolicy::Prohibited);
+    }
+    assert!(!app.isActive() && app.keyWindow().is_none());
+    let d = Delegate::new(mtm);
+    let window = d.prepare_workbench(Some(workbench::Page::Result));
+    let page = d.ivars().dictation_result.get().unwrap();
+    let receipt = GuiDictationReceipt {
+        session: 1,
+        generation: 1,
+        automatic: true,
+        transcription: TranscriptionState::Completed,
+        delivery: observation.receipt,
+        method: Some("terminal".into()),
+        failure_stage: Some("orcaDraft".into()),
+        block_reason: None,
+    };
+    let result = dictation_page::ResultDetails {
+        receipt: &receipt,
+        progress: observation.progress,
+        diagnostics: None,
+        source: None,
+        target: None,
+    };
+    let expected = "已确认 未知 · 已提交但无法确认 未知 · 尚未提交 未知（UTF-16 单元）";
+    page.refresh(dictation_page::Snapshot {
+        original: text,
+        ..workbench::snapshot(result, None)
+    });
+    let guidance = page.guidance.stringValue().to_string();
+    assert!(guidance.contains(expected) && !guidance.contains(text));
+    assert_eq!(page.copy.title().to_string(), "复制全文");
+    assert_eq!(page.copy(|body| body == text), Some((1, text.to_owned())));
+    assert_eq!(page.guidance.stringValue().to_string(), guidance);
+    quick_panel::verify_writeback(&d, &receipt, observation.progress, expected, text);
+    assert!(!window.isVisible() && !app.isActive());
+    window.close();
+    if app.activationPolicy() != policy {
+        app.setActivationPolicy(policy);
+    }
+    println!("guarded draft lost-reply: both offscreen prompts retained unknown counts");
+}
+
 #[doc(hidden)]
 pub fn isolated_shortcut_regression(mtm: MainThreadMarker) {
     hotkey_start::isolated_event_regression(mtm);

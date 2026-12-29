@@ -159,7 +159,7 @@ fn finish_text(delivery: &mut Delivery, text: &str) {
 }
 
 impl Fixture {
-    pub(crate) fn verify_guarded_draft() {
+    pub(crate) fn verify_guarded_draft(check_display: impl Fn(voiceport_control::trace::DeliveryObservation, &str)) {
         for case in [
             "before-poll",
             "after-poll",
@@ -248,6 +248,19 @@ impl Fixture {
                 } else {
                     assert!(calls.is_empty(), "{mode} {calls:?}");
                     assert!(!endpoint.root().join("body").exists());
+                }
+                let observation = delivery.trace_observation();
+                if mode == "refused" {
+                    let counts = crate::writeback::writeback_counts(observation.receipt, observation.progress);
+                    assert!(counts.contains("已提交但无法确认 0 · 尚未提交 55"));
+                }
+                if mode == "lost-reply" {
+                    assert_eq!(SAMPLE.encode_utf16().count(), 55);
+                    assert_eq!(observation.check, Some(DeliveryCheck::Submission));
+                    assert_eq!(observation.progress.unwrap().submitted_utf16, 0);
+                    check_display(observation, SAMPLE);
+                    let counts = crate::writeback::writeback_counts(observation.receipt, observation.progress);
+                    assert_eq!(counts, "已确认 未知 · 已提交但无法确认 未知 · 尚未提交 未知（UTF-16 单元）");
                 }
                 println!(
                     "guarded draft {mode} menu={menu}: {expected:?}, writes={}, quartz={}",
