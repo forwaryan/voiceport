@@ -94,7 +94,7 @@ impl Panel {
         self.window.isKeyWindow() && self.origin.isActive() && !Delivery::secure_input()
     }
 
-    fn refresh(&self, c: &mut Controller) {
+    fn refresh(&self, c: &Controller) {
         let mut picker = self.picker.borrow_mut();
         if !picker.refresh(c, &self.search.stringValue().to_string()) {
             return;

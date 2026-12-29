@@ -33,6 +33,10 @@ fn contains(text: &str, query: &NSString) -> bool {
 
 impl HistorySearch {
     pub(crate) fn new(c: &Controller, query: &str) -> Self {
+        Self::for_entries(c, query, &c.recent_dictations.entries)
+    }
+
+    fn for_entries(c: &Controller, query: &str, entries: &VecDeque<Entry>) -> Self {
         let (sender, receiver) = mpsc::channel();
         let mut search = Self {
             query: query.trim().to_owned(),
@@ -45,7 +49,7 @@ impl HistorySearch {
         let history = &c.recent_dictations;
         let mut matches = Matches::new();
         let mut persisted = false;
-        for entry in &history.entries {
+        for entry in entries {
             if let Some(text) = &entry.text {
                 if contains(text, &query) {
                     matches.insert(entry.metadata.id.clone());
@@ -104,29 +108,68 @@ impl HistorySearch {
 }
 
 impl Controller {
-    pub(crate) fn refresh_picker_index(&mut self) -> io::Result<()> {
-        let history = &mut self.recent_dictations;
+    pub(crate) fn picker_index(&self) -> io::Result<PickerIndex> {
+        let history = &self.recent_dictations;
         let Some(store) = &history.store else {
-            return Ok(());
+            return Ok(PickerIndex {
+                entries: history.entries.clone(),
+            });
         };
         let mut index = store.picker_index()?;
         if index.clear_id.is_none() && history.entries.iter().any(|entry| entry.clear_id.is_some())
         {
             return Err(io::ErrorKind::NotFound.into());
         }
-        index.legacy_pending = history.legacy_pending;
-        history.merge_index(index);
-        Ok(())
+        // Keep the live controller's visible result and repaste evidence intact.
+        let mut entries = history
+            .entries
+            .iter()
+            .filter(|entry| {
+                entry.clear_id.is_none()
+                    || entry.awaiting_delivery
+                    || entry.pending_save.is_some()
+                    || entry.generation.is_some()
+            })
+            .cloned()
+            .collect();
+        merge_entries(&mut entries, &history.removed, &mut index);
+        Ok(PickerIndex { entries })
+    }
+}
+
+pub(crate) struct PickerIndex {
+    entries: VecDeque<Entry>,
+}
+
+impl PickerIndex {
+    pub(crate) fn search(&self, c: &Controller, query: &str) -> HistorySearch {
+        HistorySearch::for_entries(c, query, &self.entries)
+    }
+
+    pub(crate) fn text_for_copy(&self, c: &Controller, id: &str) -> Option<(Option<u64>, String)> {
+        let entry = self.entries.iter().find(|entry| entry.metadata.id == id)?;
+        let text = match &entry.text {
+            Some(text) => text.clone(),
+            None => c.recent_dictations.store.as_ref()?.text(id).ok()?,
+        };
+        if let Some(store) = &c.recent_dictations.store {
+            let epoch = entry.clear_id.as_ref()?;
+            if !store.has_saved_body(id, epoch).ok()? {
+                return None;
+            }
+        }
+        Some((entry.generation, text))
     }
 
     pub(crate) fn readable_history_rows(
         &self,
+        c: &Controller,
         matches: Option<&Matches>,
     ) -> io::Result<Vec<(String, String)>> {
-        let history = &self.recent_dictations;
+        let history = &c.recent_dictations;
         let mut rows = Vec::new();
         let mut reader = None;
-        for entry in &history.entries {
+        for entry in &self.entries {
             let id = &entry.metadata.id;
             if !entry.metadata.text_available || matches.is_some_and(|ids| !ids.contains(id)) {
                 continue;
@@ -149,7 +192,9 @@ impl Controller {
         }
         Ok(rows)
     }
+}
 
+impl Controller {
     pub(crate) fn has_readable_history(&self) -> bool {
         self.recent_dictations
             .entries
