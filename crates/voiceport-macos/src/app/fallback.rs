@@ -1,5 +1,6 @@
 use super::*;
 use crate::{
+    controller::failed_retry::{INITIAL_RETENTION, RETRY_RETENTION},
     fallback::{Edit, Policy, Status},
     local_models,
     model_library::ALL_MODELS,
@@ -211,22 +212,50 @@ impl Panel {
     }
 }
 
+fn retention_text() -> String {
+    format!(
+        "失败录音本机暂存 {} 分钟。仅完整录音且无预览、无写入时，首次保留起 {} 分钟，不续期。",
+        INITIAL_RETENTION.as_secs() / 60,
+        RETRY_RETENTION.as_secs() / 60
+    )
+}
+
+const DESTINATION_TEXT: &str =
+    "备用模型只影响排序。每次手选来源并确认音频去向，服务或插件可能转发音频。";
+
 impl Delegate {
     pub(super) fn build_fallback_panel(&self, section: &NSView) {
         let width = section.bounds().size.width;
-        let label = self.label(section, "备用模型 · 手动", rect(16., 86., 125., 22.), 14.);
+        let label = self.label(
+            section,
+            "失败重试 · 备用模型",
+            rect(16., 91., 130., 22.),
+            14.,
+        );
         label.setAccessibilityElement(true);
-        let summary = self.caption(section, "正在读取…", rect(144., 85., width - 160., 22.));
+        let summary = self.caption(section, "正在读取…", rect(150., 91., width - 166., 22.));
         summary.setAccessibilityElement(true);
         summary.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
         summary.setAccessibilityIdentifier(Some(ns_string!("voiceport.settings.fallback.summary")));
-        let info = self.caption(
-            section,
-            "按全局设置预览。手动重试时，按本轮语言优先列出可用的本机备用模型。",
-            rect(16., 60., width - 32., 22.),
-        );
-        info.setAccessibilityElement(true);
-        info.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
+        let retention = retention_text();
+        for (y, text, id) in [
+            (
+                71.,
+                retention.as_str(),
+                ns_string!("voiceport.settings.fallback.retention"),
+            ),
+            (
+                51.,
+                DESTINATION_TEXT,
+                ns_string!("voiceport.settings.fallback.destination"),
+            ),
+        ] {
+            let info = self.caption(section, text, rect(16., y, width - 32., 19.));
+            info.setAccessibilityElement(true);
+            info.setAccessibilityIdentifier(Some(id));
+            info.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
+            info.setToolTip(Some(&NSString::from_str(text)));
+        }
         let popup = self.popup(
             section,
             &[],
@@ -333,6 +362,17 @@ impl Delegate {
         });
         self.refresh();
     }
+}
+
+#[test]
+fn retry_settings_explain_the_two_deadlines_and_manual_confirmation() {
+    assert_eq!(
+        retention_text(),
+        "失败录音本机暂存 1 分钟。仅完整录音且无预览、无写入时，首次保留起 5 分钟，不续期。"
+    );
+    assert!(DESTINATION_TEXT.contains("备用模型只影响排序"));
+    assert!(DESTINATION_TEXT.contains("每次手选来源并确认音频去向"));
+    assert!(DESTINATION_TEXT.contains("可能转发音频"));
 }
 
 #[cfg(all(test, debug_assertions, target_arch = "aarch64"))]

@@ -5,6 +5,9 @@ use std::sync::Weak;
 #[path = "failed_retry/diff.rs"]
 pub(crate) mod diff;
 
+pub(crate) const INITIAL_RETENTION: Duration = Duration::from_secs(60);
+pub(crate) const RETRY_RETENTION: Duration = Duration::from_secs(300);
+
 #[derive(Clone)]
 pub(crate) struct Deadline {
     until: Instant,
@@ -40,7 +43,7 @@ impl Retention {
     pub(super) fn new() -> Self {
         Self {
             deadline: Deadline {
-                until: Instant::now() + Duration::from_secs(60),
+                until: Instant::now() + INITIAL_RETENTION,
                 #[cfg(test)]
                 test_now: None,
             },
@@ -270,7 +273,7 @@ impl Controller {
         }
         if !window.kept {
             window.kept = true;
-            window.deadline.until = now + Duration::from_secs(300);
+            window.deadline.until = now + RETRY_RETENTION;
         }
         self.playback.stop();
         let preferred = self.fallback.candidates(
