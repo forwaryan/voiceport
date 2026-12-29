@@ -829,6 +829,9 @@ fn stage_label(entry: &Entry) -> String {
         };
         return format!("听写 · 转写{phase}");
     }
+    if entry.failed && entry.stage == "delivery" && entry.copied.is_some() {
+        return format!("{kind} · {stage} · 已复制");
+    }
     format!("{kind} · {stage}")
 }
 
@@ -1539,6 +1542,7 @@ pub(in crate::app) fn isolated_regression(mtm: MainThreadMarker) {
         reason: failed.then_some("first_frame"),
         target: None,
         transcription_failure: None,
+        copied: None,
     };
     let (a, b, c, d) = (
         entry(1, 300, false),
@@ -1769,6 +1773,7 @@ mod tests {
             reason: failed.then_some("network"),
             target: None,
             transcription_failure: None,
+            copied: None,
         }
     }
 
@@ -1793,6 +1798,39 @@ mod tests {
         });
         assert_eq!(stage_label(&row), "听写 · 转写响应");
         assert_eq!(result_label(&row), "认证或权限失败 · HTTP 403");
+    }
+
+    #[test]
+    fn copied_delivery_errors_remain_visible_in_the_errors_filter() {
+        let mut rows = Vec::new();
+        for (outcome, reason) in [
+            ("partially_sent", "user_input"),
+            ("uncertain", "readback"),
+            ("stopped", "focus_element_changed"),
+        ] {
+            let mut row = sample_entry(
+                "dictation",
+                "dictation",
+                "delivery",
+                outcome,
+                true,
+                Some(reason),
+            );
+            row.copied = Some(voiceport_control::trace::CopyKind::Final);
+            assert_eq!(stage_label(&row), "听写 · 投递 · 已复制");
+            assert!(result_label(&row).contains(reason_label(reason)));
+            rows.push(row);
+        }
+        rows.push(sample_entry(
+            "dictation",
+            "dictation",
+            "copied",
+            "completed",
+            false,
+            Some("final"),
+        ));
+        assert_eq!(select_rows(&rows, false).0.len(), 4);
+        assert_eq!(select_rows(&rows, true).0, rows[..3]);
     }
 
     #[test]
@@ -1848,6 +1886,7 @@ mod tests {
             reason,
             target: None,
             transcription_failure: None,
+            copied: None,
         }
     }
 

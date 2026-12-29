@@ -15,7 +15,7 @@ fn scope() -> (tempfile::TempDir, std::path::PathBuf) {
 }
 
 #[test]
-fn dictation_history_keeps_latest_stage_and_fixed_reason() {
+fn dictation_history_keeps_settled_delivery_failure_after_copy() {
     let (dir, socket) = scope();
     let journal = crate::trace::Journal::for_socket_in(&socket, &dir.path().join("diagnostics"));
     let trace = Trace::new(1, Some(journal.clone()));
@@ -61,11 +61,111 @@ fn dictation_history_keeps_latest_stage_and_fixed_reason() {
     assert_eq!(entry.trace_id, trace.id());
     assert_eq!(entry.kind, "dictation");
     assert!(entry.started_unix_ms.is_some());
-    assert_eq!(entry.stage, "copied");
-    assert_eq!(entry.outcome, "completed");
-    assert_eq!(entry.reason, Some("final"));
+    assert_eq!(entry.stage, "delivery");
+    assert_eq!(entry.outcome, "uncertain");
+    assert_eq!(entry.reason, Some("readback"));
     assert_eq!(entry.target, Some("web_editor"));
-    assert!(!entry.failed);
+    assert!(entry.failed);
+    assert_eq!(entry.copied, Some(CopyKind::Final));
+    let events = journal.query(trace.id()).unwrap().events;
+    assert!(matches!(
+        events[5].evidence,
+        Evidence::Operation(Event::Delivery {
+            observation: DeliveryObservation {
+                receipt: DeliveryReceipt {
+                    submitted_operations: 2,
+                    confirmed_operations: 1,
+                    ..
+                },
+                ..
+            },
+            settled: true,
+            ..
+        })
+    ));
+    assert!(matches!(
+        events[6].evidence,
+        Evidence::Operation(Event::Copied {
+            kind: CopyKind::Final,
+            outcome: Outcome::Completed
+        })
+    ));
+}
+
+#[test]
+fn copied_delivery_summary_tracks_the_current_generation() {
+    for (state, submitted, confirmed, stopped, outcome, failed) in [
+        (
+            DeliveryState::PartiallySent,
+            1,
+            1,
+            true,
+            "partially_sent",
+            true,
+        ),
+        (DeliveryState::NotSent, 0, 0, true, "stopped", true),
+        (DeliveryState::Confirmed, 1, 1, false, "completed", false),
+        (DeliveryState::Submitted, 1, 0, false, "completed", false),
+        (DeliveryState::NotSent, 0, 0, false, "completed", false),
+    ] {
+        let (dir, socket) = scope();
+        let journal =
+            crate::trace::Journal::for_socket_in(&socket, &dir.path().join("diagnostics"));
+        let trace = Trace::new(1, Some(journal.clone()));
+        trace.trigger(Origin::Shortcut, true);
+        trace.record(Event::Delivery {
+            observation: DeliveryObservation {
+                receipt: DeliveryReceipt {
+                    state,
+                    submitted_operations: submitted,
+                    confirmed_operations: confirmed,
+                    stopped,
+                },
+                method: Some(DeliveryMethod::KeyboardFinal),
+                route: None,
+                progress: None,
+                guard: failed.then_some(DeliveryGuard::FocusElementChanged),
+                check: None,
+            },
+            settled: true,
+            duration_ms: None,
+        });
+        let copy = Event::Copied {
+            kind: CopyKind::Final,
+            outcome: Outcome::Completed,
+        };
+        trace.record(copy);
+        let rows = dictation(&journal.records().unwrap());
+        let entry = &rows[0];
+        assert_eq!(entry.failed, failed);
+        assert_eq!(entry.stage, if failed { "delivery" } else { "copied" });
+        assert_eq!(entry.outcome, outcome);
+        assert_eq!(
+            entry.reason,
+            Some(if failed {
+                "focus_element_changed"
+            } else {
+                "final"
+            })
+        );
+        assert_eq!(entry.copied, Some(CopyKind::Final));
+
+        let retry = trace.continuing(2);
+        retry.record(Event::RetryRequested { incomplete: false });
+        retry.record(Event::ResultReady {
+            kind: ResultKind::Retry,
+        });
+        trace.record(copy);
+        let rows = dictation(&journal.records().unwrap());
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].stage, "result_ready");
+        assert_eq!(rows[0].copied, None);
+        assert_eq!(rows[0].reason, None);
+        assert_eq!(rows[0].started_unix_ms, entry.started_unix_ms);
+        assert!(!rows[0].failed);
+        retry.record(copy);
+        assert_eq!(dictation(&journal.records().unwrap())[0].stage, "copied");
+    }
 }
 
 #[test]

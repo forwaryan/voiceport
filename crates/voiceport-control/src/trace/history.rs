@@ -28,6 +28,7 @@ pub struct Entry {
     pub reason: Option<&'static str>,
     pub target: Option<&'static str>,
     pub transcription_failure: Option<TranscriptionFailure>,
+    pub copied: Option<CopyKind>,
 }
 
 impl Entry {
@@ -44,12 +45,13 @@ impl Entry {
             reason: None,
             target: None,
             transcription_failure: None,
+            copied: None,
         }
     }
 }
 
 pub fn dictation(records: &[Record]) -> Vec<Entry> {
-    let mut entries: Vec<(usize, Entry)> = Vec::new();
+    let mut entries: Vec<(usize, u64, Entry)> = Vec::new();
     let mut index: HashMap<TraceId, usize> = HashMap::new();
     for (position, record) in records.iter().enumerate() {
         if matches!(
@@ -63,12 +65,23 @@ pub fn dictation(records: &[Record]) -> Vec<Entry> {
         let slot = *index.entry(record.attempt).or_insert_with(|| {
             entries.push((
                 position,
+                record.generation,
                 Entry::new(record.attempt, "dictation", "dictation"),
             ));
             entries.len() - 1
         });
-        entries[slot].0 = position;
-        let entry = &mut entries[slot].1;
+        let (latest, generation, entry) = &mut entries[slot];
+        // A result can still be copied after a newer retry has started.
+        if record.generation < *generation {
+            continue;
+        }
+        if record.generation > *generation {
+            *generation = record.generation;
+            let started = entry.started_unix_ms;
+            *entry = Entry::new(record.attempt, "dictation", "dictation");
+            entry.started_unix_ms = started;
+        }
+        *latest = position;
         entry.elapsed_ms = entry.elapsed_ms.max(record.elapsed_ms);
         match record.evidence {
             Evidence::Operation(event) => apply_dictation_event(entry, event),
@@ -99,7 +112,7 @@ pub fn dictation(records: &[Record]) -> Vec<Entry> {
         entry.failed |= entry.transcription_failure.is_some();
     }
     entries.sort_by_key(|entry| std::cmp::Reverse(entry.0));
-    entries.into_iter().map(|(_, entry)| entry).collect()
+    entries.into_iter().map(|(_, _, entry)| entry).collect()
 }
 
 fn apply_dictation_event(entry: &mut Entry, event: Event) {
@@ -208,6 +221,12 @@ fn apply_dictation_event(entry: &mut Entry, event: Event) {
             }
         }
         Event::Copied { kind, outcome } => {
+            if outcome == Outcome::Completed {
+                entry.copied = Some(kind);
+                if entry.failed && entry.stage == "delivery" {
+                    return;
+                }
+            }
             entry.stage = "copied";
             entry.outcome = outcome_name(outcome);
             entry.failed = outcome == Outcome::Failed;
