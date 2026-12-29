@@ -5,13 +5,13 @@ use std::{
     io::{self, Write},
     path::Path,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicBool, Ordering},
     },
 };
 use voiceport_control::trace::{
-    CaptureEvent, CaptureRecord, Journal as TraceJournal, SystemError, SystemErrorDomain,
-    Trace as OperationTrace, TraceId,
+    CaptureEvent, CaptureProgress, CaptureRecord, CaptureSelection, Event, Journal as TraceJournal,
+    SystemError, SystemErrorDomain, Trace as OperationTrace, TraceId,
 };
 pub(crate) use voiceport_control::trace::{
     CaptureFailure as Outcome, CaptureStage as Stage, Origin,
@@ -46,9 +46,7 @@ fn message(stage: Stage, outcome: Outcome) -> &'static str {
     match (stage, outcome) {
         (Stage::Permission, _) => "请在系统设置中允许 VoicePort 使用麦克风。",
         (Stage::Opening, Outcome::Timeout) => "打开麦克风超时，本轮未开始录音。",
-        (Stage::InputNode, Outcome::Timeout) => {
-            "打开麦克风超时：系统尚未返回输入节点，本轮未开始录音。"
-        }
+        (Stage::InputNode, Outcome::Timeout) => "等待输入节点超时，本轮未开始录音。",
         (Stage::Starting, Outcome::Timeout) => "启动录音超时，本轮未开始录音。",
         (Stage::FirstFrame, _) => "未收到首个有效音频帧，本轮音频未提交转写。",
         (Stage::CheckingInput, Outcome::Timeout) => "检查录音输入超时，本轮音频未提交转写。",
@@ -65,8 +63,10 @@ struct Progress {
     held: bool,
     fault: Option<Fault>,
     fault_logged: bool,
+    worker_failure: Option<Fault>,
+    released_ms: Option<u64>,
+    startup: Option<CaptureProgress>,
     returned: Option<(Stage, Option<SystemError>)>,
-    worker_failure: Option<Stage>,
 }
 
 struct Attempt {
@@ -74,6 +74,7 @@ struct Attempt {
     origin: Origin,
     journal: Option<Arc<Journal>>,
     progress: Mutex<Progress>,
+    first_frame: OnceLock<u64>,
 }
 
 #[derive(Clone)]
@@ -89,6 +90,8 @@ pub(crate) struct Snapshot {
     write_failed: bool,
     elapsed_ms: u64,
     pub fault: Option<Fault>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub startup: Option<CaptureProgress>,
 }
 
 pub(crate) struct Journal {
@@ -171,6 +174,44 @@ pub(super) fn enter(stage: Stage) -> Scope {
     })
 }
 
+/// Each new candidate or reopen invalidates the previous node and engine evidence.
+pub(super) fn selected(selection: CaptureSelection) {
+    CURRENT.with_borrow(|current| {
+        if let Some(trace) = current {
+            let mut p = trace.0.progress.lock().unwrap();
+            if p.held && p.fault.is_none() && matches!(p.stage, Stage::Opening | Stage::Starting) {
+                p.startup = Some(CaptureProgress {
+                    selection,
+                    selected_ms: trace.elapsed_ms(),
+                    node_ready_ms: None,
+                    engine_ready_ms: None,
+                    attached_ms: None,
+                    first_frame_ms: None,
+                });
+            }
+        }
+    });
+}
+
+pub(super) fn checkpoint(set: impl FnOnce(&mut CaptureProgress, u64)) {
+    CURRENT.with_borrow(|current| {
+        if let Some(trace) = current {
+            let mut p = trace.0.progress.lock().unwrap();
+            if p.held
+                && p.fault.is_none()
+                && matches!(p.stage, Stage::Opening | Stage::Starting | Stage::InputNode)
+                && let Some(startup) = &mut p.startup
+            {
+                set(startup, trace.elapsed_ms());
+            }
+        }
+    });
+}
+
+pub(super) fn current() -> Option<Trace> {
+    CURRENT.with_borrow(Clone::clone)
+}
+
 pub(super) fn clear_system_error() {
     CURRENT.with_borrow(|trace| {
         if let Some(trace) = trace {
@@ -211,13 +252,16 @@ impl Trace {
             operation,
             origin,
             journal,
+            first_frame: OnceLock::new(),
             progress: Mutex::new(Progress {
                 stage: Stage::Permission,
                 held: false,
                 fault: None,
                 fault_logged: false,
-                returned: None,
                 worker_failure: None,
+                released_ms: None,
+                startup: None,
+                returned: None,
             }),
         }))
     }
@@ -242,6 +286,12 @@ impl Trace {
         CURRENT.with_borrow_mut(|slot| *slot = Some(self.clone()));
     }
 
+    /// Called by the tap only after the sink accepted a nonempty frame.
+    /// Never acquire the progress lock or write the journal on the audio thread.
+    pub(super) fn first_frame(&self) {
+        self.0.first_frame.get_or_init(|| self.elapsed_ms());
+    }
+
     pub(super) fn reserve(&self) {
         self.0.progress.lock().unwrap().held = true;
     }
@@ -258,22 +308,51 @@ impl Trace {
             .journal
             .as_ref()
             .map(|journal| journal.order.lock().unwrap());
-        let snapshot = {
+        let (snapshot, fault_logged, completed) = {
             let mut p = self.0.progress.lock().unwrap();
+            self.freeze_startup(&mut p);
             p.held = false;
             occupied.store(false, Ordering::Release);
-            p.fault_logged
-                .then(|| self.snapshot_at(&p, Some(Stage::Released)))
+            let snapshot = self.snapshot_at(&p, Some(Stage::Released));
+            p.released_ms = Some(snapshot.elapsed_ms);
+            (
+                snapshot,
+                p.fault_logged,
+                p.worker_failure.is_none() && p.fault.is_none(),
+            )
         };
         published();
-        if let Some(snapshot) = snapshot {
-            self.log(CaptureEvent::Released, snapshot);
+        if fault_logged {
+            self.log(CaptureEvent::Released, &snapshot);
+        } else if completed && snapshot.startup.is_some_and(|s| s.attached_ms.is_some()) {
+            self.log_startup(snapshot.startup);
         }
     }
 
-    pub(super) fn worker_failed(&self) {
+    pub(super) fn worker_failed(&self, stage: Option<Stage>, outcome: Outcome) {
+        // The controller may still cancel before accepting the reply. Keep the
+        // observation private until it decides the outcome for this generation.
         let mut p = self.0.progress.lock().unwrap();
-        p.worker_failure = Some(p.stage);
+        if p.held && p.fault.is_none() {
+            p.worker_failure = Some(self.observe_fault(&p, stage, outcome));
+        }
+    }
+
+    fn observe_fault(&self, p: &Progress, stage: Option<Stage>, outcome: Outcome) -> Fault {
+        // A timeout cannot inherit a code from an earlier rejected call.
+        let returned = p.returned.filter(|_| outcome == Outcome::Failed);
+        let stage = stage
+            .or_else(|| returned.map(|(stage, _)| stage))
+            .unwrap_or(p.stage);
+        Fault {
+            stage,
+            outcome,
+            elapsed_ms: self.elapsed_ms(),
+            message: message(stage, outcome),
+            system_error: returned
+                .filter(|(at, _)| *at == stage)
+                .and_then(|(_, error)| error),
+        }
     }
 
     pub(crate) fn failure(&self, stage: Option<Stage>, outcome: Outcome) -> Fault {
@@ -282,38 +361,45 @@ impl Trace {
             .journal
             .as_ref()
             .map(|journal| journal.order.lock().unwrap());
-        let snapshot = {
+        let (fault, mut snapshot, released_ms) = {
             let mut p = self.0.progress.lock().unwrap();
             if let Some(fault) = p.fault {
                 return fault;
             }
-            // A timeout only describes the call still in flight. A code from
-            // an earlier returned/retried call is not an explanation for it.
-            let returned = p.returned.filter(|_| outcome == Outcome::Failed);
-            let stage = stage
-                .or_else(|| returned.map(|(stage, _)| stage))
-                .or_else(|| p.worker_failure)
-                .unwrap_or(p.stage);
-            p.fault = Some(Fault {
-                stage,
-                outcome,
-                elapsed_ms: self.elapsed_ms(),
-                message: message(stage, outcome),
-                system_error: returned
-                    .filter(|(at, _)| *at == stage)
-                    .and_then(|(_, error)| error),
-            });
-            self.snapshot_at(&p, Some(stage))
+            let observed = p.worker_failure.take();
+            let fault = observed.unwrap_or_else(|| self.observe_fault(&p, stage, outcome));
+            self.freeze_startup(&mut p);
+            p.fault = Some(fault);
+            let mut snapshot = self.snapshot_at(&p, Some(fault.stage));
+            let released_ms = observed.and(p.released_ms);
+            if released_ms.is_some() {
+                // The original worker observed the fault while it held this lane.
+                snapshot.lane_held = true;
+            }
+            (fault, snapshot, released_ms)
         };
-        let fault = snapshot.fault.unwrap();
-        if self.log(CaptureEvent::Failure, snapshot) {
+        if self.log(CaptureEvent::Failure, &snapshot) {
             self.0.progress.lock().unwrap().fault_logged = true;
+            if let Some(elapsed_ms) = released_ms {
+                snapshot.stage = Stage::Released;
+                snapshot.lane_held = false;
+                snapshot.elapsed_ms = elapsed_ms;
+                self.log(CaptureEvent::Released, &snapshot);
+            }
         }
         fault
     }
 
     pub(crate) fn snapshot(&self) -> Snapshot {
         self.snapshot_at(&self.0.progress.lock().unwrap(), None)
+    }
+
+    fn freeze_startup(&self, p: &mut Progress) {
+        if p.fault.is_none()
+            && let Some(startup) = &mut p.startup
+        {
+            startup.first_frame_ms = self.0.first_frame.get().copied();
+        }
     }
 
     fn snapshot_at(&self, p: &Progress, stage: Option<Stage>) -> Snapshot {
@@ -330,10 +416,22 @@ impl Trace {
             write_failed: self.0.operation.write_failed(),
             elapsed_ms: self.elapsed_ms(),
             fault: p.fault,
+            startup: p.startup.map(|mut startup| {
+                if p.held && p.fault.is_none() {
+                    startup.first_frame_ms = self.0.first_frame.get().copied();
+                }
+                startup
+            }),
         }
     }
 
-    fn log(&self, event: CaptureEvent, capture: Snapshot) -> bool {
+    fn log_startup(&self, startup: Option<CaptureProgress>) {
+        if let Some(progress) = startup {
+            self.0.operation.record(Event::CaptureProgress { progress });
+        }
+    }
+
+    fn log(&self, event: CaptureEvent, capture: &Snapshot) -> bool {
         if self.0.journal.is_none() {
             return false;
         }
@@ -355,6 +453,7 @@ impl Trace {
                 lane_held: capture.lane_held,
                 outcome: fault.outcome,
                 system_error: if failure { fault.system_error } else { None },
+                startup: if failure { capture.startup } else { None },
             },
         );
         if !written {

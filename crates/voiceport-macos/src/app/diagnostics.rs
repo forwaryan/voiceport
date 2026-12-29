@@ -1296,6 +1296,7 @@ pub(in crate::app) fn fixture_verify(owner: &Delegate, socket: &std::path::Path)
                     stage: trace::CaptureStage::FirstFrame,
                     lane_held: true,
                     outcome: trace::CaptureFailure::Timeout,
+                    startup: None,
                     system_error: None,
                 },
             );

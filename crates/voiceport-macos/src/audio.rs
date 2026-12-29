@@ -913,6 +913,7 @@ impl Sink {
         initial_recording: bool,
     ) -> Result<(), OpenError> {
         let sink = self.clone();
+        let startup = initial_recording.then(capture_trace::current).flatten();
         let bridge = bridge.map(Mutex::new);
         input.attach_consumer(
             route,
@@ -925,6 +926,11 @@ impl Sink {
                     sink.consume_replacement(bridge, buffer, publish);
                 } else {
                     sink.consume_pcm(buffer, true, publish);
+                }
+                if let Some(trace) = &startup
+                    && sink.first_frame.load(Ordering::Acquire) != InitialFrames::WAITING
+                {
+                    trace.first_frame();
                 }
             },
         )

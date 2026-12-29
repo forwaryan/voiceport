@@ -18,6 +18,7 @@ use objc2_avf_audio::{
     AVAudioPCMBuffer, AVAudioTime,
 };
 use objc2_core_audio::*;
+use voiceport_control::trace::CaptureSelection;
 #[cfg(debug_assertions)]
 #[path = "audio_device_fixture.rs"]
 pub(crate) mod fixture;
@@ -1049,6 +1050,14 @@ impl<T> PreparedInput<T> {
                                 )
                             },
                             || {
+                                let selection = if route.fallback.is_some() {
+                                    CaptureSelection::Fallback
+                                } else if route.follows_default {
+                                    CaptureSelection::Default
+                                } else {
+                                    CaptureSelection::Preferred
+                                };
+                                capture_trace::selected(selection);
                                 OpenInput::open_checked(
                                     inventory,
                                     &route.device,
@@ -1158,6 +1167,12 @@ impl OpenInput {
             let (route, (mut input, prepared), watch) =
                 open_route(inventory, preferred, recovered, check, |device, watch| {
                     let attempt = || {
+                        let selection = match (watch, preferred) {
+                            (None, _) => CaptureSelection::Preferred,
+                            (Some(_), Some(uid)) if uid != device.uid => CaptureSelection::Fallback,
+                            _ => CaptureSelection::Default,
+                        };
+                        capture_trace::selected(selection);
                         Self::open_checked(inventory, device, watch, check, &can_reopen, &prepare)
                     };
                     budget.reopen(
@@ -1233,6 +1248,7 @@ impl OpenInput {
             let _input_node = capture_trace::enter(Stage::InputNode);
             let node = unsafe { engine.inputNode() };
             check()?;
+            capture_trace::checkpoint(|startup, ms| startup.node_ready_ms = Some(ms));
             node
         };
         check()?;
@@ -1351,6 +1367,7 @@ impl OpenInput {
                 "无法确认所选麦克风已使用预期格式打开。".into(),
             ));
         }
+        capture_trace::checkpoint(|startup, ms| startup.engine_ready_ms = Some(ms));
         Ok(())
     }
 
@@ -1463,6 +1480,9 @@ impl OpenInput {
                 }
             }
         }));
+        if initial_recording {
+            capture_trace::checkpoint(|startup, ms| startup.attached_ms = Some(ms));
+        }
         on_attached();
         #[cfg(debug_assertions)]
         if let InputEngine::Synthetic(input) = &self.native {
