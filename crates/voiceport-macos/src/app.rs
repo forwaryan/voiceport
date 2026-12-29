@@ -52,6 +52,7 @@ mod picker;
 mod preferences;
 mod quick_panel;
 mod recent_dictations;
+mod recent_hotkey;
 mod recording_ready_cue;
 mod selection;
 mod shortcut_editor;

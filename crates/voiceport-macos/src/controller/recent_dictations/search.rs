@@ -104,6 +104,23 @@ impl HistorySearch {
 }
 
 impl Controller {
+    pub(crate) fn readable_history_ids(
+        &self,
+        limit: usize,
+        matches: Option<&Matches>,
+    ) -> Vec<String> {
+        self.recent_dictations
+            .entries
+            .iter()
+            .filter(|entry| {
+                entry.metadata.text_available
+                    && matches.is_none_or(|ids| ids.contains(&entry.metadata.id))
+            })
+            .take(limit)
+            .map(|entry| entry.metadata.id.clone())
+            .collect()
+    }
+
     pub(crate) fn has_readable_history(&self) -> bool {
         self.recent_dictations
             .entries
