@@ -357,6 +357,65 @@ fn saved_visible_result() -> (tempfile::TempDir, Store, String, Controller) {
 }
 
 #[test]
+fn picker_keeps_normal_and_released_repaste_paths_available() {
+    for released in [false, true] {
+        let (_profile, peer, id, mut c) = saved_visible_result();
+        if released {
+            assert!(peer.repaste(&id, true).unwrap());
+            let _index = c.picker_index().unwrap();
+            let blocked = c.repaste_latest_with(|_| panic!("reserved result reached capture"));
+            assert_eq!(blocked.error.unwrap().code, "possible_duplicate");
+            assert!(peer.repaste(&id, false).unwrap());
+        }
+        let revision = c.history_revision();
+        let index = c.picker_index().unwrap();
+        assert_eq!(index.readable_history_rows(&c, None).unwrap().len(), 1);
+        assert_eq!(c.history_revision(), revision);
+        let copied = c.copy_latest_with(|text| text == "可见终稿");
+        assert_eq!(copied.data["possible_duplicate"], false);
+        let mut captured = false;
+        let retry = c.repaste_latest_with(|_| {
+            captured = true;
+            Err("no target".into())
+        });
+        assert!(captured);
+        assert_eq!(retry.error.unwrap().code, "paste_blocked");
+    }
+}
+
+#[test]
+fn picker_preserves_visible_result_protection_after_peer_clear_or_withdrawal() {
+    for clear in [true, false] {
+        let (_profile, peer, id, mut c) = saved_visible_result();
+        assert!(peer.repaste(&id, true).unwrap());
+        if clear {
+            peer.clear().unwrap();
+        } else {
+            peer.flush(std::iter::empty(), std::slice::from_ref(&id))
+                .unwrap();
+        }
+        let before = c.copy_latest_with(|text| text == "可见终稿");
+        assert_eq!(before.data["possible_duplicate"], true);
+        let revision = c.history_revision();
+        let index = c.picker_index().unwrap();
+        assert!(index.readable_history_rows(&c, None).unwrap().is_empty());
+        let after = c.copy_latest_with(|text| text == "可见终稿");
+        let mut captured = false;
+        let result = c.repaste_latest_with(|_| {
+            captured = true;
+            Err("no target".into())
+        });
+        assert_eq!(
+            after.data["possible_duplicate"], true,
+            "captured={captured}"
+        );
+        assert!(!captured);
+        assert_eq!(result.error.unwrap().code, "storage_error");
+        assert_eq!(c.history_revision(), revision);
+    }
+}
+
+#[test]
 fn missing_database_blocks_repaste_before_capture_but_allows_retry_after_restore() {
     let (profile, peer, id, mut c) = saved_visible_result();
     let database = profile.path().join("recent-dictations-v2.sqlite3");

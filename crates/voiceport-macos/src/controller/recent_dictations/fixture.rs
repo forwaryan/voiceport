@@ -417,6 +417,12 @@ impl SyntheticDictations {
 
 // Only the isolated restart fixture uses this to change a single declaration
 // under a live controller, without rewriting the body or updating its cache.
+#[cfg(test)]
+pub(crate) fn withdraw_saved(sources: &std::path::Path, id: &str) {
+    let store = super::Store::for_sources(sources).unwrap();
+    store.flush(std::iter::empty(), &[id.to_owned()]).unwrap();
+}
+
 pub(crate) fn set_saved_availability(sources: &std::path::Path, id: &str, available: bool) {
     let store = super::Store::for_sources(sources).unwrap();
     store
