@@ -880,7 +880,7 @@ impl Inspection {
                 ),
                 (Stage::StartRejected, TargetHint::NoTarget),
             ] {
-                panel.configure(frame, stage, None, Some(hint));
+                panel.configure(frame, stage, None, Some(hint), None);
                 let label = panel.hint.as_ref().unwrap();
                 assert_eq!(label.stringValue().to_string(), hint.compact());
                 assert_eq!(
@@ -917,6 +917,7 @@ impl Inspection {
                 },
                 focus: None,
                 focus_guard: false,
+                wait: None,
             },
             true,
             || {

@@ -2,7 +2,7 @@
 use crate::{
     controller::Controller,
     delivery::OverlayFocus,
-    status_overlay::{CaptureStage, Snapshot, Stage, TargetHint, Visibility},
+    status_overlay::{CaptureStage, Outcome, Snapshot, Stage, TargetHint, Visibility, Wait},
 };
 use objc2::{MainThreadOnly, define_class, msg_send, rc::Retained, runtime::Bool};
 use objc2_app_kit::*;
@@ -109,7 +109,7 @@ impl Overlay {
                 .notice_pointer
                 .get_or_insert_with(NSEvent::mouseLocation);
             let frame = panel_frame(&screens(mtm), Bounds::default(), pointer, snapshot.hint);
-            return self.present(mtm, frame, stage, None, snapshot.hint);
+            return self.present(mtm, frame, snapshot, None);
         }
         if self.anchor.is_none() {
             let Some(pid) = snapshot.origin_pid else {
@@ -175,16 +175,15 @@ impl Overlay {
         let level = (frame.is_some() && stage.shows_level() && !reduce_motion())
             .then(capture_level)
             .flatten();
-        self.present(mtm, frame, stage, level, hint)
+        self.present(mtm, frame, Snapshot { hint, ..snapshot }, level)
     }
 
     fn present(
         &mut self,
         mtm: MainThreadMarker,
         frame: Option<NSRect>,
-        stage: Stage,
+        snapshot: Snapshot,
         level: Option<u8>,
-        hint: Option<TargetHint>,
     ) -> Option<OverlayHideReason> {
         let Some(frame) = frame else {
             if let Some(panel) = &self.panel {
@@ -201,7 +200,7 @@ impl Overlay {
         }
         self.panel
             .get_or_insert_with(|| Panel::new(mtm, size))
-            .show(frame, stage, level, hint);
+            .show(frame, snapshot, level);
         self.presented = true;
         None
     }
@@ -694,7 +693,7 @@ struct Panel {
     label: Retained<NSTextField>,
     icon: Retained<NSImageView>,
     bars: [Retained<NSBox>; 4],
-    last: Option<(Stage, Option<u8>)>,
+    last: Option<(Stage, Option<u8>, Option<Wait>)>,
 }
 
 fn passive_window(mtm: MainThreadMarker, frame: NSRect) -> Retained<PassivePanel> {
@@ -831,6 +830,7 @@ impl Panel {
         stage: Stage,
         level: Option<u8>,
         hint: Option<TargetHint>,
+        wait: Option<Wait>,
     ) {
         if let (Some(label), Some(hint)) = (&self.hint, hint) {
             let text = NSString::from_str(
@@ -855,7 +855,10 @@ impl Panel {
                 label.setFont(Some(&font));
             }
         }
-        if self.last.is_none_or(|(last, _)| last != stage) {
+        if self
+            .last
+            .is_none_or(|(last, _, previous)| last != stage || previous != wait)
+        {
             let (text, icon) = match stage {
                 Stage::Preparing => ("正在准备听写", "mic"),
                 Stage::StartRejected => ("未开始录音", "exclamationmark.triangle"),
@@ -873,14 +876,39 @@ impl Panel {
                 ),
                 Stage::Transcribing => ("正在识别", "waveform"),
                 Stage::Delivering => ("正在写入目标应用", "text.cursor"),
+                Stage::Result(outcome) => (
+                    outcome.title(),
+                    match outcome {
+                        Outcome::Written => "checkmark.circle",
+                        Outcome::Copy => "doc.on.doc",
+                        _ => "exclamationmark.triangle",
+                    },
+                ),
                 Stage::CaptureFailed(stage) => (
                     crate::audio::capture_trace::failure_title(stage),
                     "exclamationmark.triangle",
                 ),
             };
-            let text = NSString::from_str(text);
-            let small = stage == Stage::Capture(CaptureStage::FirstFrame)
-                && (frame.size.width == WIDTH || frame.size.height <= HEIGHT);
+            let elapsed = wait.map(Wait::text);
+            let text = NSString::from_str(elapsed.as_deref().unwrap_or(text));
+            let small = wait.is_some()
+                || (stage == Stage::Capture(CaptureStage::FirstFrame)
+                    && (frame.size.width == WIDTH || frame.size.height <= HEIGHT));
+            if !stage.shows_level() && frame.size.width == WIDTH {
+                self.label.setFrame(rect(
+                    37.,
+                    9. + (frame.size.height - HEIGHT) / 2.,
+                    WIDTH - 47.,
+                    18.,
+                ));
+            } else if frame.size.width == WIDTH {
+                self.label.setFrame(rect(
+                    37.,
+                    9. + (frame.size.height - HEIGHT) / 2.,
+                    WIDTH - 75.,
+                    18.,
+                ));
+            }
             self.label.setFont(Some(&NSFont::systemFontOfSize(if small {
                 11.
             } else {
@@ -901,22 +929,25 @@ impl Panel {
                     CaptureStage::Recording | CaptureStage::Resumed | CaptureStage::Disconnected,
                 ) => NSColor::systemRedColor(),
                 Stage::Capture(CaptureStage::Recovering)
+                | Stage::Result(Outcome::Partial | Outcome::Unconfirmed | Outcome::Failed)
                 | Stage::CaptureFailed(_)
                 | Stage::StartRejected => NSColor::systemOrangeColor(),
                 _ => NSColor::secondaryLabelColor(),
             };
             self.icon.setContentTintColor(Some(&tint));
         }
-        if self.last != Some((stage, level)) {
+        if self.last != Some((stage, level, wait)) {
             for (i, bar) in self.bars.iter().enumerate() {
                 bar.setHidden(level.is_none_or(|level| i >= level as usize));
             }
-            self.last = Some((stage, level));
+            self.last = Some((stage, level, wait));
         }
     }
 
-    fn show(&mut self, frame: NSRect, stage: Stage, level: Option<u8>, hint: Option<TargetHint>) {
-        self.configure(frame, stage, level, hint);
+    fn show(&mut self, frame: NSRect, snapshot: Snapshot, level: Option<u8>) {
+        if let Some(stage) = snapshot.stage {
+            self.configure(frame, stage, level, snapshot.hint, snapshot.wait);
+        }
         if self.window.frame() != frame {
             self.window.setFrame_display_animate(frame, true, false);
         }
