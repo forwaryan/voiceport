@@ -1070,9 +1070,10 @@ impl Controller {
         } else {
             self.gui_traces.settled_delivery(receipt.generation)?
         };
-        (observation.receipt == receipt.delivery)
-            .then_some(observation.progress)
-            .flatten()
+        if observation.receipt != receipt.delivery {
+            return None;
+        }
+        observation.progress
     }
 
     pub(crate) fn gui_dictation_diagnostics(&self) -> Option<GuiDictationDiagnostics> {

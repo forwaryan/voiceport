@@ -27,6 +27,23 @@ pub(super) fn check_layout(card: &Card, result: Presentation) {
     assert_eq!(card.title.frame().max().y, card.delivery.frame().max().y);
     assert!(card.title.frame().max().x < card.delivery.frame().min().x);
 
+    let mut terminal = result;
+    terminal.progress = Some(voiceport_control::trace::DeliveryProgress {
+        expected_utf16: Some(108),
+        submitted_utf16: 20,
+        observed_prefix_utf16: Some(10),
+        ..Default::default()
+    });
+    terminal.history_status = Some("已保存到最近听写");
+    terminal.reason = Some("原输入框不可用或已改变。");
+    card.update(terminal, true, false);
+    let detail = card.detail.stringValue().to_string();
+    assert!(detail.contains("已确认 未知 · 已提交但无法确认 20 · 尚未提交 88（UTF-16 单元）"));
+    assert!(detail.contains("已保存到最近听写") && detail.contains("原输入框不可用"));
+    assert!(card.detail.frame().size.height >= label_height(&card.detail));
+    assert!(card.detail.frame().max().y < card.next.frame().min().y);
+    assert_eq!((card.copy.frame(), card.show.frame()), (copy, show));
+
     let mut long = result;
     long.writeback_recovery = false;
     long.status = "已经提交写入请求，正在等待可编辑应用提供本次输入操作的确认结果";
@@ -220,6 +237,7 @@ pub(in crate::app::quick_panel) fn copy_current_result(mtm: MainThreadMarker) {
     d.ivars().controller.replace(Some(rig.controller));
     render();
     let (_, second_copy) = buttons();
+    assert!(!detail().contains("UTF-16"));
     assert!(!second_copy.isHidden() && second_copy.isEnabled());
     send(&cleared_copy);
     assert_eq!(board.changeCount(), copied);

@@ -344,7 +344,13 @@ processed: None,
         let after = receiver.readback();
         assert_eq!(after.2, clipboard);
         assert_eq!(after.1, receipt.submitted_operations);
-        assert_eq!(c.gui_dictation_receipt().unwrap().delivery, receipt);
+        let gui = c.gui_dictation_receipt().unwrap();
+        assert_eq!(gui.delivery, receipt);
+        assert_eq!(c.gui_delivery_progress(&gui), observation.progress);
+        assert_eq!(c.gui_traces.settled_delivery(generation), Some(observation));
+        let mut stale = gui.clone();
+        stale.generation += 1;
+        assert_eq!(c.gui_delivery_progress(&stale), None);
         assert!(
             matches!(c.visible_transcript, Some(VisibleTranscript::Final(g)) if g == generation)
         );
