@@ -118,14 +118,12 @@ impl Delegate {
         self.ivars().hotkey_rx.borrow_mut().take();
         self.with_controller(|c| c.set_stop_shortcut(None));
         self.refresh();
-        let copy = self.ivars().copy_current.borrow().binding;
+        let optional = self.optional_bindings();
         let value = crate::shortcut_recorder::record(
             self.mtm(),
             self.ivars().shortcut_binding.get(),
             move |candidate| {
-                if copy == Some(candidate) {
-                    return Err("该组合已用于复制本轮文字。".into());
-                }
+                optional.check_dictation(candidate)?;
                 let (tx, _rx) = std::sync::mpsc::channel();
                 let mut probe = crate::hotkey::GlobalHotKey::new(tx);
                 // Save rechecks registration before committing the preference.

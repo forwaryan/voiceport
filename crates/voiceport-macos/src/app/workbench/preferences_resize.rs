@@ -51,6 +51,8 @@ pub(super) fn verify(mtm: MainThreadMarker) {
     let copy = owner.ivars().copy_current_control.get().unwrap();
     let feedback = owner.ivars().copy_current_feedback.get().unwrap();
     let iv = owner.ivars();
+    let recent = iv.recent_shortcut_control.get().unwrap();
+    let recent_feedback = iv.recent_shortcut_feedback.get().unwrap();
     let language_feedback = iv.language_feedback.get().unwrap();
     let shortcut_feedback = iv.shortcut_feedback.get().unwrap();
     use crate::shortcut::{COMMAND, CONTROL, OPTION, SHIFT, Shortcut};
@@ -71,6 +73,8 @@ pub(super) fn verify(mtm: MainThreadMarker) {
         assert_eq!(frame.origin.x, above.origin.x);
         assert_eq!(frame.origin.x, below.origin.x);
         assert!(frame.max().y < above.origin.y && frame.origin.y > below.max().y);
+        assert_eq!(recent.frame().origin.x, frame.origin.x);
+        assert!(recent.frame().max().y < frame.origin.y && recent.frame().origin.y > below.max().y);
         assert!(feedback.frame().max().x < frame.origin.x);
         assert!(feedback.frame().max().y <= iv.shortcut_feedback.get().unwrap().frame().origin.y);
         assert!(feedback.frame().origin.y >= iv.language_feedback.get().unwrap().frame().max().y);
@@ -78,7 +82,12 @@ pub(super) fn verify(mtm: MainThreadMarker) {
         let section = unsafe { feedback.superview() }.unwrap();
         let controls = section.subviews();
         let mut fits = true;
-        for label in [language_feedback, shortcut_feedback, feedback] {
+        for label in [
+            language_feedback,
+            shortcut_feedback,
+            feedback,
+            recent_feedback,
+        ] {
             let bounds = label.bounds();
             for other in controls.iter() {
                 if std::ptr::eq(&*other, &**label as &NSView)
@@ -163,7 +172,7 @@ pub(super) fn verify(mtm: MainThreadMarker) {
     assert_eq!(window.firstResponder().as_deref(), Some(sidebar_responder));
     assert_eq!(scroll.documentVisibleRect().origin.y, 0.);
     println!("preferences_resize: sidebar took focus during resize, old button stayed offscreen");
-    owner.refresh_copy_current_shortcut(true);
+    owner.refresh_optional_shortcuts(true);
     assert!(window.makeFirstResponder(Some(copy)));
     let copy_responder: &NSResponder = copy;
     assert_eq!(window.firstResponder().as_deref(), Some(copy_responder));
@@ -172,5 +181,12 @@ pub(super) fn verify(mtm: MainThreadMarker) {
         document.convertRect_fromView(copy.bounds(), Some(copy)),
     ));
     println!("preferences_resize: copy shortcut row fits all three sizes and accepts focus");
+    assert!(window.makeFirstResponder(Some(recent)));
+    let recent_responder: &NSResponder = recent;
+    assert_eq!(window.firstResponder().as_deref(), Some(recent_responder));
+    assert!(objc2_foundation::NSContainsRect(
+        scroll.documentVisibleRect(),
+        document.convertRect_fromView(recent.bounds(), Some(recent)),
+    ));
     window.close();
 }
