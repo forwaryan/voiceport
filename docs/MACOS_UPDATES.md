@@ -238,6 +238,26 @@ python3 -I scripts/macos_artifacts.py verify /absolute/attachments \
 
 检查失败时 `checked.reason` 给出固定原因码：`network` 表示连接或网络失败（含 TLS/代理拒绝连接），`timeout` 表示请求或 GitHub CLI 超时，`http_status` 表示非成功 HTTP 状态或受限/限流响应，`parse` 表示响应、版本或资源解析/校验失败（不含传输层连接失败），`cli` 表示 GitHub CLI 不可用、鉴权或退出失败，`unknown` 表示本地条件或无法细分的失败。成功结果不写 `reason`；旧日志缺少该字段时仍可读取并按未知处理。
 
+### 应用内更新失败后，是否需要手动恢复？
+
+看到「VoicePort 更新未完成」时，记下弹窗里的暂存目录。更新助手在 `~/Applications/.voiceport-update-*/` 中交换 `VoicePort.app`，并尝试在同一目录写入 `update-result.txt`。**不要直接安装暂存包。** 换包前失败或回退成功后，暂存的可能是新版候选包。每次交接使用独立目录，不能按修改时间选一个当作备份。
+
+1. 先核对运行状态。若 VoicePort 仍在运行，用已验证的 CLI 查询 `voiceport --json app status`，对照 `data.version`、`data.bundle_path`、`data.pid` 和 `data.socket` 确认实例。若要恢复，先保存结果并正常退出，确认 VoicePort、更新助手（`--apply-staged-update`）和手动安装器均已退出。助手释放安装锁后仍可能在写回执或显示弹窗。
+2. 恢复前确认安装目录的 `flock` 和控制端点的启动锁均已释放，且目录中没有 `.voiceport-install.lock`。若标记仍在，按其中的 PID 核对原持有者及其退出情况。锁仍被占用、标记遗留、控制连接归属不明或无法确认进程状态时，停止操作，保留两包和记录。不要删除锁或归属不明的连接。参见 [CLI 控制端点说明](CLI.md)。
+3. 对照本次 `update-result.txt` 和[安装 Trace](#用-trace-id-复查一次更新操作)。`replaced` 后仍可能发生 `rollback_restored`。回执可能缺失，Trace 也可能不完整。分别检查 `~/Applications/VoicePort.app` 和本次暂存目录中的 `VoicePort.app`，把两包的版本、构建号和签名身份与更新前的可信记录及本次候选的发布信息核对。可对每个包分别设置 `app` 为其完整路径，执行以下只读检查。
+
+   ```sh
+   plutil -p "$app/Contents/Info.plist"
+   codesign --verify --deep --strict "$app" &&
+     codesign -dv --verbose=4 "$app"
+   ```
+
+   核对 `CFBundleShortVersionString`、`CFBundleVersion`、`CFBundleIdentifier`、签名标识和预期证书身份。仅凭版本高低或验签通过无法认定哪个包是原来的安装。
+
+- **安装位置仍是旧版**，且证据确认未换包或已回退时，无需重装。若旧版未运行，确认没有未决的启动请求后，从原位置打开旧版。
+- **安装位置是新版，暂存的是旧版**，且已确认新版正常运行时，无需恢复。若已确认新版启动失败、助手未能回退，且两包身份、进程和锁均已核实，可按[安装到同一个位置](#安装到同一个位置)用 `scripts/install_app.py` 恢复。将已验证的旧包完整路径作为源，目标为原安装位置。保留默认签名连续性检查，安装成功后从原位置打开并复查版本。
+- **无法确认**本次目录、包身份、启动结果或锁归属，或证据相互矛盾时，停止操作。保留现场，待核实后再决定。手动安装器拒绝替换时也应停止，不要用 `--allow-signing-change` 绕过检查。
+
 ## 安装到同一个位置
 
 ```sh
