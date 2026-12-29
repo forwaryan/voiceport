@@ -100,11 +100,13 @@ App 退出后可以继续查询。`not_found`（退出 6）表示这个实例的
 
 ## 留存和接入
 
-听写 Trace、更新 Trace、操作 Trace 与音频捕获诊断持久保存在应用数据目录 `~/Library/Application Support/VoicePort/diagnostics/<实例>/`（非 macOS Unix 为 `~/.local/share/VoicePort/diagnostics/<实例>/`；Windows 桌面为 `%LOCALAPPDATA%\VoicePort\diagnostics\default/`）。普通实例为 `default/`，测试实例为 `test/`，验收实例为 `acceptance/`；自定义 `--socket` 按规范化后的 socket 路径生成独立目录 `<目录名>-<hash>`，不同实例互不覆盖。目录内 `audio-capture.jsonl`、`update.jsonl` 与 `operations.jsonl` 各保留当前和上一批，每批最多 64 KiB；`*.lock` 为同一非阻塞锁。Unix 上目录由当前用户所有且权限为 `0700`，单链接普通文件权限为 `0600`；Windows 桌面依赖 `%LOCALAPPDATA%` 的默认 ACL，并检查普通文件与重解析点，不强制 Unix 的 `0700`/`0600` 模式。追加、轮转与读取有同一非阻塞锁。失败时继续原操作；无权限、文件不可用、其他访问正在持锁时可能缺少事件。日记仅保存在本机，无自动上传；应用退出或重启后仍可查询。导出由明确的 CLI 查询或诊断页触发。
+听写 Trace、更新 Trace、操作 Trace 与音频捕获诊断持久保存在应用数据目录 `~/Library/Application Support/VoicePort/diagnostics/<实例>/`（非 macOS Unix 为 `~/.local/share/VoicePort/diagnostics/<实例>/`；Windows 桌面为 `%LOCALAPPDATA%\VoicePort\diagnostics\default/`）。普通实例为 `default/`，测试实例为 `test/`，验收实例为 `acceptance/`；自定义 `--socket` 按规范化后的 socket 路径生成独立目录 `<目录名>-<hash>`，不同实例互不覆盖。目录内 `audio-capture.jsonl`、`update.jsonl` 与 `operations.jsonl` 各保留当前和上一批。听写与采集共用的 `audio-capture.jsonl` 每批最多 1 MiB，更新与操作各批仍为 64 KiB；`*.lock` 为同一非阻塞锁。Unix 上目录由当前用户所有且权限为 `0700`，单链接普通文件权限为 `0600`；Windows 桌面依赖 `%LOCALAPPDATA%` 的默认 ACL，并检查普通文件与重解析点，不强制 Unix 的 `0700`/`0600` 模式。追加、轮转与读取有同一非阻塞锁。失败时继续原操作；无权限、文件不可用、其他访问正在持锁时可能缺少事件。日记仅保存在本机，无自动上传；应用退出或重启后仍可查询。导出由明确的 CLI 查询或诊断页触发。
 
 旧版本留在 `<socket>.audio-capture.jsonl` / `<socket>.update.jsonl` / `<socket>.operations.jsonl` 的记录在 Unix 上仍可离线读取，并会并入诊断页列表；新事件只写入应用数据目录，不迁移或改写旧文件。Windows 桌面不读取旧 sidecar，只使用自身默认实例目录。`VOICEPORT_DIAGNOSTICS_PATH` 仅供测试和夹具指定隔离目录，普通使用无需设置。macOS 测试与验收构建分别使用 `VoicePort Test` 与 `VoicePort Acceptance` 应用数据目录。
 
-可持久化字段限定为随机 ID、代次、时间、固定阶段/枚举、路由、结果、固定原因、计数和关联 ID，另保留录音系统实际返回的固定错误域及数字状态。没有录音、转写、文件名、来源 ID/标题、输入框或剪贴板正文、设备名称/UID、按键、凭据或自由文本错误。手工复制只在选定正文非空时记录固定入口，不读取所选文字或剪贴板；Windows 听写只记录固定操作阶段和错误枚举。查询对日记按类型解析后重编码，未知字段不会随导出返回。
+每条新听写事件记录写入端编译版本 `app_version`，macOS 运行包版本一致且能读取数字构建号时另记 `app_build`。旧事件缺省，查询时不补写当前版本。
+
+可持久化字段限定为随机 ID、代次、时间、版本与构建号、固定阶段/枚举、路由、结果、固定原因、计数和关联 ID，另保留录音系统实际返回的固定错误域及数字状态。没有录音、转写、文件名、来源 ID/标题、输入框或剪贴板正文、设备名称/UID、按键、凭据或自由文本错误。手工复制只在选定正文非空时记录固定入口，不读取所选文字或剪贴板；Windows 听写只记录固定操作阶段和错误枚举。查询对日记按类型解析后重编码，未知字段不会随导出返回。
 
 更新检查 `checked` 事件在 `outcome=lookup_failed` 时附带固定 `reason` 码：`network`（连接/网络失败，含 TLS 或代理拒绝连接）、`timeout`（请求或 CLI 超时）、`http_status`（非成功 HTTP 状态或受限/限流响应）、`parse`（响应、版本或资源解析/校验失败，不含传输层连接失败）、`cli`（GitHub CLI 不可用、鉴权或退出失败）、`unknown`（本地条件或无法细分的失败）。旧日志没有 `reason` 字段仍可读取，此时按未知处理；成功结果不写 `reason`。
 

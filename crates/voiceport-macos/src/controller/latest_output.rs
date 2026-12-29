@@ -233,8 +233,8 @@ impl Controller {
         if let Some(risk) = write_risk {
             data["write_risk"] = json!(risk);
             self.latest_feedback(
-                "已复制 · 粘贴可能重复",
-                format!("文字已复制。{}。{DUPLICATE}", risk.warning()),
+                risk.caption(true),
+                format!("文字已复制。{}。", risk.warning()),
             );
         } else {
             self.latest_feedback("文字已复制", "最近听写已复制。");

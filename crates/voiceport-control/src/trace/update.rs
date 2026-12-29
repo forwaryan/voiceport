@@ -17,9 +17,15 @@ const SCHEMA: u8 = 1;
 mod tests;
 
 /// Keep version fields safe even when reading damaged or foreign journal rows.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "String")]
 pub struct Version(String);
+
+impl Version {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
 
 impl TryFrom<String> for Version {
     type Error = &'static str;
