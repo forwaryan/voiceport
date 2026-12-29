@@ -258,6 +258,8 @@ async fn http(
     if let Some(language) = language {
         form = form.text("language", language);
     }
+    #[cfg(test)]
+    let synthetic = endpoint.host_str() == Some("example.invalid");
     let mut request = client.post(endpoint).multipart(form);
     if let Some(key) = config.get("api_key").filter(|s| !s.is_empty()) {
         let mut header =
@@ -283,9 +285,9 @@ async fn http(
     };
     let operation = async {
         dispatch.check()?;
-        // Retry tests stop at the send boundary, even if the simulated clock permits dispatch.
+        // The synthetic endpoint must never reach the network, even if the deadline is lost.
         #[cfg(test)]
-        if dispatch.retry_deadline.is_some() {
+        if synthetic {
             return Ok("synthetic response".into());
         }
         let mut response = request

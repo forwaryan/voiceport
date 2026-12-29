@@ -293,7 +293,7 @@ pub(crate) mod fixture {
                 .join(crate::storage::NAMESPACE),
         );
         let audio = storage.create_recording().unwrap();
-        std::fs::write(audio.path(), b"synthetic").unwrap();
+        std::fs::write(audio.path(), crate::plugin_runtime::sample()).unwrap();
         audio.secure_audio_file().unwrap();
         audio.validate_finalized().unwrap();
         rig.controller.recording = Some(Arc::new(audio));
@@ -1087,9 +1087,7 @@ mod tests {
         assert!(!rig.controller.has_latest_result());
         assert_ne!(rig.controller.transcript, "late result");
     }
-    #[test]
-    fn http_retry_expires_after_start_without_poll() {
-        use std::sync::atomic::{AtomicBool, Ordering};
+    fn http_retry() -> (fixture::Collision, Job, GuiDictationReceipt) {
         let mut fixture = fixture::collision();
         let c = &mut fixture.controller;
         let entry = c
@@ -1110,34 +1108,111 @@ mod tests {
             .into_iter()
             .find(|ch| ch.id == "custom")
             .unwrap();
-        let until = choice.until;
-        let expired = Arc::new(AtomicBool::new(false));
-        let clock = expired.clone();
-        c.failed_retry.as_mut().unwrap().deadline.test_now = Some(Arc::new(move || {
-            if clock.load(Ordering::Relaxed) {
-                until
-            } else {
-                until - Duration::from_millis(1)
-            }
-        }));
+        let original = c.gui_dictation_receipt().unwrap();
         assert!(c.retry_choice(choice));
         let job = fixture.queue.try_recv().unwrap();
+        (fixture, job, original)
+    }
+
+    #[test]
+    fn http_retry_expires_after_start_without_poll() {
+        let (_fixture, mut job, _) = http_retry();
         job.start().unwrap();
-        expired.store(true, Ordering::Relaxed);
-        assert!(job.retry_deadline.as_ref().unwrap().expired());
+        let deadline = job.retry_deadline.as_mut().unwrap();
+        let until = deadline.until;
+        deadline.test_now = Some(Arc::new(move || until));
         let SessionSource::Plugin(plugin) = &job.source else {
             unreachable!()
         };
         let result = plugin.execute(
             crate::plugin_runtime::sample(),
             &job.language,
-            crate::plugin_runtime::Dispatch {
-                cancel: &job.cancel,
-                retry_deadline: job.retry_deadline.as_ref(),
-            },
+            job.plugin_dispatch(),
             &job.custody,
         );
-        assert!(result.is_err(), "reached simulated send: {result:?}");
+        assert!(result.unwrap_err().message.contains("已到期"));
         assert!(job.cancel.is_cancelled());
+    }
+
+    #[test]
+    fn http_retry_worker_checks_expiry_and_preserves_the_original_receipt() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        // One second of silence decodes in four packets of at most 4096 frames.
+        // Clock reads occur at start, before opening, per packet, after conversion,
+        // at execute and HTTP entry, then immediately before send.
+        for expire_at in [1, 2, 4, 7, 10, usize::MAX] {
+            let (mut fixture, mut job, original) = http_retry();
+            let c = &mut fixture.controller;
+            let path = job.recording.as_ref().unwrap().path().to_owned();
+            let cancel = job.cancel.clone();
+            let generation = job.generation;
+            let deadline = job.retry_deadline.as_mut().unwrap();
+            let until = deadline.until;
+            let reads = Arc::new(AtomicUsize::new(0));
+            let clock = reads.clone();
+            deadline.test_now = Some(Arc::new(move || {
+                if clock.fetch_add(1, Ordering::Relaxed) + 1 >= expire_at {
+                    until
+                } else {
+                    until - Duration::from_millis(1)
+                }
+            }));
+            c.failed_retry.as_mut().unwrap().deadline = deadline.clone();
+            let worker = Worker::new().unwrap();
+            worker.jobs.send(job).unwrap();
+            let completion = worker.results.recv_timeout(Duration::from_secs(2)).unwrap();
+            let expired = expire_at != usize::MAX;
+            assert_eq!(reads.load(Ordering::Relaxed), expire_at.min(10));
+            assert_eq!(cancel.is_cancelled(), expired);
+            assert!(completion.processed.is_none() && path.exists());
+            if expired {
+                assert!(
+                    completion
+                        .result
+                        .as_ref()
+                        .unwrap_err()
+                        .message
+                        .contains("已到期")
+                );
+            } else {
+                assert_eq!(completion.result.as_ref().unwrap(), "synthetic response");
+            }
+            c.worker = Some(worker);
+            c.deferred_completion = Some(completion);
+            c.poll();
+            let receipt = c.gui_dictation_receipt().unwrap();
+            assert_eq!(receipt.session, original.session);
+            assert_eq!(receipt.generation, generation);
+            assert_ne!(receipt.generation, original.generation);
+            assert_eq!(receipt.delivery, original.delivery);
+            assert_eq!(receipt.method, original.method);
+            assert_eq!(receipt.failure_stage, original.failure_stage);
+            assert!(c.active.is_none() && !path.exists());
+            if expired {
+                assert_eq!(receipt.transcription, TranscriptionState::Cancelled);
+                assert!(!c.has_latest_result());
+            } else {
+                assert_eq!(receipt.transcription, TranscriptionState::Completed);
+                assert_eq!(receipt.block_reason, Some(BlockReason::RetryPanelOnly));
+                assert_eq!(c.transcript, "synthetic response");
+            }
+        }
+    }
+
+    #[test]
+    fn http_retry_cancelled_after_start_never_sends() {
+        let (_fixture, job, _) = http_retry();
+        job.start().unwrap();
+        job.cancel.cancel();
+        let SessionSource::Plugin(plugin) = &job.source else {
+            unreachable!()
+        };
+        let result = plugin.transcribe(
+            job.recording.as_ref().unwrap().path(),
+            &job.language,
+            job.plugin_dispatch(),
+            &job.custody,
+        );
+        assert_eq!(result.unwrap_err().message, "转写已取消。");
     }
 }
