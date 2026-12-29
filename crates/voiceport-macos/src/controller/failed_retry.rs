@@ -2,6 +2,9 @@
 use super::*;
 use std::sync::Weak;
 
+#[path = "failed_retry/diff.rs"]
+pub(crate) mod diff;
+
 #[derive(Clone)]
 pub(crate) struct Deadline {
     until: Instant,
