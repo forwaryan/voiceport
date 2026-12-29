@@ -934,13 +934,15 @@ mod tests {
     fn short_screen_uses_scrollable_page_without_filter_overlap() {
         for content_height in [1., 383., 503., 623., 740.] {
             let layout = page_height(content_height);
-            let filter_bottom = layout - 194.;
+            let filter_top = layout - 184.;
+            let filter_bottom = layout - 248.;
             let recommendation = presentation::recommendation_frame(620., layout);
             let recommendation_top = recommendation.origin.y + recommendation.size.height;
             let list = presentation::list_frame(620., layout);
             let list_top = list.origin.y + list.size.height;
-            assert!(recommendation_top < filter_bottom);
-            assert!(list_top < recommendation.origin.y);
+            assert!(recommendation_top < layout - 120.);
+            assert!(filter_top < recommendation.origin.y);
+            assert!(list_top < filter_bottom);
             assert!(list.origin.y >= 76., "list must not cover the task footer");
             assert!(
                 list.size.height >= ROW_HEIGHT * 2.,

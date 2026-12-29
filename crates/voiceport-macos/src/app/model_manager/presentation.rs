@@ -91,7 +91,7 @@ pub(super) fn list_frame(width: f64, height: f64) -> NSRect {
 }
 
 pub(super) fn recommendation_frame(width: f64, height: f64) -> NSRect {
-    rect(24., height - 246., width - 48., 46.)
+    rect(24., height - 174., width - 48., 46.)
 }
 
 pub(super) struct Recommendation {
@@ -434,9 +434,12 @@ pub(super) fn build(manager: &Manager, owner: &Delegate) {
     manager.ivars().engine.set(engine).ok();
     divider(owner, &view, rect(24., height - 120., width - 48., 0.5));
 
+    let recommendation = Recommendation::build(owner, &view, recommendation_frame(width, height));
+    manager.ivars().recommendation.set(recommendation).ok();
+
     let tabs = NSSegmentedControl::initWithFrame(
         NSSegmentedControl::alloc(owner.mtm()),
-        rect(24., height - 158., 172., 28.),
+        rect(24., height - 212., 172., 28.),
     );
     tabs.setSegmentCount(2);
     tabs.setLabel_forSegment(ns_string!("全部模型"), 0);
@@ -449,16 +452,16 @@ pub(super) fn build(manager: &Manager, owner: &Delegate) {
         tabs.setAction(Some(sel!(modelFilter:)));
     }
     view.addSubview(&tabs);
-    let summary = owner.caption(&view, "", rect(206., height - 153., width - 456., 22.));
+    let summary = owner.caption(&view, "", rect(206., height - 207., width - 456., 22.));
     manager.ivars().summary.set(summary).ok();
     owner.caption(
         &view,
         "听写语言",
-        rect(width - 250., height - 152., 58., 22.),
+        rect(width - 250., height - 206., 58., 22.),
     );
     let language = NSPopUpButton::initWithFrame_pullsDown(
         NSPopUpButton::alloc(owner.mtm()),
-        rect(width - 190., height - 158., 166., 28.),
+        rect(width - 190., height - 212., 166., 28.),
         false,
     );
     for (_, title) in voiceport_core::language::LANGUAGES {
@@ -476,7 +479,7 @@ pub(super) fn build(manager: &Manager, owner: &Delegate) {
 
     let browse_bar = NSView::initWithFrame(
         NSView::alloc(owner.mtm()),
-        rect(24., height - 194., width - 48., 28.),
+        rect(24., height - 248., width - 48., 28.),
     );
     view.addSubview(&browse_bar);
     let popup = |frame, label: &str, identifier: &str| {
@@ -522,9 +525,6 @@ pub(super) fn build(manager: &Manager, owner: &Delegate) {
     manager.ivars().browse_language.set(filter).ok();
     manager.ivars().browse_preview.set(preview).ok();
     manager.ivars().browse_order.set(order).ok();
-
-    let recommendation = Recommendation::build(owner, &view, recommendation_frame(width, height));
-    manager.ivars().recommendation.set(recommendation).ok();
 
     let frame = list_frame(width, height);
     let scroll = NSScrollView::initWithFrame(NSScrollView::alloc(owner.mtm()), frame);
