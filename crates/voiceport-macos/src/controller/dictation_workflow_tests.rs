@@ -135,7 +135,30 @@ fn text_processing_without_history_preserves_manual_recovery_and_skips_history()
                 c.record_raw_copy(generation, original);
                 assert!(!c.has_unretrieved_raw_transcript());
             } else {
-                c.record_final_copy(generation, original);
+                if without_history {
+                    c.record_final_copy(generation, original);
+                } else {
+                    assert_eq!(
+                        c.copy_latest_with(|text| {
+                            assert_eq!(text, original);
+                            false
+                        })
+                        .error
+                        .unwrap()
+                        .code,
+                        "clipboard_error"
+                    );
+                    let first = history::dictation(&journal.query(id).unwrap().events);
+                    assert!(first[0].failed);
+                    assert_eq!(first[0].copy, Some((CopyKind::Final, TraceOutcome::Failed)));
+                    assert_eq!(first[0].stage, "text_processing");
+                    assert_eq!(first[0].reason, reason);
+                    assert_eq!(
+                        c.gui_dictation_receipt().unwrap().delivery,
+                        receipt.delivery
+                    );
+                    assert!(c.copy_latest_with(|text| text == original).error.is_none());
+                }
                 assert!(!c.has_unretrieved_dictation_text());
             }
             assert_eq!(
@@ -177,12 +200,15 @@ fn text_processing_without_history_preserves_manual_recovery_and_skips_history()
                 if success { "copied" } else { "text_processing" }
             );
             assert_eq!(
-                row.copied,
-                Some(if success {
-                    CopyKind::Raw
-                } else {
-                    CopyKind::Final
-                })
+                row.copy,
+                Some((
+                    if success {
+                        CopyKind::Raw
+                    } else {
+                        CopyKind::Final
+                    },
+                    TraceOutcome::Completed
+                ))
             );
             if !success {
                 assert_eq!(row.reason, reason);

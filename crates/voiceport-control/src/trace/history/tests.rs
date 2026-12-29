@@ -66,7 +66,7 @@ fn dictation_history_keeps_settled_delivery_failure_after_copy() {
     assert_eq!(entry.reason, Some("readback"));
     assert_eq!(entry.target, Some("web_editor"));
     assert!(entry.failed);
-    assert_eq!(entry.copied, Some(CopyKind::Final));
+    assert_eq!(entry.copy, Some((CopyKind::Final, Outcome::Completed)));
     let events = journal.query(trace.id()).unwrap().events;
     assert!(matches!(
         events[5].evidence,
@@ -134,6 +134,15 @@ fn copied_delivery_summary_tracks_the_current_generation() {
             kind: CopyKind::Final,
             outcome: Outcome::Completed,
         };
+        let failed_copy = Event::Copied {
+            kind: CopyKind::Final,
+            outcome: Outcome::Failed,
+        };
+        trace.record(failed_copy);
+        let rows = dictation(&journal.records().unwrap());
+        assert!(rows[0].failed);
+        assert_eq!(rows[0].copy, Some((CopyKind::Final, Outcome::Failed)));
+        assert_eq!(rows[0].stage, if failed { "delivery" } else { "copied" });
         trace.record(copy);
         let rows = dictation(&journal.records().unwrap());
         let entry = &rows[0];
@@ -148,24 +157,53 @@ fn copied_delivery_summary_tracks_the_current_generation() {
                 "final"
             })
         );
-        assert_eq!(entry.copied, Some(CopyKind::Final));
+        assert_eq!(entry.copy, Some((CopyKind::Final, Outcome::Completed)));
 
         let retry = trace.continuing(2);
         retry.record(Event::RetryRequested { incomplete: false });
         retry.record(Event::ResultReady {
             kind: ResultKind::Retry,
         });
+        trace.record(failed_copy);
         trace.record(copy);
         let rows = dictation(&journal.records().unwrap());
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].stage, "result_ready");
-        assert_eq!(rows[0].copied, None);
+        assert_eq!(rows[0].copy, None);
         assert_eq!(rows[0].reason, None);
         assert_eq!(rows[0].started_unix_ms, entry.started_unix_ms);
         assert!(!rows[0].failed);
         retry.record(copy);
         assert_eq!(dictation(&journal.records().unwrap())[0].stage, "copied");
     }
+}
+
+#[test]
+fn text_processing_failure_and_copy_retries_stay_in_their_generation() {
+    let (dir, socket) = scope();
+    let journal = crate::trace::Journal::for_socket_in(&socket, &dir.path().join("diagnostics"));
+    let first = Trace::new(1, Some(journal.clone()));
+    first.trigger(Origin::Shortcut, false);
+    first.record(Event::TextProcessingFailed {
+        failure: TextProcessingFailure::Http { http_status: 503 },
+    });
+    let retry = first.continuing(2);
+    retry.record(Event::RetryRequested { incomplete: false });
+    retry.record(Event::ResultReady {
+        kind: ResultKind::Retry,
+    });
+    for outcome in [Outcome::Failed, Outcome::Completed] {
+        first.record(Event::Copied {
+            kind: CopyKind::Final,
+            outcome,
+        });
+    }
+    let rows = dictation(&journal.records().unwrap());
+    assert_eq!(rows[0].stage, "result_ready");
+    assert!(!rows[0].failed);
+    assert_eq!(rows[0].copy, None);
+    assert_eq!(rows[0].text_processing_http_status, None);
+    assert_eq!(rows[0].reason, None);
 }
 
 #[test]

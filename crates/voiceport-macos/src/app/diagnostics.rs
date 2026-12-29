@@ -830,8 +830,13 @@ fn stage_label(entry: &Entry) -> String {
         };
         return format!("听写 · 转写{phase}");
     }
-    if entry.failed && entry.copied.is_some() {
-        return format!("{stage} · 已复制");
+    if entry.failed && matches!(entry.stage, "delivery" | "text_processing") {
+        use voiceport_control::trace::Outcome;
+        match entry.copy {
+            Some((_, Outcome::Completed)) => return format!("{stage} · 已复制"),
+            Some((_, Outcome::Failed)) => return format!("{stage} · 复制失败"),
+            _ => {}
+        }
     }
     format!("{kind} · {stage}")
 }
@@ -1553,7 +1558,7 @@ pub(in crate::app) fn isolated_regression(mtm: MainThreadMarker) {
         reason: failed.then_some("first_frame"),
         target: None,
         transcription_failure: None,
-        copied: None,
+        copy: None,
         text_processing_http_status: None,
     };
     let (a, b, c, d) = (
@@ -1785,7 +1790,7 @@ mod tests {
             reason: failed.then_some("network"),
             target: None,
             transcription_failure: None,
-            copied: None,
+            copy: None,
             text_processing_http_status: None,
         }
     }
@@ -1829,7 +1834,11 @@ mod tests {
                 true,
                 Some(reason),
             );
-            row.copied = Some(voiceport_control::trace::CopyKind::Final);
+            use voiceport_control::trace::{CopyKind, Outcome};
+            row.copy = Some((CopyKind::Final, Outcome::Failed));
+            assert_eq!(stage_label(&row), "投递 · 复制失败");
+            assert_eq!(select_rows(std::slice::from_ref(&row), true).0.len(), 1);
+            row.copy = Some((CopyKind::Final, Outcome::Completed));
             assert_eq!(stage_label(&row), "投递 · 已复制");
             assert!(result_label(&row).contains(reason_label(reason)));
             rows.push(row);
@@ -1865,7 +1874,11 @@ mod tests {
             row.text_processing_http_status = status;
             assert_eq!(stage_label(&row), "听写 · 文字整理");
             assert_eq!(result_label(&row), expected);
-            row.copied = Some(voiceport_control::trace::CopyKind::Final);
+            use voiceport_control::trace::{CopyKind, Outcome};
+            row.copy = Some((CopyKind::Final, Outcome::Failed));
+            assert_eq!(stage_label(&row), "文字整理 · 复制失败");
+            assert_eq!(select_rows(std::slice::from_ref(&row), true).0.len(), 1);
+            row.copy = Some((CopyKind::Final, Outcome::Completed));
             assert_eq!(stage_label(&row), "文字整理 · 已复制");
             assert_eq!(result_label(&row), expected);
             entries.push(row);
@@ -1934,7 +1947,7 @@ mod tests {
             reason,
             target: None,
             transcription_failure: None,
-            copied: None,
+            copy: None,
             text_processing_http_status: None,
         }
     }

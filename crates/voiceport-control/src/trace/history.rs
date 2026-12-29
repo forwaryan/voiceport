@@ -28,7 +28,7 @@ pub struct Entry {
     pub reason: Option<&'static str>,
     pub target: Option<&'static str>,
     pub transcription_failure: Option<TranscriptionFailure>,
-    pub copied: Option<CopyKind>,
+    pub copy: Option<(CopyKind, Outcome)>,
     pub text_processing_http_status: Option<u16>,
 }
 
@@ -46,7 +46,7 @@ impl Entry {
             reason: None,
             target: None,
             transcription_failure: None,
-            copied: None,
+            copy: None,
             text_processing_http_status: None,
         }
     }
@@ -252,11 +252,11 @@ fn apply_dictation_event(entry: &mut Entry, event: Event) {
             }
         }
         Event::Copied { kind, outcome } => {
-            if outcome == Outcome::Completed {
-                entry.copied = Some(kind);
-                if entry.failed && matches!(entry.stage, "delivery" | "text_processing") {
-                    return;
-                }
+            entry.copy = Some((kind, outcome));
+            // A clipboard failure and a later successful retry both belong to
+            // the copy action. Neither resolves an earlier delivery or processing fault.
+            if entry.failed && matches!(entry.stage, "delivery" | "text_processing") {
+                return;
             }
             entry.stage = "copied";
             entry.outcome = outcome_name(outcome);

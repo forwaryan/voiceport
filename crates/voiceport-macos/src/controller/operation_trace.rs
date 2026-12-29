@@ -144,7 +144,7 @@ mod tests {
         };
         use voiceport_control::{
             DeliveryReceipt, DeliveryState,
-            trace::{CopyKind, DeliveryGuard, DeliveryMethod, history},
+            trace::{CopyKind, DeliveryGuard, DeliveryMethod, Evidence, Outcome, history},
         };
         for state in [
             DeliveryState::Confirmed,
@@ -187,11 +187,47 @@ mod tests {
             );
             let id = c.trace_id(generation).unwrap();
             let before = history::dictation(&journal.query(id).unwrap().events);
-            c.record_final_copy(generation, "合成终稿");
+            assert_eq!(
+                c.copy_latest_with(|text| {
+                    assert_eq!(text, "合成终稿");
+                    false
+                })
+                .error
+                .unwrap()
+                .code,
+                "clipboard_error"
+            );
+            let first = history::dictation(&journal.query(id).unwrap().events);
+            assert!(first[0].failed);
+            assert_eq!(first[0].copy, Some((CopyKind::Final, Outcome::Failed)));
+            assert_eq!(first[0].stage, if failed { "delivery" } else { "copied" });
+            assert_eq!(c.gui_dictation_receipt().unwrap().delivery, receipt);
+            assert!(
+                c.copy_latest_with(|text| text == "合成终稿")
+                    .error
+                    .is_none()
+            );
             assert_eq!(target.borrow().writes, 0);
             assert_eq!(c.gui_dictation_receipt().unwrap().delivery, receipt);
-            let after = history::dictation(&journal.query(id).unwrap().events);
-            assert_eq!(after[0].copied, Some(CopyKind::Final));
+            let events = journal.query(id).unwrap().events;
+            let copies: Vec<_> = events
+                .iter()
+                .filter_map(|row| match row.evidence {
+                    Evidence::Operation(super::Event::Copied { kind, outcome }) => {
+                        Some((row.generation, kind, outcome))
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                copies,
+                [
+                    (generation, CopyKind::Final, Outcome::Failed),
+                    (generation, CopyKind::Final, Outcome::Completed)
+                ]
+            );
+            let after = history::dictation(&events);
+            assert_eq!(after[0].copy, Some((CopyKind::Final, Outcome::Completed)));
             assert_eq!(after[0].failed, failed);
             if failed {
                 assert_eq!(after[0].stage, "delivery");
