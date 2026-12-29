@@ -3,7 +3,7 @@
 //! teardown ends; an opening timeout, cancel or stop abandons the slot so the
 //! next operation can start while the orphaned worker's late return is ignored.
 use super::{
-    CaptureMeter, EventSender, Recorder, Recovery,
+    CaptureMeter, EventSender, InputSignal, Recorder, Recovery,
     capture_trace::{self, Outcome, Stage, Trace},
     devices,
 };
@@ -288,7 +288,7 @@ impl Capture {
                 } else {
                     Outcome::Failed
                 };
-                trace.worker_failed(outcome);
+                trace.worker_failed(None, outcome);
                 let _ = worker.replies.send(Reply::Failed(error));
             }
         })?;
@@ -562,6 +562,16 @@ impl Worker {
                     drop(recorder);
                     if self.activity.cancelled() {
                         return Ok(());
+                    }
+                    if result.is_err() {
+                        let stage = if diagnostics.is_some_and(|d| {
+                            matches!(d.signal, InputSignal::NoCallbacks | InputSignal::NoFrames)
+                        }) {
+                            Stage::FirstFrame
+                        } else {
+                            Stage::Stopping
+                        };
+                        trace.worker_failed(Some(stage), Outcome::Failed);
                     }
                     return push(Reply::Stopped {
                         result,
@@ -846,10 +856,23 @@ mod tests {
             .lines()
             .map(|line| serde_json::from_str(line).unwrap())
             .collect();
+        assert_eq!(rows.len(), 2);
+        let progress = &rows[0]["startup"];
+        assert_eq!(progress["selection"], "default");
+        assert!(progress["selected_ms"].as_u64() <= progress["node_ready_ms"].as_u64());
+        assert!(progress["node_ready_ms"].as_u64() <= progress["engine_ready_ms"].as_u64());
+        assert!(progress["engine_ready_ms"].is_u64());
+        assert!(progress["attached_ms"].is_null());
+        assert!(progress["first_frame_ms"].is_null());
+        for row in &rows {
+            assert_eq!(row["attempt"], trace.operation().id().to_string());
+            assert_eq!(row["generation"], 7);
+        }
         assert_eq!(rows[0]["event"], "failure");
         assert_eq!(rows[0]["lane_held"], true);
         assert_eq!(rows[1]["event"], "released");
         assert_eq!(rows[1]["lane_held"], false);
+        assert!(rows[1]["elapsed_ms"].as_u64() >= rows[0]["elapsed_ms"].as_u64());
         assert_eq!(backend.counts(), (1, 1, 0, 1));
     }
 
@@ -916,13 +939,20 @@ mod tests {
             (fault.stage, fault.outcome),
             (Stage::InputNode, Outcome::Timeout)
         );
-        assert!(fault.message.contains("系统尚未返回输入节点"));
+        assert!(fault.message.contains("等待输入节点超时"));
         let rows: Vec<serde_json::Value> = fs::read_to_string(journal.path())
             .unwrap()
             .lines()
             .map(|line| serde_json::from_str(line).unwrap())
             .collect();
         assert_eq!(rows.len(), 2);
+        let progress = &rows[0]["startup"];
+        assert_eq!(progress["selection"], "default");
+        assert!(progress["selected_ms"].is_u64());
+        assert!(progress["node_ready_ms"].is_null());
+        assert!(progress["engine_ready_ms"].is_null());
+        assert!(progress["attached_ms"].is_null());
+        assert!(progress["first_frame_ms"].is_null());
         for (row, event, stage, held) in [
             (&rows[0], "failure", "input_node", true),
             (&rows[1], "released", "released", false),
