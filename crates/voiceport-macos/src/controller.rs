@@ -1443,8 +1443,13 @@ impl Controller {
             self.gui_owns_delivery = false;
         }
     }
-    fn begin_gui_receipt(&mut self, generation: u64, automatic: bool) {
+    fn begin_session(&mut self) -> Option<u64> {
+        let generation = self.state.begin()?;
         self.comparison = None;
+        Some(generation)
+    }
+
+    fn begin_gui_receipt(&mut self, generation: u64, automatic: bool) {
         self.shortcut_watch = None;
         let context = std::mem::take(&mut self.gui_result_context);
         if let Some(receipt) = self.gui_dictation_receipt()
@@ -1637,7 +1642,7 @@ impl Controller {
         if self.busy() {
             return;
         }
-        if let Some(generation) = self.state.begin() {
+        if let Some(generation) = self.begin_session() {
             self.gui_traces
                 .begin(generation, trigger.origin, trigger.automatic);
             self.begin_gui_receipt(generation, trigger.automatic);
@@ -2281,7 +2286,7 @@ impl Controller {
             self.message = "正在确认上一轮输入，请稍后重新开始。".into();
             return None;
         }
-        let generation = self.state.begin()?;
+        let generation = self.begin_session()?;
         self.first_run_trial = None;
         if let Some(trigger) = trigger {
             self.gui_traces.begin(generation, trigger.origin, automatic);
@@ -2371,14 +2376,13 @@ impl Controller {
         self.discard_recording();
         self.interrupted_recording = None;
         self.latest_output.clear_notice();
-        self.comparison = None;
         self.transcript.clear();
         self.visible_transcript = None;
         self.retained_gui_result = None;
         self.raw_transcript = None;
         self.recorded_text_processing = None;
         self.recorded_output = Arc::default();
-        let generation = self.state.begin()?;
+        let generation = self.begin_session()?;
         self.discard_recent_dictation_candidate();
         self.state.permissions(generation, true);
         self.state.transcribe();

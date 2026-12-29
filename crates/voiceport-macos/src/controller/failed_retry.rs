@@ -699,6 +699,82 @@ mod tests {
         );
     }
 
+    fn completed_pair() -> (tempfile::TempDir, SyntheticDictations, Receiver<Job>, u64) {
+        let (dir, mut rig, queue, _) = first_draft();
+        let c = &mut rig.controller;
+        let choice = c.retry_choices(c.state.generation()).remove(0);
+        assert!(c.retry_choice(choice));
+        let old = queue.try_recv().unwrap().generation;
+        rig.finish(old, "second");
+        assert!(rig.controller.supplement().is_none());
+        (dir, rig, queue, old)
+    }
+
+    #[test]
+    fn rejected_gui_start_keeps_only_the_previous_visible_second_draft() {
+        let (_dir, mut rig, queue, old) = completed_pair();
+        let c = &mut rig.controller;
+        c.reject_start("synthetic rejection");
+        assert_ne!(c.state.generation(), old);
+        assert!(c.comparison.is_none());
+        assert_eq!(c.transcript, "second");
+        assert_eq!(c.retained_gui_result().unwrap().receipt.generation, old);
+        assert_eq!(c.copy_comparison(old, true, |_| panic!("stale copy")), None);
+        rig.finish(old, "late");
+        assert!(rig.controller.comparison.is_none());
+        assert_eq!(rig.controller.transcript, "second");
+        assert!(queue.try_recv().is_err());
+    }
+
+    #[test]
+    fn pinned_start_drops_both_comparison_access_and_the_first_body_at_generation_change() {
+        for permission in ["authorized", "denied"] {
+            let (_dir, mut rig, queue, old) = completed_pair();
+            let c = &mut rig.controller;
+            assert_eq!(c.comparison().unwrap().first, " 你好👩🏽‍💻\n");
+            assert!(
+                c.start_pinned_with_permissions(
+                    SessionSource::ChatGpt,
+                    "invalid".into(),
+                    false,
+                    || panic!("rejected before allocation")
+                )
+                .is_none()
+            );
+            assert_eq!(c.state.generation(), old);
+            assert!(c.comparison().is_some());
+            let next = c
+                .start_pinned_with_permissions(SessionSource::ChatGpt, "zh".into(), false, || {
+                    (permission, "denied")
+                })
+                .unwrap();
+            assert_ne!(next, old);
+            assert!(c.comparison.is_none());
+            assert!(c.comparison_offer().is_none());
+            assert_eq!(c.copy_comparison(old, true, |_| panic!("stale copy")), None);
+            c.poll_with_capture(
+                |g| g == next,
+                |_, _, g, local| {
+                    assert_eq!(g, next);
+                    assert!(local.is_none());
+                    Ok(false)
+                },
+            );
+            rig.finish(old, "late");
+            let c = &rig.controller;
+            assert!(c.comparison.is_none() && !c.has_recent_dictations());
+            assert_eq!(c.state.generation(), next);
+            if permission == "authorized" {
+                assert_eq!(c.state.phase, Phase::Recording);
+                assert!(c.transcript.is_empty() && c.visible_transcript.is_none());
+            } else {
+                assert_eq!(c.state.phase, Phase::Failed);
+                assert_eq!(c.transcript, "second");
+            }
+            assert!(queue.try_recv().is_err());
+        }
+    }
+
     #[test]
     fn comparison_keeps_one_eligible_history_entry_and_never_persists_the_pair() {
         let target = ApplicationTarget {
