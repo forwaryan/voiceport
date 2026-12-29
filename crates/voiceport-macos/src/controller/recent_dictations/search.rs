@@ -104,21 +104,35 @@ impl HistorySearch {
 }
 
 impl Controller {
-    pub(crate) fn readable_history_ids(
+    pub(crate) fn readable_history_rows(
         &self,
-        limit: usize,
         matches: Option<&Matches>,
-    ) -> Vec<String> {
-        self.recent_dictations
-            .entries
-            .iter()
-            .filter(|entry| {
-                entry.metadata.text_available
-                    && matches.is_none_or(|ids| ids.contains(&entry.metadata.id))
-            })
-            .take(limit)
-            .map(|entry| entry.metadata.id.clone())
-            .collect()
+    ) -> io::Result<Vec<(String, String)>> {
+        let history = &self.recent_dictations;
+        let mut rows = Vec::new();
+        let mut reader = None;
+        for entry in &history.entries {
+            let id = &entry.metadata.id;
+            if !entry.metadata.text_available || matches.is_some_and(|ids| !ids.contains(id)) {
+                continue;
+            }
+            let preview = if let Some(text) = &entry.text {
+                preview_from_text(text, 256, true)
+            } else {
+                if reader.is_none() {
+                    let store = history.store.as_ref().ok_or(io::ErrorKind::NotFound)?;
+                    reader = Some(store.preview_reader()?);
+                }
+                reader.as_ref().unwrap()(entry, 256)?
+            };
+            if let Some(preview) = preview.filter(|text| !text.is_empty()) {
+                rows.push((id.clone(), preview));
+                if rows.len() == PREVIEW_ROWS {
+                    break;
+                }
+            }
+        }
+        Ok(rows)
     }
 
     pub(crate) fn has_readable_history(&self) -> bool {

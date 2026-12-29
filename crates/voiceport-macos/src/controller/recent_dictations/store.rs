@@ -466,6 +466,19 @@ impl Store {
         self.database(false)?.text_chunk(id, offset, limit)
     }
 
+    pub(super) fn preview_reader(
+        &self,
+    ) -> io::Result<impl Fn(&Entry, usize) -> io::Result<Option<String>>> {
+        let dir = self.open_directory()?;
+        let (db, epoch) = self.snapshot(&dir)?;
+        Ok(move |entry: &Entry, limit| {
+            if entry.clear_id.as_ref() != Some(&epoch) {
+                return Ok(None);
+            }
+            checked_preview(&db, &entry.metadata.id, limit)
+        })
+    }
+
     pub(super) fn previews(&self, ids: &[&str], limit: usize) -> Vec<Option<String>> {
         let Ok(db) = self.database(false) else {
             return vec![None; ids.len()];
@@ -674,7 +687,13 @@ fn merge_legacy(db: &Database, entry: &Entry, replay: bool) -> io::Result<()> {
 const PREVIEW_READ_BYTES: usize = 4 * 1024;
 
 fn preview_from_store(db: &Database, id: &str, limit: usize) -> Option<String> {
-    let (part, total) = db.text_chunk(id, 0, PREVIEW_READ_BYTES).ok().flatten()?;
+    checked_preview(db, id, limit).ok().flatten()
+}
+
+fn checked_preview(db: &Database, id: &str, limit: usize) -> io::Result<Option<String>> {
+    let Some((part, total)) = db.text_chunk(id, 0, PREVIEW_READ_BYTES)? else {
+        return Ok(None);
+    };
     let complete = part.len() >= total;
     let text = if complete {
         part.as_str()
@@ -687,7 +706,7 @@ fn preview_from_store(db: &Database, id: &str, limit: usize) -> Option<String> {
             .map_or(0, |(index, _)| index);
         &part[..end]
     };
-    preview_from_text(text, limit, complete)
+    Ok(preview_from_text(text, limit, complete))
 }
 
 fn new_id() -> String {

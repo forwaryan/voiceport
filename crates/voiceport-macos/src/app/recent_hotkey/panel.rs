@@ -99,21 +99,17 @@ impl Panel {
         if !picker.refresh(c, &self.search.stringValue().to_string()) {
             return;
         }
-        let ids: Vec<_> = picker.ids.iter().map(String::as_str).collect();
-        let previews = c.history_previews(&ids, 256);
         for (index, row) in self.rows.iter().enumerate() {
-            let preview = previews.get(index);
+            let preview = picker.rows.get(index);
             row.setHidden(preview.is_none());
-            row.setStringValue(&NSString::from_str(
-                preview.and_then(|p| p.as_deref()).unwrap_or("无法读取正文"),
-            ));
+            row.setStringValue(&NSString::from_str(preview.map_or("", |(_, text)| text)));
         }
         self.highlight(&picker);
     }
 
     fn highlight(&self, picker: &Picker) {
         for (index, row) in self.rows.iter().enumerate() {
-            let selected = index == picker.selected && index < picker.ids.len();
+            let selected = index == picker.selected && index < picker.rows.len();
             row.setDrawsBackground(selected);
             row.setBackgroundColor(Some(&NSColor::selectedContentBackgroundColor()));
             let color = if selected {

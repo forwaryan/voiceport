@@ -1,4 +1,4 @@
-//! A short-lived selection over saved GUI dictations. Only IDs survive a refresh.
+//! A short-lived selection over saved GUI dictations. Rows hold only stable IDs and bounded previews.
 mod panel;
 use crate::controller::{
     Controller,
@@ -11,7 +11,7 @@ struct Picker {
     query: String,
     revision: Option<u64>,
     search: Option<HistorySearch>,
-    ids: Vec<String>,
+    rows: Vec<(String, String)>,
     selected: usize,
     message: &'static str,
 }
@@ -23,7 +23,7 @@ impl Picker {
         if self.revision != revision || self.query != query {
             self.query = query.to_owned();
             self.revision = revision;
-            self.ids.clear();
+            self.rows.clear();
             self.selected = 0;
             self.search = (!query.is_empty()).then(|| HistorySearch::new(c, query));
         } else if self.search.is_none() {
@@ -43,9 +43,14 @@ impl Picker {
             Some(Some(Ok(ids))) => Some(ids),
             None => None,
         };
-        self.ids = c.readable_history_ids(LIMIT, matches);
+        let rows = c.readable_history_rows(matches);
         self.search = None;
-        self.message = match (self.ids.is_empty(), query.is_empty()) {
+        let Ok(rows) = rows else {
+            self.message = "无法读取听写历史，请重新打开。";
+            return true;
+        };
+        self.rows = rows;
+        self.message = match (self.rows.is_empty(), query.is_empty()) {
             (true, true) => "暂无可复制的听写。",
             (true, false) => "没有匹配的听写。",
             _ => "↑ ↓ 选择　Return 复制全文　Esc 返回",
@@ -57,7 +62,7 @@ impl Picker {
         self.selected = self
             .selected
             .saturating_add_signed(step)
-            .min(self.ids.len().saturating_sub(1));
+            .min(self.rows.len().saturating_sub(1));
     }
 
     fn copy(
@@ -74,7 +79,7 @@ impl Picker {
         {
             return false;
         }
-        let Some(id) = self.ids.get(self.selected) else {
+        let Some((id, _)) = self.rows.get(self.selected) else {
             return false;
         };
         let Some((generation, text, _)) = c.recent_dictation_for_copy(id).filter(|(_, text, _)| {
@@ -111,7 +116,7 @@ mod tests {
         let c = &mut rig.controller;
         let mut picker = Picker::default();
         picker.refresh(c, "");
-        assert_eq!(picker.ids.len(), LIMIT);
+        assert_eq!(picker.rows.len(), LIMIT);
         picker.move_selection(-1);
         assert_eq!(picker.selected, 0);
         for _ in 0..6 {
@@ -120,7 +125,7 @@ mod tests {
         assert_eq!(picker.selected, 4);
         assert!(!picker.copy(c, "needle", false, |_| panic!("stale query")));
         picker.refresh(c, "  NEEDLE  ");
-        assert_eq!(picker.ids.len(), 2);
+        assert_eq!(picker.rows.len(), 2);
         assert_eq!(picker.selected, 0);
         picker.move_selection(1);
         assert!(!picker.copy(c, "NEEDLE", false, |_| false));
@@ -147,7 +152,7 @@ mod tests {
         open_private_history(&mut reader, &sources);
         let mut picker = Picker::default();
         picker.refresh(&reader, "");
-        assert_eq!(picker.ids.len(), 1);
+        assert_eq!(picker.rows.len(), 1);
         assert!(!picker.copy(&mut reader, "second", false, |_| panic!("stale selection")));
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
         picker.refresh(&reader, "second");
@@ -157,12 +162,48 @@ mod tests {
             std::thread::yield_now();
             picker.refresh(&reader, "second");
         }
-        assert_eq!(picker.ids.len(), 1);
+        assert_eq!(picker.rows.len(), 1);
         assert!(picker.copy(&mut reader, "second", false, |text| text == "first\nsecond"));
         rig.controller.clear_recent_dictations().unwrap();
         assert!(!picker.copy(&mut reader, "second", false, |_| panic!(
             "cleared in another process"
         )));
+        let mut reopened = Picker::default();
+        reopened.refresh(&reader, "");
+        assert!(reopened.rows.is_empty());
+        assert_eq!(reopened.message, "暂无可复制的听写。");
+    }
+
+    #[test]
+    fn recent_hotkey_skips_withdrawn_rows_before_limiting_and_reports_read_errors() {
+        use crate::controller::recent_dictations::fixture::{open_private_history, withdraw_saved};
+        let profile = tempfile::tempdir_in("/private/tmp").unwrap();
+        let sources = profile.path().join("sources.json");
+        let mut rig = SyntheticDictations::new();
+        open_private_history(&mut rig.controller, &sources);
+        rig.set_focus_safe(true);
+        for n in 0..10 {
+            let (generation, _) = rig.begin(true, false);
+            rig.finish(generation, &format!("saved {n}"));
+        }
+        assert!(rig.controller.finish_recent_dictation_saves());
+        let mut reader = Controller::new();
+        open_private_history(&mut reader, &sources);
+        for entry in reader.list_recent_dictations(5) {
+            withdraw_saved(&sources, &entry.id);
+        }
+        let mut picker = Picker::default();
+        picker.refresh(&reader, "");
+        assert_eq!(picker.rows.len(), LIMIT);
+        for (index, (_, preview)) in picker.rows.iter().enumerate() {
+            assert_eq!(preview, &format!("saved {}", 4 - index));
+        }
+        let db = profile.path().join("recent-dictations-v2.sqlite3");
+        std::fs::rename(db, profile.path().join("unavailable")).unwrap();
+        let mut reopened = Picker::default();
+        reopened.refresh(&reader, "");
+        assert!(reopened.rows.is_empty());
+        assert_eq!(reopened.message, "无法读取听写历史，请重新打开。");
     }
 
     #[test]
@@ -175,13 +216,13 @@ mod tests {
         let c = &mut rig.controller;
         let mut picker = Picker::default();
         picker.refresh(c, "private");
-        assert!(picker.ids.is_empty());
+        assert!(picker.rows.is_empty());
         picker.refresh(c, "");
-        assert_eq!(picker.ids.len(), 1);
+        assert_eq!(picker.rows.len(), 1);
         assert!(!picker.copy(c, "", true, |_| panic!("secure input")));
         c.clear_recent_dictations().unwrap();
         assert!(!picker.copy(c, "", false, |_| panic!("cleared")));
         picker.refresh(c, "");
-        assert!(picker.ids.is_empty());
+        assert!(picker.rows.is_empty());
     }
 }
