@@ -242,6 +242,15 @@ fn target_recovery(receipt: &GuiDictationReceipt) -> Option<&'static str> {
     }
 }
 
+fn writeback_guidance(receipt: &GuiDictationReceipt, progress: Option<DeliveryProgress>) -> String {
+    let counts = crate::writeback::writeback_counts(receipt.delivery, progress);
+    let advice = (!needs_inspection(receipt))
+        .then(|| target_recovery(receipt))
+        .flatten()
+        .unwrap_or("请先检查原输入框，再按需补写。");
+    format!("{counts}\n{advice}")
+}
+
 fn next_step(receipt: Option<&GuiDictationReceipt>) -> &'static str {
     let Some(receipt) = receipt else {
         return "用快捷键或本页按钮开始听写。";
@@ -912,14 +921,9 @@ impl Page {
         };
         match recovery {
             _ if let Some(shown) = s.attempt.filter(|_| recovering_writeback) => {
-                let counts =
-                    crate::writeback::writeback_counts(shown.receipt.delivery, shown.progress);
                 set_label(
                     &self.guidance,
-                    &format!(
-                        "{counts}\n{}",
-                        target_recovery(shown.receipt).unwrap_or("请先检查原输入框，再按需补写。")
-                    ),
+                    &writeback_guidance(shown.receipt, shown.progress),
                 );
             }
             _ if s.activity.playback_failed && self.playback.isEnabled() => {
@@ -1500,11 +1504,19 @@ fn status_overlay_unlocated_result_keeps_receipt_and_inspection_guidance() {
     };
     assert!(next_step(Some(&receipt)).contains("未能确认原输入位置"));
     assert_eq!(delivery_text(&receipt), "未写入");
+    assert!(writeback_guidance(&receipt, None).contains("未能确认原输入位置"));
     receipt.delivery.state = DeliveryState::Submitted;
     receipt.delivery.submitted_operations = 1;
     assert!(next_step(Some(&receipt)).contains("先检查原输入框"));
     assert_eq!(delivery_text(&receipt), "无法确认是否完整写入");
     receipt.delivery.state = DeliveryState::Uncertain;
     assert_eq!(delivery_text(&receipt), "无法确认是否完整写入");
+    receipt.delivery.stopped = true;
+    for stage in ["focus", "writable", "accessibility"] {
+        receipt.failure_stage = Some(stage.into());
+        let guidance = writeback_guidance(&receipt, None);
+        assert!(guidance.starts_with("已确认 "));
+        assert!(guidance.contains("（UTF-16 单元）\n请先检查原输入框"));
+    }
     assert!(needs_inspection(&receipt));
 }
