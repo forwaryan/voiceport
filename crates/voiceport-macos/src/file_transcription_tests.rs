@@ -403,6 +403,50 @@ fn standalone_batch_cancellation_cleans_the_current_file_and_stops() {
 }
 
 #[test]
+fn same_origin_file_consent_names_and_dispatches_only_the_selected_source() {
+    let folder = tempfile::tempdir().unwrap();
+    let path = wav(folder.path());
+    let mut c = Controller::new();
+    c.catalog = http_catalog("https://example.invalid/first?key=synthetic");
+    let mut other = c.catalog.entries[1].clone();
+    other.id = "other".into();
+    let Ok(SessionSource::Plugin(plugin)) = &mut other.source else {
+        unreachable!();
+    };
+    plugin.source.id = other.id.clone();
+    plugin.source.config.insert(
+        "endpoint".into(),
+        "https://example.invalid/second?key=synthetic".into(),
+    );
+    c.catalog.entries.push(other);
+    c.file_jobs.use_test_transcriber(|plan, _, _, _| {
+        let SessionSource::Plugin(plugin) = &plan.source else {
+            unreachable!();
+        };
+        Ok(FileTranscript::plain(plugin.source.id.clone()))
+    });
+    for id in ["remote-source", "other"] {
+        let plan = Plan::resolve(&c.catalog, id, "en").unwrap();
+        assert_eq!(plan.target.source_name, "Synthetic HTTP");
+        assert_eq!(
+            plan.target.confirmation_detail(),
+            format!("来源标识：{id}\n音频去向：https://example.invalid · English")
+        );
+        let before = c.file_jobs.generation;
+        let input = Input::open(&path).unwrap();
+        let rejected = c
+            .start_prepared_file(input.clone(), plan.clone(), false)
+            .unwrap_err();
+        assert_eq!(rejected.code, "confirmation_required");
+        assert_eq!(c.file_jobs.generation, before);
+        let status = c.start_prepared_file(input, plan, true).unwrap();
+        wait(&mut c.file_jobs);
+        assert_eq!(c.file_jobs.result(&status.operation).unwrap().1, Some(id));
+        assert_eq!(c.file_jobs.generation, before + 1);
+    }
+}
+
+#[test]
 fn missing_source_confirmation_target_and_config_change_do_not_dispatch() {
     let folder = tempfile::tempdir().unwrap();
     let input = wav(folder.path());
