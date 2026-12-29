@@ -18,6 +18,7 @@ use std::{ptr::NonNull, time::Instant};
 fn confirmation(
     source: &SessionSource,
     title: &str,
+    id: &str,
     language: &str,
 ) -> Option<(String, &'static str)> {
     let destination = Destination::for_session(source);
@@ -39,7 +40,7 @@ fn confirmation(
     };
     Some((
         format!(
-            "音频去向：{}\n识别语言：{}\n\n将使用「{}」重新转写完整录音。结果仅在工作台显示原文，不自动输入或润色。",
+            "音频去向：{}\n来源标识：{id}\n识别语言：{}\n\n将使用「{}」重新转写完整录音。结果仅在工作台显示原文，不自动输入或润色。",
             destination.summary(),
             language,
             title
@@ -72,7 +73,8 @@ fn choice_for_id(choices: Vec<Choice>, selected: Option<String>) -> Option<Choic
 }
 
 fn confirmation_alert(mtm: MainThreadMarker, choice: &Choice) -> Option<Retained<NSAlert>> {
-    let (details, action) = confirmation(&choice.source, &choice.title, &choice.language)?;
+    let (details, action) =
+        confirmation(&choice.source, &choice.title, &choice.id, &choice.language)?;
     let alert = NSAlert::new(mtm);
     alert.setMessageText(&NSString::from_str("重试本轮转写？"));
     alert.setInformativeText(&NSString::from_str(&details));
@@ -154,7 +156,7 @@ impl Delegate {
             hint = c.fallback_hint();
         });
         choices.retain(|choice| {
-            confirmation(&choice.source, &choice.title, &choice.language).is_some()
+            confirmation(&choice.source, &choice.title, &choice.id, &choice.language).is_some()
         });
         let Some(until) = choices.first().map(|choice| choice.until) else {
             self.retry_feedback("录音或转写来源已不可用，请检查本轮状态。");
@@ -378,11 +380,34 @@ fn colliding_retry_titles_resolve_only_by_id() {
 }
 
 #[test]
+fn same_origin_retry_shows_each_id_and_cancel_sends_nothing() {
+    use crate::controller::failed_retry::fixture::same_origin;
+
+    for id in ["custom", "other"] {
+        let mut fixture = same_origin();
+        let generation = fixture.generation;
+        let c = &mut fixture.controller;
+        let choice = choice_for_id(c.retry_choices(generation), Some(id.into())).unwrap();
+        let (text, action) =
+            confirmation(&choice.source, &choice.title, &choice.id, &choice.language).unwrap();
+        assert_eq!(action, "同意发送并重试");
+        assert!(text.contains("音频去向：远端 HTTP · https://example.invalid\n"));
+        assert!(text.contains(&format!("来源标识：{id}\n")));
+        assert!(text.contains(&choice.title));
+        assert!(!text.contains("path") && !text.contains("key=") && !text.contains("synthetic"));
+        assert!(discard_retry(c, generation).is_some());
+        assert!(!c.retry_choice(choice));
+        fixture.assert_no_job();
+    }
+}
+
+#[test]
 fn external_retry_requires_the_actual_destination_without_disclosing_secrets() {
     use crate::plugins::{HTTP, Source, Store};
     let plugin = Store::default().plugin(HTTP).unwrap();
     for language in ["zh", "ja"] {
-        let (chat, action) = confirmation(&SessionSource::ChatGpt, "ChatGPT", language).unwrap();
+        let (chat, action) =
+            confirmation(&SessionSource::ChatGpt, "ChatGPT", "chatgpt", language).unwrap();
         assert_eq!(action, "同意发送并重试");
         assert!(chat.contains("远端服务 · ChatGPT"));
         assert!(chat.contains(language));
@@ -405,7 +430,7 @@ fn external_retry_requires_the_actual_destination_without_disclosing_secrets() {
             manifest: plugin.clone(),
             secrets: None,
         }));
-        let prompt = confirmation(&source, "Fixture", "zh");
+        let prompt = confirmation(&source, "Fixture", "fixture", "zh");
         if endpoint.is_empty() {
             assert!(prompt.is_none());
             continue;

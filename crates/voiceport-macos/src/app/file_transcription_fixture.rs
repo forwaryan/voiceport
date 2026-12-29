@@ -185,6 +185,127 @@ fn assert_no_request(listener: &TcpListener) {
     assert!(matches!(listener.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock));
 }
 
+fn destination_confirmation(mtm: MainThreadMarker) {
+    let owner = Delegate::new(mtm);
+    let mut controller = Controller::new();
+    controller.language = "en".into();
+    let prefix = "W".repeat(119);
+    let long_origin = format!(
+        "https://{}.{}.{}.example.invalid",
+        "w".repeat(60),
+        "w".repeat(60),
+        "w".repeat(60)
+    );
+    let cases = [
+        (format!("{prefix}A"), "https://example.invalid".to_owned()),
+        (format!("{prefix}B"), "https://example.invalid".to_owned()),
+        ("long-domain".into(), long_origin),
+        ("short".into(), "https://example.invalid".to_owned()),
+    ];
+    let store = Store {
+        sources: cases
+            .iter()
+            .map(|(id, origin)| Source {
+                id: id.clone(),
+                name: "Same name".into(),
+                plugin_id: HTTP.into(),
+                plugin_version: "1".into(),
+                enabled: true,
+                config: BTreeMap::from([
+                    ("endpoint".into(), format!("{origin}/private?key=synthetic")),
+                    ("model".into(), "synthetic".into()),
+                ]),
+                credential_refs: BTreeMap::new(),
+            })
+            .collect(),
+        ..Store::default()
+    };
+    store.validate().unwrap();
+    controller.catalog.add_configured(&store);
+    controller.file_jobs.use_test_transcriber(|plan, _, _, _| {
+        Ok(FileTranscript::plain(plan.target.source.clone()))
+    });
+    owner.ivars().controller.replace(Some(controller));
+    let page = owner.file_page_with_bounds(rect(0., 0., PAGE_WIDTH, PAGE_HEIGHT));
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("fixture.wav");
+    fs::write(&path, crate::plugin_runtime::sample()).unwrap();
+    for (id, origin) in &cases {
+        assert!(page.accept_selection(&owner, Ok(path.clone())));
+        picker::select_id(&page.source, id);
+        page.select_source(&owner);
+        assert!(page.start.isEnabled());
+        let expected = format!("来源标识：{id}\n音频去向：{origin} · English");
+        assert_eq!(page.destination.stringValue().to_string(), expected);
+        let previous = page.operation.borrow().as_ref().map(|job| job.id.clone());
+        let clipped = id != "short";
+        if clipped {
+            let mut reviewed = false;
+            page.start_with_confirmation(&owner, |detail| {
+                reviewed = true;
+                assert_eq!(detail, expected);
+                let alert = Page::destination_alert(&owner, detail);
+                let view = alert.accessoryView().unwrap();
+                let scroll = view
+                    .subviews()
+                    .objectAtIndex(0)
+                    .downcast::<NSScrollView>()
+                    .unwrap();
+                let text = scroll
+                    .documentView()
+                    .unwrap()
+                    .downcast::<NSTextView>()
+                    .unwrap();
+                assert_eq!(text.string().to_string(), expected);
+                assert!(!text.isEditable() && text.isSelectable());
+                false
+            });
+            assert!(reviewed);
+            assert_eq!(
+                page.operation.borrow().as_ref().map(|job| job.id.clone()),
+                previous
+            );
+            owner.with_controller(|c| assert!(!c.file_jobs.busy()));
+        }
+        page.start_with_confirmation(&owner, |detail| {
+            assert!(clipped, "short detail needs no second confirmation");
+            assert_eq!(detail, expected);
+            true
+        });
+        wait_for_state(&owner, page, State::Ready);
+        assert_ne!(Some(operation_id(page)), previous);
+        assert_eq!(page.result.string().to_string(), *id);
+    }
+    assert!(page.accept_selection(&owner, Ok(path)));
+    picker::select_id(&page.source, &cases[0].0);
+    page.select_source(&owner);
+    let previous = operation_id(page);
+    page.start_with_confirmation(&owner, |_| {
+        owner.with_controller(|c| {
+            let entry = c
+                .catalog
+                .entries
+                .iter_mut()
+                .find(|entry| entry.id == cases[0].0)
+                .unwrap();
+            let Ok(crate::local_models::SessionSource::Plugin(plugin)) = &mut entry.source else {
+                unreachable!();
+            };
+            plugin
+                .source
+                .config
+                .insert("endpoint".into(), "https://example.invalid/changed".into());
+        });
+        true
+    });
+    assert_eq!(operation_id(page), previous);
+    assert!(!page.start.isEnabled());
+    owner.with_controller(|c| assert!(!c.file_jobs.busy()));
+    println!(
+        "PASS file destination: long ID tails, long origin, cancellation, one-step short consent, stale configuration"
+    );
+}
+
 fn source_selection(app: &NSApplication, input: &Path) {
     let owner = Delegate::new(app.mtm());
     owner.ivars().controller.replace(Some(Controller::new()));
@@ -297,7 +418,7 @@ fn source_selection(app: &NSApplication, input: &Path) {
     assert_eq!(page.start.title().to_string(), "同意发送并转写");
     assert_eq!(
         page.destination.stringValue().to_string(),
-        format!("音频去向：{tail_origin}（本机服务，可能转发） · English")
+        format!("来源标识：tail\n音频去向：{tail_origin}（本机服务，可能转发） · English")
     );
     assert!(page.start.isEnabled());
 
@@ -588,6 +709,13 @@ fn batch_hint_before_chooser(mtm: MainThreadMarker) {
 
 pub fn isolated_file_transcription_regression(mtm: MainThreadMarker) {
     let app = NSApplication::sharedApplication(mtm);
+    destination_confirmation(mtm);
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == "--destination-only")
+    {
+        return;
+    }
     batch_hint_before_chooser(mtm);
     gguf_selection(&app);
     if std::env::args_os()

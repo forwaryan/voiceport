@@ -83,8 +83,9 @@ impl Delegate {
         let alert = NSAlert::new(self.mtm());
         alert.setMessageText(&NSString::from_str("转写不完整的录音片段？"));
         alert.setInformativeText(&NSString::from_str(&format!(
-            "原来源：{}\n原语言：{}\n音频去向：{}\n\n只转写已收到的片段。结果仅供查看或复制；不会写入任何应用。原输入框可能已有实时文字，请先检查。",
+            "原来源：{}\n来源标识：{}\n原语言：{}\n音频去向：{}\n\n只转写已收到的片段。结果仅供查看或复制；不会写入任何应用。原输入框可能已有实时文字，请先检查。",
             plan.source_name,
+            plan.source,
             if plan.language == "auto" { "自动检测" } else { &plan.language },
             plan.destination.summary(),
         )));
