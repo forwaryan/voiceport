@@ -744,6 +744,7 @@ impl Inspection {
                 Outcome::Written,
                 Outcome::Copy,
                 Outcome::Partial,
+                Outcome::Submitted,
                 Outcome::Unconfirmed,
                 Outcome::Empty,
                 Outcome::Failed,

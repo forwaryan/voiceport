@@ -499,7 +499,7 @@ fn main() {
         page.toggle_details();
 
         for (state, submitted, confirmed, detail) in [
-            (DeliveryState::Submitted, 2, 0, "无法确认是否完整写入"),
+            (DeliveryState::Submitted, 2, 0, "已发送，写入未确认"),
             (DeliveryState::Uncertain, 2, 0, "无法确认是否完整写入"),
             (DeliveryState::PartiallySent, 2, 1, "无法确认是否完整写入"),
             (DeliveryState::PartiallySent, 1, 1, "已部分写入"),

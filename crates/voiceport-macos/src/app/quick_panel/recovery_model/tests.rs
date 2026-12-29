@@ -87,7 +87,7 @@ fn live_and_settled_delivery_have_distinct_status_and_next_step() {
         (
             submitted,
             Outcome::Uncertain,
-            "无法确认是否完整写入",
+            "已发送，写入未确认",
             "先检查",
             true,
         ),
@@ -121,6 +121,7 @@ fn permission_readonly_focus_become_specific_terminal_guidance() {
         ("disabled", "只读"),
         ("application", "原输入框不可用"),
         ("focus", "原输入框不可用"),
+        ("userInput", "检测到其他输入"),
     ] {
         let mut delivery = DeliveryReceipt::default();
         delivery.waiting();

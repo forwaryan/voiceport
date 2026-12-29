@@ -1003,6 +1003,7 @@ impl WriteRisk {
         use crate::writeback::WritebackOutcome;
         match WritebackOutcome::settled(receipt, failed) {
             WritebackOutcome::Partial => Some(Self::Partial),
+            WritebackOutcome::Submitted => Some(Self::Uncertain),
             WritebackOutcome::Uncertain if receipt.state != DeliveryState::Confirmed => {
                 Some(Self::Uncertain)
             }

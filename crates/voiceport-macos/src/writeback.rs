@@ -119,6 +119,7 @@ pub(crate) fn writeback_counts(
 pub(crate) enum WritebackOutcome {
     NotWritten,
     Partial,
+    Submitted,
     Uncertain,
     Written,
 }
@@ -145,6 +146,14 @@ impl WritebackOutcome {
                 Self::NotWritten
             }
             DeliveryState::PartiallySent if all_confirmed => Self::Partial,
+            DeliveryState::Submitted
+                if receipt.submitted_operations > 0
+                    && receipt.confirmed_operations < receipt.submitted_operations
+                    && !receipt.stopped
+                    && !failed =>
+            {
+                Self::Submitted
+            }
             DeliveryState::Confirmed if all_confirmed && !receipt.stopped && !failed => {
                 Self::Written
             }
@@ -156,8 +165,35 @@ impl WritebackOutcome {
         match self {
             Self::NotWritten => "未写入",
             Self::Partial => "已部分写入",
+            Self::Submitted => "已发送，写入未确认",
             Self::Uncertain => "无法确认是否完整写入",
             Self::Written => "已写入",
         }
     }
+}
+
+#[test]
+fn only_complete_submission_evidence_gets_the_sent_label() {
+    let mut receipt = DeliveryReceipt {
+        state: DeliveryState::Submitted,
+        ..Default::default()
+    };
+    assert_eq!(
+        WritebackOutcome::settled(receipt, false),
+        WritebackOutcome::Uncertain
+    );
+    receipt.submitted_operations = 1;
+    assert_eq!(
+        WritebackOutcome::settled(receipt, false),
+        WritebackOutcome::Submitted
+    );
+    assert_eq!(
+        WritebackOutcome::settled(receipt, true),
+        WritebackOutcome::Uncertain
+    );
+    receipt.confirmed_operations = 1;
+    assert_eq!(
+        WritebackOutcome::settled(receipt, false),
+        WritebackOutcome::Uncertain
+    );
 }
