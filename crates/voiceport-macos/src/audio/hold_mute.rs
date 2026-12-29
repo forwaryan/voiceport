@@ -132,10 +132,10 @@ impl HoldMute {
             return false;
         };
         #[cfg(test)]
-        let simulated = admission.keyboard_idle;
+        let check_physical = admission.keyboard_idle.is_none();
         #[cfg(not(test))]
-        let simulated: Option<f64> = None;
-        if simulated.is_none()
+        let check_physical = true;
+        if check_physical
             && matches!(
                 admission.gate,
                 Gate::Open | Gate::AwaitingListener | Gate::ResumedAfter(_)
@@ -182,7 +182,10 @@ impl HoldMute {
             admission.gate = Gate::AwaitingListener;
             return false;
         }
-        let idle = simulated.unwrap_or_else(idle_seconds);
+        #[cfg(test)]
+        let idle = admission.keyboard_idle.unwrap_or_else(idle_seconds);
+        #[cfg(not(test))]
+        let idle = idle_seconds();
         let end = super::devices::audio_host_time();
         let Some(ticks) = end.checked_sub(first) else {
             admission.gate = Gate::Interrupted;
