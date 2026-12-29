@@ -88,7 +88,7 @@ fn main() {
             unsafe { from.setNextKeyView(Some(to)) };
         }
         assert_eq!(
-            keys[..11],
+            keys[..12],
             [
                 &***page.open_file,
                 &***page.recovery,
@@ -101,6 +101,7 @@ fn main() {
                 &***page.copy,
                 &***page.result,
                 &***page.diagnostic,
+                &***page.correction,
             ]
         );
         assert_eq!(
@@ -112,6 +113,7 @@ fn main() {
             Some(sel!(toggleFailedRecordingPlayback:))
         );
         assert_eq!(page.discard.action(), Some(sel!(discardGuiRecording:)));
+        assert_eq!(page.correction.action(), Some(sel!(correctDictationWord:)));
         assert_eq!(page.edit.action(), Some(sel!(editDictationCopy:)));
         assert_eq!(page.copy.action(), Some(sel!(copyDictationResult:)));
 
@@ -221,6 +223,7 @@ fn main() {
         });
         assert!(page.result.isSelectable() && !page.result.isEditable());
         assert!(page.raw_original.isHidden() && !page.edit.isEnabled() && page.copy.isEnabled());
+        assert!(!page.correction.isEnabled());
         assert_eq!(
             page.result.accessibilityLabel().unwrap().to_string(),
             "不完整 · 片段正文（只读）"
@@ -235,6 +238,19 @@ fn main() {
             "empty selection must not record"
         );
         page.result.setSelectedRange(NSRange::new(0, 3));
+        assert_eq!(
+            page.correction_range(18, &original),
+            Some(NSRange::new(0, 3))
+        );
+        assert_eq!(page.correction_range(19, &original), None);
+        // A settings dialog can disable its button during a refresh.
+        page.correction.setEnabled(false);
+        assert_eq!(
+            page.correction_range(18, &original),
+            Some(NSRange::new(0, 3))
+        );
+        refresh(18, true);
+        assert_eq!(page.correction_range(18, "旧正文"), None);
         result_text.record_copy_if_selected();
         assert_eq!(*copies.borrow(), [CopyRoute::DictationPage]);
         refresh(18, true);
@@ -283,6 +299,9 @@ fn main() {
             id
         );
         page.toggle_edit();
+        if page.result.isEditable() {
+            assert_eq!(page.correction_range(18, &original), None);
+        }
         refresh(18, true);
         assert!(page.result.isEditable());
         assert_eq!(
@@ -751,7 +770,7 @@ fn main() {
         });
         assert!(page.discard_generation(&page.discard).is_none());
         assert!(page.playback_generation(&page.playback).is_none());
-        page.show_discard_feedback("已取消重试，但无法确认录音已清除。");
+        page.show_feedback("已取消重试，但无法确认录音已清除。");
         assert!(view.subviews().iter().any(|child| {
             child.downcast_ref::<NSTextField>().is_some_and(|label| {
                 label
