@@ -187,6 +187,7 @@ fn without_history_follows_retry_and_fragment_but_resets_after_cancel() {
 
 fn metadata(id: &str) -> RecentDictationMetadata {
     RecentDictationMetadata {
+        attempt: Default::default(),
         id: id.to_owned(),
         created_at_unix_ms: 1000,
         text_available: true,
@@ -727,4 +728,88 @@ fn overview_discards_results_after_clear_and_cancels_on_drop() {
         assert!(std::time::Instant::now() < deadline);
         std::thread::sleep(std::time::Duration::from_millis(1));
     }
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn history_links_the_exact_retry_after_restart_without_reviving_live_generations() {
+    use fixture::{SyntheticDictations, open_private_history};
+    use voiceport_control::trace::{Event, Evidence, Journal};
+
+    use std::os::unix::fs::PermissionsExt;
+    let profile = tempfile::Builder::new()
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir_in("/private/tmp")
+        .unwrap();
+    let sources = profile.path().join("sources.json");
+    let socket = profile.path().join("control.sock");
+    let root = profile.path().join("diagnostics");
+    let mut rig = SyntheticDictations::new();
+    open_private_history(&mut rig.controller, &sources);
+    rig.set_focus_safe(true);
+    rig.controller
+        .gui_traces
+        .bind(Journal::for_socket_in(&socket, &root).with_app_build(Some(73)));
+    let (first, _) = rig.begin(true, false);
+    rig.finish(first, "synthetic-private-body");
+    let first_id = rig.controller.trace_id(first).unwrap();
+    let (original, _) = rig.begin(true, false);
+    rig.fail_recording(original);
+    let (jobs, queued) = std::sync::mpsc::sync_channel(1);
+    rig.controller.worker.as_mut().unwrap().jobs = jobs;
+    rig.controller.retry();
+    let retry = queued.try_recv().unwrap();
+    let generation = retry.generation;
+    drop(retry);
+    rig.finish(generation, "synthetic-private-body");
+    let receipt = rig.controller.gui_dictation_receipt().unwrap();
+    let trace_id = rig.controller.trace_id(receipt.session).unwrap();
+    assert_ne!(first_id, trace_id);
+    assert_eq!(rig.controller.trace_id(receipt.generation), Some(trace_id));
+    assert!(rig.controller.finish_recent_dictation_saves());
+    drop(rig);
+
+    let mut reopened = Controller::new();
+    open_private_history(&mut reopened, &sources);
+    let entries = reopened.list_recent_dictations(10);
+    assert_eq!(entries.len(), 2);
+    let row = &entries[0];
+    let list = serde_json::json!(row);
+    assert_eq!(list["traceId"], trace_id.to_string());
+    assert_eq!(list["session"], receipt.session);
+    assert_eq!(list["generation"], receipt.generation);
+    assert_eq!(list["appVersion"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(list["appBuild"], 73);
+    assert_eq!(list["result"], "retry");
+    assert_eq!(row.delivery.state, DeliveryState::NotSent);
+    assert_eq!(row.attempt.original_delivery, Some(receipt.delivery));
+    assert_eq!(entries[1].attempt.trace_id, Some(first_id));
+    assert_eq!(entries[1].attempt.result, Some(ResultKind::Final));
+    assert!(
+        reopened
+            .recent_dictations
+            .entries
+            .iter()
+            .all(|e| e.generation.is_none())
+    );
+    let report = Journal::for_socket_in(&socket, &root)
+        .query(row.attempt.trace_id.unwrap())
+        .unwrap();
+    assert!(
+        report
+            .events
+            .iter()
+            .any(|e| e.generation == receipt.generation
+                && matches!(
+                    e.evidence,
+                    Evidence::Operation(Event::ResultReady {
+                        kind: ResultKind::Retry
+                    })
+                ))
+    );
+    assert!(
+        !serde_json::to_string(&report)
+            .unwrap()
+            .contains("synthetic-private-body")
+    );
 }

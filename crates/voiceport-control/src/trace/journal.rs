@@ -21,6 +21,7 @@ use std::{
 };
 
 const BATCH_LIMIT: u64 = 64 * 1024;
+const DICTATION_BATCH_LIMIT: u64 = 1024 * 1024;
 const ROW_LIMIT: usize = 1024;
 
 struct JournalLock(File);
@@ -68,6 +69,8 @@ pub struct Journal {
     lock: PathBuf,
     legacy: Option<Legacy>,
     persistent: bool,
+    batch_limit: u64,
+    app_build: Option<u32>,
     write_order: Arc<Mutex<()>>,
 }
 
@@ -130,6 +133,12 @@ impl Journal {
                 }
             },
             persistent: true,
+            batch_limit: if kind == ".audio-capture" {
+                DICTATION_BATCH_LIMIT
+            } else {
+                BATCH_LIMIT
+            },
+            app_build: None,
             write_order: Arc::new(Mutex::new(())),
         }
     }
@@ -143,8 +152,15 @@ impl Journal {
             lock,
             legacy: None,
             persistent: false,
+            batch_limit: BATCH_LIMIT,
+            app_build: None,
             write_order: Arc::new(Mutex::new(())),
         }
+    }
+
+    pub fn with_app_build(mut self, build: Option<u32>) -> Self {
+        self.app_build = build;
+        self
     }
 
     pub fn current_path(&self) -> &Path {
@@ -176,7 +192,7 @@ impl Journal {
         }
         let mut file = open_private(&self.current, true)?;
         let length = file.metadata()?.len();
-        if length + line.len() as u64 + 1 > BATCH_LIMIT {
+        if length + line.len() as u64 + 1 > self.batch_limit {
             // Validate the old destination before replacing it. All cooperating
             // readers and writers hold the stable sidecar lock across rotation.
             drop(open_existing(&self.previous)?);
@@ -255,9 +271,14 @@ impl Journal {
         })?;
         let _lock = JournalLock::reader(lock)?;
         let mut events = Vec::new();
+        let limit = if persistent {
+            self.batch_limit
+        } else {
+            BATCH_LIMIT
+        };
         for path in [previous, current] {
             if let Some(file) = open_existing(path).map_err(|_| unavailable())? {
-                for line in BufReader::new(file.take(BATCH_LIMIT)).split(b'\n') {
+                for line in BufReader::new(file.take(limit)).split(b'\n') {
                     let line = line.map_err(|_| unavailable())?;
                     if line.len() < ROW_LIMIT
                         && let Ok(row) = serde_json::from_slice::<T>(&line)
@@ -718,6 +739,10 @@ impl Trace {
         self.operation.id
     }
 
+    pub fn app_build(&self) -> Option<u32> {
+        self.operation.journal.as_ref()?.app_build
+    }
+
     pub fn generation(&self) -> u64 {
         self.generation
     }
@@ -759,6 +784,8 @@ impl Trace {
             attempt: self.id(),
             generation: self.generation,
             elapsed_ms,
+            app_version: env!("CARGO_PKG_VERSION").to_owned().try_into().ok(),
+            app_build: self.app_build(),
             evidence,
         };
         if journal.append(record).is_err() {

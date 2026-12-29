@@ -10,7 +10,10 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 use unicode_segmentation::UnicodeSegmentation;
-use voiceport_control::{DeliveryReceipt, DeliveryState, HistoryDelivery};
+use voiceport_control::{
+    DeliveryReceipt, DeliveryState, HistoryDelivery,
+    trace::{ResultKind, Trace, TraceId, update::Version},
+};
 
 #[path = "recent_dictations/search.rs"]
 pub(crate) mod search;
@@ -65,9 +68,50 @@ fn preview_from_text(text: &str, limit: usize, complete: bool) -> Option<String>
     Some(preview)
 }
 
+/// Persistent provenance only. The in-memory generation on Entry is process-local.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct HistoryAttempt {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trace_id: Option<TraceId>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub generation: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub app_version: Option<Version>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub app_build: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub result: Option<ResultKind>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub original_delivery: Option<DeliveryReceipt>,
+}
+
+impl HistoryAttempt {
+    fn new(receipt: &super::GuiDictationReceipt, trace: Option<&Trace>) -> Self {
+        let retry = receipt.session != receipt.generation;
+        Self {
+            trace_id: trace.map(Trace::id),
+            session: Some(receipt.session),
+            generation: Some(receipt.generation),
+            app_version: env!("CARGO_PKG_VERSION").to_owned().try_into().ok(),
+            app_build: trace.and_then(Trace::app_build),
+            result: Some(if retry {
+                ResultKind::Retry
+            } else {
+                ResultKind::Final
+            }),
+            original_delivery: retry.then_some(receipt.delivery),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct RecentDictationMetadata {
+    #[serde(flatten)]
+    pub attempt: HistoryAttempt,
     pub id: String,
     pub created_at_unix_ms: u64,
     pub text_available: bool,
@@ -394,6 +438,7 @@ impl RecentDictations {
         awaiting_delivery: bool,
         source: Option<&str>,
         recognition_ms: Option<u64>,
+        attempt: HistoryAttempt,
     ) {
         let generation = receipt.generation;
         let Some(candidate) = self
@@ -421,6 +466,7 @@ impl RecentDictations {
             clear_id: candidate.clear_id,
             pending_save: None,
             metadata: RecentDictationMetadata {
+                attempt,
                 id: uuid::Uuid::new_v4().to_string(),
                 created_at_unix_ms,
                 text_available: text.is_some(),
@@ -850,6 +896,7 @@ impl Controller {
             return;
         }
         let prior_write = original_write_risk(&receipt);
+        let attempt = HistoryAttempt::new(&receipt, self.gui_traces.get(generation));
         // A late delivery check can still reject a sensitive target. Keep tentative
         // entries in memory until the original delivery settles.
         let awaiting_delivery = self.delivery.has_pending();
@@ -907,6 +954,7 @@ impl Controller {
                 awaiting_delivery,
                 self.gui_result_context.source.as_deref(),
                 super::millis(self.gui_diagnostics.timings.transcription),
+                attempt,
             );
         } else {
             self.discard_recent_dictation_candidate();
