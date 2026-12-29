@@ -48,20 +48,47 @@ pub(super) fn verify(mtm: MainThreadMarker) {
         );
     };
 
+    let copy = owner.ivars().copy_current_control.get().unwrap();
+    let feedback = owner.ivars().copy_current_feedback.get().unwrap();
+    let check_copy_row = |size| {
+        root.layoutSubtreeIfNeeded();
+        let iv = owner.ivars();
+        let above = iv.shortcut.get().unwrap().frame();
+        let below = iv.language.get().unwrap().frame();
+        let frame = copy.frame();
+        assert_eq!(root.bounds().size, size);
+        assert_eq!(frame.origin.x, above.origin.x);
+        assert_eq!(frame.origin.x, below.origin.x);
+        assert!(frame.max().y < above.origin.y && frame.origin.y > below.max().y);
+        assert!(feedback.frame().max().x < frame.origin.x);
+        assert!(feedback.frame().max().y <= iv.shortcut_feedback.get().unwrap().frame().origin.y);
+        assert!(feedback.frame().origin.y >= iv.language_feedback.get().unwrap().frame().max().y);
+        assert!(
+            feedback
+                .cell()
+                .unwrap()
+                .cellSizeForBounds(feedback.bounds())
+                .height
+                <= feedback.bounds().size.height
+        );
+    };
     let large = NSSize::new(916., 800.);
     window.setContentSize(large);
     root.layoutSubtreeIfNeeded();
     assert!(window.makeFirstResponder(Some(button)));
     assert_focused_and_visible(large);
+    check_copy_row(large);
 
     let small = NSSize::new(788., 440.);
     window.setContentSize(small);
     assert_focused_and_visible(small);
+    check_copy_row(small);
 
     // Scroll away while the button still has focus, then shrink again.
     let medium = NSSize::new(916., 600.);
     window.setContentSize(medium);
     root.layoutSubtreeIfNeeded();
+    check_copy_row(medium);
     let clip = scroll.contentView();
     clip.scrollToPoint(objc2_foundation::NSPoint::ZERO);
     scroll.reflectScrolledClipView(&clip);
@@ -82,6 +109,7 @@ pub(super) fn verify(mtm: MainThreadMarker) {
     // A responder change during resizing must not reveal the old button.
     window.setContentSize(large);
     assert_focused_and_visible(large);
+    assert_eq!(scroll.documentVisibleRect().origin.y, 0.);
     let host = owner.ivars().workbench.get().unwrap().host();
     let frame = host.bounds();
     let probe: Retained<FocusOnResize> =
@@ -97,5 +125,14 @@ pub(super) fn verify(mtm: MainThreadMarker) {
     assert_eq!(window.firstResponder().as_deref(), Some(sidebar_responder));
     assert_eq!(scroll.documentVisibleRect().origin.y, 0.);
     println!("preferences_resize: sidebar took focus during resize, old button stayed offscreen");
+    owner.refresh_copy_current_shortcut(true);
+    assert!(window.makeFirstResponder(Some(copy)));
+    let copy_responder: &NSResponder = copy;
+    assert_eq!(window.firstResponder().as_deref(), Some(copy_responder));
+    assert!(objc2_foundation::NSContainsRect(
+        scroll.documentVisibleRect(),
+        document.convertRect_fromView(copy.bounds(), Some(copy)),
+    ));
+    println!("preferences_resize: copy shortcut row fits all three sizes and accepts focus");
     window.close();
 }
