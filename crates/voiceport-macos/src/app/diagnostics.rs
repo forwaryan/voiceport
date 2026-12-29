@@ -1818,6 +1818,87 @@ mod tests {
         assert_eq!(result_label(&row), "认证或权限失败 · HTTP 403");
     }
 
+    #[cfg(debug_assertions)]
+    #[test]
+    fn history_reopens_the_same_trace_with_delivery_error_and_latest_copy() {
+        use crate::controller::recent_dictations::fixture::{
+            SyntheticDictations, open_private_history,
+        };
+        use std::os::unix::fs::PermissionsExt;
+        use voiceport_control::{
+            DeliveryState,
+            trace::{CopyKind, Journal, Outcome, history},
+        };
+        let profile = tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir_in("/private/tmp")
+            .unwrap();
+        let sources = profile.path().join("sources.json");
+        let socket = profile.path().join("control.sock");
+        let root = profile.path().join("diagnostics");
+        let journal = Journal::for_socket_in(&socket, &root).with_app_build(Some(73));
+        let mut rig = SyntheticDictations::new();
+        open_private_history(&mut rig.controller, &sources);
+        rig.set_focus_safe(true);
+        let generation = rig.settle_synthetic_delivery(journal.clone(), DeliveryState::Uncertain);
+        let c = &mut rig.controller;
+        let id = c.trace_id(generation).unwrap();
+        let receipt = c.gui_dictation_receipt().unwrap().delivery;
+        assert_eq!(
+            (receipt.submitted_operations, receipt.confirmed_operations),
+            (2, 1)
+        );
+        let check_filter = |journal: &Journal, copy, label: &str| {
+            let entries = history::dictation(&journal.records().unwrap());
+            let (errors, _) = select_rows(&entries, true);
+            assert_eq!(errors.len(), 1);
+            let row = &errors[0];
+            assert_eq!(row.trace_id, id);
+            assert_eq!(row.stage, "delivery");
+            assert_eq!(row.outcome, "uncertain");
+            assert_eq!(row.reason, Some("focus_element_changed"));
+            assert_eq!(row.copy, copy);
+            assert_eq!(stage_label(row), label);
+            assert_eq!(result_label(row), "结果不明 · 原控件改变");
+        };
+        check_filter(&journal, None, "听写 · 投递");
+        assert_eq!(
+            c.copy_latest_with(|_| false).error.unwrap().code,
+            "clipboard_error"
+        );
+        check_filter(
+            &journal,
+            Some((CopyKind::Final, Outcome::Failed)),
+            "投递 · 复制失败",
+        );
+        assert!(
+            c.copy_latest_with(|text| text == "合成终稿")
+                .error
+                .is_none()
+        );
+        assert_eq!(c.gui_dictation_receipt().unwrap().delivery, receipt);
+        let copied = Some((CopyKind::Final, Outcome::Completed));
+        check_filter(&journal, copied, "投递 · 已复制");
+        assert!(c.finish_recent_dictation_saves());
+        drop(rig);
+        let mut reopened = crate::controller::Controller::new();
+        open_private_history(&mut reopened, &sources);
+        let entries = reopened.list_recent_dictations(10);
+        assert_eq!(entries.len(), 1);
+        let saved = &entries[0];
+        assert_eq!(saved.attempt.trace_id, Some(id));
+        assert_eq!(saved.attempt.generation, Some(generation));
+        assert_eq!(saved.delivery, receipt);
+        let journal = Journal::for_socket_in(&socket, &root);
+        let events = journal
+            .query(saved.attempt.trace_id.unwrap())
+            .unwrap()
+            .events;
+        assert!(events.iter().all(|row| row.generation == generation));
+        assert!(!serde_json::to_string(&events).unwrap().contains("合成终稿"));
+        check_filter(&journal, copied, "投递 · 已复制");
+    }
+
     #[test]
     fn copied_delivery_errors_remain_visible_in_the_errors_filter() {
         let mut rows = Vec::new();

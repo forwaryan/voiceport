@@ -134,6 +134,54 @@ impl GuiTraces {
     }
 }
 
+#[cfg(all(test, debug_assertions))]
+impl super::recent_dictations::fixture::SyntheticDictations {
+    // The test thread cannot run AppKit delivery. Feed the settled receipt to
+    // both production consumers before checking copy and history persistence.
+    pub(crate) fn settle_synthetic_delivery(
+        &mut self,
+        journal: Journal,
+        state: voiceport_control::DeliveryState,
+    ) -> u64 {
+        use voiceport_control::{
+            DeliveryReceipt, DeliveryState,
+            trace::{DeliveryGuard, DeliveryMethod},
+        };
+        self.controller.gui_traces.bind(journal);
+        let (generation, target) = self.begin(true, false);
+        self.finish(generation, "合成终稿");
+        assert_eq!(target.borrow().writes, 0);
+        let failed = state != DeliveryState::Confirmed;
+        let receipt = DeliveryReceipt {
+            state,
+            submitted_operations: if state == DeliveryState::Uncertain {
+                2
+            } else {
+                usize::from(state != DeliveryState::NotSent)
+            },
+            confirmed_operations: usize::from(state != DeliveryState::NotSent),
+            stopped: failed,
+        };
+        let c = &mut self.controller;
+        c.gui_receipt.as_mut().unwrap().delivery = receipt;
+        c.gui_traces.observe_delivery(
+            generation,
+            DeliveryObservation {
+                receipt,
+                method: Some(DeliveryMethod::KeyboardFinal),
+                guard: failed.then_some(DeliveryGuard::FocusElementChanged),
+                check: None,
+                route: None,
+                progress: None,
+            },
+            true,
+            None,
+        );
+        c.observe_recent_dictation();
+        generation
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #[cfg(debug_assertions)]
@@ -143,8 +191,8 @@ mod tests {
             dictation_workflow_tests::trace_scope, recent_dictations::fixture::SyntheticDictations,
         };
         use voiceport_control::{
-            DeliveryReceipt, DeliveryState,
-            trace::{CopyKind, DeliveryGuard, DeliveryMethod, Evidence, Outcome, history},
+            DeliveryState,
+            trace::{CopyKind, Evidence, Outcome, history},
         };
         for state in [
             DeliveryState::Confirmed,
@@ -154,37 +202,10 @@ mod tests {
         ] {
             let (_dir, journal) = trace_scope();
             let mut rig = SyntheticDictations::new();
-            rig.controller.gui_traces.bind(journal.clone());
-            let (generation, target) = rig.begin(true, false);
-            rig.finish(generation, "合成终稿");
+            let generation = rig.settle_synthetic_delivery(journal.clone(), state);
             let c = &mut rig.controller;
-            // The test thread cannot run AppKit delivery. Inject its settled
-            // observation, then use the same copy entry point as the panel.
             let failed = state != DeliveryState::Confirmed;
-            let receipt = DeliveryReceipt {
-                state,
-                submitted_operations: if state == DeliveryState::Uncertain {
-                    2
-                } else {
-                    usize::from(state != DeliveryState::NotSent)
-                },
-                confirmed_operations: usize::from(state != DeliveryState::NotSent),
-                stopped: failed,
-            };
-            c.gui_receipt.as_mut().unwrap().delivery = receipt;
-            c.gui_traces.observe_delivery(
-                generation,
-                super::DeliveryObservation {
-                    receipt,
-                    method: Some(DeliveryMethod::KeyboardFinal),
-                    guard: failed.then_some(DeliveryGuard::FocusElementChanged),
-                    check: None,
-                    route: None,
-                    progress: None,
-                },
-                true,
-                None,
-            );
+            let receipt = c.gui_dictation_receipt().unwrap().delivery;
             let id = c.trace_id(generation).unwrap();
             let before = history::dictation(&journal.query(id).unwrap().events);
             assert_eq!(
@@ -207,7 +228,6 @@ mod tests {
                     .error
                     .is_none()
             );
-            assert_eq!(target.borrow().writes, 0);
             assert_eq!(c.gui_dictation_receipt().unwrap().delivery, receipt);
             let events = journal.query(id).unwrap().events;
             let copies: Vec<_> = events
