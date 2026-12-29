@@ -53,7 +53,10 @@ fn live_and_settled_delivery_have_distinct_status_and_next_step() {
     let confirmed = for_receipt(Phase::Ready, &receipt);
     receipt.delivery = DeliveryReceipt::default();
     receipt.delivery.submitted(false);
+    receipt.method = Some("terminal".into());
     let submitted = for_receipt(Phase::Ready, &receipt);
+    assert!(submitted.next.contains("再按需补写"));
+    assert!(!submitted.next.contains("重复"));
     receipt.delivery.attempting();
     receipt.delivery.stop();
     let uncertain = for_receipt(Phase::Ready, &receipt);
@@ -175,7 +178,7 @@ fn ambiguous_write_with_zero_submissions_is_not_not_sent() {
     receipt.failure_stage = Some("write".into());
     let model = for_receipt(Phase::Ready, &receipt);
     assert_eq!(model.outcome, Outcome::Uncertain);
-    assert!(model.next.contains("避免重复粘贴"));
+    assert!(model.next.contains("再按需补写"));
     assert_eq!(model.reason, Some("无法核对本次写入。"));
     receipt.failure_stage = Some("private unexpected diagnostic".into());
     assert_eq!(
