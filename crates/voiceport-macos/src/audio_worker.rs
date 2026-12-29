@@ -3,7 +3,7 @@
 //! teardown ends; an opening timeout, cancel or stop abandons the slot so the
 //! next operation can start while the orphaned worker's late return is ignored.
 use super::{
-    CaptureMeter, EventSender, Recorder, Recovery,
+    CaptureMeter, EventSender, InputSignal, Recorder, Recovery,
     capture_trace::{self, Outcome, Stage, Trace},
     devices,
 };
@@ -283,7 +283,12 @@ impl Capture {
             if let Err(error) = worker.run(start, deadline, &worker_recording, &trace)
                 && !worker.activity.cancelled()
             {
-                trace.worker_failed();
+                let outcome = if matches!(error.as_str(), START_TIMEOUT | RECOVERY_TIMEOUT) {
+                    Outcome::Timeout
+                } else {
+                    Outcome::Failed
+                };
+                trace.worker_failed(None, outcome);
                 let _ = worker.replies.send(Reply::Failed(error));
             }
         })?;
@@ -558,6 +563,16 @@ impl Worker {
                     if self.activity.cancelled() {
                         return Ok(());
                     }
+                    if result.is_err() {
+                        let stage = if diagnostics.is_some_and(|d| {
+                            matches!(d.signal, InputSignal::NoCallbacks | InputSignal::NoFrames)
+                        }) {
+                            Stage::FirstFrame
+                        } else {
+                            Stage::Stopping
+                        };
+                        trace.worker_failed(Some(stage), Outcome::Failed);
+                    }
                     return push(Reply::Stopped {
                         result,
                         diagnostics,
@@ -785,6 +800,83 @@ mod tests {
     }
 
     #[test]
+    fn starting_failure_is_recorded_before_release_even_with_a_delayed_reader() {
+        use super::*;
+        use crate::audio::capture_trace::{Journal, Origin};
+        use std::{fs, os::unix::fs::PermissionsExt};
+
+        let folder = tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir_in("/private/tmp")
+            .unwrap();
+        let root = folder.path().canonicalize().unwrap();
+        let backend =
+            devices::fixture::Backend::new(crate::storage::Storage::at(root.join("capture")));
+        let journal = Journal::for_socket_in(&root.join("control.sock"), &root.join("diagnostics"));
+        let trace = Trace::new(7, Origin::Shortcut, Some(journal.clone()));
+        let lane = Lane {
+            fixture: Some(backend.clone()),
+            ..Lane::default()
+        };
+        let capture = Capture::begin(
+            &lane,
+            trace.clone(),
+            Start {
+                generation: 7,
+                events: mpsc::channel().0,
+                speech: false,
+                language: "en".into(),
+                preferred_uid: None,
+                local: None,
+            },
+        )
+        .unwrap();
+        assert!(matches!(
+            capture.replies.recv_timeout(WAIT).unwrap(),
+            Reply::Prepared
+        ));
+        assert!(backend.notify_default_changed());
+        capture.commit().unwrap();
+        let deadline = Instant::now() + WAIT;
+        while lane.busy() {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(matches!(
+            capture.replies.recv_timeout(WAIT).unwrap(),
+            Reply::Failed(_)
+        ));
+        let fault = trace.failure(None, Outcome::Failed);
+        assert_eq!(
+            (fault.stage, fault.outcome),
+            (Stage::Starting, Outcome::Failed)
+        );
+        let rows: Vec<serde_json::Value> = fs::read_to_string(journal.path())
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(rows.len(), 2);
+        let progress = &rows[0]["startup"];
+        assert_eq!(progress["selection"], "default");
+        assert!(progress["selected_ms"].as_u64() <= progress["node_ready_ms"].as_u64());
+        assert!(progress["node_ready_ms"].as_u64() <= progress["engine_ready_ms"].as_u64());
+        assert!(progress["engine_ready_ms"].is_u64());
+        assert!(progress["attached_ms"].is_null());
+        assert!(progress["first_frame_ms"].is_null());
+        for row in &rows {
+            assert_eq!(row["attempt"], trace.operation().id().to_string());
+            assert_eq!(row["generation"], 7);
+        }
+        assert_eq!(rows[0]["event"], "failure");
+        assert_eq!(rows[0]["lane_held"], true);
+        assert_eq!(rows[1]["event"], "released");
+        assert_eq!(rows[1]["lane_held"], false);
+        assert!(rows[1]["elapsed_ms"].as_u64() >= rows[0]["elapsed_ms"].as_u64());
+        assert_eq!(backend.counts(), (1, 1, 0, 1));
+    }
+
+    #[test]
     fn worker_self_timeout_records_input_node_before_release() {
         use super::*;
         use crate::audio::capture_trace::{Journal, Origin};
@@ -847,13 +939,20 @@ mod tests {
             (fault.stage, fault.outcome),
             (Stage::InputNode, Outcome::Timeout)
         );
-        assert!(fault.message.contains("系统尚未返回输入节点"));
+        assert!(fault.message.contains("等待输入节点超时"));
         let rows: Vec<serde_json::Value> = fs::read_to_string(journal.path())
             .unwrap()
             .lines()
             .map(|line| serde_json::from_str(line).unwrap())
             .collect();
         assert_eq!(rows.len(), 2);
+        let progress = &rows[0]["startup"];
+        assert_eq!(progress["selection"], "default");
+        assert!(progress["selected_ms"].is_u64());
+        assert!(progress["node_ready_ms"].is_null());
+        assert!(progress["engine_ready_ms"].is_null());
+        assert!(progress["attached_ms"].is_null());
+        assert!(progress["first_frame_ms"].is_null());
         for (row, event, stage, held) in [
             (&rows[0], "failure", "input_node", true),
             (&rows[1], "released", "released", false),

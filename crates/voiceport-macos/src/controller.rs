@@ -2286,7 +2286,10 @@ impl Controller {
             return;
         }
         let gui_trace = self.gui_traces.get(self.state.generation());
-        let control_trace = if source == StopSource::Control && !opening && gui_trace.is_none() {
+        let control_trace = if source == StopSource::Control
+            && !opening
+            && self.gui_diagnostics.capture_pending != Some(self.state.generation())
+        {
             self.current_capture_trace()
                 .map(|trace| trace.operation().clone())
         } else {
@@ -6879,6 +6882,76 @@ pub(crate) mod tests {
                     assert!(!c.allow_delivery);
                 }
             }
+        }
+    }
+    #[cfg(debug_assertions)]
+    #[test]
+    fn opening_cancel_wins_over_an_unread_worker_failure() {
+        use crate::audio::devices::fixture::Backend;
+        use crate::storage::Storage;
+        use std::{os::unix::fs::PermissionsExt, time::Duration};
+
+        for case in ["cancel", "stop", "shortcut-release"] {
+            let root = tempfile::Builder::new()
+                .permissions(std::fs::Permissions::from_mode(0o700))
+                .tempdir_in("/private/tmp")
+                .unwrap();
+            let root = root.path().canonicalize().unwrap();
+            let backend = Backend::new(Storage::at(root.join("voiceport")));
+            let mut c = Controller::new();
+            c.automatic = false;
+            let asr = c.install_audio_fixture(backend.clone());
+            let journal = capture_trace::Journal::for_socket_in(
+                &root.join("control.sock"),
+                &root.join("diagnostics"),
+            );
+            c.audio_capture_log = Some(journal.clone());
+            let resume = backend.block_next_open();
+            c.start_pinned(SessionSource::ChatGpt, "en".into(), false)
+                .unwrap();
+            let deadline = Instant::now() + Duration::from_secs(4);
+            while backend.counts().0 == 0 {
+                assert!(Instant::now() < deadline);
+                c.poll_with_start_gate(|_| true);
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            let (finish, entered) = backend.block_next_default_query();
+            resume.send(true).unwrap();
+            while entered.try_recv().is_err() {
+                assert!(Instant::now() < deadline);
+                c.poll_with_start_gate(|_| true);
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            let trace = c.current_capture_trace().unwrap().clone();
+            assert!(backend.notify_default_changed());
+            finish.send(()).unwrap();
+            while c.audio_input_busy() {
+                assert!(Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            assert!(c.opening_microphone());
+            match case {
+                "cancel" => c.cancel(),
+                "stop" => c.stop(),
+                "shortcut-release" => c.poll_with_start_gate(|_| false),
+                _ => unreachable!(),
+            }
+            assert_eq!(c.state.phase, Phase::Idle, "{case}");
+            assert!(trace.snapshot().fault.is_none(), "{case}");
+            assert_eq!(backend.counts(), (1, 1, 0, 1));
+            if journal.path().exists() {
+                let report = journal.file().query(trace.operation().id()).unwrap();
+                assert!(
+                    report.events.iter().all(|record| matches!(
+                        record.evidence,
+                        voiceport_control::trace::Evidence::Operation(
+                            TraceEvent::StopRequested { .. }
+                        )
+                    )),
+                    "{case}"
+                );
+            }
+            asr.assert_no_job();
         }
     }
     #[cfg(debug_assertions)]
