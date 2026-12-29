@@ -813,3 +813,28 @@ fn history_links_the_exact_retry_after_restart_without_reviving_live_generations
             .contains("synthetic-private-body")
     );
 }
+
+#[test]
+fn submitted_terminal_history_blocks_repaste_and_keeps_uncertainty_after_copy() {
+    let profile = tempfile::tempdir().unwrap();
+    let sources = profile.path().join("sources.json");
+    let store = Store::for_sources(&sources).unwrap();
+    let id = uuid::Uuid::new_v4().to_string();
+    let mut row = stored_entry(store.begin_dictation().unwrap(), &id, "合成终稿");
+    row.metadata.method = Some("terminal".into());
+    row.metadata.delivery.submitted(false);
+    store.flush([&row].into_iter(), &[]).unwrap();
+    let mut c = Controller::new();
+    c.recent_dictations = RecentDictations::open(Store::for_sources(&sources).unwrap());
+    let copied = c.copy_latest_with(|text| text == "合成终稿");
+    assert_eq!(copied.data["write_risk"], "uncertain");
+    assert_eq!(c.latest_output_notice(), Some("已复制 · 写入无法确认"));
+    assert!(c.message.contains("再按需补写"));
+    assert!(!c.message.contains("重复"));
+    assert_eq!(
+        c.recent_dictation_metadata(&id).unwrap().delivery,
+        row.metadata.delivery
+    );
+    let blocked = c.repaste_latest_with(|_| panic!("unconfirmed delivery reached target"));
+    assert_eq!(blocked.error.unwrap().code, "possible_duplicate");
+}
