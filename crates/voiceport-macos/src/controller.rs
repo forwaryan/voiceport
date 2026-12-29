@@ -368,6 +368,7 @@ struct GuiDiagnostics {
     overlay_started: Option<Instant>,
     overlay_settled: Option<Instant>,
     overlay_focus_lost: bool,
+    overlay_live_preview: bool,
 }
 
 impl GuiDiagnostics {
@@ -1046,6 +1047,30 @@ impl Controller {
             }
         }
         snapshot
+    }
+
+    /// Only a live source in this GUI attempt can offer preview. The empty
+    /// string means that the first partial has not arrived yet.
+    pub(crate) fn overlay_preview(
+        &self,
+        snapshot: crate::status_overlay::Snapshot,
+    ) -> Option<&str> {
+        use crate::status_overlay::TargetHint;
+        if !self.gui_diagnostics.overlay_live_preview
+            || !self.state.accepts(snapshot.generation)
+            || self.state.phase != Phase::Recording
+            || !snapshot.stage.is_some_and(|stage| stage.shows_level())
+            || snapshot.focus_guard
+            || self.capture_suspends_preview()
+            || self.first_run_trial().is_some()
+            || self.delivery.target_hint(false) == TargetHint::Protected
+        {
+            return None;
+        }
+        Some(match self.visible_transcript {
+            Some(VisibleTranscript::Preview(g)) if g == snapshot.generation => &self.transcript,
+            _ => "",
+        })
     }
 
     pub(crate) fn trace_overlay_hidden(&self, reason: OverlayHideReason) {
@@ -3475,6 +3500,8 @@ impl Controller {
             self.retained_gui_result = None;
             self.raw_transcript = None;
         }
+        self.gui_diagnostics.overlay_live_preview = self.recorded_source.streaming()
+            || (preview && self.recorded_source.uses_system_speech());
         self.gui_traces
             .record(generation, TraceEvent::CaptureStarted);
         self.started = Some(Instant::now());
@@ -7538,6 +7565,37 @@ pub(crate) mod tests {
             joiner: None,
         })
     }
+    #[test]
+    fn status_overlay_preview_requires_live_source_and_current_partial() {
+        use crate::local_models::ModelKind;
+        for (kind, live) in [(ModelKind::Paraformer, true), (ModelKind::Whisper, false)] {
+            let mut c = Controller::new();
+            let SessionSource::Local(mut model) = local_source() else {
+                unreachable!()
+            };
+            model.kind = kind;
+            let (generation, _) = c
+                .prepare_start(SessionSource::Local(model), "zh".into(), false)
+                .unwrap();
+            c.begin_gui_receipt(generation, false);
+            c.capture_started(generation, false, None, None);
+            let snapshot = c.overlay_snapshot();
+            assert_eq!(c.overlay_preview(snapshot), live.then_some(""));
+            c.transcript = "previous".into();
+            c.visible_transcript = Some(VisibleTranscript::Preview(generation - 1));
+            assert_eq!(c.overlay_preview(snapshot), live.then_some(""));
+            c.update_dictation_partial(generation, "current".into());
+            assert_eq!(c.overlay_preview(snapshot), live.then_some("current"));
+            c.visible_transcript = Some(VisibleTranscript::Final(generation));
+            assert_eq!(c.overlay_preview(snapshot), live.then_some(""));
+            c.gui_diagnostics.overlay_focus_lost = true;
+            assert_eq!(c.overlay_preview(c.overlay_snapshot()), None);
+            c.gui_diagnostics.overlay_focus_lost = false;
+            c.cancel();
+            assert_eq!(c.overlay_preview(snapshot), None);
+        }
+    }
+
     #[test]
     fn recording_status_distinguishes_whisper_tiny_from_streaming_and_other_offline_models() {
         use crate::local_models::ModelKind;

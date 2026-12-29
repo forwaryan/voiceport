@@ -205,6 +205,21 @@ impl Delegate {
         }
         self.update_context_recovery(self.current_recovery());
         self.apply_overlay_menu();
+        let iv = self.ivars();
+        let mut offer = None;
+        self.with_controller(|c| {
+            if let Ok(overlay) = iv.overlay.try_borrow() {
+                offer = overlay.preview_offer(c);
+            }
+        });
+        iv.overlay_preview_generation
+            .set(offer.map(|(generation, _)| generation));
+        if let Some(item) = iv.overlay_preview_menu.get() {
+            item.setHidden(offer.is_none());
+            item.setState(status_overlay::checked(
+                offer.is_some_and(|(_, expanded)| expanded),
+            ));
+        }
         self.prepare_update_menu();
     }
 

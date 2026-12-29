@@ -28,6 +28,8 @@ pub(crate) fn verify_read_only_refresh() {
     }];
     let mut visibility = Visibility::default();
     let mut bounds = Bounds::default();
+    let mut edge = EdgeWarning::default();
+    let now = Instant::now();
     let mut tick = 0;
     crate::controller::stop_failure_regression::refusal_refresh(false, |snapshot| {
         let stage = visibility.observe(snapshot, true);
@@ -39,9 +41,18 @@ pub(crate) fn verify_read_only_refresh() {
                 bounds.field,
                 Some(rect(0., 0., 1440., if tick == 0 { 900. } else { 860. }))
             );
+            let frame = edge.frame(
+                &screens,
+                bounds,
+                NSPoint::ZERO,
+                snapshot,
+                false,
+                now + Duration::from_secs(tick * 3),
+            );
+            assert_eq!(frame, Some(rect(553., 872., WIDTH, SLIM_HEIGHT)));
             assert_eq!(
-                panel_frame(&screens, bounds, NSPoint::ZERO, false),
-                (tick == 1).then_some(rect(553., 872., WIDTH, SLIM_HEIGHT))
+                panel_frame(&screens, bounds, NSPoint::ZERO, false).is_some(),
+                tick == 1
             );
         } else {
             assert!(stage.is_none() && snapshot.focus.is_none());
@@ -59,7 +70,9 @@ pub(crate) fn verify_read_only_refresh() {
         assert!(!bounds.refresh_geometry(geometry, |r| Some(convert_rect(900., r))));
         assert_eq!(bounds.field, Some(field));
         assert!(bounds.caret.is_none() && bounds.marker.is_none());
-        assert!(panel_frame(&screens, bounds, NSPoint::ZERO, false).is_none());
+        let safe = panel_frame(&screens, bounds, NSPoint::ZERO, false).unwrap();
+        assert_eq!(safe, rect(1092., 850., WIDTH, HEIGHT));
+        assert_eq!(overlap(safe, padded(field)), 0.);
     };
     crate::controller::stop_failure_regression::window_refusal_refresh(check_exclusion);
     let mut visibility = Visibility::default();
@@ -173,7 +186,8 @@ fn status_overlay_narrow_and_obstructed_screens_keep_the_centerline() {
     let mut bounds = Bounds::default();
     assert!(bounds.update_input(None, Some(rect(720., 853., 0., 18.))));
     assert!(!bounds.update_input(None, None));
-    assert_eq!(layout(1440., 900., bounds, false), None);
+    let safe = layout(1440., 900., bounds, false).unwrap();
+    assert_eq!(overlap(safe, padded(bounds.caret.unwrap())), 0.);
     for blocked in [
         Bounds {
             field: Some(rect(0., 0., 1440., 900.)),
@@ -184,13 +198,138 @@ fn status_overlay_narrow_and_obstructed_screens_keep_the_centerline() {
             ..empty
         },
     ] {
-        assert_eq!(layout(1440., 900., blocked, true), None);
+        let frame = layout(1440., 900., blocked, true);
+        if let Some(marker) = blocked.marker {
+            assert_eq!(overlap(frame.unwrap(), padded(marker)), 0.);
+        } else {
+            assert_eq!(frame, None);
+        }
     }
     assert!(bounds.update_input(Some(rect(0., 0., 1440., 840.)), None));
     assert!(bounds.caret.is_none());
     assert_eq!(
         layout(1440., 900., bounds, true),
         Some(rect(553., 850., WIDTH, HEIGHT))
+    );
+}
+
+#[test]
+fn status_overlay_preview_is_bounded_and_flattens_line_breaks() {
+    assert_eq!(preview_excerpt("  A\r\nB\nC  "), "A B C");
+    let cluster = "👩‍💻";
+    assert_eq!(
+        preview_excerpt(&cluster.repeat(81)),
+        format!("…{}", cluster.repeat(80))
+    );
+    assert_eq!(preview_excerpt(" \n "), "");
+}
+
+#[test]
+fn status_overlay_edge_warning_stops_after_two_seconds_and_recovers_safe_layout() {
+    let visible = rect(0., 0., 1440., 900.);
+    let screens = [Screen {
+        frame: visible,
+        visible,
+    }];
+    let bounds = Bounds {
+        field: Some(visible),
+        ..Default::default()
+    };
+    let now = Instant::now();
+    let mut edge = EdgeWarning::default();
+    let mut snapshot = Snapshot {
+        generation: 1,
+        stage: Some(Stage::Capture(CaptureStage::Recording)),
+        hint: Some(TargetHint::Unavailable),
+        focus: None,
+        wait: None,
+        focus_guard: false,
+        origin_pid: Some(1),
+    };
+    let mut frame =
+        |bounds, snapshot, time| edge.frame(&screens, bounds, NSPoint::ZERO, snapshot, false, time);
+    assert!(frame(bounds, snapshot, now).is_some());
+    assert!(frame(bounds, snapshot, now + MARK_TIME).is_none());
+    assert!(frame(Bounds::default(), snapshot, now + MARK_TIME).is_some());
+    assert!(frame(bounds, snapshot, now + MARK_TIME).is_none());
+    snapshot.stage = Some(Stage::Transcribing);
+    assert!(frame(bounds, snapshot, now).is_none());
+    let mut edge = EdgeWarning::default();
+    snapshot.stage = Some(Stage::Preparing);
+    let covered = Bounds {
+        caret: Some(visible),
+        ..bounds
+    };
+    assert!(
+        edge.frame(&screens, covered, NSPoint::ZERO, snapshot, false, now)
+            .is_none()
+    );
+}
+
+#[test]
+fn status_overlay_expansion_requires_a_current_offer_and_resets_on_hide() {
+    let mut overlay = Overlay::default();
+    let recording = Stage::Capture(CaptureStage::Recording);
+    let snapshot = Snapshot {
+        generation: 7,
+        stage: Some(recording),
+        hint: None,
+        focus: None,
+        wait: None,
+        focus_guard: false,
+        origin_pid: Some(1),
+    };
+    overlay.fixture_assume_presented(snapshot);
+    assert!(!overlay.expanded);
+    assert_eq!(overlay.offer(snapshot, false), None);
+    overlay.toggle_offer(overlay.offer(snapshot, true), 6);
+    assert!(!overlay.expanded);
+    overlay.toggle_offer(overlay.offer(snapshot, true), 7);
+    assert!(overlay.expanded);
+    assert_eq!(
+        overlay.offer(
+            Snapshot {
+                stage: Some(Stage::Transcribing),
+                ..snapshot
+            },
+            true
+        ),
+        None
+    );
+    assert_eq!(
+        overlay.offer(
+            Snapshot {
+                focus_guard: true,
+                ..snapshot
+            },
+            true
+        ),
+        None
+    );
+    overlay.hide();
+    assert!(!overlay.expanded);
+    assert_eq!(overlay.offer(snapshot, true), None);
+    overlay.fixture_assume_presented(Snapshot {
+        generation: 8,
+        ..snapshot
+    });
+    assert_eq!(overlay.offer(snapshot, true), None);
+    let frame = Some(rect(0., 0., WIDTH, HEIGHT));
+    assert_eq!(
+        visible_level(None, recording, || panic!("hidden"), || false),
+        None
+    );
+    assert_eq!(
+        visible_level(frame, recording, || panic!("reduced motion"), || true),
+        None
+    );
+    assert_eq!(
+        visible_level(frame, Stage::Transcribing, || panic!("stopped"), || false),
+        None
+    );
+    assert_eq!(
+        visible_level(frame, recording, || Some(3), || false),
+        Some(3)
     );
 }
 
@@ -540,9 +679,36 @@ impl Inspection {
             let mut panel = Panel::new(mtm, frame.size);
             assert!(panel.window.ignoresMouseEvents());
             assert!(!panel.window.canBecomeKeyWindow() && !panel.window.canBecomeMainWindow());
+            if let Some(field) = &panel.preview {
+                assert_eq!(panel.window.sharingType(), NSWindowSharingType::None);
+                assert_eq!(field.maximumNumberOfLines(), 2);
+                panel.set_preview(Some("本轮预览"));
+                assert_eq!(field.stringValue().to_string(), "本轮预览");
+                panel.hide();
+                assert_eq!(field.stringValue().length(), 0);
+            }
             let name = ns_string!("很长的目标应用名称 · Very Long Application Name");
-            for (stage, _, _, _) in STAGES {
-                panel.configure(frame, stage, Some(3), Some(name), None);
+            panel.configure(frame, Stage::Preparing, None, None, None);
+            assert_eq!(panel.target.stringValue().to_string(), "目标未确认");
+            panel.configure(
+                frame,
+                Stage::Preparing,
+                None,
+                Some(ns_string!("新应用")),
+                None,
+            );
+            assert_eq!(
+                panel.target.accessibilityLabel().unwrap().to_string(),
+                "新应用"
+            );
+            for (stage, _, _, count) in STAGES {
+                panel.configure(
+                    frame,
+                    stage,
+                    (count > 0).then_some(count as u8),
+                    Some(name),
+                    None,
+                );
                 assert_eq!(
                     panel.target.accessibilityLabel().unwrap().to_string(),
                     name.to_string()
@@ -550,10 +716,10 @@ impl Inspection {
                 assert_eq!(overlap(panel.label.frame(), panel.target.frame()), 0.);
                 assert!(panel.label.fittingSize().width <= panel.label.frame().size.width);
                 assert_eq!(panel.target.maximumNumberOfLines(), 1);
+                let lit = panel.bars.iter().filter(|bar| !bar.isHidden());
+                assert_eq!(lit.clone().count(), count);
                 assert!(
-                    panel
-                        .bars
-                        .iter()
+                    lit.into_iter()
                         .all(|bar| overlap(panel.target.frame(), bar.frame()) == 0.)
                 );
             }
@@ -585,6 +751,7 @@ impl Inspection {
                 focus_guard: false,
                 wait: None,
             },
+            None,
             true,
             || {
                 sampled.set(true);

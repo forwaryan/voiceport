@@ -168,6 +168,8 @@ struct Ivars {
     menu_output_notice: OnceCell<Retained<NSMenuItem>>,
     overlay: RefCell<status_overlay::Overlay>,
     overlay_menu: OnceCell<Retained<NSMenuItem>>,
+    overlay_preview_menu: OnceCell<Retained<NSMenuItem>>,
+    overlay_preview_generation: Cell<Option<u64>>,
     update: RefCell<update_ui::UpdateUi>,
     update_item: OnceCell<Retained<NSMenuItem>>,
     update_install_item: OnceCell<Retained<NSMenuItem>>,
@@ -575,6 +577,16 @@ define_class!(
             status_overlay::set_enabled(!status_overlay::enabled());
             self.refresh();
         }
+        #[unsafe(method(toggleDictationOverlayPreview:))]
+        fn dictation_overlay_preview_action(&self, _sender: Option<&AnyObject>) {
+            let Some(generation) = self.ivars().overlay_preview_generation.take() else { return; };
+            self.with_controller(|c| {
+                if let Ok(mut overlay) = self.ivars().overlay.try_borrow_mut() {
+                    overlay.toggle_preview(c, generation);
+                }
+            });
+            self.refresh();
+        }
         #[unsafe(method(setRecordingReadyCue:))]
         fn recording_ready_cue_action(&self, sender: &NSSwitch) {
             if self.ivars().quitting.get() || self.settings_locked() { return; }
@@ -952,6 +964,10 @@ impl Delegate {
         overlay.setState(status_overlay::checked(status_overlay::enabled()));
         menu.addItem(&overlay);
         let _ = self.ivars().overlay_menu.set(overlay);
+        let preview = self.menu_item("显示本轮实时预览", sel!(toggleDictationOverlayPreview:), "");
+        preview.setHidden(true);
+        menu.addItem(&preview);
+        let _ = self.ivars().overlay_preview_menu.set(preview);
         menu.addItem(&NSMenuItem::separatorItem(mtm));
         let update = self.menu_item("软件更新…", sel!(updateVoicePort:), "");
         menu.addItem(&update);

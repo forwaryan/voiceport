@@ -124,6 +124,20 @@ pub(crate) enum TargetHint {
     NoTarget,
 }
 
+impl TargetHint {
+    pub(crate) fn guidance(self) -> Option<&'static str> {
+        match self {
+            Self::Field | Self::Located | Self::Unconfirmed => None,
+            Self::WeChatWindow => Some("微信输入框未确认"),
+            Self::Unavailable => Some("无法自动写入，查看听写结果"),
+            Self::Protected => Some("安全输入，仅保留结果"),
+            Self::PanelOnly => Some("仅转写，查看听写结果"),
+            Self::Permission => Some("请在系统设置中授权辅助功能"),
+            Self::NoTarget => Some("请点好输入框后重试"),
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct Snapshot {
     pub hint: Option<TargetHint>,
