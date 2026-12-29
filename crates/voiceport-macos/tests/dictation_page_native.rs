@@ -88,7 +88,7 @@ fn main() {
             unsafe { from.setNextKeyView(Some(to)) };
         }
         assert_eq!(
-            keys[..12],
+            keys[..13],
             [
                 &***page.open_file,
                 &***page.recovery,
@@ -99,6 +99,7 @@ fn main() {
                 &***page.raw_original,
                 &***page.edit,
                 &***page.copy,
+                &***page.copy_remaining,
                 &***page.result,
                 &***page.diagnostic,
                 &***page.correction,
@@ -197,6 +198,50 @@ fn main() {
                 trace_id,
             )
         };
+        let partial = "甲🙂 乙";
+        let split = writeback::Supplement::from_keyboard(
+            partial,
+            ring::digest::digest(&ring::digest::SHA256, partial.as_bytes()),
+            DeliveryReceipt {
+                state: DeliveryState::PartiallySent,
+                submitted_operations: 1,
+                confirmed_operations: 1,
+                stopped: true,
+            },
+            voiceport_control::trace::DeliveryProgress {
+                expected_utf16: Some(5),
+                submitted_utf16: 3,
+                confirmed_utf16: Some(3),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        page.refresh(Snapshot {
+            attempt: None,
+            retained: None,
+            active_generation: 18,
+            origin: Some(TranscriptOrigin {
+                generation: 18,
+                final_text: true,
+                incomplete: false,
+            }),
+            original: partial,
+            raw_available: false,
+            can_open_raw: true,
+            shortcut: "",
+            activity,
+        });
+        page.update_supplement(Some(split));
+        assert_eq!(
+            page.copy_remaining.action(),
+            Some(sel!(copyDictationRemaining:))
+        );
+        page.copy_remaining(&page.copy_remaining, 18, Some(split), |text| {
+            assert_eq!(text, " 乙");
+            true
+        });
+        page.update_supplement(None);
+        assert!(page.copy_remaining.isHidden());
         refresh(18, true);
         assert_eq!(page.result.string().to_string(), original);
         assert!(page.result.isSelectable() && !page.result.isEditable());

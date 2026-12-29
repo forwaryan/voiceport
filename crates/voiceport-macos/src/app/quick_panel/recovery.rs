@@ -48,6 +48,7 @@ fn current_presentation(c: &Controller) -> Option<Presentation> {
 pub(super) struct ResultCard {
     visible: RefCell<Option<Card>>,
     copy_once: CopyOnce,
+    remaining_once: CopyOnce,
     #[cfg(debug_assertions)]
     fixture_pasteboard: OnceCell<Retained<NSPasteboard>>,
 }
@@ -92,6 +93,7 @@ struct Card {
     detail: Retained<NSTextField>,
     show: Retained<NSButton>,
     copy: Retained<NSButton>,
+    copy_remaining: Retained<NSButton>,
     feedback: Retained<NSTextField>,
     scroll: Retained<NSScrollView>,
     text: Retained<NSTextView>,
@@ -137,6 +139,14 @@ impl Card {
             20.,
             106.,
         );
+        let copy_remaining = action(
+            "复制剩余",
+            sel!(copyQuickText:),
+            ns_string!("voiceport.quick.copy-remaining"),
+            104.,
+            86.,
+        );
+        copy_remaining.setHidden(true);
         let show = action(
             "查看本次文字",
             sel!(revealQuickText:),
@@ -192,15 +202,38 @@ impl Card {
             detail,
             show,
             copy,
+            copy_remaining,
             feedback,
             scroll,
             text,
         }
     }
 
-    fn update(&self, result: Presentation, unlocked: bool, attempted: bool) {
+    fn update(
+        &self,
+        result: Presentation,
+        unlocked: bool,
+        attempted: bool,
+        split: Option<crate::writeback::Supplement<'_>>,
+    ) {
         let status_changed = set_label_text(&self.delivery, result.status);
-        let next_changed = set_label_text(&self.next, result.next);
+        let next_changed = if let Some(split) = split {
+            set_label_text(&self.next, &format!("{}\n{}", result.next, split.preview()))
+        } else {
+            set_label_text(&self.next, result.next)
+        };
+        let actions_changed = self.copy_remaining.isHidden() == split.is_some();
+        if actions_changed {
+            self.copy_remaining.setHidden(split.is_none());
+            let (copy_width, show_x, feedback) = if split.is_some() {
+                (82., 194., rect(TEXT_X, 35., TEXT_WIDTH, 16.))
+            } else {
+                (106., 130., rect(238., 10., WIDTH - 258., 16.))
+            };
+            self.copy.setFrameSize(NSSize::new(copy_width, 27.));
+            self.show.setFrameOrigin(NSPoint::new(show_x, 8.));
+            self.feedback.setFrame(feedback);
+        }
         let counts = result
             .writeback_recovery
             .then(|| crate::writeback::writeback_counts(result.delivery, result.progress));
@@ -227,7 +260,7 @@ impl Card {
         if self.copy.title().to_string() != title {
             self.copy.setTitle(&NSString::from_str(title));
         }
-        if status_changed || next_changed || detail_changed {
+        if status_changed || next_changed || detail_changed || actions_changed {
             self.layout();
         }
         let actionable = unlocked && result.allows_actions(self.generation);
@@ -241,7 +274,7 @@ impl Card {
             label.setFrame(rect(frame.origin.x, y, frame.size.width, height));
         };
         // AppKit coordinates grow from the fixed action row toward the heading.
-        let mut y = self.copy.frame().max().y + 1.;
+        let mut y = self.copy.frame().max().y.max(self.feedback.frame().max().y) + 1.;
         if !self.detail.isHidden() {
             let height = label_height(&self.detail);
             place(&self.detail, y, height);
@@ -313,6 +346,7 @@ impl Card {
 impl Drop for Card {
     fn drop(&mut self) {
         self.text.setString(ns_string!(""));
+        self.next.setStringValue(ns_string!(""));
         self.view.removeFromSuperview();
     }
 }
@@ -322,6 +356,9 @@ impl QuickPanel {
         if let Some(card) = self.recovery.visible.borrow().as_ref() {
             // Keep buttons linked while AppKit skips disabled controls.
             controls.push(card.copy.clone().into_super().into_super());
+            if !card.copy_remaining.isHidden() {
+                controls.push(card.copy_remaining.clone().into_super().into_super());
+            }
             if card.expanded.get() {
                 controls.push(card.text.clone().into_super().into_super());
             } else {
@@ -339,10 +376,17 @@ impl QuickPanel {
             d,
             current_presentation(c).filter(|_| !d.ivars().quitting.get()),
             idle && d.quick_actions_unlocked(),
+            c.supplement(),
         )
     }
 
-    fn present_recovery(&self, d: &Delegate, result: Option<Presentation>, unlocked: bool) -> f64 {
+    fn present_recovery(
+        &self,
+        d: &Delegate,
+        result: Option<Presentation>,
+        unlocked: bool,
+        split: Option<crate::writeback::Supplement<'_>>,
+    ) -> f64 {
         let Some(result) = result else {
             self.clear_recovery();
             return 0.;
@@ -362,7 +406,14 @@ impl QuickPanel {
             ));
         }
         let card = card.as_ref().unwrap();
-        card.update(result, unlocked, attempted);
+        card.update(result, unlocked, attempted, split);
+        set_button_enabled(
+            &card.copy_remaining,
+            split.is_some()
+                && unlocked
+                && result.allows_actions(card.generation)
+                && !self.recovery.remaining_once.attempted(card.generation),
+        );
         card.view.frame().size.height
     }
 
@@ -395,7 +446,7 @@ impl QuickPanel {
             },
         )
         .expect("synthetic receipt must be displayable");
-        self.present_recovery(d, Some(result), true);
+        self.present_recovery(d, Some(result), true, None);
         let visible = self.recovery.visible.borrow();
         let card = visible.as_ref().unwrap();
         assert_eq!(card.delivery.stringValue().to_string(), result.status);
@@ -470,8 +521,20 @@ impl Delegate {
             controller.as_ref().filter(|c| !c.busy()).and_then(|c| {
                 let card = card.as_ref()?;
                 let result = current_presentation(c)?;
-                card.claim_copy(sender, result, &panel.recovery.copy_once)
-                    .then(|| (result.generation, c.transcript.clone()))
+                if std::ptr::eq(&*card.copy_remaining, sender) {
+                    let split = c.supplement()?;
+                    if sender.isHidden()
+                        || !sender.isEnabled()
+                        || !panel.recovery.remaining_once.claim(card.generation, result)
+                    {
+                        return None;
+                    }
+                    sender.setEnabled(false);
+                    Some((None, split.remaining.to_owned()))
+                } else {
+                    card.claim_copy(sender, result, &panel.recovery.copy_once)
+                        .then(|| (Some(result.generation), c.transcript.clone()))
+                }
             })
         };
         if let Some((generation, transcript)) = transcript {
@@ -483,13 +546,22 @@ impl Delegate {
             };
             #[cfg(not(debug_assertions))]
             let copied = Delivery::copy(&transcript);
-            if copied {
+            if copied && let Some(generation) = generation {
                 self.with_controller(|c| c.record_final_copy(generation, &transcript));
             }
-            if let Some(card) = panel.recovery.visible.borrow().as_ref()
-                && std::ptr::eq(&*card.copy, sender)
-            {
-                card.feedback(copied);
+            if let Some(card) = panel.recovery.visible.borrow().as_ref() {
+                if std::ptr::eq(&*card.copy, sender) {
+                    card.feedback(copied);
+                } else if std::ptr::eq(&*card.copy_remaining, sender) {
+                    set_label_text(
+                        &card.feedback,
+                        if copied {
+                            "已复制剩余文字"
+                        } else {
+                            "复制失败"
+                        },
+                    );
+                }
             }
         }
     }

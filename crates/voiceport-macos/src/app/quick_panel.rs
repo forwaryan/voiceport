@@ -12,7 +12,7 @@ mod menu_recording;
 mod readiness;
 mod recovery;
 #[cfg(debug_assertions)]
-pub(super) use recovery::fixture::verify_writeback;
+pub(super) use recovery::fixture::{verify_supplement, verify_writeback};
 mod recovery_model;
 mod sources;
 use readiness::{Action, Readiness};

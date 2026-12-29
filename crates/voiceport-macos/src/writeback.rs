@@ -14,6 +14,35 @@ pub(crate) struct Supplement<'a> {
 }
 
 impl<'a> Supplement<'a> {
+    pub(crate) fn preview(self) -> String {
+        let context = |text: &str, before: bool| {
+            let mut parts = text.graphemes(true);
+            let mut excerpt = Vec::new();
+            for _ in 0..8 {
+                let Some(part) = (if before {
+                    parts.next_back()
+                } else {
+                    parts.next()
+                }) else {
+                    break;
+                };
+                excerpt.push(if part.len() > 32 { "…" } else { part });
+            }
+            if parts.next().is_some() {
+                excerpt.push("…");
+            }
+            if before {
+                excerpt.reverse();
+            }
+            excerpt.concat().replace(' ', "␣")
+        };
+        format!(
+            "已确认「{}」\n未提交「{}」",
+            context(self.confirmed, true),
+            context(self.remaining, false)
+        )
+    }
+
     pub(crate) fn from_keyboard(
         text: &'a str,
         payload: ring::digest::Digest,

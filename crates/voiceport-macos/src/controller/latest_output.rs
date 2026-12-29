@@ -140,6 +140,24 @@ impl Controller {
         true
     }
 
+    pub(crate) fn supplement(&self) -> Option<crate::writeback::Supplement<'_>> {
+        let generation = self.state.generation();
+        if self.busy()
+            || !self.gui_owns_delivery
+            || !matches!(self.visible_transcript, Some(VisibleTranscript::Final(g)) if g == generation)
+        {
+            return None;
+        }
+        let receipt = self.gui_dictation_receipt()?;
+        if receipt.generation != generation
+            || crate::writeback::WritebackOutcome::for_gui(&receipt)
+                != Some(crate::writeback::WritebackOutcome::Partial)
+        {
+            return None;
+        }
+        self.delivery.supplement(&self.transcript)
+    }
+
     pub(crate) fn record_final_copy(&mut self, generation: u64, copied: &str) {
         if self.is_current_final_text(generation, copied) {
             self.copied_final_generation = Some(generation);

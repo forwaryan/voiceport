@@ -220,7 +220,10 @@ fn supplement_requires_a_confirmed_prefix_and_an_untouched_suffix() {
         assert!(delivery.supplement(&text).is_none());
         field.borrow_mut().next_failure = Some(BeforeWrite(Failure::FocusElementChanged));
         settle(&mut delivery);
-        assert_eq!(field.borrow().writes, [prefix.clone()]);
+        assert_eq!(
+            field.borrow().writes.as_slice(),
+            std::slice::from_ref(&prefix)
+        );
         let split = delivery.supplement(&text);
         assert_eq!(
             split.map(|s| (s.confirmed, s.remaining)),

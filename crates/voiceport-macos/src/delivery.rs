@@ -226,6 +226,16 @@ impl Delivery {
         self.begin_with_capture(|| Ok(native::Captured::Ordinary(target)))
     }
 
+    #[cfg(debug_assertions)]
+    pub(crate) fn begin_fixture_keyboard(&mut self, target: Box<dyn Target>) -> Result<(), String> {
+        self.begin_with_capture(|| {
+            Ok(native::Captured::Keyboard(
+                target,
+                model::KeyboardPacing::Chunked,
+            ))
+        })
+    }
+
     #[cfg(any(test, debug_assertions))]
     pub(crate) fn begin_fixture_terminal(
         &mut self,
