@@ -37,6 +37,42 @@ impl Binding {
         }
         Ok(())
     }
+
+    fn restore(
+        &mut self,
+        defaults: &NSUserDefaults,
+        dictation: Shortcut,
+        register: impl FnOnce(Shortcut) -> Result<GlobalHotKey, String>,
+    ) {
+        let Some(saved) = defaults.stringForKey(preference_key()) else {
+            return;
+        };
+        let result = Shortcut::load_optional(&saved.to_string())
+            .ok_or_else(|| "快捷键设置无效，请重新选择。".to_string())
+            .and_then(|key| self.replace(key, dictation, register));
+        self.error = result.err();
+    }
+
+    fn save(
+        &mut self,
+        defaults: &NSUserDefaults,
+        key: Shortcut,
+        dictation: Shortcut,
+        register: impl FnOnce(Shortcut) -> Result<GlobalHotKey, String>,
+    ) {
+        self.error = self.replace(key, dictation, register).err();
+        if self.error.is_none() {
+            let saved = serde_json::to_string(&key).expect("shortcut serialization");
+            unsafe {
+                defaults.setObject_forKey(Some(&NSString::from_str(&saved)), preference_key())
+            };
+        }
+    }
+
+    fn disable(&mut self, defaults: &NSUserDefaults) {
+        *self = Self::default();
+        defaults.removeObjectForKey(preference_key());
+    }
 }
 
 fn check_conflict(key: Shortcut, dictation: Shortcut) -> Result<(), String> {
@@ -49,8 +85,10 @@ fn check_conflict(key: Shortcut, dictation: Shortcut) -> Result<(), String> {
 impl Delegate {
     fn copy_current_hotkey(&self) -> GlobalHotKey {
         let owner = Weak::new(self);
-        GlobalHotKey::on_press(move |press| {
-            if let Some(owner) = owner.load() {
+        GlobalHotKey::on_event(move |event| {
+            if let crate::hotkey::HotKeyEvent::Press(press) = event
+                && let Some(owner) = owner.load()
+            {
                 owner.copy_current_pressed(press.at);
             }
         })
@@ -80,28 +118,19 @@ impl Delegate {
         });
     }
 
-    fn register_copy_current(&self, key: Shortcut) -> Result<(), String> {
-        let iv = self.ivars();
-        iv.copy_current
-            .borrow_mut()
-            .replace(key, iv.shortcut_binding.get(), |key| {
-                let mut hotkey = self.copy_current_hotkey();
-                hotkey.register(key).map_err(|error| error.to_string())?;
-                Ok(hotkey)
-            })
+    fn register_copy_current(&self, key: Shortcut) -> Result<GlobalHotKey, String> {
+        let mut hotkey = self.copy_current_hotkey();
+        hotkey.register(key).map_err(|error| error.to_string())?;
+        Ok(hotkey)
     }
 
     pub(super) fn restore_copy_current_shortcut(&self, defaults: &NSUserDefaults) {
-        if test_build::active() {
-            return;
-        }
-        let Some(saved) = defaults.stringForKey(preference_key()) else {
-            return;
-        };
-        let result = Shortcut::load_optional(&saved.to_string())
-            .ok_or_else(|| "快捷键设置无效，请重新选择。".to_string())
-            .and_then(|key| self.register_copy_current(key));
-        self.ivars().copy_current.borrow_mut().error = result.err();
+        let iv = self.ivars();
+        iv.copy_current
+            .borrow_mut()
+            .restore(defaults, iv.shortcut_binding.get(), |key| {
+                self.register_copy_current(key)
+            });
     }
 
     pub(super) fn change_copy_current_shortcut(&self) {
@@ -114,9 +143,9 @@ impl Delegate {
             return;
         };
         if control.indexOfSelectedItem() == 0 {
-            *iv.copy_current.borrow_mut() = Binding::default();
-            self.workflow_defaults()
-                .removeObjectForKey(preference_key());
+            iv.copy_current
+                .borrow_mut()
+                .disable(&self.workflow_defaults());
         } else if self.try_lock_settings(&iv.editing_shortcut) {
             let current = iv.copy_current.borrow().binding;
             let label = current.map_or_else(|| "未设置".into(), Shortcut::label);
@@ -140,15 +169,12 @@ impl Delegate {
             if let Some(key) = candidate
                 && self.may_change_shortcut()
             {
-                let result = self.register_copy_current(key);
-                if result.is_ok() {
-                    let saved = serde_json::to_string(&key).expect("shortcut serialization");
-                    unsafe {
-                        self.workflow_defaults()
-                            .setObject_forKey(Some(&NSString::from_str(&saved)), preference_key())
-                    };
-                }
-                iv.copy_current.borrow_mut().error = result.err();
+                iv.copy_current.borrow_mut().save(
+                    &self.workflow_defaults(),
+                    key,
+                    dictation,
+                    |key| self.register_copy_current(key),
+                );
             }
         }
         self.refresh();
@@ -173,11 +199,203 @@ impl Delegate {
         if control.indexOfSelectedItem() != index {
             control.selectItemAtIndex(index);
         }
-        control.setEnabled(idle && !self.settings_locked());
+        let enabled = idle && !self.settings_locked();
+        if control.isEnabled() != enabled {
+            control.setEnabled(enabled);
+        }
         let detail = state.error.as_deref().unwrap_or(HELP);
         if let Some(feedback) = iv.copy_current_feedback.get() {
-            feedback.setStringValue(&NSString::from_str(detail));
-            feedback.setToolTip(Some(&NSString::from_str(detail)));
+            let detail = NSString::from_str(detail);
+            if *feedback.stringValue() != *detail {
+                feedback.setStringValue(&detail);
+                feedback.setToolTip(Some(&detail));
+            }
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn copy_current_registration_is_opt_in_and_preserves_the_old_binding_on_conflicts() {
+    let mut state = Binding::default();
+    assert!(state.hotkey.is_none() && state.binding.is_none());
+    assert!(Shortcut::load_optional("invalid").is_none());
+    assert!(Shortcut::load_optional(r#"{"modifiers":0,"key_code":0}"#).is_none());
+    let key = Shortcut::ALTERNATIVE;
+    let saved = serde_json::to_string(&key).unwrap();
+    let restored = Shortcut::load_optional(&saved).unwrap();
+    state
+        .replace(restored, Shortcut::DEFAULT, |_| {
+            Ok(GlobalHotKey::on_press(|_| {}))
+        })
+        .unwrap();
+    for occupied in [Shortcut::DEFAULT, Shortcut::REPASTE] {
+        assert!(
+            state
+                .replace(occupied, Shortcut::DEFAULT, |_| panic!(
+                    "unexpected registration"
+                ))
+                .is_err()
+        );
+    }
+    let candidate = Shortcut::parse_binding("Control+Option+K").unwrap();
+    assert!(
+        state
+            .replace(candidate, Shortcut::DEFAULT, |_| Err("occupied".into()))
+            .is_err()
+    );
+    assert_eq!(state.binding, Some(key));
+    assert!(state.hotkey.is_some());
+    state
+        .replace(key, Shortcut::DEFAULT, |_| panic!("duplicate registration"))
+        .unwrap();
+}
+
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn isolated_copy_current_regression(mtm: MainThreadMarker) {
+    use crate::{
+        controller::recent_dictations::fixture::SyntheticDictations,
+        hotkey::{KeyPress, Stroke},
+    };
+    use objc2::AnyThread;
+    use std::rc::Rc;
+    let app = NSApplication::sharedApplication(mtm);
+    app.setActivationPolicy(NSApplicationActivationPolicy::Prohibited);
+    assert_eq!(
+        app.activationPolicy(),
+        NSApplicationActivationPolicy::Prohibited
+    );
+    let owner = Delegate::new(mtm);
+    let iv = owner.ivars();
+    let copies = Rc::new(RefCell::new(Vec::new()));
+    let received = copies.clone();
+    let fixture = latest_output::Fixture {
+        capture: Box::new(|_, _| panic!("unexpected input capture")),
+        copy: Box::new(move |text| {
+            received.borrow_mut().push(text.to_owned());
+            true
+        }),
+    };
+    assert!(iv.latest_output_fixture.set(fixture).is_ok());
+    let window = owner.prepare_workbench(Some(workbench::Page::Settings));
+    window.setContentSize(window.contentMinSize());
+    let popup = iv.copy_current_control.get().unwrap();
+    assert_eq!(popup.titleOfSelectedItem().unwrap().to_string(), "未设置");
+    assert!(iv.copy_current.borrow().hotkey.is_none());
+    let key = Shortcut::ALTERNATIVE;
+    let suite = NSString::from_str(&format!("voiceport.copy.fixture.{}", uuid::Uuid::new_v4()));
+    let defaults =
+        NSUserDefaults::initWithSuiteName(NSUserDefaults::alloc(), Some(&suite)).unwrap();
+    iv.copy_current
+        .borrow_mut()
+        .restore(&defaults, Shortcut::DEFAULT, |_| {
+            panic!("default registration")
+        });
+    iv.copy_current
+        .borrow_mut()
+        .save(&defaults, key, Shortcut::DEFAULT, |_| {
+            Ok(owner.copy_current_hotkey())
+        });
+    let mut restored = Binding::default();
+    restored.restore(&defaults, Shortcut::DEFAULT, |_| {
+        Ok(owner.copy_current_hotkey())
+    });
+    assert_eq!(restored.binding, Some(key));
+    let other = Shortcut::parse_binding("Control+Option+K").unwrap();
+    restored.save(&defaults, other, Shortcut::DEFAULT, |_| {
+        Err("模拟占用".into())
+    });
+    assert_eq!(restored.binding, Some(key));
+    assert_eq!(restored.error.as_deref(), Some("模拟占用"));
+    assert_eq!(
+        defaults.stringForKey(preference_key()).unwrap().to_string(),
+        serde_json::to_string(&key).unwrap()
+    );
+    restored.disable(&defaults);
+    assert!(restored.hotkey.is_none() && defaults.objectForKey(preference_key()).is_none());
+    defaults.removePersistentDomainForName(&suite);
+    owner.refresh_copy_current_shortcut(true);
+    assert!(
+        popup
+            .titleOfSelectedItem()
+            .unwrap()
+            .to_string()
+            .contains(&key.label())
+    );
+    assert!(owner.install_hotkey(key).is_err());
+    assert!(iv.hotkey.borrow().is_none());
+    let mut rig = SyntheticDictations::new();
+    let (generation, target) = rig.begin_without_history(false);
+    rig.finish(generation, "合成终稿🙂\n第二行");
+    let receipt = rig.controller.gui_dictation_receipt().unwrap();
+    let page = iv.dictation_result.get().unwrap();
+    let mut snapshot = workbench::snapshot(
+        dictation_page::ResultDetails {
+            receipt: &receipt,
+            diagnostics: None,
+            progress: None,
+            source: None,
+            target: None,
+        },
+        None,
+    );
+    snapshot.original = &rig.controller.transcript;
+    page.refresh(snapshot);
+    page.toggle_edit();
+    page.result.setString(ns_string!("临时副本"));
+    assert!(page.result.isEditable());
+    *iv.controller.borrow_mut() = Some(rig.controller);
+    owner.build_context_menu();
+    let press = || {
+        let state = iv.copy_current.borrow();
+        let hotkey = state.hotkey.as_ref().unwrap();
+        let stroke = Stroke::fixture_stroke(1);
+        hotkey.fixture_press(KeyPress {
+            stroke,
+            at: Instant::now(),
+            binding: None,
+            application: None,
+            target: None,
+        });
+        hotkey.fixture_release(stroke);
+        owner.with_controller(|c| {
+            owner.refresh_menu_snapshot(c, false);
+        });
+        owner.prepare_context_menu();
+        iv.menu_output_notice.get().unwrap().title().to_string()
+    };
+    assert_eq!(press(), "已复制本轮文字。");
+    assert_eq!(copies.borrow().as_slice(), ["合成终稿🙂\n第二行"]);
+    assert_eq!(page.result.string().to_string(), "临时副本");
+    assert!(page.result.isEditable());
+    assert_eq!(target.borrow().writes, 0);
+    owner.with_controller(|c| assert_eq!(c.gui_dictation_receipt().unwrap(), receipt));
+    owner.with_controller(|c| c.reject_start("合成拒绝"));
+    assert!(press().contains("完整终稿"));
+    assert_eq!(copies.borrow().len(), 1);
+
+    // Delivery requires the main thread even for a synthetic target.
+    let mut rig = SyntheticDictations::new();
+    let (generation, target) = rig.begin_in_application("com.example.Editor", true);
+    target.borrow_mut().confirm = false;
+    rig.finish(generation, "完整正文\n末尾");
+    let pending = rig.controller.gui_dictation_receipt().unwrap();
+    assert_eq!(
+        pending.delivery.state,
+        voiceport_control::DeliveryState::AwaitingConfirmation
+    );
+    *iv.controller.borrow_mut() = Some(rig.controller);
+    assert!(press().contains("尚未结束"));
+    assert_eq!(copies.borrow().len(), 1);
+    owner.with_controller(|c| {
+        assert_eq!(c.gui_dictation_receipt().unwrap(), pending);
+        c.cancel();
+    });
+    assert!(press().contains("取消"));
+    assert_eq!(copies.borrow().len(), 1);
+    assert!(!window.isVisible() && !app.isActive());
+    println!(
+        "copy_current: offscreen settings, shortcut listener, synthetic clipboard, original receipt and retained draft passed"
+    );
 }

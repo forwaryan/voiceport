@@ -24,6 +24,15 @@ fn main() {
     objc2::rc::autoreleasepool(|_| {
         shortcut_recorder::regression(mtm);
         let args: Vec<_> = std::env::args().skip(1).collect();
+        if args == ["--copy-current"] {
+            #[cfg(debug_assertions)]
+            {
+                voiceport_macos::isolated_copy_current_regression(mtm);
+                return;
+            }
+            #[cfg(not(debug_assertions))]
+            panic!("--copy-current requires a debug build");
+        }
         if args == ["--space-stop"] {
             #[cfg(debug_assertions)]
             voiceport_macos::isolated_space_stop_regression(mtm);

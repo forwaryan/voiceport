@@ -468,3 +468,137 @@ impl Controller {
         true
     }
 }
+
+#[cfg(all(test, debug_assertions))]
+mod tests {
+    use super::*;
+
+    fn blocked(c: &mut Controller, pressed: Instant, reason: &str) {
+        let before = c.gui_dictation_receipt();
+        c.copy_current_with(pressed, |_| panic!("unexpected clipboard write"));
+        assert!(
+            c.latest_output_notice().unwrap().contains(reason),
+            "{}",
+            c.message
+        );
+        assert_eq!(c.gui_dictation_receipt(), before);
+    }
+
+    #[test]
+    fn copy_current_uses_complete_processed_text_without_history_or_receipt_changes() {
+        let mut rig = crate::controller::recent_dictations::fixture::SyntheticDictations::new();
+        rig.controller.workflows.output_rules.trim_edges = true;
+        let (generation, target) = rig.begin_without_history(true);
+        rig.finish(generation, "  合成🙂\n第二行  ");
+        let c = &mut rig.controller;
+        let receipt = c.gui_dictation_receipt().unwrap();
+        let writes = target.borrow().writes;
+        assert!(!c.has_latest_result());
+        assert!(c.gui_result_context.without_history);
+        assert_eq!(c.transcript, "合成🙂\n第二行");
+        c.copy_current_with(Instant::now(), |text| {
+            assert_eq!(text, "合成🙂\n第二行");
+            false
+        });
+        assert_eq!(c.copied_final_generation, None);
+        assert!(c.message.contains("失败"));
+        let mut copies = Vec::new();
+        c.copy_current_with(Instant::now(), |text| {
+            copies.push(text.to_owned());
+            true
+        });
+        assert_eq!(copies, ["合成🙂\n第二行"]);
+        assert_eq!(c.copied_final_generation, Some(generation));
+        assert_eq!(c.gui_dictation_receipt().unwrap(), receipt);
+        assert_eq!(target.borrow().writes, writes);
+        assert!(!c.dictation_saved(generation));
+        assert!(c.repaste_receipt().is_none());
+        assert!(c.has_unretrieved_raw_transcript());
+    }
+
+    #[test]
+    fn copy_current_rejects_stale_press_and_expired_or_replaced_results() {
+        let mut rig = crate::controller::recent_dictations::fixture::SyntheticDictations::new();
+        let (first, _) = rig.begin(true, false);
+        rig.finish(first, "第一轮");
+        let pressed = Instant::now();
+        let (second, _) = rig.begin(true, false);
+        rig.finish(second, "第二轮");
+        let c = &mut rig.controller;
+        blocked(c, pressed, "按键时");
+        blocked(c, Instant::now() - Duration::from_millis(250), "按键已过期");
+        c.gui_diagnostics.overlay_settled = Some(Instant::now() - Duration::from_secs(60));
+        blocked(c, Instant::now(), "时限已过");
+        c.gui_diagnostics.overlay_settled = Some(Instant::now());
+        c.visible_transcript = Some(VisibleTranscript::Incomplete(second));
+        blocked(c, Instant::now(), "完整终稿");
+        c.visible_transcript = Some(VisibleTranscript::Final(second));
+        c.gui_receipt.as_mut().unwrap().failure_stage = Some("secureInput".into());
+        blocked(c, Instant::now(), "完整终稿");
+        c.gui_receipt.as_mut().unwrap().failure_stage = None;
+        c.reject_start("合成启动失败");
+        assert_eq!(c.transcript, "第二轮");
+        blocked(c, Instant::now(), "完整终稿");
+    }
+
+    #[test]
+    fn copy_current_does_not_fall_back_to_saved_history() {
+        let profile = tempfile::tempdir().unwrap();
+        let mut rig = crate::controller::recent_dictations::fixture::SyntheticDictations::new();
+        super::super::recent_dictations::fixture::open_private_history(
+            &mut rig.controller,
+            &profile.path().join("sources.json"),
+        );
+        rig.set_focus_safe(true);
+        let (first, _) = rig.begin(true, false);
+        rig.finish(first, "旧稿");
+        assert!(rig.controller.finish_recent_dictation_saves());
+        assert!(rig.controller.dictation_saved(first));
+        let (failed, _) = rig.begin(true, false);
+        crate::controller::recent_dictations::fixture::fail_preview(&mut rig, failed);
+        let c = &mut rig.controller;
+        assert!(c.has_latest_result());
+        blocked(c, Instant::now(), "完整终稿");
+        assert!(c.copy_latest_with(|text| text == "旧稿").error.is_none());
+        let (next, _) = rig.begin(true, false);
+        rig.controller.recorded_text_processing =
+            Some(crate::text_processing::synthetic_policy().1);
+        rig.fail_text_processing(next, "原文");
+        assert!(rig.controller.gui_result_context.text_issue.is_some());
+        blocked(&mut rig.controller, Instant::now(), "完整终稿");
+    }
+
+    #[test]
+    fn copy_current_blocks_recording_cancellation_and_failed_attempts() {
+        let mut rig = crate::controller::recent_dictations::fixture::SyntheticDictations::new();
+        blocked(&mut rig.controller, Instant::now(), "没有可复制");
+        let c = &mut rig.controller;
+        let (recording, _) = c
+            .prepare_start_with(
+                super::super::StartProfile::gui(None),
+                false,
+                |_| unreachable!(),
+            )
+            .unwrap();
+        c.capture_started(recording, false, None, None);
+        blocked(c, Instant::now(), "正在录音");
+        c.cancel();
+        let (generation, _) = rig.begin(true, false);
+        blocked(&mut rig.controller, Instant::now(), "尚未结束");
+        rig.controller.cancel();
+        blocked(&mut rig.controller, Instant::now(), "取消");
+        rig.finish(generation, "迟到的结果");
+        blocked(&mut rig.controller, Instant::now(), "取消");
+        let (failed, _) = rig.begin(true, false);
+        rig.controller
+            .update_dictation_partial(failed, "合成预览".into());
+        crate::controller::recent_dictations::fixture::fail_preview(&mut rig, failed);
+        blocked(&mut rig.controller, Instant::now(), "完整终稿");
+        let (empty, _) = rig.begin(true, false);
+        rig.finish(empty, "  ");
+        blocked(&mut rig.controller, Instant::now(), "完整终稿");
+        let (other, _) = rig.begin(false, false);
+        rig.finish(other, "CLI");
+        blocked(&mut rig.controller, Instant::now(), "完整终稿");
+    }
+}

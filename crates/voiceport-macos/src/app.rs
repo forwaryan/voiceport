@@ -26,6 +26,8 @@ pub use control::{
 };
 mod control_probes;
 mod copy_current;
+#[cfg(debug_assertions)]
+pub use copy_current::isolated_copy_current_regression;
 mod diagnostics;
 mod dictation_correction;
 mod dictation_page;

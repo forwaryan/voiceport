@@ -91,7 +91,7 @@ pub use app::run;
 #[cfg(all(target_os = "macos", debug_assertions))]
 #[doc(hidden)]
 pub use app::{
-    isolated_audio_start_regression, isolated_control_regression,
+    isolated_audio_start_regression, isolated_control_regression, isolated_copy_current_regression,
     isolated_dictionary_exchange_regression, isolated_file_transcription_regression,
     isolated_history_restart_regression, isolated_performance_baseline,
     isolated_space_stop_regression, isolated_update_regression, isolated_writeback_regression,

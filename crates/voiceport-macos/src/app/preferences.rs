@@ -682,7 +682,10 @@ pub(super) fn assert_layout(delegate: &Delegate, page: &NSView) -> Retained<NSSc
     }
     let iv = delegate.ivars();
     let mode = iv.shortcut_mode_control.get().unwrap();
-    for popup in [iv.shortcut.get().unwrap(), iv.language.get().unwrap()] {
+    let copy = iv.copy_current_control.get().unwrap();
+    assert_eq!(identifier(copy), "voiceport.settings.copyCurrentShortcut");
+    assert_eq!(copy.action(), Some(sel!(selectCopyCurrentShortcut:)));
+    for popup in [iv.shortcut.get().unwrap(), copy, iv.language.get().unwrap()] {
         assert_eq!(popup.frame().origin.x, mode.frame().origin.x);
         assert_eq!(popup.frame().size.width, mode.frame().size.width);
     }
