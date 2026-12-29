@@ -155,17 +155,11 @@ fn opening_failure_survives_sealing_and_either_release_order() {
     }
 }
 
-#[test]
-fn connection_retry_survives_reopening_without_a_second_result() {
+fn connection_retry() -> Event {
     use crate::trace::{
-        Evidence, Journal, TranscriptionFailure, TranscriptionReason, TranscriptionSource,
-        TranscriptionStage,
+        TranscriptionFailure, TranscriptionReason, TranscriptionSource, TranscriptionStage,
     };
-    let (dir, socket) = scope();
-    let root = dir.path().join("diagnostics");
-    let trace = Trace::new(7, Some(Journal::for_socket_in(&socket, &root)));
-    trace.trigger(Origin::Window, false);
-    let retry = Event::ConnectionRetry {
+    Event::ConnectionRetry {
         failure: TranscriptionFailure {
             source: TranscriptionSource::Chatgpt,
             stage: TranscriptionStage::Connect,
@@ -173,7 +167,17 @@ fn connection_retry_survives_reopening_without_a_second_result() {
             http_status: None,
         },
         duration_ms: Some(15_003),
-    };
+    }
+}
+
+#[test]
+fn connection_retry_survives_reopening_without_a_second_result() {
+    use crate::trace::{Evidence, Journal};
+    let (dir, socket) = scope();
+    let root = dir.path().join("diagnostics");
+    let trace = Trace::new(7, Some(Journal::for_socket_in(&socket, &root)));
+    trace.trigger(Origin::Window, false);
+    let retry = connection_retry();
     trace.record(retry);
     trace.record(Event::Transcription {
         state: TranscriptionState::Completed,
@@ -194,6 +198,36 @@ fn connection_retry_survives_reopening_without_a_second_result() {
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0].outcome, "completed");
     assert!(!entries[0].failed);
+}
+
+#[test]
+fn late_connection_retry_preserves_cancellation_but_allows_manual_retry() {
+    let (dir, socket) = scope();
+    let journal = crate::trace::Journal::for_socket_in(&socket, &dir.path().join("diagnostics"));
+    let trace = Trace::new(7, Some(journal.clone()));
+    trace.trigger(Origin::Window, false);
+    trace.record(Event::TranscriptionStarted);
+    trace.record(Event::CancelRequested);
+    trace.record(Event::Transcription {
+        state: TranscriptionState::Cancelled,
+        reason: Some(DictationBlockReason::Cancelled),
+        failure: None,
+        duration_ms: None,
+    });
+    trace.record(connection_retry());
+    let records = journal.records().unwrap();
+    let entry = &dictation(&records)[0];
+    assert_eq!(entry.stage, "transcription");
+    assert_eq!(entry.outcome, "cancelled");
+    assert_eq!(entry.reason, Some("cancelled"));
+    assert!(!entry.failed);
+
+    trace
+        .continuing(8)
+        .record(Event::RetryRequested { incomplete: false });
+    let entries = dictation(&journal.records().unwrap());
+    assert_eq!(entries[0].stage, "retry_requested");
+    assert_eq!(entries[0].outcome, "retrying");
 }
 
 #[test]
