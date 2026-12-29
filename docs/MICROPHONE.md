@@ -29,7 +29,7 @@
 
 `status.data.audio_capture.write_failed` 为 `true` 表示这次采集的 Trace 未绑定日记或至少一次写入失败。若 `lane_held` 已为 `false`，但日记中只有 `failure`，释放事件可能写入失败。实时占用以 `status` 为准。
 
-`voiceport --json status` 的 `data.audio_capture_log` 指向该实例的持久诊断日志 `~/Library/Application Support/VoicePort/diagnostics/<实例>/audio-capture.jsonl`。普通 GUI 听写开始时写入 Trace 起点，并用同一 `attempt` 记录录音故障和随后观察到的释放。CLI 发起的录音仍可用 `data.audio_capture.attempt` 查询故障。用同一 socket 执行 `voiceport --json dictation trace TRACE_ID` 读回留存事件，App 退出或重启后仍可查询；旧版本留在 `<socket>.audio-capture.jsonl` 的记录仍可读取。日志保留当前和上一批，每批最多 64 KiB，目录权限 `0700`、文件 `0600`。工作台「系统 → 诊断记录」可查看最近听写、更新、电平测试与手工复制等 Trace 与错误，或打开日志位置。[听写 Trace ID](OPERATION_TRACE.md)
+`voiceport --json status` 的 `data.audio_capture_log` 指向该实例的持久诊断日志 `~/Library/Application Support/VoicePort/diagnostics/<实例>/audio-capture.jsonl`。普通 GUI 听写开始时写入 Trace 起点，并用同一 `attempt` 记录录音故障和随后观察到的释放。CLI 发起的录音仍可用 `data.audio_capture.attempt` 查询故障。用同一 socket 执行 `voiceport --json dictation trace TRACE_ID` 读回留存事件，App 退出或重启后仍可查询；旧版本留在 `<socket>.audio-capture.jsonl` 的记录仍可读取。日志保留当前和上一批，每批最多 1 MiB，目录权限 `0700`、文件 `0600`。工作台「系统 → 诊断记录」可查看最近听写、更新、电平测试与手工复制等 Trace 与错误，或打开日志位置。[听写 Trace ID](OPERATION_TRACE.md)
 
 按随机 `attempt` 匹配同一轮的 `failure` 和随后观察到的 `released`。退出前未看到释放时，只留下故障记录。打开或启动准备超时会先记录故障，再在取消或退出系统调用前结束本轮，并在释放后立即记录同一轮的 `released`，把 `lane_held` 改为 `false`；同一轮总是先写 `failure`（`lane_held=true`）再写 `released`（`lane_held=false`）。打开或启动准备期间取消/停止也会立即让出共享槽，但不记录 `failure`/`released`。即使旧线程在取消或超时后立刻返回，或音频线程在调用返回时自行检查到超时，也只保留已有记录，不会漏记释放、追加记录或改变下一轮。同一实例顺序写入故障和释放，不等待其他进程释放文件锁；文件被外部锁定或无法写入时，仍可从状态查询读取本轮故障。`input_node` 超时表示本轮在等待输入节点调用的边界内到期，原因仍未知。记录只含版本、事件、尝试标识、轮次、触发入口、阶段、单调耗时、占用与结果。最终错误确为原生调用返回的 `NSOSStatusErrorDomain` 时才附数字码。重试前的权限或设备验证失败不会附带前一次拒绝的代码。原生错误自由文本、设备名称与标识、音频、转写、凭据及输入框内容均不写入。诊断文件留在本机。
 

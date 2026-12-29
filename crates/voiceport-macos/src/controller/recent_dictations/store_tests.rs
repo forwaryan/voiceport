@@ -13,6 +13,7 @@ fn entry(epoch: &str, body: &str) -> Entry {
         clear_id: Some(epoch.to_owned()),
         pending_save: Some(SaveEntry::Insert),
         metadata: super::super::RecentDictationMetadata {
+            attempt: Default::default(),
             id: new_id(),
             created_at_unix_ms: 1000,
             text_available: true,
@@ -726,4 +727,26 @@ fn overview_clear_rolls_back_if_a_reader_outlasts_the_commit_window() {
     assert_eq!(store.text(&row.metadata.id).unwrap(), "retained");
     assert_eq!(store.clear().unwrap(), 1);
     assert!(store.load().unwrap().entries.is_empty());
+}
+
+#[test]
+fn legacy_history_does_not_infer_trace_identity_or_version() {
+    use std::os::unix::fs::PermissionsExt;
+    let (dir, store) = profile();
+    let old = entry(&new_id(), "legacy synthetic body");
+    let mut value = serde_json::json!(old);
+    value["text"] = serde_json::json!(old.text);
+    let metadata = &value["metadata"];
+    assert!(metadata.get("traceId").is_none());
+    assert!(metadata.get("generation").is_none());
+    assert!(metadata.get("appVersion").is_none());
+    let path = dir.path().join(LEGACY);
+    fs::write(&path, serde_json::to_vec(&vec![value]).unwrap()).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    let restored = store.load().unwrap();
+    assert_eq!(restored.entries[0].metadata.attempt, Default::default());
+    assert_eq!(
+        store.text(&old.metadata.id).unwrap(),
+        "legacy synthetic body"
+    );
 }
