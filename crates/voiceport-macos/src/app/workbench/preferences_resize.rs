@@ -163,7 +163,7 @@ pub(super) fn verify(mtm: MainThreadMarker) {
     assert_eq!(window.firstResponder().as_deref(), Some(sidebar_responder));
     assert_eq!(scroll.documentVisibleRect().origin.y, 0.);
     println!("preferences_resize: sidebar took focus during resize, old button stayed offscreen");
-    owner.refresh_copy_current_shortcut(true);
+    owner.refresh_optional_shortcuts(true);
     assert!(window.makeFirstResponder(Some(copy)));
     let copy_responder: &NSResponder = copy;
     assert_eq!(window.firstResponder().as_deref(), Some(copy_responder));

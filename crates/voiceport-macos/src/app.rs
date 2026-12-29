@@ -213,6 +213,10 @@ struct Ivars {
     source_manager: RefCell<Option<Retained<source_manager::Manager>>>,
     source_probe_panel: RefCell<Option<Retained<source_probes::Panel>>>,
     shortcut: OnceCell<Retained<NSPopUpButton>>,
+    recent_panel: RefCell<Option<std::rc::Rc<recent_hotkey::Panel>>>,
+    recent_shortcut: RefCell<copy_current::Binding>,
+    recent_shortcut_control: OnceCell<Retained<NSPopUpButton>>,
+    recent_shortcut_feedback: OnceCell<Retained<NSTextField>>,
     copy_current: RefCell<copy_current::Binding>,
     copy_current_control: OnceCell<Retained<NSPopUpButton>>,
     copy_current_feedback: OnceCell<Retained<NSTextField>>,
@@ -256,6 +260,20 @@ define_class!(
     #[ivars = Ivars]
     struct Delegate;
     unsafe impl NSObjectProtocol for Delegate {}
+    unsafe impl NSControlTextEditingDelegate for Delegate {
+        #[unsafe(method(controlTextDidChange:))]
+        fn recent_query_changed(&self, _notification: &NSNotification) {
+            self.poll_recent_hotkey();
+        }
+        #[unsafe(method(control:textView:doCommandBySelector:))]
+        unsafe fn control_text_view_do_command_by_selector(
+            &self, control: &NSControl, editor: &NSTextView, selector: objc2::runtime::Sel,
+        ) -> bool {
+            self.recent_command(control, editor, selector)
+        }
+    }
+    unsafe impl NSTextFieldDelegate for Delegate {}
+    unsafe impl NSSearchFieldDelegate for Delegate {}
     unsafe impl NSWindowDelegate for Delegate {
         #[unsafe(method(windowWillClose:))]
         fn window_will_close(&self, notification: &NSNotification) {
@@ -319,6 +337,7 @@ define_class!(
         #[unsafe(method(applicationShouldTerminate:))]
         fn should_terminate(&self, _app: &NSApplication) -> NSApplicationTerminateReply {
             self.ivars().quitting.set(true);
+            self.close_recent_hotkey();
             self.with_controller(|c| c.stop_playback());
             self.ivars().space_stop.borrow_mut().take();
             self.cancel_first_run_practice("");
@@ -667,7 +686,11 @@ define_class!(
         }
         #[unsafe(method(selectCopyCurrentShortcut:))]
         fn copy_current_shortcut_action(&self, _sender: Option<&AnyObject>) {
-            self.change_copy_current_shortcut();
+            self.change_optional_shortcut(copy_current::Action::Copy);
+        }
+        #[unsafe(method(selectRecentShortcut:))]
+        fn recent_shortcut_action(&self, _sender: Option<&AnyObject>) {
+            self.change_optional_shortcut(copy_current::Action::Recent);
         }
         #[unsafe(method(selectShortcutMode:))]
         fn shortcut_mode_action(&self, _sender: Option<&AnyObject>) {
@@ -735,6 +758,8 @@ define_class!(
                 hotkey.active_stroke(crate::shortcut::Shortcut::REPASTE);
             }
             self.ivars().copy_current.borrow().reconcile();
+            self.ivars().recent_shortcut.borrow().reconcile();
+            self.poll_recent_hotkey();
             self.update_tick();
             self.poll_menu_device();
             if self.ivars().cli_quit_at.get().is_some_and(|at| std::time::Instant::now() >= at) {
@@ -1115,7 +1140,7 @@ impl Delegate {
             self.with_controller(|c| c.message = message);
         }
         self.install_repaste_shortcut();
-        self.restore_copy_current_shortcut(&defaults);
+        self.restore_optional_shortcuts(&defaults);
         self.install_timer();
     }
     fn ensure_keyboard_delivery_timer(&self, generation: u64, confirm_single_chunk_early: bool) {
@@ -1198,9 +1223,7 @@ impl Delegate {
     }
 
     fn install_hotkey(&self, shortcut: crate::shortcut::Shortcut) -> Result<(), String> {
-        if self.ivars().copy_current.borrow().binding == Some(shortcut) {
-            return Err("该组合已用于复制本轮文字。".into());
-        }
+        self.optional_bindings().check_dictation(shortcut)?;
         if self.ivars().hotkey.borrow().is_some() && shortcut == self.ivars().shortcut_binding.get()
         {
             return Ok(());
@@ -1337,6 +1360,7 @@ impl Delegate {
                 iv.shortcut.get().unwrap(),
                 iv.shortcut_help.get().unwrap(),
                 iv.copy_current_control.get().unwrap(),
+                iv.recent_shortcut_control.get().unwrap(),
                 iv.language.get().unwrap(),
                 iv.automatic.get().unwrap(),
                 iv.accessibility.get().unwrap(),
@@ -1655,7 +1679,7 @@ impl Delegate {
             control.setEnabled(idle && !c.discovering());
         }
         self.refresh_language_preferences(c, idle);
-        self.refresh_copy_current_shortcut(idle);
+        self.refresh_optional_shortcuts(idle);
         if let Some(label) = self.ivars().shortcut_feedback.get() {
             let notice = self.ivars().shortcut_notice.borrow();
             let text = notice.as_deref().unwrap_or(if hotkey_failed {

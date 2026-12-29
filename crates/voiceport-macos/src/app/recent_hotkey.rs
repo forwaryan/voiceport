@@ -1,7 +1,10 @@
 //! A short-lived selection over saved GUI dictations. Only IDs survive a refresh.
-use crate::controller::{Controller, recent_dictations::search::HistorySearch};
-
-const LIMIT: usize = 5;
+mod panel;
+use crate::controller::{
+    Controller,
+    recent_dictations::{PREVIEW_ROWS as LIMIT, search::HistorySearch},
+};
+pub(super) use panel::Panel;
 
 #[derive(Default)]
 struct Picker {
@@ -28,8 +31,9 @@ impl Picker {
         }
         let matches = match self.search.as_mut().map(HistorySearch::poll) {
             Some(None) => {
+                let changed = self.message != "正在搜索…";
                 self.message = "正在搜索…";
-                return true;
+                return changed;
             }
             Some(Some(Err(_))) => {
                 self.message = "搜索失败，请修改关键词重试。";
@@ -126,6 +130,39 @@ mod tests {
         }));
         picker.refresh(c, "missing");
         assert!(!picker.copy(c, "missing", false, |_| panic!("no match")));
+    }
+
+    #[test]
+    fn recent_hotkey_rechecks_persisted_text_after_another_process_clears_history() {
+        use crate::controller::recent_dictations::fixture::open_private_history;
+        let profile = tempfile::tempdir_in("/private/tmp").unwrap();
+        let sources = profile.path().join("sources.json");
+        let mut rig = SyntheticDictations::new();
+        open_private_history(&mut rig.controller, &sources);
+        rig.set_focus_safe(true);
+        let (generation, _) = rig.begin(true, false);
+        rig.finish(generation, "first\nsecond");
+        assert!(rig.controller.finish_recent_dictation_saves());
+        let mut reader = Controller::new();
+        open_private_history(&mut reader, &sources);
+        let mut picker = Picker::default();
+        picker.refresh(&reader, "");
+        assert_eq!(picker.ids.len(), 1);
+        assert!(!picker.copy(&mut reader, "second", false, |_| panic!("stale selection")));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        picker.refresh(&reader, "second");
+        while picker.search.is_some() {
+            assert!(!picker.copy(&mut reader, "second", false, |_| panic!("pending query")));
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::yield_now();
+            picker.refresh(&reader, "second");
+        }
+        assert_eq!(picker.ids.len(), 1);
+        assert!(picker.copy(&mut reader, "second", false, |text| text == "first\nsecond"));
+        rig.controller.clear_recent_dictations().unwrap();
+        assert!(!picker.copy(&mut reader, "second", false, |_| panic!(
+            "cleared in another process"
+        )));
     }
 
     #[test]
