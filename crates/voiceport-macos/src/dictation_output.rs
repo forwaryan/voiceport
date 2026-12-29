@@ -103,6 +103,10 @@ impl OutputPipeline {
         process: impl FnOnce(&str) -> Option<Result<String, E>>,
     ) -> Option<Result<String, E>> {
         let body = self.without_stop_phrase(raw);
+        // A literal snippet needs no cloud processing. Keep the raw ASR in Completion.
+        if self.dictionary.expand(body).is_some() {
+            return None;
+        }
         if !body.trim().is_empty()
             && let Some(result) = process(body)
         {
@@ -112,7 +116,24 @@ impl OutputPipeline {
     }
 
     pub(crate) fn process_final<'a>(&self, original: &'a str) -> OutputStages<'a> {
-        let mut stages = self.process(self.without_stop_phrase(original));
+        self.process_completion(original, None)
+    }
+
+    pub(crate) fn process_completion<'a>(
+        &self,
+        original: &'a str,
+        processed: Option<&'a str>,
+    ) -> OutputStages<'a> {
+        let body = self.without_stop_phrase(original);
+        if let Some(snippet) = self.dictionary.expand(body) {
+            return OutputStages {
+                original,
+                after_dictionary: Cow::Owned(snippet.to_owned()),
+                formatted: None,
+            };
+        }
+        // Cloud output may be shortened or rephrased. Only the ASR body can trigger a snippet.
+        let mut stages = self.process(processed.unwrap_or(body));
         stages.original = original;
         stages
     }
@@ -172,6 +193,55 @@ mod tests {
         ] {
             assert_eq!(pipeline.without_stop_phrase(text), text);
         }
+    }
+
+    #[test]
+    fn whole_phrase_preserves_literal_output_and_requires_the_full_recognition() {
+        use super::{OutputPipeline, OutputRules, StopPhrase};
+        let rules = crate::dictionary_exchange::parse_editor(
+            "input,output,bundle_id,match\n评审清单,  vp → 复核  ,,whole_phrase\nvp,VoicePort,,word",
+        ).unwrap();
+        let pipeline = OutputPipeline::compile(
+            &rules,
+            OutputRules {
+                trim_edges: true,
+                normalize_newlines: true,
+                stop_phrase: Some(StopPhrase::Chinese),
+            },
+        )
+        .unwrap();
+        for raw in ["评审清单", "评审清单\n听写结束。"] {
+            let stages = pipeline.process_final(raw);
+            assert_eq!(stages.original, raw);
+            assert_eq!(stages.after_dictionary, "  vp → 复核  ");
+            assert_eq!(stages.final_text(), "  vp → 复核  ");
+            assert!(
+                pipeline
+                    .prepare_text::<()>(raw, |_| panic!("unexpected cloud request"))
+                    .is_none()
+            );
+        }
+        for raw in [
+            "清单",
+            "评审清单。",
+            "请发评审清单",
+            "评审清单发我",
+            "评审清单，评审清单",
+            "评审清单\n再说一遍",
+        ] {
+            assert_eq!(pipeline.process_final(raw).final_text(), raw);
+        }
+        assert_eq!(
+            pipeline.process_final(" 评审清单 ").final_text(),
+            "评审清单"
+        );
+        assert_eq!(
+            pipeline
+                .process_completion("请发评审清单", Some("评审清单"))
+                .final_text(),
+            "评审清单"
+        );
+        assert_eq!(pipeline.process_final("vp").final_text(), "VoicePort");
     }
 
     #[test]

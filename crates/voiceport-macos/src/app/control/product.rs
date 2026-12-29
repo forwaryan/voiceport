@@ -420,7 +420,7 @@ impl Delegate {
                 let Ok(rules) = parse_rules(&rules) else {
                     return err(
                         "invalid_config",
-                        "Invalid dictionary rules. Use one original → replacement pair per line.",
+                        "Invalid dictionary rules. Use one original → replacement pair per line. Put [整句] on its own line before a whole phrase.",
                     );
                 };
                 let mut next = c.workflows.clone();
@@ -442,7 +442,7 @@ impl Delegate {
             } => {
                 return err(
                     "confirmation_required",
-                    "OpenAI receives full GUI transcripts after removal of any configured trailing stop phrase. Explicit text upload consent is required.",
+                    "OpenAI receives full GUI transcripts after removal of any configured trailing stop phrase, except for local whole-phrase matches. Explicit text upload consent is required.",
                 );
             }
             DictionaryRequest::TextProcessingLocal

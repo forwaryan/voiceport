@@ -1,5 +1,5 @@
 //! Deterministic local substitutions for final dictation and the settings preview.
-use crate::dictation_app_rules::valid_bundle_id;
+use crate::{delivery::model::automatic, dictation_app_rules::valid_bundle_id};
 use objc2_foundation::NSString;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -18,19 +18,29 @@ pub(crate) struct Rule {
     pub(crate) output: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) bundle_id: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) whole_phrase: bool,
 }
 
 pub(crate) fn parse_rules(text: &str) -> Result<Vec<Rule>, String> {
     let mut rules = Vec::new();
     let mut bundle_id = None;
+    let mut whole_phrase = false;
     for (index, line) in text.lines().enumerate() {
         let line = line.trim();
         if line.is_empty() {
             continue;
         }
+        if line == "[整句]" && !whole_phrase {
+            whole_phrase = true;
+            continue;
+        }
         if let Some(id) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']'))
             && !id.contains('→')
         {
+            if whole_phrase {
+                return Err("[整句] 后须紧接一条原词 → 替换文字。".into());
+            }
             bundle_id = match id {
                 "全局" => None,
                 id if valid_bundle_id(id) => Some(id.to_owned()),
@@ -45,7 +55,12 @@ pub(crate) fn parse_rules(text: &str) -> Result<Vec<Rule>, String> {
             input: input.trim().into(),
             output: output.trim().into(),
             bundle_id: bundle_id.clone(),
+            whole_phrase,
         });
+        whole_phrase = false;
+    }
+    if whole_phrase {
+        return Err("[整句] 后须紧接一条原词 → 替换文字。".into());
     }
     Dictionary::compile(&rules)?;
     Ok(rules)
@@ -58,6 +73,9 @@ pub(crate) fn format_rules(rules: &[Rule]) -> String {
         if scope != rule.bundle_id.as_deref() {
             scope = rule.bundle_id.as_deref();
             lines.push(format!("[{}]", scope.unwrap_or("全局")));
+        }
+        if rule.whole_phrase {
+            lines.push("[整句]".into());
         }
         lines.push(format!("{} → {}", rule.input, rule.output));
     }
@@ -81,7 +99,12 @@ pub(crate) struct Dictionary(Node);
 #[derive(Default)]
 struct Node {
     edges: HashMap<String, Node>,
-    replacement: Option<String>,
+    replacement: Option<Replacement>,
+}
+
+enum Replacement {
+    Word(String),
+    WholePhrase(String),
 }
 
 fn canonical(grapheme: &str) -> Cow<'_, str> {
@@ -118,6 +141,16 @@ impl Dictionary {
             {
                 return Err(format!("第 {} 条规则为空、过长或包含控制字符。", index + 1));
             }
+            // The protected draft route sends the exact bytes. Check both fields
+            // before a snippet can reach any transport, including a saved rule.
+            if rule.whole_phrase
+                && (automatic(&rule.input) != rule.input || automatic(&rule.output) != rule.output)
+            {
+                return Err(format!(
+                    "第 {} 条整句规则不能包含换行或控制字符。",
+                    index + 1
+                ));
+            }
             let (scope, parts) = rule.key();
             if scope.is_some_and(|id| !valid_bundle_id(id)) {
                 return Err(format!("第 {} 条规则的应用 Bundle ID 无效。", index + 1));
@@ -137,7 +170,11 @@ impl Dictionary {
             }
             // An exact local match wins regardless of the saved row order.
             if scope.is_some() || node.replacement.is_none() {
-                node.replacement = Some(rule.output.clone());
+                node.replacement = Some(if rule.whole_phrase {
+                    Replacement::WholePhrase(rule.output.clone())
+                } else {
+                    Replacement::Word(rule.output.clone())
+                });
             }
         }
         Ok(dictionary)
@@ -145,6 +182,17 @@ impl Dictionary {
 
     pub(crate) fn is_empty(&self) -> bool {
         self.0.edges.is_empty()
+    }
+
+    pub(crate) fn expand(&self, body: &str) -> Option<&str> {
+        let mut node = &self.0;
+        for grapheme in body.graphemes(true) {
+            node = node.edges.get(canonical(grapheme).as_ref())?;
+        }
+        match &node.replacement {
+            Some(Replacement::WholePhrase(output)) => Some(output),
+            _ => None,
+        }
     }
 
     pub(crate) fn apply<'a>(&self, original: &'a str) -> Cow<'a, str> {
@@ -174,7 +222,7 @@ impl Dictionary {
                     break;
                 };
                 node = next;
-                if let Some(replacement) = &node.replacement
+                if let Some(Replacement::Word(replacement)) = &node.replacement
                     && parts.get(end + 1).is_none_or(|part| part.2)
                 {
                     best = Some((end + 1, replacement));
@@ -203,6 +251,60 @@ mod tests {
 
     fn dictionary(rules: &str) -> Dictionary {
         Dictionary::compile(&parse_rules(rules).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn whole_phrase_is_explicit_and_scoped_without_changing_old_rules() {
+        let mut rules = parse_rules(
+            "[整句]\n评审清单 → 全局\n清单 → 列表\n[com.example.Editor]\n[整句]\n评审清单 → 本地",
+        )
+        .unwrap();
+        for _ in 0..2 {
+            let local = Dictionary::compile_for_target(&rules, Some("com.example.Editor")).unwrap();
+            assert_eq!(local.expand("评审清单"), Some("本地"));
+            assert_eq!(
+                Dictionary::compile(&rules).unwrap().expand("评审清单"),
+                Some("全局")
+            );
+            assert_eq!(local.apply("请发评审清单"), "请发评审列表");
+            assert_eq!(parse_rules(&format_rules(&rules)).unwrap(), rules);
+            rules.reverse();
+        }
+        let legacy: Rule = serde_json::from_str(r#"{"input":"签名","output":"谢谢"}"#).unwrap();
+        assert!(!legacy.whole_phrase);
+        assert_eq!(
+            Dictionary::compile(&[legacy]).unwrap().apply("加签名"),
+            "加谢谢"
+        );
+        for bad in [
+            "[整句]",
+            "[整句]\n[全局]\na → b",
+            "[整句]\n[整句]\na → b",
+            "a → b\n[整句]\na → c",
+        ] {
+            assert!(parse_rules(bad).is_err());
+        }
+    }
+
+    #[test]
+    fn whole_phrase_rejects_unsafe_terminal_text_on_every_rule_boundary() {
+        for ch in [
+            '\r', '\n', '\t', '\0', '\x1b', '\u{85}', '\u{2028}', '\u{2029}', '\u{202e}',
+        ] {
+            for (input, output) in [
+                ("口令".to_owned(), format!("检查{ch}回归")),
+                (format!("口{ch}令"), "检查".to_owned()),
+            ] {
+                let rule = Rule {
+                    input,
+                    output,
+                    bundle_id: None,
+                    whole_phrase: true,
+                };
+                assert!(Dictionary::compile(&[rule]).is_err());
+            }
+        }
+        assert!(parse_rules("[整句]\n口令 → 检查\u{2028}回归").is_err());
     }
 
     #[test]

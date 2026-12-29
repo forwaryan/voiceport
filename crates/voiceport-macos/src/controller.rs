@@ -3223,7 +3223,10 @@ impl Controller {
             self.raw_transcript = None;
             return;
         }
-        let corrected = self.recorded_output.process(body).into_final();
+        let corrected = self
+            .recorded_output
+            .process_completion(&text, processed.as_deref())
+            .into_final();
         if corrected == text {
             self.transcript = text;
             self.raw_transcript = None;

@@ -19,6 +19,29 @@ fn csv_preserves_allowed_characters_and_legacy_editor_text() {
 }
 
 #[test]
+fn whole_phrase_round_trips_across_editor_csv_and_persistence() {
+    let rules = parse_rules("[整句]\n评审清单 → 检查, \"边界\" → 回归\n[com.example.App]\n词 → 字")
+        .unwrap();
+    let csv = format_csv(&rules);
+    assert!(csv.starts_with(PHRASE_HEADER));
+    assert_eq!(parse_editor(&csv).unwrap(), rules);
+    assert_eq!(parse_editor(&format_editor(&rules)).unwrap(), rules);
+    let json = serde_json::to_string(&rules).unwrap();
+    assert_eq!(serde_json::from_str::<Vec<Rule>>(&json).unwrap(), rules);
+    assert_eq!(json.matches("whole_phrase").count(), 1);
+    for row in [
+        "a,b,,",
+        "a,b,,unknown",
+        "a,b,",
+        "a,b,,word,extra",
+        "a\u{2028}b,c,,whole_phrase",
+    ] {
+        assert!(parse_csv(&format!("{PHRASE_HEADER}\n{row}")).is_err());
+    }
+    assert!(!parse_csv("input,output\n签名,谢谢").unwrap()[0].whole_phrase);
+}
+
+#[test]
 fn scoped_csv_roundtrip_and_merge_keep_distinct_application_groups() {
     let current = parse_rules("café → global\n[com.example.Chat]\ncafé → local").unwrap();
     let incoming = parse_csv("input,output,bundle_id\ncafe\u{301},other,com.example.Editor\ncafé,skip,com.example.Chat\nword, global ,\n").unwrap();
@@ -99,6 +122,7 @@ fn exchange_round_trips_at_rule_limits_and_rejects_over_limit_merges() {
             input: format!("{}{:03}", "🦀".repeat(125), index),
             output: "🦀".repeat(512),
             bundle_id: None,
+            whole_phrase: false,
         })
         .collect();
     let csv = format_csv(&rules);

@@ -248,6 +248,7 @@ fn verify_large_readback(fixture: &Fixture<'_>, folder: &Path) {
             input: format!("词{index:03}{}", "🦀".repeat(124)),
             output: "🦀".repeat(512),
             bundle_id: None,
+            whole_phrase: false,
         })
         .collect();
     let csv = folder.join("maximum.csv");
