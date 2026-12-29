@@ -89,7 +89,11 @@ fn discard_retry(c: &mut Controller, generation: u64) -> Option<&'static str> {
 impl Delegate {
     pub(super) fn choose_failed_retry(&self, generation: u64) {
         let mut choices = Vec::new();
-        self.with_controller(|c| choices = c.retry_choices(generation));
+        let mut hint = "";
+        self.with_controller(|c| {
+            choices = c.retry_choices(generation);
+            hint = c.fallback_hint();
+        });
         choices.retain(|choice| {
             confirmation(&choice.source, &choice.title, &choice.language).is_some()
         });
@@ -100,9 +104,9 @@ impl Delegate {
         let picker = retry_picker(self.mtm(), &choices);
         let alert = NSAlert::new(self.mtm());
         alert.setMessageText(&NSString::from_str("选择本轮重试来源"));
-        alert.setInformativeText(&NSString::from_str(
-            "本机临时保留 5 分钟，重试失败不会延长。取消将清理录音。",
-        ));
+        alert.setInformativeText(&NSString::from_str(&format!(
+            "{hint}\n本机临时保留 5 分钟，重试失败不会延长。取消将清理录音。"
+        )));
         alert.setAccessoryView(Some(&picker));
         alert.addButtonWithTitle(&NSString::from_str("取消并清理"));
         alert.addButtonWithTitle(&NSString::from_str("查看去向"));

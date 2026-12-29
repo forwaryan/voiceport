@@ -156,6 +156,47 @@ fn opening_failure_survives_sealing_and_either_release_order() {
 }
 
 #[test]
+fn connection_retry_survives_reopening_without_a_second_result() {
+    use crate::trace::{
+        Evidence, Journal, TranscriptionFailure, TranscriptionReason, TranscriptionSource,
+        TranscriptionStage,
+    };
+    let (dir, socket) = scope();
+    let root = dir.path().join("diagnostics");
+    let trace = Trace::new(7, Some(Journal::for_socket_in(&socket, &root)));
+    trace.trigger(Origin::Window, false);
+    let retry = Event::ConnectionRetry {
+        failure: TranscriptionFailure {
+            source: TranscriptionSource::Chatgpt,
+            stage: TranscriptionStage::Connect,
+            reason: TranscriptionReason::Timeout,
+            http_status: None,
+        },
+        duration_ms: Some(15_003),
+    };
+    trace.record(retry);
+    trace.record(Event::Transcription {
+        state: TranscriptionState::Completed,
+        reason: None,
+        failure: None,
+        duration_ms: Some(16_000),
+    });
+    let id = trace.id();
+    drop(trace);
+    let records = Journal::for_socket_in(&socket, &root).records().unwrap();
+    assert!(
+        records
+            .iter()
+            .all(|record| record.attempt == id && record.generation == 7)
+    );
+    assert_eq!(records[1].evidence, Evidence::Operation(retry));
+    let entries = dictation(&records);
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].outcome, "completed");
+    assert!(!entries[0].failed);
+}
+
+#[test]
 fn capture_release_preserves_the_preceding_failure() {
     let (dir, socket) = scope();
     let journal = crate::trace::Journal::for_socket_in(&socket, &dir.path().join("diagnostics"));

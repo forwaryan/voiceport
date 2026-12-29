@@ -347,6 +347,11 @@ pub enum Event {
         first_frame_ms: Option<u64>,
     },
     TranscriptionStarted,
+    /// A pre-upload connection timeout prompted one same-source retry.
+    ConnectionRetry {
+        failure: TranscriptionFailure,
+        duration_ms: Option<u64>,
+    },
     RetryRequested {
         incomplete: bool,
     },
