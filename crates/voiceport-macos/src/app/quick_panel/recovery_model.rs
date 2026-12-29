@@ -101,7 +101,7 @@ impl Presentation {
                 "本次输入尚未结束，请先等待，暂勿手动粘贴。",
             ),
             Outcome::Partial | Outcome::Uncertain => {
-                (writeback.title(), "请先检查原输入框，避免重复粘贴。")
+                (writeback.title(), "请先检查原输入框，再按需补写。")
             }
             Outcome::Confirmed => (writeback.title(), "已在原输入框核对文字，无需再次粘贴。"),
         };

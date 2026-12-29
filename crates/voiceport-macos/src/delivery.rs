@@ -52,6 +52,7 @@ use model::{
     ChunkedInput, Failure, MenuPaste, OwnedSpan, PasteTarget, Target, Terminal, TerminalTarget,
 };
 
+const SUBMITTED: &str = "已提交输入请求，写入未确认。请先核对原输入位置，再按需补写。";
 const RETAINED: &str = "无法确认原输入框支持安全写入，文字保留在面板。";
 const PASTE_REQUESTED: &str = "已请求原输入位置粘贴，请检查输入框；最终文字已复制。";
 pub(crate) const PASTE_RECORDING: &str = "兼容听写中，请保持原输入位置。";
@@ -471,9 +472,7 @@ impl Delivery {
                 model::DeliveryState::Confirmed => {
                     "已确认原输入框中的最终文字，请检查后自行发送。".into()
                 }
-                model::DeliveryState::Submitted => {
-                    "已提交原输入位置的输入请求，请检查接收结果。".into()
-                }
+                model::DeliveryState::Submitted => SUBMITTED.into(),
                 _ => "本轮自动输入已结束，请检查输入框；完整结果保留在面板。".into(),
             }
         }
@@ -855,7 +854,7 @@ impl Delivery {
         match result {
             Ok(true) => {
                 self.session = None;
-                Some("已提交原 Orca 终端的输入请求，请检查文字后自行发送。".to_owned())
+                Some(SUBMITTED.to_owned())
             }
             Ok(false) if pending => Some("正在处理原 Orca 终端的输入请求。".to_owned()),
             Ok(false) => None,
