@@ -15,6 +15,22 @@ pub(in crate::app) mod app_rules;
 
 const APPLY: &str = "应用场景";
 
+pub(super) fn workflow_changes(
+    preferences: &Workflows,
+) -> Result<[(&'static NSString, Retained<NSString>); 2], String> {
+    let (encoded, phrases) = preferences.encode_preferences()?;
+    Ok([
+        (
+            ns_string!("dictationWorkflowsV1"),
+            NSString::from_str(&encoded),
+        ),
+        (
+            ns_string!("dictationWholePhrasesV1"),
+            NSString::from_str(&phrases),
+        ),
+    ])
+}
+
 pub(super) fn load(controller: &mut Controller, defaults: &NSUserDefaults) {
     let key = ns_string!("dictationTextProcessingV1");
     let saved = defaults.stringForKey(key);
@@ -1028,21 +1044,15 @@ impl Delegate {
     ) -> Result<(), String> {
         preferences.apply_preset_output(preset);
         let save = || -> Result<(), String> {
-            let (encoded, phrases) = preferences.encode_preferences()?;
+            let [words, phrases] = workflow_changes(&preferences)?;
             let changes = [
                 (
                     ns_string!("transcriptionSource"),
                     NSString::from_str(&preset.source_id),
                 ),
                 (ns_string!("language"), NSString::from_str(&preset.language)),
-                (
-                    ns_string!("dictationWorkflowsV1"),
-                    NSString::from_str(&encoded),
-                ),
-                (
-                    ns_string!("dictationWholePhrasesV1"),
-                    NSString::from_str(&phrases),
-                ),
+                words,
+                phrases,
             ];
             // Last fallible source check, after preparation and before **any** write.
             if &preset.source(&c.catalog)? != confirmed {
@@ -1115,17 +1125,9 @@ impl Delegate {
         c: &mut Controller,
         preferences: Workflows,
     ) -> Result<(), String> {
-        let (encoded, phrases) = preferences.encode_preferences()?;
         let defaults = self.workflow_defaults();
-        unsafe {
-            defaults.setObject_forKey(
-                Some(&NSString::from_str(&phrases)),
-                ns_string!("dictationWholePhrasesV1"),
-            );
-            defaults.setObject_forKey(
-                Some(&NSString::from_str(&encoded)),
-                ns_string!("dictationWorkflowsV1"),
-            );
+        for (key, value) in workflow_changes(&preferences)? {
+            unsafe { defaults.setObject_forKey(Some(&value), key) };
         }
         c.workflows = preferences;
         Ok(())

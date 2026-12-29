@@ -9,7 +9,7 @@ use crate::{
 };
 use objc2::{DefinedClass, MainThreadOnly};
 use objc2_app_kit::NSAlertFirstButtonReturn;
-use objc2_foundation::{NSString, NSUserDefaults, ns_string};
+use objc2_foundation::NSUserDefaults;
 use voiceport_control::TranscriptionState;
 
 #[derive(PartialEq, Eq)]
@@ -120,13 +120,8 @@ fn save_correction(
     defaults: &NSUserDefaults,
     synchronize: impl Fn() -> bool,
 ) -> Result<(), String> {
-    let encoded = serde_json::to_string(&candidate).map_err(|_| "无法保存纠错词条。")?;
-    let key = ns_string!("dictationWorkflowsV1");
-    Delegate::sync_workflow_preferences(
-        defaults,
-        &[(key, NSString::from_str(&encoded))],
-        synchronize,
-    )?;
+    let changes = super::dictation_workflows::workflow_changes(&candidate)?;
+    Delegate::sync_workflow_preferences(defaults, &changes, synchronize)?;
     *current = candidate;
     Ok(())
 }
@@ -135,6 +130,7 @@ fn save_correction(
 mod tests {
     use super::*;
     use objc2::AnyThread;
+    use objc2_foundation::{NSString, ns_string};
     use std::cell::Cell;
 
     #[test]
@@ -143,34 +139,75 @@ mod tests {
         let defaults =
             NSUserDefaults::initWithSuiteName(NSUserDefaults::alloc(), Some(&domain)).unwrap();
         let key = ns_string!("dictationWorkflowsV1");
+        let phrase_key = ns_string!("dictationWholePhrasesV1");
         let mut current = Workflows {
-            rules: crate::dictation_dictionary::parse_rules("原词 → 旧词").unwrap(),
+            dictionary_enabled: true,
+            rules: crate::dictation_dictionary::parse_rules(
+                "[整句]\n评审清单 → 检查边界\n原词 → 旧词",
+            )
+            .unwrap(),
             ..Default::default()
         };
-        let previous = serde_json::to_string(&current).unwrap();
-        unsafe { defaults.setObject_forKey(Some(&NSString::from_str(&previous)), key) };
+        let previous = current.encode_preferences().unwrap();
+        unsafe {
+            defaults.setObject_forKey(Some(&NSString::from_str(&previous.0)), key);
+            defaults.setObject_forKey(Some(&NSString::from_str(&previous.1)), phrase_key);
+        }
+        let read = || {
+            (
+                defaults.stringForKey(key).unwrap().to_string(),
+                defaults.stringForKey(phrase_key).unwrap().to_string(),
+            )
+        };
         let mut candidate = current.clone();
         candidate.rules =
             add_correction(&current.rules, Some("com.example.A"), "北经", Some("北京"))
                 .unwrap()
                 .unwrap();
+        let expected = candidate.encode_preferences().unwrap();
         for rollback_ok in [true, false] {
             let calls = Cell::new(0);
             let result = save_correction(&mut current, candidate.clone(), &defaults, || {
                 calls.set(calls.get() + 1);
+                assert_eq!(
+                    read(),
+                    if calls.get() == 1 {
+                        expected.clone()
+                    } else {
+                        previous.clone()
+                    }
+                );
                 calls.get() == 2 && rollback_ok
             });
             assert!(result.is_err());
             assert_eq!(calls.get(), 2);
-            assert_eq!(serde_json::to_string(&current).unwrap(), previous);
-            assert_eq!(defaults.stringForKey(key).unwrap().to_string(), previous);
+            assert_eq!(current.encode_preferences().unwrap(), previous);
+            assert_eq!(read(), previous);
         }
         save_correction(&mut current, candidate, &defaults, || true).unwrap();
-        assert_eq!(current.rules.len(), 2);
+        assert_eq!(read(), expected);
+        let legacy = Workflows::load(Some(&read().0)).unwrap();
+        assert_eq!(legacy.rules.len(), 2);
+        assert!(legacy.rules.iter().all(|rule| !rule.whole_phrase));
+        let old = legacy.output_for_target(true, Default::default(), Some("com.example.A"));
         assert_eq!(
-            defaults.stringForKey(key).unwrap().to_string(),
-            serde_json::to_string(&current).unwrap()
+            old.process_final("请发评审清单").final_text(),
+            "请发评审清单"
         );
+        assert_eq!(old.process_final("北经").final_text(), "北京");
+        let mut reopened = Controller::new();
+        super::super::dictation_workflows::load(&mut reopened, &defaults);
+        assert_eq!(reopened.workflows.rules, current.rules);
+        let output =
+            reopened
+                .workflows
+                .output_for_target(true, Default::default(), Some("com.example.A"));
+        assert_eq!(output.process_final("评审清单").final_text(), "检查边界");
+        assert_eq!(
+            output.process_final("请发评审清单").final_text(),
+            "请发评审清单"
+        );
+        assert_eq!(output.process_final("北经").final_text(), "北京");
         defaults.removePersistentDomainForName(&domain);
     }
 }
