@@ -10,6 +10,7 @@ pub(super) use panel::Panel;
 struct Picker {
     query: String,
     revision: Option<u64>,
+    index_failed: bool,
     search: Option<HistorySearch>,
     rows: Vec<(String, String)>,
     selected: usize,
@@ -17,7 +18,15 @@ struct Picker {
 }
 
 impl Picker {
-    fn refresh(&mut self, c: &Controller, query: &str) -> bool {
+    fn refresh(&mut self, c: &mut Controller, query: &str) -> bool {
+        if self.index_failed {
+            return false;
+        }
+        if self.revision.is_none() && c.refresh_picker_index().is_err() {
+            self.index_failed = true;
+            self.message = "无法读取听写历史，请重新打开。";
+            return true;
+        }
         let query = query.trim();
         let revision = Some(c.history_revision());
         if self.revision != revision || self.query != query {
@@ -151,16 +160,16 @@ mod tests {
         let mut reader = Controller::new();
         open_private_history(&mut reader, &sources);
         let mut picker = Picker::default();
-        picker.refresh(&reader, "");
+        picker.refresh(&mut reader, "");
         assert_eq!(picker.rows.len(), 1);
         assert!(!picker.copy(&mut reader, "second", false, |_| panic!("stale selection")));
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-        picker.refresh(&reader, "second");
+        picker.refresh(&mut reader, "second");
         while picker.search.is_some() {
             assert!(!picker.copy(&mut reader, "second", false, |_| panic!("pending query")));
             assert!(std::time::Instant::now() < deadline);
             std::thread::yield_now();
-            picker.refresh(&reader, "second");
+            picker.refresh(&mut reader, "second");
         }
         assert_eq!(picker.rows.len(), 1);
         assert!(picker.copy(&mut reader, "second", false, |text| text == "first\nsecond"));
@@ -169,9 +178,84 @@ mod tests {
             "cleared in another process"
         )));
         let mut reopened = Picker::default();
-        reopened.refresh(&reader, "");
+        reopened.refresh(&mut reader, "");
         assert!(reopened.rows.is_empty());
         assert_eq!(reopened.message, "暂无可复制的听写。");
+    }
+
+    #[test]
+    fn recent_hotkey_reopens_with_peer_inserts_into_empty_and_populated_history() {
+        use crate::controller::recent_dictations::fixture::open_private_history;
+        for initial in [0, 10] {
+            let profile = tempfile::tempdir_in("/private/tmp").unwrap();
+            let sources = profile.path().join("sources.json");
+            let mut rig = SyntheticDictations::new();
+            open_private_history(&mut rig.controller, &sources);
+            rig.set_focus_safe(true);
+            for n in 0..initial {
+                let (generation, _) = rig.begin(true, false);
+                rig.finish(generation, &format!("saved {n}"));
+            }
+            assert!(rig.controller.finish_recent_dictation_saves());
+            let mut reader = Controller::new();
+            open_private_history(&mut reader, &sources);
+            let mut first = Picker::default();
+            first.refresh(&mut reader, "");
+            assert_eq!(first.rows.len(), initial.min(LIMIT));
+            for n in 0..6 {
+                let (generation, _) = rig.begin(true, false);
+                rig.finish(generation, &format!("peer-only-new {n}"));
+            }
+            assert!(rig.controller.finish_recent_dictation_saves());
+            let mut reopened = Picker::default();
+            reopened.refresh(&mut reader, "");
+            assert_eq!(reopened.rows.len(), LIMIT, "initial={initial}");
+            for (index, (_, preview)) in reopened.rows.iter().enumerate() {
+                assert_eq!(preview, &format!("peer-only-new {}", 5 - index));
+            }
+            let mut search = Picker::default();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            search.refresh(&mut reader, "PEER-ONLY-NEW 0");
+            while search.search.is_some() {
+                assert!(std::time::Instant::now() < deadline);
+                std::thread::yield_now();
+                search.refresh(&mut reader, "PEER-ONLY-NEW 0");
+            }
+            assert_eq!(search.rows.len(), 1);
+            assert!(
+                search.copy(&mut reader, "PEER-ONLY-NEW 0", false, |text| text
+                    == "peer-only-new 0")
+            );
+        }
+    }
+
+    #[test]
+    fn recent_hotkey_keeps_local_pending_insert_and_drops_it_after_peer_clear() {
+        use crate::controller::recent_dictations::fixture::open_private_history;
+        let profile = tempfile::tempdir_in("/private/tmp").unwrap();
+        let sources = profile.path().join("sources.json");
+        let mut rig = SyntheticDictations::new();
+        open_private_history(&mut rig.controller, &sources);
+        rig.set_focus_safe(true);
+        let (generation, _) = rig.begin(true, false);
+        let lock = std::fs::File::open(profile.path()).unwrap();
+        lock.try_lock().unwrap();
+        rig.finish(generation, "pending local");
+        drop(lock);
+        assert!(!rig.controller.dictation_saved(generation));
+        let mut picker = Picker::default();
+        picker.refresh(&mut rig.controller, "pending");
+        assert_eq!(picker.rows.len(), 1);
+        assert_eq!(picker.rows[0].1, "pending local");
+        assert!(!rig.controller.dictation_saved(generation));
+        let mut peer = Controller::new();
+        open_private_history(&mut peer, &sources);
+        peer.clear_recent_dictations().unwrap();
+        let mut reopened = Picker::default();
+        reopened.refresh(&mut rig.controller, "");
+        assert!(reopened.rows.is_empty());
+        assert!(rig.controller.finish_recent_dictation_saves());
+        assert!(rig.controller.list_recent_dictations(5).is_empty());
     }
 
     #[test]
@@ -193,7 +277,7 @@ mod tests {
             withdraw_saved(&sources, &entry.id);
         }
         let mut picker = Picker::default();
-        picker.refresh(&reader, "");
+        picker.refresh(&mut reader, "");
         assert_eq!(picker.rows.len(), LIMIT);
         for (index, (_, preview)) in picker.rows.iter().enumerate() {
             assert_eq!(preview, &format!("saved {}", 4 - index));
@@ -201,9 +285,11 @@ mod tests {
         let db = profile.path().join("recent-dictations-v2.sqlite3");
         std::fs::rename(db, profile.path().join("unavailable")).unwrap();
         let mut reopened = Picker::default();
-        reopened.refresh(&reader, "");
+        reopened.refresh(&mut reader, "");
         assert!(reopened.rows.is_empty());
         assert_eq!(reopened.message, "无法读取听写历史，请重新打开。");
+        assert!(!reopened.refresh(&mut reader, "saved"));
+        assert!(reopened.rows.is_empty());
     }
 
     #[test]

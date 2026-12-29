@@ -315,20 +315,43 @@ impl Store {
     }
 
     pub(super) fn load(&self) -> io::Result<Index> {
-        let directory = match self.open_directory() {
-            Err(e) if self.directory_id.get().is_none() && e.kind() == io::ErrorKind::NotFound => {
-                return Ok(Index::default());
-            }
-            result => result?,
+        let Some(directory) = self.index_directory()? else {
+            return Ok(Index::default());
         };
         let migration = if self.has_legacy() {
             self.import()
         } else {
             Ok(())
         };
-        let (db, id) = match self.snapshot(&directory) {
+        let mut index = self.read_index(&directory)?;
+        if index.clear_id.is_none() {
+            migration?;
+        } else {
+            index.legacy_pending = migration.is_err();
+        }
+        Ok(index)
+    }
+
+    fn index_directory(&self) -> io::Result<Option<File>> {
+        match self.open_directory() {
+            Err(e) if self.directory_id.get().is_none() && e.kind() == io::ErrorKind::NotFound => {
+                Ok(None)
+            }
+            result => result.map(Some),
+        }
+    }
+
+    // Opening a picker must not trigger legacy migration or write the profile.
+    pub(super) fn picker_index(&self) -> io::Result<Index> {
+        match self.index_directory()? {
+            Some(directory) => self.read_index(&directory),
+            None => Ok(Index::default()),
+        }
+    }
+
+    fn read_index(&self, directory: &File) -> io::Result<Index> {
+        let (db, id) = match self.snapshot(directory) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                migration?;
                 return Ok(Index::default());
             }
             other => other?,
@@ -363,7 +386,7 @@ impl Store {
         Ok(Index {
             entries,
             clear_id: Some(id),
-            legacy_pending: migration.is_err(),
+            legacy_pending: false,
         })
     }
 

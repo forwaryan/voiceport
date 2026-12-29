@@ -104,6 +104,21 @@ impl HistorySearch {
 }
 
 impl Controller {
+    pub(crate) fn refresh_picker_index(&mut self) -> io::Result<()> {
+        let history = &mut self.recent_dictations;
+        let Some(store) = &history.store else {
+            return Ok(());
+        };
+        let mut index = store.picker_index()?;
+        if index.clear_id.is_none() && history.entries.iter().any(|entry| entry.clear_id.is_some())
+        {
+            return Err(io::ErrorKind::NotFound.into());
+        }
+        index.legacy_pending = history.legacy_pending;
+        history.merge_index(index);
+        Ok(())
+    }
+
     pub(crate) fn readable_history_rows(
         &self,
         matches: Option<&Matches>,

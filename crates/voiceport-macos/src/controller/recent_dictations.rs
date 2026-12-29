@@ -268,13 +268,17 @@ impl RecentDictations {
         let Some(store) = &self.store else {
             return;
         };
-        let mut index = match store.load() {
+        let index = match store.load() {
             Ok(index) => index,
             Err(error) => {
                 self.index_error = Some(error.kind());
                 return;
             }
         };
+        self.merge_index(index);
+    }
+
+    fn merge_index(&mut self, mut index: store::Index) {
         // Recover startup contention or a newly published legacy snapshot. Keep
         // live generations and unsaved work, never a row deleted by a peer.
         if !self.entries.is_empty() || !self.removed.is_empty() {
