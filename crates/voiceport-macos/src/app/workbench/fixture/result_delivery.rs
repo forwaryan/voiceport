@@ -107,6 +107,7 @@ pub(super) fn run(mtm: MainThreadMarker) {
         let receipt: &GuiDictationReceipt = receipt;
         ResultDetails {
             receipt,
+            progress: None,
             diagnostics: None,
             source: Some("合成本机来源 · 简体中文 · 在本机处理"),
             target: receipt.automatic.then_some("合成编辑器"),

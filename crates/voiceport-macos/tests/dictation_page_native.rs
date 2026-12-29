@@ -46,7 +46,7 @@ fn main() {
     use voiceport_control::{
         CaptureSignal, CaptureSummary, DeliveryReceipt, DeliveryState, DictationBlockReason,
         DictationTimings, GuiDictationDiagnostics, GuiDictationReceipt, TranscriptionState,
-        trace::{TraceId, operations::CopyRoute},
+        trace::{DeliveryProgress, TraceId, operations::CopyRoute},
     };
 
     let mtm = MainThreadMarker::new().expect("fixture must run on the OS main thread");
@@ -162,6 +162,7 @@ fn main() {
         };
         let attempt = ResultDetails {
             receipt: &receipt,
+            progress: None,
             diagnostics: Some(&diagnostics),
             source: Some("合成来源 · 简体中文 · 在本机处理"),
             target: Some("原目标夹具"),
@@ -466,11 +467,107 @@ fn main() {
             if confirmed > 0 {
                 assert!(details.contains("整轮未确认"));
             }
+            assert!(
+                page.guidance
+                    .stringValue()
+                    .to_string()
+                    .contains("已确认 未知 · 已提交但无法确认 未知 · 尚未提交 未知")
+            );
             page.copy(|copied| {
                 assert_eq!(copied, original);
                 true
             });
         }
+
+        let mixed = format!("{}🙂{}", "中".repeat(18), "文".repeat(88));
+        assert_eq!(mixed.encode_utf16().count(), 108);
+        for (method, submitted, confirmed, expected, counts) in [
+            (
+                "keyboard_final",
+                20,
+                Some(20),
+                Some(108),
+                "20 · 已提交但无法确认 0 · 尚未提交 88",
+            ),
+            (
+                "keyboard_final",
+                40,
+                Some(20),
+                Some(108),
+                "20 · 已提交但无法确认 20 · 尚未提交 68",
+            ),
+            (
+                "terminal",
+                20,
+                None,
+                Some(108),
+                "未知 · 已提交但无法确认 20 · 尚未提交 88",
+            ),
+            (
+                "keyboard_final",
+                0,
+                Some(0),
+                Some(108),
+                "0 · 已提交但无法确认 0 · 尚未提交 108",
+            ),
+            (
+                "terminal",
+                20,
+                None,
+                None,
+                "未知 · 已提交但无法确认 20 · 尚未提交 未知",
+            ),
+        ] {
+            let stopped = GuiDictationReceipt {
+                delivery: DeliveryReceipt {
+                    state: if submitted == 0 {
+                        DeliveryState::NotSent
+                    } else {
+                        DeliveryState::PartiallySent
+                    },
+                    submitted_operations: submitted / 20,
+                    confirmed_operations: confirmed.unwrap_or(0) / 20,
+                    stopped: true,
+                },
+                method: Some(method.into()),
+                failure_stage: Some("focus".into()),
+                ..receipt.clone()
+            };
+            let shown = ResultDetails {
+                receipt: &stopped,
+                progress: Some(DeliveryProgress {
+                    expected_utf16: expected,
+                    submitted_utf16: submitted,
+                    confirmed_utf16: confirmed,
+                    ..Default::default()
+                }),
+                ..attempt
+            };
+            show(Some(shown), None, Some(18), &mixed);
+            let guidance = page.guidance.stringValue().to_string();
+            assert!(
+                guidance.contains(&format!("已确认 {counts}（UTF-16 单元）")),
+                "{guidance}"
+            );
+            assert!(guidance.contains("先检查原输入框") && !guidance.contains(&mixed));
+            assert!(
+                page.guidance
+                    .cell()
+                    .unwrap()
+                    .cellSizeForBounds(page.guidance.bounds())
+                    .height
+                    <= page.guidance.bounds().size.height
+            );
+            assert!(page.guidance.frame().origin.y >= page.copy.frame().max().y);
+            assert!(page.guidance.frame().max().y <= page.disclosure.frame().origin.y);
+            assert_eq!(page.copy.title().to_string(), "复制全文");
+            assert_eq!(page.copy(|text| text == mixed), Some((18, mixed.clone())));
+            show(Some(shown), None, Some(18), &mixed);
+            assert_eq!(page.guidance.stringValue().to_string(), guidance);
+        }
+        show(Some(attempt), None, Some(18), &original);
+        assert!(!page.guidance.stringValue().to_string().contains("UTF-16"));
+        assert_eq!(page.copy.title().to_string(), "复制当前正文");
 
         let rejected = GuiDictationReceipt {
             generation: 19,
@@ -483,6 +580,7 @@ fn main() {
         };
         let latest = ResultDetails {
             receipt: &rejected,
+            progress: None,
             diagnostics: None,
             source: Some("新来源夹具"),
             target: Some("切换后的应用夹具"),

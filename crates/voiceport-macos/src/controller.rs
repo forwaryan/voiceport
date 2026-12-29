@@ -1057,6 +1057,24 @@ impl Controller {
         }
         Some(receipt)
     }
+    pub(crate) fn gui_delivery_progress(
+        &self,
+        receipt: &GuiDictationReceipt,
+    ) -> Option<voiceport_control::trace::DeliveryProgress> {
+        let current = self.gui_receipt.as_ref()?;
+        if (current.session, current.generation) != (receipt.session, receipt.generation) {
+            return None;
+        }
+        let observation = if self.gui_owns_delivery {
+            self.delivery.trace_observation()
+        } else {
+            self.gui_traces.settled_delivery(receipt.generation)?
+        };
+        (observation.receipt == receipt.delivery)
+            .then_some(observation.progress)
+            .flatten()
+    }
+
     pub(crate) fn gui_dictation_diagnostics(&self) -> Option<GuiDictationDiagnostics> {
         self.gui_receipt
             .as_ref()

@@ -1455,6 +1455,7 @@ impl Delegate {
                         .as_ref()
                         .map(|receipt| dictation_page::ResultDetails {
                             receipt,
+                            progress: c.gui_delivery_progress(receipt),
                             diagnostics: diagnostics.as_ref(),
                             source: context.source.as_deref(),
                             target: context.target.as_deref(),
@@ -1463,6 +1464,7 @@ impl Delegate {
                         .retained_gui_result()
                         .map(|result| dictation_page::ResultDetails {
                             receipt: &result.receipt,
+                            progress: None,
                             diagnostics: Some(&result.diagnostics),
                             source: result.context.source.as_deref(),
                             target: result.context.target.as_deref(),

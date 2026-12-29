@@ -3,6 +3,7 @@ use crate::{lifecycle::Phase, writeback::WritebackOutcome};
 use std::cell::Cell;
 use voiceport_control::{
     DeliveryState, DictationBlockReason, GuiDictationReceipt, TranscriptionState,
+    trace::DeliveryProgress,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -23,6 +24,7 @@ pub(super) struct Presentation {
     pub(super) next: &'static str,
     pub(super) reason: Option<&'static str>,
     pub(super) writeback_recovery: bool,
+    pub(super) progress: Option<DeliveryProgress>,
     pub(super) history_status: Option<&'static str>,
     settled: bool,
 }
@@ -50,6 +52,7 @@ impl Presentation {
                 next: "原输入框可能已有实时文字，请先检查。",
                 reason: None,
                 writeback_recovery: false,
+                progress: None,
                 history_status: None,
                 settled: phase == Phase::Ready,
             });
@@ -86,6 +89,9 @@ impl Presentation {
                 "本次重试未输入",
                 "先检查原输入框是否有上次的文字，再决定是否复制和粘贴。",
             ),
+            Outcome::NotSent if writeback_recovery => {
+                (writeback.title(), "请先检查原输入框，再按需补写。")
+            }
             Outcome::NotSent => (
                 if receipt.automatic {
                     writeback.title()
@@ -123,6 +129,7 @@ impl Presentation {
             next,
             reason,
             writeback_recovery,
+            progress: None,
             history_status: None,
             settled: phase == Phase::Ready,
         })

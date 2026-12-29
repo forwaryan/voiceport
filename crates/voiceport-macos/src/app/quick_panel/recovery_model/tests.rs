@@ -62,7 +62,7 @@ fn live_and_settled_delivery_have_distinct_status_and_next_step() {
     let uncertain = for_receipt(Phase::Ready, &receipt);
 
     for (model, outcome, status, next, recoverable) in [
-        (not_sent, Outcome::NotSent, "未写入", "手动粘贴", true),
+        (not_sent, Outcome::NotSent, "未写入", "先检查原输入框", true),
         (
             waiting,
             Outcome::WaitingForInput,
@@ -130,7 +130,7 @@ fn permission_readonly_focus_become_specific_terminal_guidance() {
         let model = for_receipt(Phase::Ready, &receipt);
         assert_eq!(model.outcome, Outcome::NotSent);
         assert!(model.reason.unwrap().contains(hint));
-        assert!(model.next.contains("手动粘贴"));
+        assert!(model.next.contains("先检查原输入框"));
     }
 }
 

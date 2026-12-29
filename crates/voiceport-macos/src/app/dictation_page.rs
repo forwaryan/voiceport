@@ -12,7 +12,7 @@ use std::cell::{Cell, RefCell};
 use voiceport_control::{
     CaptureSignal, DeliveryState, DictationBlockReason as Reason, GuiDictationDiagnostics,
     GuiDictationReceipt, TranscriptionState,
-    trace::{TraceId, operations::CopyRoute},
+    trace::{DeliveryProgress, TraceId, operations::CopyRoute},
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -40,6 +40,7 @@ pub(super) struct Activity<'a> {
 #[derive(Clone, Copy)]
 pub(super) struct ResultDetails<'a> {
     pub(super) receipt: &'a GuiDictationReceipt,
+    pub(super) progress: Option<DeliveryProgress>,
     pub(super) diagnostics: Option<&'a GuiDictationDiagnostics>,
     pub(super) source: Option<&'a str>,
     pub(super) target: Option<&'a str>,
@@ -1008,6 +1009,13 @@ impl Page {
                         outcome != crate::writeback::WritebackOutcome::Written
                     })
             });
+        if recovering_writeback && !failed_preview {
+            let counts = crate::writeback::writeback_counts(text_details.and_then(|d| d.progress));
+            set_label(
+                &self.guidance,
+                &format!("{counts}\n请先检查原输入框，再按需补写。"),
+            );
+        }
         set_title(
             &self.copy,
             match (self.editing.get(), previous.is_some()) {

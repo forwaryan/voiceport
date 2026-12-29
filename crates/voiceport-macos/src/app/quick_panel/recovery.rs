@@ -30,13 +30,10 @@ fn current_presentation(c: &Controller) -> Option<Presentation> {
         Some(VisibleTranscript::Final(origin) | VisibleTranscript::Incomplete(origin))
             if origin == generation
     ) && !c.transcript.trim().is_empty();
-    let mut result = Presentation::from_receipt(
-        c.state.phase,
-        generation,
-        has_text,
-        &c.gui_dictation_receipt()?,
-    )?;
+    let receipt = c.gui_dictation_receipt()?;
+    let mut result = Presentation::from_receipt(c.state.phase, generation, has_text, &receipt)?;
     if result.writeback_recovery {
+        result.progress = c.gui_delivery_progress(&receipt);
         result.history_status = Some(if c.dictation_saved(generation) {
             "已保存到最近听写"
         } else {
@@ -204,12 +201,14 @@ impl Card {
     fn update(&self, result: Presentation, unlocked: bool, attempted: bool) {
         let status_changed = set_label_text(&self.delivery, result.status);
         let next_changed = set_label_text(&self.next, result.next);
-        let detail = match (result.reason, result.history_status) {
-            (Some(reason), Some(history)) => {
-                std::borrow::Cow::Owned(format!("{reason}\n{history}"))
-            }
-            (reason, history) => std::borrow::Cow::Borrowed(reason.or(history).unwrap_or_default()),
-        };
+        let counts = result
+            .writeback_recovery
+            .then(|| crate::writeback::writeback_counts(result.progress));
+        let detail = [result.reason, counts.as_deref(), result.history_status]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join("\n");
         let detail_changed = set_label_text(&self.detail, &detail);
         if detail_changed {
             self.detail.setHidden(detail.is_empty());

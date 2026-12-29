@@ -104,6 +104,7 @@ pub(super) fn run(mtm: MainThreadMarker) {
         page.refresh(Snapshot {
             attempt: Some(ResultDetails {
                 receipt,
+                progress: None,
                 diagnostics,
                 source: Some("合成来源 · 简体中文 · 在本机处理"),
                 target: None,
