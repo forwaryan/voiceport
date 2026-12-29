@@ -38,6 +38,10 @@ const DELIVERY_FILTER_WIDTH: f64 = 88.;
 const FILTER_BUTTON_HEIGHT: f64 = 26.;
 const FILTER_BUTTON_GAP: f64 = 8.;
 const SEARCH_FILTER_GAP: f64 = 12.;
+const QUICK_FILTERS: [(HistoryDelivery, &str, f64); 2] = [
+    (HistoryDelivery::NotSent, "未投递", 60.),
+    (HistoryDelivery::Uncertain, "结果待确认", 86.),
+];
 const CHIP_TOP_INSET: f64 = 97.;
 const CHIP_HEIGHT: f64 = 22.;
 const CHIP_GAP: f64 = 8.;
@@ -1113,7 +1117,9 @@ struct Controls {
     next: Retained<NSButton>,
     position: Retained<NSTextField>,
     retention: Retained<NSTextField>,
-    clear: Retained<NSButton>,
+    more: Retained<NSPopUpButton>,
+    clear: Retained<NSMenuItem>,
+    quick_filters: [Retained<PillButton>; QUICK_FILTERS.len()],
     search: Retained<NSSearchField>,
     application_filter: Retained<PillButton>,
     application_filter_chevron: Retained<PassThroughImageView>,
@@ -1207,7 +1213,7 @@ define_class!(
         }
 
         #[unsafe(method(clearWorkbenchDictations:))]
-        fn clear(&self, sender: &NSButton) {
+        fn clear(&self, sender: &NSMenuItem) {
             self.clear_with(sender, NSAlert::runModal);
         }
 
@@ -1283,6 +1289,15 @@ define_class!(
                 return;
             };
             self.select_delivery(filter);
+        }
+
+        #[unsafe(method(toggleQuickDeliveryFilter:))]
+        fn toggle_quick_delivery_filter(&self, sender: &NSButton) {
+            let Some(index) = self.controls().quick_filters.iter().position(|button| {
+                std::ptr::eq(&***button, sender) && button.isEnabled()
+            }) else { return; };
+            let filter = QUICK_FILTERS[index].0;
+            self.select_delivery((self.ivars().delivery_choice.get() != Some(filter)).then_some(filter));
         }
 
         #[unsafe(method(clearApplicationFilter:))]
@@ -1502,16 +1517,54 @@ impl HistoryPage {
             .setAccessibilityIdentifier(Some(ns_string!("voiceport.workbench.history.position")));
         let retention = owner.caption(&page, "", rect(16., height - 58., width - 168., 18.));
         retention.setAutoresizingMask(top | wide);
-        let clear = page.button(
-            "清空全部历史",
-            sel!(clearWorkbenchDictations:),
-            "clear",
-            rect(width - 144., height - 65., 128., 26.),
+        let more = NSPopUpButton::initWithFrame_pullsDown(
+            NSPopUpButton::alloc(mtm),
+            rect(width - 94., height - 65., 78., 26.),
+            true,
         );
-        clear.setAutoresizingMask(top | NSAutoresizingMaskOptions::ViewMinXMargin);
+        more.setAutoresizingMask(top | NSAutoresizingMaskOptions::ViewMinXMargin);
+        more.setAccessibilityLabel(Some(ns_string!("更多历史操作")));
+        more.setAccessibilityIdentifier(Some(ns_string!("voiceport.workbench.history.more")));
+        more.setAutoenablesItems(false);
+        more.addItemWithTitle(ns_string!("更多"));
+        more.addItemWithTitle(ns_string!("清空全部历史"));
+        let clear = more.itemAtIndex(1).unwrap();
+        unsafe {
+            clear.setTarget(Some(&*page));
+            clear.setAction(Some(sel!(clearWorkbenchDictations:)));
+        }
+        page.addSubview(&more);
         let delivery_x = width - PAGE_MARGIN - DELIVERY_FILTER_WIDTH;
         let application_x = delivery_x - FILTER_BUTTON_GAP - APPLICATION_FILTER_WIDTH;
-        let search_width = (application_x - SEARCH_FILTER_GAP - PAGE_MARGIN).max(80.);
+        let filter_font = NSFont::systemFontOfSize_weight(12., unsafe { NSFontWeightMedium });
+        let mut quick_x = application_x;
+        let quick_filters = std::array::from_fn(|index| {
+            let (_, title, width) = QUICK_FILTERS[index];
+            quick_x -= FILTER_BUTTON_GAP + width;
+            let button = PillButton::new(
+                mtm,
+                rect(quick_x, height - 91., width, FILTER_BUTTON_HEIGHT),
+                PillKind::Filter,
+            );
+            button.setAutoresizingMask(top | NSAutoresizingMaskOptions::ViewMinXMargin);
+            button.setAccessibilityLabel(Some(&NSString::from_str(title)));
+            unsafe {
+                button.setTarget(Some(&*page));
+                button.setAction(Some(sel!(toggleQuickDeliveryFilter:)));
+            }
+            let label = compact_label(
+                &button,
+                mtm,
+                rect(4., 5., width - 8., 16.),
+                &filter_font,
+                &NSColor::labelColor(),
+            );
+            label.setAlignment(NSTextAlignment::Center);
+            label.setStringValue(&NSString::from_str(title));
+            page.addSubview(&button);
+            button
+        });
+        let search_width = (quick_x - SEARCH_FILTER_GAP - PAGE_MARGIN).max(80.);
         let search = NSSearchField::initWithFrame(
             NSSearchField::alloc(mtm),
             rect(
@@ -1527,7 +1580,6 @@ impl HistoryPage {
         search.setAccessibilityIdentifier(Some(ns_string!("voiceport.workbench.history.search")));
         search.setSendsWholeSearchString(false);
         search.setSendsSearchStringImmediately(true);
-        let filter_font = NSFont::systemFontOfSize_weight(12., unsafe { NSFontWeightMedium });
         let application_filter = PillButton::new(
             mtm,
             rect(
@@ -1763,12 +1815,12 @@ impl HistoryPage {
             ns_string!("完整应用和实际来源"),
         );
         let copy = page.button(
-            "复制",
+            "复制全文",
             sel!(copyWorkbenchDictation:),
             "copy",
             rect(width - 100., 88., 84., 26.),
         );
-        copy.setAccessibilityLabel(Some(ns_string!("复制这条听写")));
+        copy.setAccessibilityLabel(Some(ns_string!("复制全文")));
         copy.setAutoresizingMask(
             NSAutoresizingMaskOptions::ViewMinXMargin | NSAutoresizingMaskOptions::ViewMaxYMargin,
         );
@@ -1943,7 +1995,9 @@ impl HistoryPage {
             next,
             position,
             retention,
+            more,
             clear,
+            quick_filters,
             search,
             application_filter,
             application_filter_chevron,
@@ -1996,8 +2050,10 @@ impl HistoryPage {
         let mut views: Vec<&NSView> = vec![
             &controls.previous,
             &controls.next,
-            &controls.clear,
+            &controls.more,
             &controls.search,
+            &controls.quick_filters[0],
+            &controls.quick_filters[1],
             &controls.application_filter,
             &controls.delivery_filter,
             &controls.application_chip,
@@ -2222,7 +2278,7 @@ impl HistoryPage {
         .then_some(owner)
     }
 
-    fn clear_with(&self, sender: &NSButton, confirm: impl FnOnce(&NSAlert) -> NSModalResponse) {
+    fn clear_with(&self, sender: &NSMenuItem, confirm: impl FnOnce(&NSAlert) -> NSModalResponse) {
         if !std::ptr::eq(&*self.controls().clear, sender)
             || !sender.isEnabled()
             || self.action_owner().is_none()
@@ -3060,6 +3116,11 @@ impl HistoryPage {
         let delivery_active = delivery.is_some();
         controls.application_filter.set_active(application_active);
         controls.delivery_filter.set_active(delivery_active);
+        for (button, (filter, _, _)) in controls.quick_filters.iter().zip(QUICK_FILTERS) {
+            let active = delivery == Some(filter);
+            button.set_active(active);
+            button.setAccessibilitySelected(active);
+        }
         let application_title = self.application_choice_title(&choice);
         let delivery_label = delivery
             .and_then(|filter| {
@@ -3222,7 +3283,9 @@ impl HistoryPage {
 
     fn filter_controls_have_focus(&self) -> bool {
         let controls = self.controls();
-        let fixed: [&NSView; 5] = [
+        let fixed: [&NSView; 7] = [
+            &controls.quick_filters[0],
+            &controls.quick_filters[1],
             &controls.application_filter,
             &controls.delivery_filter,
             &controls.application_chip,
@@ -3280,10 +3343,14 @@ impl HistoryPage {
             }
         }
         let can_clear = c.can_clear_recent_dictations();
-        if !can_clear && self.has_focus(&controls.clear) {
+        if !can_clear && self.has_focus(&controls.more) {
             self.focus_search_or_window();
         }
+        controls.more.setEnabled(can_clear);
         controls.clear.setEnabled(can_clear);
+        for button in &controls.quick_filters {
+            button.setEnabled(has_history);
+        }
         controls.application_filter.setEnabled(has_history);
         controls.delivery_filter.setEnabled(has_history);
         controls.panel_search.setEnabled(has_history);
@@ -3409,7 +3476,13 @@ impl HistoryPage {
                         let width = row.bounds().size.width - ROW_TEXT_INSET;
                         let preview =
                             fit_preview(&summary_text, &NSFont::systemFontOfSize(13.), width);
-                        let meta = format!("{date} · {status}");
+                        let application = summary.application_bundle_id.as_deref();
+                        let cache = iv.application_cache.borrow();
+                        let title = application
+                            .and_then(|id| cache.get(id))
+                            .map(|app| app.title.clone())
+                            .unwrap_or_else(|| fallback_application_title(application));
+                        let meta = format!("{title} · {date} · {status}");
                         controls.row_previews[index].setStringValue(&NSString::from_str(&preview));
                         controls.row_metas[index].setStringValue(&NSString::from_str(&meta));
                         let label = format!("{summary_text}，{meta}");
@@ -3727,6 +3800,7 @@ impl HistoryPage {
             row.setHidden(true);
         }
         self.clear_row_hover();
+        controls.more.setEnabled(false);
         controls.clear.setEnabled(false);
         controls.previous.setEnabled(false);
         controls.next.setEnabled(false);

@@ -580,6 +580,7 @@ pub(in crate::app) fn capture_pages(mtm: MainThreadMarker, output: &Path) {
     );
     assert!(
         first_title.starts_with("第 13 条合成听写。今天整理了会议记录，明天继续核对细节。")
+            && first_title.contains("Notes · ")
             && first_title.contains("未投递"),
         "{first_title:?}"
     );
@@ -1334,7 +1335,16 @@ pub(in crate::app) fn capture_pages(mtm: MainThreadMarker, output: &Path) {
     click(&controls.rows[1]);
     let selected_body = controls.text.string().to_string();
     assert!(!selected_body.is_empty());
+    assert!(controls.more.pullsDown());
+    assert_eq!(
+        controls.more.itemAtIndex(0).unwrap().title().to_string(),
+        "更多"
+    );
     assert_eq!(controls.clear.title().to_string(), "清空全部历史");
+    assert_eq!(
+        controls.clear.action(),
+        Some(sel!(clearWorkbenchDictations:))
+    );
     page.clear_with(&controls.clear, |alert| {
         let scope = alert.informativeText().to_string();
         assert!(scope.contains("所有页") && scope.contains("筛选条件以外"));
@@ -1468,11 +1478,11 @@ pub(in crate::app) fn run(mtm: MainThreadMarker, output: &Path) {
         controls.clear.isEnabled(),
         "clear must reach the first pending entry"
     );
-    assert!(window.makeFirstResponder(Some(&controls.clear)));
+    assert!(window.makeFirstResponder(Some(&controls.more)));
     with_controller(&owner, &mut source, || {
         page.clear_with(&controls.clear, |_| NSAlertSecondButtonReturn)
     });
-    assert!(!page.has_focus(&controls.clear));
+    assert!(!page.has_focus(&controls.more));
     assert!(!controls.clear.isEnabled());
     source.finish(pending, "首轮清空后完成");
     page.refresh(&source.controller);
@@ -1723,14 +1733,14 @@ pub(in crate::app) fn run(mtm: MainThreadMarker, output: &Path) {
     assert!(!controls.rows[0].isHidden() && controls.detail.isHidden());
 
     let (in_flight, _) = source.begin(true, false);
-    assert!(window.makeFirstResponder(Some(&controls.clear)));
+    assert!(window.makeFirstResponder(Some(&controls.more)));
     with_controller(&owner, &mut source, || {
         controls.search.setStringValue(ns_string!("无匹配"));
         apply_filter(&controls.search);
         choose_delivery(&page, 2);
         page.clear_with(&controls.clear, |_| NSAlertSecondButtonReturn);
     });
-    assert!(!page.has_focus(&controls.clear));
+    assert!(!page.has_focus(&controls.more));
     assert!(
         !controls.clear.isEnabled()
             && !controls.search.isEnabled()
@@ -2343,6 +2353,16 @@ pub(in crate::app) fn run(mtm: MainThreadMarker, output: &Path) {
     assert_eq!(target.borrow().writes, 1);
     assert!(controls.rows[0].isHidden() && controls.detail.isHidden() && controls.copy.isHidden());
     with_controller(&owner, &mut source, || {
+        click(&controls.quick_filters[1]);
+        assert_eq!(
+            page.ivars().delivery_choice.get(),
+            Some(HistoryDelivery::Uncertain)
+        );
+        assert!(controls.quick_filters[1].ivars().active.get());
+        assert_eq!(page.ivars().entries.borrow().len(), 1);
+        assert!(row_title(controls, 0).contains("无法确认是否完整写入"));
+        click(&controls.quick_filters[1]);
+        assert_eq!(page.ivars().delivery_choice.get(), None);
         for (filter, label) in [(2, "未写入"), (3, "无法确认是否完整写入")] {
             choose_delivery(&page, filter);
             assert!(row_title(controls, 0).contains(label));
