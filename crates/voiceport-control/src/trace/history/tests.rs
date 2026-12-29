@@ -319,6 +319,9 @@ fn connection_retry_survives_reopening_without_a_second_result() {
     trace.trigger(Origin::Window, false);
     let retry = connection_retry();
     trace.record(retry);
+    let rows = dictation(&Journal::for_socket_in(&socket, &root).records().unwrap());
+    assert_eq!(rows[0].stage, "connection_retry");
+    assert_eq!(rows[0].outcome, "retrying");
     trace.record(Event::Transcription {
         state: TranscriptionState::Completed,
         reason: None,
@@ -354,20 +357,63 @@ fn late_connection_retry_preserves_cancellation_but_allows_manual_retry() {
         failure: None,
         duration_ms: None,
     });
+    let stopped = Event::Delivery {
+        observation: DeliveryObservation {
+            receipt: DeliveryReceipt {
+                state: DeliveryState::NotSent,
+                submitted_operations: 0,
+                confirmed_operations: 0,
+                stopped: true,
+            },
+            method: None,
+            guard: None,
+            check: None,
+            route: None,
+            progress: None,
+        },
+        settled: true,
+        duration_ms: None,
+    };
+    trace.record(stopped);
     trace.record(connection_retry());
     let records = journal.records().unwrap();
+    assert!(
+        records
+            .iter()
+            .all(|r| r.attempt == trace.id() && r.generation == 7)
+    );
+    assert_eq!(records[4].evidence, Evidence::Operation(stopped));
+    assert_eq!(records[5].evidence, Evidence::Operation(connection_retry()));
+    // Older journals may have no delivery observation between cancellation and retry.
+    let mut without_delivery = records.clone();
+    without_delivery.remove(4);
+    let cancelled = &dictation(&without_delivery)[0];
+    assert_eq!(cancelled.stage, "transcription");
+    assert_eq!(cancelled.outcome, "cancelled");
+    assert_eq!(cancelled.reason, Some("cancelled"));
+    assert!(!cancelled.failed);
     let entry = &dictation(&records)[0];
-    assert_eq!(entry.stage, "transcription");
-    assert_eq!(entry.outcome, "cancelled");
-    assert_eq!(entry.reason, Some("cancelled"));
-    assert!(!entry.failed);
+    assert_eq!(entry.stage, "delivery");
+    assert_eq!(entry.outcome, "stopped");
+    assert!(entry.failed);
+    trace.record(Event::Copied {
+        kind: CopyKind::Final,
+        outcome: Outcome::Completed,
+    });
+    let copied = &dictation(&journal.records().unwrap())[0];
+    assert_eq!(copied.outcome, "stopped");
+    assert!(copied.failed);
+    assert_eq!(copied.copy, Some((CopyKind::Final, Outcome::Completed)));
 
     trace
         .continuing(8)
         .record(Event::RetryRequested { incomplete: false });
+    trace.record(connection_retry());
     let entries = dictation(&journal.records().unwrap());
     assert_eq!(entries[0].stage, "retry_requested");
     assert_eq!(entries[0].outcome, "retrying");
+    assert!(!entries[0].failed);
+    assert_eq!(entries[0].copy, None);
 }
 
 #[test]

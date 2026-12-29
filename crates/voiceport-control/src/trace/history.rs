@@ -177,9 +177,10 @@ fn apply_dictation_event(entry: &mut Entry, event: Event) {
             entry.failed = false;
             entry.reason = None;
         }
-        // Cancellation can settle on the controller before the worker journals
-        // its retry. Keep that evidence without reopening the cancelled attempt.
-        Event::ConnectionRetry { .. } if entry.outcome == "cancelled" => {}
+        // The controller can cancel transcription and settle delivery before
+        // the worker journals its retry. Keep the evidence without reopening it.
+        Event::ConnectionRetry { .. }
+            if entry.outcome == "cancelled" || entry.stage == "delivery" => {}
         Event::ConnectionRetry { .. } => {
             entry.stage = "connection_retry";
             entry.outcome = "retrying";
