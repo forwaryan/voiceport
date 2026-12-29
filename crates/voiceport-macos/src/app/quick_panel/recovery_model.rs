@@ -79,7 +79,7 @@ impl Presentation {
             match writeback {
                 WritebackOutcome::NotWritten => Outcome::NotSent,
                 WritebackOutcome::Partial => Outcome::Partial,
-                WritebackOutcome::Uncertain => Outcome::Uncertain,
+                WritebackOutcome::Submitted | WritebackOutcome::Uncertain => Outcome::Uncertain,
                 WritebackOutcome::Written => Outcome::Confirmed,
             }
         };
@@ -155,9 +155,8 @@ fn stage_hint(stage: &str) -> &'static str {
         "secureInput" | "sensitive" => "安全输入或密码框不支持自动输入。",
         "application" | "focus" => "原输入框不可用或已改变。",
         "role" | "disabled" | "writable" => "原控件只读或不可安全编辑。",
-        "content" | "selection" | "ownership" | "userInput" | "revision" => {
-            "原文字或光标位置已变，已停止。"
-        }
+        "userInput" => "检测到其他输入，已停止自动输入。",
+        "content" | "selection" | "ownership" | "revision" => "原文字或光标位置已变，已停止。",
         "modifiers" => "修饰键未松开，已停止自动输入。",
         "clipboardChanged" => "剪贴板有新内容，已停止粘贴。",
         "clipboard" => "未能准备剪贴板文字。",
