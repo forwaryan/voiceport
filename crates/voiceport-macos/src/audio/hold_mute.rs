@@ -109,6 +109,22 @@ impl HoldMute {
 
 #[cfg(test)]
 mod tests {
+    fn next_sample(gate: &super::HoldMute) -> u64 {
+        let super::Gate::ResumedAfter(cutoff) = gate.0.lock().unwrap().gate else {
+            panic!("matching release should resume");
+        };
+        // Consecutive Mach clock reads can return the same tick.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        loop {
+            let now = super::super::devices::audio_host_time();
+            if now > cutoff {
+                return now;
+            }
+            assert!(std::time::Instant::now() < deadline);
+            std::hint::spin_loop();
+        }
+    }
+
     #[test]
     fn mute_physical_press_before_carbon_blocks_audio_and_missing_edges_never_reopen() {
         use super::*;
@@ -122,7 +138,7 @@ mod tests {
         assert!(!gate.admits_with(None, |_| false));
         gate.press(stroke);
         gate.release(stroke);
-        assert!(gate.admits_with(Some(super::super::devices::audio_host_time()), |_| false));
+        assert!(gate.admits_with(Some(next_sample(&gate)), |_| false));
     }
 
     #[test]
@@ -142,7 +158,7 @@ mod tests {
             panic!("matching release should resume");
         };
         assert!(!gate.admits(Some(cutoff)));
-        assert!(gate.admits(Some(super::super::devices::audio_host_time())));
+        assert!(gate.admits(Some(next_sample(&gate))));
         assert!(!gate.admits(Some(during)));
         assert_eq!(gate.state(), MuteState::Open);
         gate.release(stroke);

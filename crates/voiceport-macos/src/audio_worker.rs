@@ -658,6 +658,79 @@ impl Worker {
 #[cfg(all(test, debug_assertions))]
 mod tests {
     #[test]
+    fn mute_stop_during_device_check_rejects_late_release_and_queued_pcm() {
+        use super::*;
+        use crate::hotkey::Stroke;
+        let folder = tempfile::tempdir().unwrap();
+        let root = folder.path().canonicalize().unwrap();
+        let backend =
+            devices::fixture::Backend::new(crate::storage::Storage::at(root.join("capture")));
+        backend.set_samples(960, 0.01);
+        let lane = Lane {
+            fixture: Some(backend.clone()),
+            ..Lane::default()
+        };
+        let (local, incoming) = local_audio::channel();
+        let capture = Capture::begin(
+            &lane,
+            Trace::new(1, capture_trace::Origin::Other, None),
+            Start {
+                generation: 1,
+                events: mpsc::channel().0,
+                speech: false,
+                language: "en".into(),
+                preferred_uid: None,
+                local: Some(local),
+            },
+        )
+        .unwrap();
+        assert!(matches!(
+            capture.replies.recv_timeout(WAIT).unwrap(),
+            Reply::Prepared
+        ));
+        capture.commit().unwrap();
+        assert!(matches!(
+            capture.replies.recv_timeout(WAIT).unwrap(),
+            Reply::Started { .. }
+        ));
+        let (resume, entered) = backend.block_next_matches();
+        entered.recv_timeout(WAIT).unwrap();
+        let mute = capture.hold_mute().unwrap();
+        let stroke = Stroke::fixture_stroke(1);
+        backend.deliver_pcm(48_000., 960, 0.01);
+        mute.press(stroke);
+        backend.deliver_pcm(48_000., 960, 0.85);
+        capture.stop().unwrap();
+        assert!(capture.hold_mute().is_none());
+        mute.release(stroke);
+        backend.deliver_pcm(48_000., 960, 0.85);
+        resume.send(()).unwrap();
+        let Reply::Stopped {
+            result,
+            diagnostics,
+        } = capture.replies.recv_timeout(WAIT).unwrap()
+        else {
+            panic!("stop must finalize the same capture");
+        };
+        result.unwrap();
+        let frames = diagnostics.unwrap().observed_frames.unwrap();
+        let samples: Vec<_> = incoming
+            .receiver
+            .try_iter()
+            .flat_map(|packet| packet.samples)
+            .collect();
+        assert_eq!(samples.len() as u64, frames);
+        assert!(samples.len() >= 960);
+        assert!(samples.iter().all(|sample| sample.abs() < 0.05));
+        let recording = capture.take_finalized().unwrap();
+        super::super::read_pcm(recording.path(), |packet| {
+            assert!(packet.samples.iter().all(|sample| sample.abs() < 0.05));
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
     fn status_overlay_meter_follows_pcm_during_a_blocked_device_check() {
         use super::*;
 
