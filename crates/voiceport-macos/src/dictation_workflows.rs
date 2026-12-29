@@ -267,6 +267,39 @@ mod tests {
     }
 
     #[test]
+    fn whole_phrase_and_correction_keep_scope_and_type_across_reload() {
+        use super::*;
+        use crate::{dictation_correction::add_correction, dictation_dictionary::parse_rules};
+        let mut settings = Workflows {
+            dictionary_enabled: true,
+            rules: parse_rules(
+                "[整句]\n评审清单 → 检查边界\n[com.example.Mail]\n[整句]\n签名 → 谢谢",
+            )
+            .unwrap(),
+            ..Default::default()
+        };
+        let mail = Some("com.example.Mail");
+        assert!(add_correction(&settings.rules, mail, "签名", Some("新签名")).is_err());
+        settings.rules = add_correction(&settings.rules, mail, "评审清单", Some("列表"))
+            .unwrap()
+            .unwrap();
+        let (legacy, phrases) = settings.encode_preferences().unwrap();
+        let restored = Workflows::load_preferences(Some(&legacy), Some(&phrases)).unwrap();
+        assert_eq!(restored.rules, settings.rules);
+        let local = restored.output_for_target(true, Default::default(), mail);
+        let global = restored.output_for_session(true, Default::default());
+        assert_eq!(local.process_final("请发评审清单").final_text(), "请发列表");
+        assert_eq!(local.process_final("评审清单").final_text(), "列表");
+        assert_eq!(local.process_final("签名").final_text(), "谢谢");
+        assert_eq!(global.process_final("评审清单").final_text(), "检查边界");
+        assert_eq!(
+            global.process_final("请发评审清单").final_text(),
+            "请发评审清单"
+        );
+        assert_eq!(global.process_final("签名").final_text(), "签名");
+    }
+
+    #[test]
     fn whole_phrase_survives_legacy_reader_and_resave_without_substring_expansion() {
         use super::*;
         #[derive(serde::Serialize, serde::Deserialize)]
