@@ -1,10 +1,15 @@
 //! Content-free projection of the current GUI dictation attempt.
+use crate::writeback::WritebackOutcome;
 use crate::{
     audio::capture_trace,
     lifecycle::{Lifecycle, Phase},
 };
-use voiceport_control::TranscriptionState;
+use std::time::Duration;
+use voiceport_control::{
+    DeliveryState, DictationBlockReason, GuiDictationReceipt, TranscriptionState,
+};
 
+pub(crate) const RESULT_TIME: Duration = Duration::from_secs(2);
 pub(crate) const WAITING_FOR_AUDIO_RELEASE: &str = "正在等待音频设备释放";
 
 /// Order follows a single capture. Item #47 allows one recovery per capture.
@@ -40,8 +45,61 @@ pub(crate) enum Stage {
     Capture(CaptureStage),
     Transcribing,
     Delivering,
+    Result(Outcome),
     CaptureFailed(capture_trace::Stage),
     StartRejected,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Outcome {
+    Written,
+    Copy,
+    Partial,
+    Unconfirmed,
+    Empty,
+    Failed,
+}
+
+impl Outcome {
+    fn from_receipt(receipt: &GuiDictationReceipt) -> Option<Self> {
+        if receipt.block_reason == Some(DictationBlockReason::Cancelled) {
+            return None;
+        }
+        match receipt.transcription {
+            TranscriptionState::Empty => Some(Self::Empty),
+            TranscriptionState::Failed => Some(Self::Failed),
+            TranscriptionState::Completed => match WritebackOutcome::for_gui(receipt) {
+                Some(WritebackOutcome::Written) => Some(Self::Written),
+                Some(WritebackOutcome::Partial) => Some(Self::Partial),
+                Some(WritebackOutcome::Uncertain) => Some(Self::Unconfirmed),
+                Some(WritebackOutcome::NotWritten) | None => Some(Self::Copy),
+            },
+            _ => None,
+        }
+    }
+
+    pub(crate) fn title(self) -> &'static str {
+        match self {
+            Self::Written => WritebackOutcome::Written.title(),
+            Self::Copy => "待复制",
+            Self::Partial => WritebackOutcome::Partial.title(),
+            Self::Unconfirmed => "写入未确认",
+            Self::Empty => "没有识别到语音",
+            Self::Failed => "识别失败",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Wait {
+    seconds: u64,
+    reason: &'static str,
+}
+
+impl Wait {
+    pub(crate) fn text(self) -> String {
+        format!("{} · {} 秒", self.reason, self.seconds)
+    }
 }
 
 impl Stage {
@@ -110,10 +168,42 @@ pub(crate) struct Snapshot {
     pub focus_guard: bool,
     pub generation: u64,
     pub stage: Option<Stage>,
+    pub wait: Option<Wait>,
     pub origin_pid: Option<i32>,
 }
 
 impl Snapshot {
+    pub(crate) fn show_result(&mut self, receipt: &GuiDictationReceipt) {
+        if receipt.generation == self.generation {
+            self.stage = Outcome::from_receipt(receipt).map(Stage::Result);
+        }
+    }
+
+    pub(crate) fn show_wait(
+        &mut self,
+        elapsed: Duration,
+        preparing: bool,
+        delivery: DeliveryState,
+    ) {
+        self.wait = None;
+        if elapsed < crate::audio::worker::WAIT {
+            return;
+        }
+        let reason = match self.stage {
+            Some(Stage::Transcribing) => "正在识别",
+            Some(Stage::Delivering) if preparing => "正在准备目标",
+            Some(Stage::Delivering) if delivery == DeliveryState::AwaitingConfirmation => {
+                "等待原框确认"
+            }
+            Some(Stage::Delivering) => "正在写入目标应用",
+            _ => return,
+        };
+        self.wait = Some(Wait {
+            seconds: elapsed.as_secs(),
+            reason,
+        });
+    }
+
     pub(crate) fn project(
         state: &Lifecycle,
         gui_attempt: Option<(u64, TranscriptionState)>,
@@ -142,6 +232,7 @@ impl Snapshot {
         Self {
             generation,
             stage,
+            wait: None,
             origin_pid,
             hint: None,
             focus: None,
@@ -194,6 +285,124 @@ impl Visibility {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn wait_uses_current_phase_and_only_observed_delivery_reasons() {
+        use super::*;
+        let mut state = Lifecycle::default();
+        let generation = state.begin().unwrap();
+        assert!(state.permissions(generation, true));
+        assert!(state.transcribe());
+        let mut snapshot = Snapshot::project(
+            &state,
+            Some((generation, TranscriptionState::Pending)),
+            false,
+            None,
+            None,
+        );
+        let threshold = crate::audio::worker::WAIT;
+        snapshot.show_wait(
+            threshold - Duration::from_millis(1),
+            false,
+            DeliveryState::NotSent,
+        );
+        assert_eq!(snapshot.wait, None);
+        snapshot.show_wait(threshold, true, DeliveryState::AwaitingConfirmation);
+        assert_eq!(snapshot.wait.unwrap().text(), "正在识别 · 5 秒");
+        snapshot.stage = Some(Stage::Delivering);
+        snapshot.show_wait(Duration::ZERO, true, DeliveryState::Waiting);
+        assert_eq!(snapshot.wait, None);
+        snapshot.show_wait(threshold, true, DeliveryState::Waiting);
+        assert_eq!(snapshot.wait.unwrap().text(), "正在准备目标 · 5 秒");
+        snapshot.show_wait(
+            threshold + Duration::from_millis(1900),
+            false,
+            DeliveryState::AwaitingConfirmation,
+        );
+        assert_eq!(snapshot.wait.unwrap().text(), "等待原框确认 · 6 秒");
+        snapshot.show_wait(threshold, false, DeliveryState::PartiallySent);
+        assert_eq!(snapshot.wait.unwrap().text(), "正在写入目标应用 · 5 秒");
+        snapshot.stage = Some(Stage::Result(Outcome::Written));
+        snapshot.show_wait(threshold, false, DeliveryState::Confirmed);
+        assert_eq!(snapshot.wait, None);
+    }
+
+    #[test]
+    fn result_requires_whole_attempt_confirmation_and_cannot_revive_an_old_round() {
+        use super::*;
+        use voiceport_control::DeliveryReceipt;
+        let mut state = Lifecycle::default();
+        let generation = state.begin().unwrap();
+        let mut receipt = GuiDictationReceipt {
+            session: generation,
+            generation,
+            automatic: true,
+            transcription: TranscriptionState::Completed,
+            delivery: DeliveryReceipt::default(),
+            method: None,
+            failure_stage: None,
+            block_reason: None,
+        };
+        let mut snapshot = Snapshot::project(
+            &state,
+            Some((generation, TranscriptionState::Completed)),
+            false,
+            None,
+            None,
+        );
+        snapshot.show_result(&receipt);
+        assert_eq!(snapshot.stage, Some(Stage::Result(Outcome::Copy)));
+        receipt.delivery.submitted_operations = 1;
+        for status in [
+            DeliveryState::Submitted,
+            DeliveryState::Uncertain,
+            DeliveryState::AwaitingConfirmation,
+            DeliveryState::Confirmed,
+        ] {
+            receipt.delivery.state = status;
+            snapshot.show_result(&receipt);
+            assert_eq!(snapshot.stage, Some(Stage::Result(Outcome::Unconfirmed)));
+        }
+        receipt.delivery.confirmed_operations = 1;
+        receipt.delivery.state = DeliveryState::PartiallySent;
+        snapshot.show_result(&receipt);
+        assert_eq!(snapshot.stage, Some(Stage::Result(Outcome::Partial)));
+        receipt.delivery.state = DeliveryState::Confirmed;
+        receipt.failure_stage = Some("write".into());
+        snapshot.show_result(&receipt);
+        assert_eq!(snapshot.stage, Some(Stage::Result(Outcome::Unconfirmed)));
+        receipt.failure_stage = None;
+        receipt.delivery.stopped = true;
+        snapshot.show_result(&receipt);
+        assert_eq!(snapshot.stage, Some(Stage::Result(Outcome::Unconfirmed)));
+        receipt.delivery.stopped = false;
+        snapshot.show_result(&receipt);
+        let written = snapshot;
+        assert_eq!(written.stage, Some(Stage::Result(Outcome::Written)));
+        let mut view = Visibility::default();
+        assert_eq!(view.observe(written, true), written.stage);
+        let stale = Snapshot {
+            stage: Some(Stage::Delivering),
+            ..written
+        };
+        assert_eq!(view.observe(stale, true), written.stage);
+        receipt.block_reason = Some(DictationBlockReason::Cancelled);
+        snapshot.show_result(&receipt);
+        assert_eq!(view.observe(snapshot, true), None);
+        assert_eq!(view.observe(written, true), None);
+        state.cancel(false);
+        let next = state.begin().unwrap();
+        let mut new = Snapshot::project(
+            &state,
+            Some((next, TranscriptionState::Pending)),
+            false,
+            None,
+            None,
+        );
+        new.show_result(&receipt);
+        assert_eq!(view.observe(new, true), Some(Stage::Preparing));
+        assert_eq!(view.observe(written, true), Some(Stage::Preparing));
+    }
+
     #[test]
     fn real_lifecycle_projects_only_the_live_gui_attempt_and_final_queue() {
         use super::{CaptureStage, Lifecycle, Phase, Snapshot, Stage, Visibility};

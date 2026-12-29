@@ -546,8 +546,8 @@ const STAGES: [(Stage, &str, bool, usize); 9] = [
         false,
         0,
     ),
-    (Stage::Transcribing, "正在转写", false, 0),
-    (Stage::Delivering, "正在输入文字", false, 0),
+    (Stage::Transcribing, "正在识别", false, 0),
+    (Stage::Delivering, "正在写入目标应用", false, 0),
 ];
 
 #[link(name = "Security", kind = "framework")]
@@ -880,7 +880,7 @@ impl Inspection {
                 ),
                 (Stage::StartRejected, TargetHint::NoTarget),
             ] {
-                panel.configure(frame, stage, None, Some(hint));
+                panel.configure(frame, stage, None, Some(hint), None);
                 let label = panel.hint.as_ref().unwrap();
                 assert_eq!(label.stringValue().to_string(), hint.compact());
                 assert_eq!(
@@ -917,6 +917,7 @@ impl Inspection {
                 },
                 focus: None,
                 focus_guard: false,
+                wait: None,
             },
             true,
             || {

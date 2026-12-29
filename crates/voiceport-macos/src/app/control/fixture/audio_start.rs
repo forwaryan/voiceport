@@ -1500,7 +1500,10 @@ pub fn isolated_audio_start_regression(
     assert_eq!(stage(Some(Stage::Transcribing)), generation);
     until(|| asr.complete(generation));
     phase(&fixture, Phase::Ready);
-    assert_eq!(stage(None), generation);
+    assert_eq!(
+        stage(Some(Stage::Result(crate::status_overlay::Outcome::Copy))),
+        generation
+    );
     released(&fixture);
     backend.disconnect(0);
     backend.set_default(1);
