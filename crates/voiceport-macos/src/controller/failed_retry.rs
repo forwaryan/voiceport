@@ -608,7 +608,14 @@ mod tests {
 
             let mut expired = fixture::same_origin();
             let choice = select(&mut expired.controller);
-            expired.controller.failed_retry.as_mut().unwrap().until = Instant::now();
+            let until = choice.until;
+            expired
+                .controller
+                .failed_retry
+                .as_mut()
+                .unwrap()
+                .deadline
+                .test_now = Some(Arc::new(move || until));
             assert!(!expired.controller.retry_choice(choice));
             expired.assert_no_job();
         }
