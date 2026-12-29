@@ -279,6 +279,7 @@ fn verify_large_readback(fixture: &Fixture<'_>, folder: &Path) {
             output: "🦀".repeat(512),
             bundle_id: None,
             whole_phrase: false,
+            paused: false,
         })
         .collect();
     let csv = folder.join("maximum.csv");

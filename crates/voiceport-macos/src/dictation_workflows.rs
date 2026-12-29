@@ -131,7 +131,11 @@ impl Workflows {
 
     pub(crate) fn needs_application_target(&self) -> bool {
         self.app_rules.enabled
-            || self.dictionary_enabled && self.rules.iter().any(|rule| rule.bundle_id.is_some())
+            || self.dictionary_enabled
+                && self
+                    .rules
+                    .iter()
+                    .any(|rule| !rule.paused && rule.bundle_id.is_some())
     }
 
     pub(crate) fn output_for_session(
@@ -474,6 +478,32 @@ mod tests {
                 .output_for_session(true, settings.output_rules)
                 .is_identity()
         );
+    }
+
+    #[test]
+    fn paused_application_rules_do_not_require_target_until_resumed() {
+        use super::*;
+        let legacy = r#"{"dictionary_enabled":true,"rules":[{"input":"vp","output":"local","bundle_id":"com.example.Chat"}]}"#;
+        let mut settings = Workflows::load(Some(legacy)).unwrap();
+        assert!(settings.needs_application_target());
+        settings.rules[0].paused = true;
+        let saved = serde_json::to_string(&settings).unwrap();
+        let mut restored = Workflows::load(Some(&saved)).unwrap();
+        assert!(!restored.needs_application_target());
+        assert!(
+            restored
+                .output_for_target(true, restored.output_rules, Some("com.example.Chat"))
+                .is_identity()
+        );
+        restored.rules[0].paused = false;
+        assert!(restored.needs_application_target());
+        assert!(
+            restored
+                .output_for_target(true, restored.output_rules, None)
+                .is_identity()
+        );
+        restored.dictionary_enabled = false;
+        assert!(!restored.needs_application_target());
     }
 
     #[test]
