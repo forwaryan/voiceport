@@ -10,6 +10,7 @@ pub(crate) struct GuiResultContext {
     pub(crate) source: Option<String>,
     pub(super) source_id: String,
     pub(crate) target: Option<String>,
+    pub(crate) target_bundle_id: Option<String>,
     pub(crate) without_history: bool,
     pub(super) app_rule: Option<String>,
     pub(super) app_local_title: Option<String>,
