@@ -2,6 +2,7 @@ use crate::local_models::{
     Catalog, OrcaDiscovery, SessionSource, unavailable_reason, validate_runtime,
 };
 use crate::model_library::{ALL_MODELS as MODELS, Installation, Paths};
+use std::io::Read;
 use std::time::{Duration, Instant};
 use std::{borrow::Cow, cell::OnceCell, path::Path};
 
@@ -55,6 +56,16 @@ pub(super) struct LocalDisk {
     needs_verification: bool,
 }
 
+fn readable_assets(paths: &Paths, definition: &crate::model_library::Definition) -> bool {
+    let directory = paths.model(definition);
+    definition.validate_assets(&directory).is_ok()
+        && definition.assets.iter().all(|asset| {
+            crate::local_models::model_file(&directory.join(asset.name))
+                .and_then(|mut file| file.read_exact(&mut [0]))
+                .is_ok()
+        })
+}
+
 impl LocalDisk {
     pub fn probe(paths: &Paths, orca_root: Option<&Path>) -> Self {
         #[cfg(test)]
@@ -97,7 +108,7 @@ impl LocalDisk {
                 let needs_engine = !engine_ready
                     && std::env::consts::ARCH == "aarch64"
                     && installation == Installation::Incompatible
-                    && definition.validate_assets(&paths.model(definition)).is_ok()
+                    && readable_assets(paths, definition)
                     && crate::local_models::validate_runtime_for(
                         &paths.runtime_for_kind(definition.kind),
                         std::env::consts::ARCH,
@@ -375,6 +386,28 @@ mod tests {
         orca: &Path,
     ) -> bool {
         refresh.sample(now, visible, reason, || LocalDisk::probe(paths, Some(orca)))
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn unreadable_tokens_and_missing_engine_require_model_repair() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_temp, paths) = fixture();
+        let d =
+            crate::model_library::recommend("ja", voiceport_control::ModelPreview::Live).unwrap();
+        assert_eq!(d.id, crate::local_models::NEMOTRON);
+        write_model(&paths.root, d);
+        let directory = paths.model(d);
+        let tokens = directory.join("tokens.txt");
+        std::fs::set_permissions(&tokens, std::fs::Permissions::from_mode(0o000)).unwrap();
+        assert!(d.validate_assets(&directory).is_ok());
+        assert!(crate::local_models::model_file(&tokens).is_err());
+        let disk = LocalDisk::probe(&paths, None);
+        assert!(!disk.engine_ready);
+        let index = MODELS.iter().position(|model| model.id == d.id).unwrap();
+        let row = disk.rows[index].view(&Catalog::pending(crate::local_models::CHATGPT), d.id);
+        assert_eq!(row.primary, PrimaryAction::Reinstall);
+        assert!(!row.needs_engine);
     }
 
     #[test]

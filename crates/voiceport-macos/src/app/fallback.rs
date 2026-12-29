@@ -214,14 +214,14 @@ impl Panel {
 
 fn retention_text() -> String {
     format!(
-        "失败录音在本机暂存 {} 分钟。首次点「保留并重试…」起 {} 分钟，不续期。",
+        "失败录音本机暂存 {} 分钟。仅完整录音且无预览、无写入时，首次保留起 {} 分钟，不续期。",
         INITIAL_RETENTION.as_secs() / 60,
         RETRY_RETENTION.as_secs() / 60
     )
 }
 
 const DESTINATION_TEXT: &str =
-    "本机备用模型优先。每次手选来源并确认音频去向，服务或插件可能转发音频。";
+    "备用模型只影响排序。每次手选来源并确认音频去向，服务或插件可能转发音频。";
 
 impl Delegate {
     pub(super) fn build_fallback_panel(&self, section: &NSView) {
@@ -368,8 +368,9 @@ impl Delegate {
 fn retry_settings_explain_the_two_deadlines_and_manual_confirmation() {
     assert_eq!(
         retention_text(),
-        "失败录音在本机暂存 1 分钟。首次点「保留并重试…」起 5 分钟，不续期。"
+        "失败录音本机暂存 1 分钟。仅完整录音且无预览、无写入时，首次保留起 5 分钟，不续期。"
     );
+    assert!(DESTINATION_TEXT.contains("备用模型只影响排序"));
     assert!(DESTINATION_TEXT.contains("每次手选来源并确认音频去向"));
     assert!(DESTINATION_TEXT.contains("可能转发音频"));
 }
