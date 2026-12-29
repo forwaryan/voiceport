@@ -173,6 +173,7 @@ impl<T> Inventory<T> {
 }
 
 pub(crate) struct Start {
+    pub mute_key: Option<crate::shortcut::Shortcut>,
     pub generation: u64,
     pub events: EventSender,
     pub speech: bool,
@@ -269,6 +270,10 @@ impl Capture {
         let (commands, command_rx) = mpsc::sync_channel(1);
         let (reply_tx, replies) = mpsc::channel();
         let activity = Activity::default();
+        // The tap can run before the main thread observes Reply::Started.
+        if let Some(key) = start.mute_key {
+            activity.mute.arm(key);
+        }
         let pending_recording = Arc::new(Mutex::new(None));
         let checking = Arc::new(AtomicU64::new(0));
         let input_lost = Arc::new(AtomicBool::new(false));
@@ -675,6 +680,7 @@ mod tests {
             &lane,
             Trace::new(1, capture_trace::Origin::Other, None),
             Start {
+                mute_key: Some(crate::shortcut::Shortcut::REPASTE),
                 generation: 1,
                 events: mpsc::channel().0,
                 speech: false,
@@ -684,6 +690,7 @@ mod tests {
             },
         )
         .unwrap();
+        assert!(capture.hold_mute().unwrap().is_armed());
         assert!(matches!(
             capture.replies.recv_timeout(WAIT).unwrap(),
             Reply::Prepared
@@ -746,6 +753,7 @@ mod tests {
             &lane,
             Trace::new(1, capture_trace::Origin::Other, None),
             Start {
+                mute_key: None,
                 generation: 1,
                 events: mpsc::channel().0,
                 speech: false,
@@ -831,6 +839,7 @@ mod tests {
                 &lane,
                 Trace::new(1, capture_trace::Origin::Other, None),
                 Start {
+                    mute_key: None,
                     generation: 1,
                     events: mpsc::channel().0,
                     speech: false,
@@ -909,6 +918,7 @@ mod tests {
             &lane,
             trace.clone(),
             Start {
+                mute_key: None,
                 generation: 7,
                 events: mpsc::channel().0,
                 speech: false,
@@ -988,6 +998,7 @@ mod tests {
             &lane,
             trace.clone(),
             Start {
+                mute_key: None,
                 generation: 7,
                 events: mpsc::channel().0,
                 speech: false,

@@ -1360,15 +1360,19 @@ impl Controller {
                     .is_some_and(|receipt| self.state.accepts(receipt.generation)))
     }
 
-    /// Only an active ordinary GUI attempt may temporarily own bare Space.
-    pub(crate) fn space_stop_generation(&self) -> Option<u64> {
+    fn ordinary_gui_generation(&self) -> Option<u64> {
         let generation = self.state.generation();
-        (self.state.phase == Phase::Recording
-            && self.acceptance.is_none()
+        (self.acceptance.is_none()
             && self.gui_receipt.as_ref().is_some_and(|receipt| {
                 receipt.session == generation && receipt.generation == generation
             }))
         .then_some(generation)
+    }
+
+    /// Only an active ordinary GUI attempt may temporarily own bare Space.
+    pub(crate) fn space_stop_generation(&self) -> Option<u64> {
+        self.ordinary_gui_generation()
+            .filter(|_| self.state.phase == Phase::Recording)
     }
 
     pub(crate) fn hold_mute(&self, generation: u64) -> Option<crate::audio::HoldMute> {
@@ -3447,6 +3451,14 @@ impl Controller {
     }
 
     pub(crate) fn poll_with_start_gate(&mut self, start_allowed: impl FnMut(u64) -> bool) {
+        self.poll_with_mute(start_allowed, None);
+    }
+
+    pub(crate) fn poll_with_mute(
+        &mut self,
+        start_allowed: impl FnMut(u64) -> bool,
+        mute_key: Option<crate::shortcut::Shortcut>,
+    ) {
         self.poll_inner(start_allowed, |c, speech, generation, local| {
             let trace = c.current_capture_trace().cloned().unwrap_or_else(|| {
                 AudioTrace::new(generation, Origin::Other, c.audio_capture_log.clone())
@@ -3456,6 +3468,7 @@ impl Controller {
                 &c.audio_lane,
                 trace,
                 audio::Start {
+                    mute_key: mute_key.filter(|_| c.ordinary_gui_generation() == Some(generation)),
                     generation,
                     events: c.events_tx.clone(),
                     speech: speech && c.recorded_source.uses_system_speech(),

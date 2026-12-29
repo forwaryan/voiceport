@@ -2247,6 +2247,7 @@ mod tests {
                     started: StageTimer::start(Instant::now),
                 },
                 worker::Start {
+                    mute_key: None,
                     generation: 1,
                     events,
                     speech: false,
@@ -2352,6 +2353,7 @@ mod tests {
                         started: StageTimer::start(Instant::now),
                     },
                     worker::Start {
+                        mute_key: None,
                         generation: 1,
                         events,
                         speech: false,

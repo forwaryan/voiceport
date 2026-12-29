@@ -36,6 +36,11 @@ impl HoldMute {
         }
     }
 
+    #[cfg(all(test, debug_assertions))]
+    pub(super) fn is_armed(&self) -> bool {
+        self.0.lock().unwrap().key.is_some()
+    }
+
     pub(crate) fn state(&self) -> MuteState {
         let Ok(admission) = self.0.lock() else {
             return MuteState::Interrupted;
