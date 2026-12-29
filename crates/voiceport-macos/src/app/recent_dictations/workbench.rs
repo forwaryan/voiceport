@@ -1254,6 +1254,9 @@ struct PageRequest {
     warning: Option<&'static str>,
 }
 
+#[cfg(debug_assertions)]
+type FixtureClearConfirmation = fn(&NSAlert) -> NSModalResponse;
+
 pub(in crate::app) struct Ivars {
     owner: Weak<Delegate>,
     controls: OnceCell<Controls>,
@@ -1280,7 +1283,7 @@ pub(in crate::app) struct Ivars {
     search: RefCell<Option<HistorySearch>>,
     clear_feedback: RefCell<Option<(u64, String)>>,
     #[cfg(debug_assertions)]
-    fixture_clear_confirmation: Cell<Option<fn(&NSAlert) -> NSModalResponse>>,
+    fixture_clear_confirmation: Cell<Option<FixtureClearConfirmation>>,
     scroll_y: Cell<f64>,
 }
 
