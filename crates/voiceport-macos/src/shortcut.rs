@@ -166,13 +166,17 @@ impl Shortcut {
     /// A missing new preference preserves either legacy preset.
     pub(crate) fn load(saved: Option<&str>, legacy_alternative: bool) -> Self {
         saved
-            .and_then(|s| serde_json::from_str::<Self>(s).ok())
-            .and_then(|s| Self::new(s.key_code, s.modifiers).ok())
+            .and_then(Self::load_optional)
             .unwrap_or(if legacy_alternative {
                 Self::ALTERNATIVE
             } else {
                 Self::DEFAULT
             })
+    }
+
+    pub(crate) fn load_optional(saved: &str) -> Option<Self> {
+        let binding = serde_json::from_str::<Self>(saved).ok()?;
+        Self::new(binding.key_code, binding.modifiers).ok()
     }
 
     pub(crate) fn label(self) -> String {

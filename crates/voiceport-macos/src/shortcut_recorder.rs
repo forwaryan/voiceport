@@ -130,20 +130,30 @@ pub(crate) fn record(
     current: Shortcut,
     check: impl Fn(Shortcut) -> Result<(), String> + 'static,
 ) -> Option<Shortcut> {
-    let (alert, recorder) = build_alert(mtm, current, check);
+    record_action(mtm, "编辑听写快捷键", &current.label(), check)
+}
+
+pub(crate) fn record_action(
+    mtm: MainThreadMarker,
+    title: &str,
+    current: &str,
+    check: impl Fn(Shortcut) -> Result<(), String> + 'static,
+) -> Option<Shortcut> {
+    let (alert, recorder) = build_alert(mtm, title, current, check);
     let response = alert.runModal();
     accepted_candidate(response, recorder.ivars().candidate.get())
 }
 
 fn build_alert(
     mtm: MainThreadMarker,
-    current: Shortcut,
+    title: &str,
+    current: &str,
     check: impl Fn(Shortcut) -> Result<(), String> + 'static,
 ) -> (Retained<NSAlert>, Retained<Recorder>) {
     let alert = NSAlert::new(mtm);
-    alert.setMessageText(ns_string!("编辑听写快捷键"));
+    alert.setMessageText(&NSString::from_str(title));
     alert.setInformativeText(&NSString::from_str(&format!(
-        "当前：{}\n请按住 Control、Option 或 Command，再按一个键；可加 Shift。\n试按不会开始听写。按 Esc 或点击取消可保留原设置。", current.label()
+        "当前：{current}\n请按住 Control、Option 或 Command，再按一个键；可加 Shift。\n试按不会执行操作。按 Esc 或点击取消可保留原设置。"
     )));
     let recorder = Recorder::new(mtm, alert.addButtonWithTitle(ns_string!("保存")), check);
     let cancel = alert.addButtonWithTitle(ns_string!("取消"));
@@ -168,13 +178,18 @@ fn accepted_candidate(response: NSModalResponse, candidate: Option<Shortcut>) ->
 pub(crate) fn regression(mtm: MainThreadMarker) {
     let _app = NSApplication::sharedApplication(mtm);
     let occupied = Shortcut::new(38, CONTROL | OPTION).unwrap();
-    let (alert, recorder) = build_alert(mtm, Shortcut::DEFAULT, move |shortcut| {
-        if shortcut == occupied {
-            Err("全局快捷键已被占用。".into())
-        } else {
-            Ok(())
-        }
-    });
+    let (alert, recorder) = build_alert(
+        mtm,
+        "编辑听写快捷键",
+        &Shortcut::DEFAULT.label(),
+        move |shortcut| {
+            if shortcut == occupied {
+                Err("全局快捷键已被占用。".into())
+            } else {
+                Ok(())
+            }
+        },
+    );
     let buttons = alert.buttons();
     let save = buttons.objectAtIndex(0);
     let cancel = buttons.objectAtIndex(1);

@@ -978,7 +978,7 @@ impl LatestResult<'_> {
     }
 }
 
-fn sensitive(failure_stage: Option<&str>) -> bool {
+pub(super) fn sensitive(failure_stage: Option<&str>) -> bool {
     matches!(failure_stage, Some("secureInput" | "sensitive"))
 }
 
@@ -1033,7 +1033,7 @@ fn history_delivery(receipt: &mut super::GuiDictationReceipt) -> Option<WriteRis
     prior_write
 }
 
-fn original_write_risk(gui: &super::GuiDictationReceipt) -> Option<WriteRisk> {
+pub(super) fn original_write_risk(gui: &super::GuiDictationReceipt) -> Option<WriteRisk> {
     let receipt = gui.delivery;
     // A confirmed preview belongs to the failed attempt. Only the retry
     // produced a final text, and that text stayed in the panel.

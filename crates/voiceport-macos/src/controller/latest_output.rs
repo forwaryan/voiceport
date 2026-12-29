@@ -1,7 +1,11 @@
 //! Explicit actions on the existing final result. No transcript is retained here.
-use super::{Controller, Delivery, VisibleTranscript};
+use super::{
+    BlockReason, Controller, Delivery, Phase, TranscriptionState, VisibleTranscript,
+    recent_dictations::{original_write_risk, sensitive},
+};
 use crate::delivery::model::{ApplicationTarget, DeliveryReceipt, DeliveryState, Failure};
 use serde_json::{Value, json};
+use std::time::{Duration, Instant};
 use voiceport_control::{
     Response,
     trace::{CopyKind, Event, Outcome},
@@ -176,6 +180,68 @@ impl Controller {
         {
             self.copied_raw_generation = Some(generation);
             self.trace_copy(generation, CopyKind::Raw, Outcome::Completed);
+        }
+    }
+
+    pub(crate) fn current_copy_notice(&mut self, notice: &'static str) {
+        self.latest_feedback(notice, notice);
+    }
+
+    /// The press must belong to the already settled GUI result. A delayed
+    /// Carbon event cannot copy a result that finished after the key went down.
+    pub(crate) fn copy_current_with(&mut self, pressed: Instant, write: impl FnOnce(&str) -> bool) {
+        if pressed.elapsed() >= Duration::from_millis(250) {
+            return self.current_copy_notice("复制按键已过期，请重新按键。");
+        }
+        if self.state.phase == Phase::Recording {
+            return self.current_copy_notice("正在录音，结束后再复制本轮文字。");
+        }
+        let Some(receipt) = self.gui_dictation_receipt() else {
+            return self.current_copy_notice("没有可复制的本轮听写结果。");
+        };
+        if receipt.transcription == TranscriptionState::Cancelled
+            || receipt.block_reason == Some(BlockReason::Cancelled)
+        {
+            return self.current_copy_notice("本轮已取消，未复制文字。");
+        }
+        if self.busy() {
+            return self.current_copy_notice("本轮尚未结束，暂不能复制。");
+        }
+        if receipt.transcription != TranscriptionState::Completed {
+            return self.current_copy_notice("本轮没有完整终稿，未复制文字。");
+        }
+        let generation = receipt.generation;
+        if !self.state.accepts(generation)
+            || self.state.phase != Phase::Ready
+            || !matches!(self.visible_transcript, Some(VisibleTranscript::Final(g)) if g == generation)
+            || self.transcript.trim().is_empty()
+            || self.gui_result_context.text_issue.is_some()
+            || sensitive(receipt.failure_stage.as_deref())
+        {
+            return self.current_copy_notice("本轮没有可复制的完整终稿。");
+        }
+        let Some(settled) = self.gui_diagnostics.overlay_settled else {
+            return self.current_copy_notice("本轮尚未结算，暂不能复制。");
+        };
+        if pressed < settled {
+            return self.current_copy_notice("按键时本轮尚未结束，请重新按键。");
+        }
+        if settled.elapsed() >= Duration::from_secs(60) {
+            return self.current_copy_notice("本轮复制时限已过，请从结果页复制。");
+        }
+        if !write(&self.transcript) {
+            self.trace_copy(generation, CopyKind::Final, Outcome::Failed);
+            return self.current_copy_notice("复制本轮文字失败，请重试。");
+        }
+        self.copied_final_generation = Some(generation);
+        self.trace_copy(generation, CopyKind::Final, Outcome::Completed);
+        if let Some(risk) = original_write_risk(&receipt) {
+            self.latest_feedback(
+                risk.caption(true),
+                format!("已复制本轮文字。{}。", risk.warning()),
+            );
+        } else {
+            self.current_copy_notice("已复制本轮文字。");
         }
     }
 

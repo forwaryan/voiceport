@@ -32,7 +32,7 @@ impl Delegate {
             || self.ivars().workflow_dialog.get()
     }
 
-    fn may_change_shortcut(&self) -> bool {
+    pub(super) fn may_change_shortcut(&self) -> bool {
         self.ivars()
             .controller
             .borrow()
@@ -107,17 +107,21 @@ impl Delegate {
         if !self.try_lock_settings(&self.ivars().editing_shortcut) {
             return None;
         }
-        // Drop both registration and queue: neither a captured key nor
+        // Drop the dictation registration and queue: neither a captured key nor
         // an event queued before the editor can later start dictation.
         self.ivars().hotkey.borrow_mut().take();
         self.ivars().repaste_hotkey.borrow_mut().take();
         self.ivars().hotkey_rx.borrow_mut().take();
         self.with_controller(|c| c.set_stop_shortcut(None));
         self.refresh();
+        let copy = self.ivars().copy_current.borrow().binding;
         let value = crate::shortcut_recorder::record(
             self.mtm(),
             self.ivars().shortcut_binding.get(),
-            |candidate| {
+            move |candidate| {
+                if copy == Some(candidate) {
+                    return Err("该组合已用于复制本轮文字。".into());
+                }
                 let (tx, _rx) = std::sync::mpsc::channel();
                 let mut probe = crate::hotkey::GlobalHotKey::new(tx);
                 // Save rechecks registration before committing the preference.

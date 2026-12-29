@@ -25,6 +25,7 @@ pub use control::{
     isolated_performance_baseline, isolated_update_regression,
 };
 mod control_probes;
+mod copy_current;
 mod diagnostics;
 mod dictation_correction;
 mod dictation_page;
@@ -206,6 +207,9 @@ struct Ivars {
     source_manager: RefCell<Option<Retained<source_manager::Manager>>>,
     source_probe_panel: RefCell<Option<Retained<source_probes::Panel>>>,
     shortcut: OnceCell<Retained<NSPopUpButton>>,
+    copy_current: RefCell<copy_current::Binding>,
+    copy_current_control: OnceCell<Retained<NSPopUpButton>>,
+    copy_current_feedback: OnceCell<Retained<NSTextField>>,
     shortcut_mode_control: OnceCell<Retained<NSPopUpButton>>,
     settings_input_slots: OnceCell<preferences::InputSlots>,
     shortcut_feedback: OnceCell<Retained<NSTextField>>,
@@ -633,6 +637,10 @@ define_class!(
         fn shortcut_action(&self, _sender: Option<&AnyObject>) {
             self.change_shortcut();
         }
+        #[unsafe(method(selectCopyCurrentShortcut:))]
+        fn copy_current_shortcut_action(&self, _sender: Option<&AnyObject>) {
+            self.change_copy_current_shortcut();
+        }
         #[unsafe(method(selectShortcutMode:))]
         fn shortcut_mode_action(&self, _sender: Option<&AnyObject>) {
             self.change_shortcut_mode();
@@ -698,6 +706,7 @@ define_class!(
             if let Some(hotkey) = self.ivars().repaste_hotkey.borrow().as_ref() {
                 hotkey.active_stroke(crate::shortcut::Shortcut::REPASTE);
             }
+            self.ivars().copy_current.borrow().reconcile();
             self.update_tick();
             self.poll_menu_device();
             if self.ivars().cli_quit_at.get().is_some_and(|at| std::time::Instant::now() >= at) {
@@ -1074,6 +1083,7 @@ impl Delegate {
             self.with_controller(|c| c.message = message);
         }
         self.install_repaste_shortcut();
+        self.restore_copy_current_shortcut(&defaults);
         self.install_timer();
     }
     fn ensure_keyboard_delivery_timer(&self, generation: u64, confirm_single_chunk_early: bool) {
@@ -1156,6 +1166,9 @@ impl Delegate {
     }
 
     fn install_hotkey(&self, shortcut: crate::shortcut::Shortcut) -> Result<(), String> {
+        if self.ivars().copy_current.borrow().binding == Some(shortcut) {
+            return Err("该组合已用于复制本轮文字。".into());
+        }
         if self.ivars().hotkey.borrow().is_some() && shortcut == self.ivars().shortcut_binding.get()
         {
             return Ok(());
@@ -1291,6 +1304,7 @@ impl Delegate {
                 iv.shortcut_mode_control.get().unwrap(),
                 iv.shortcut.get().unwrap(),
                 iv.shortcut_help.get().unwrap(),
+                iv.copy_current_control.get().unwrap(),
                 iv.language.get().unwrap(),
                 iv.automatic.get().unwrap(),
                 iv.accessibility.get().unwrap(),
@@ -1592,6 +1606,7 @@ impl Delegate {
             control.setEnabled(idle && !c.discovering());
         }
         self.refresh_language_preferences(c, idle);
+        self.refresh_copy_current_shortcut(idle);
         if let Some(label) = self.ivars().shortcut_feedback.get() {
             let notice = self.ivars().shortcut_notice.borrow();
             let text = notice.as_deref().unwrap_or(if hotkey_failed {
