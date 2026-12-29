@@ -758,24 +758,22 @@ impl Speech {
                     return;
                 }
                 // Snapshot native values here; no result/request object crosses into UI.
+                let mut final_result = false;
                 if let Some(result) = unsafe { result.as_ref() } {
                     let text = unsafe { result.bestTranscription().formattedString() }.to_string();
                     if !text.is_empty() {
                         events.send(AudioEvent::Partial(text));
                     }
-                    if unsafe { result.isFinal() } {
-                        active.store(false, Ordering::Release);
-                    }
+                    final_result = unsafe { result.isFinal() };
                 }
-                if let Some(error) = unsafe { error.as_ref() }
-                    && active.swap(false, Ordering::AcqRel)
-                {
-                    events.send(AudioEvent::Status(speech_failure(
+                let failure = unsafe { error.as_ref() }.map(|error| {
+                    speech_failure(
                         &error.domain().to_string(),
                         error.code(),
                         &error.localizedDescription().to_string(),
-                    )));
-                }
+                    )
+                });
+                finish_speech_preview(&events, &active, final_result, failure);
             },
         );
         self.task = Some(unsafe {
@@ -787,6 +785,21 @@ impl Speech {
         if let Some(task) = self.task.take() {
             unsafe { task.cancel() };
         }
+    }
+}
+
+// Speech can finish before the microphone stops. Retire only this preview,
+// not the capture or its independent transcription worker.
+fn finish_speech_preview(
+    events: &Events,
+    active: &AtomicBool,
+    final_result: bool,
+    failure: Option<String>,
+) {
+    if (final_result || failure.is_some()) && active.swap(false, Ordering::AcqRel) {
+        events.send(AudioEvent::Status(failure.unwrap_or_else(|| {
+            "本机实时预览已结束，继续录音，停止后完成最终转写。".into()
+        })));
     }
 }
 
@@ -1916,6 +1929,35 @@ mod tests {
             synthetic_buffer(48000., 1, crate::local_audio::MAX_PACKET_FRAMES as u32 + 1);
         assert!(copy_pcm(&large).is_err());
     }
+    #[test]
+    fn status_overlay_speech_terminal_event_is_sent_once_without_stopping_capture() {
+        for failure in [None, Some("设备预览故障".to_owned())] {
+            let (sender, receiver) = std::sync::mpsc::channel();
+            let events = Events {
+                generation: 42,
+                sender,
+                active: AtomicBool::new(true),
+            };
+            let active = AtomicBool::new(true);
+            finish_speech_preview(&events, &active, false, None);
+            assert!(receiver.try_recv().is_err());
+            events.send(AudioEvent::Partial("本轮".into()));
+            finish_speech_preview(&events, &active, true, failure.clone());
+            finish_speech_preview(&events, &active, true, None);
+            assert!(!active.load(Ordering::Acquire));
+            assert!(events.active.load(Ordering::Acquire));
+            assert!(matches!(
+                receiver.try_recv(),
+                Ok((42, AudioEvent::Partial(_)))
+            ));
+            let Ok((42, AudioEvent::Status(status))) = receiver.try_recv() else {
+                panic!("missing status")
+            };
+            assert!(status.contains(failure.as_deref().unwrap_or("预览已结束")));
+            assert!(receiver.try_recv().is_err());
+        }
+    }
+
     #[test]
     fn local_permission_policy_replies_without_querying_system_speech() {
         let (sender, receiver) = std::sync::mpsc::channel();

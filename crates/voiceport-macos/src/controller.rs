@@ -368,6 +368,8 @@ struct GuiDiagnostics {
     overlay_started: Option<Instant>,
     overlay_settled: Option<Instant>,
     overlay_focus_lost: bool,
+    overlay_live_preview: bool,
+    device_preview_ended: bool,
 }
 
 impl GuiDiagnostics {
@@ -1046,6 +1048,31 @@ impl Controller {
             }
         }
         snapshot
+    }
+
+    /// Only a live source in this GUI attempt can offer preview. The empty
+    /// string means that the first partial has not arrived yet.
+    pub(crate) fn overlay_preview(
+        &self,
+        snapshot: crate::status_overlay::Snapshot,
+    ) -> Option<&str> {
+        use crate::status_overlay::TargetHint;
+        if !self.gui_diagnostics.overlay_live_preview
+            || !self.state.accepts(snapshot.generation)
+            || self.state.phase != Phase::Recording
+            || !snapshot.stage.is_some_and(|stage| stage.shows_level())
+            || snapshot.focus_guard
+            || self.capture_suspends_preview()
+            || self.first_run_trial().is_some()
+            || snapshot.hint == Some(TargetHint::Protected)
+            || self.delivery.target_hint(false) == TargetHint::Protected
+        {
+            return None;
+        }
+        Some(match self.visible_transcript {
+            Some(VisibleTranscript::Preview(g)) if g == snapshot.generation => &self.transcript,
+            _ => "",
+        })
     }
 
     pub(crate) fn trace_overlay_hidden(&self, reason: OverlayHideReason) {
@@ -3475,6 +3502,11 @@ impl Controller {
             self.retained_gui_result = None;
             self.raw_transcript = None;
         }
+        self.gui_diagnostics.device_preview_ended = self.capture_preview_status.is_some();
+        self.gui_diagnostics.overlay_live_preview = self.recorded_source.streaming()
+            || (preview
+                && !self.gui_diagnostics.device_preview_ended
+                && self.recorded_source.uses_system_speech());
         self.gui_traces
             .record(generation, TraceEvent::CaptureStarted);
         self.started = Some(Instant::now());
@@ -3920,14 +3952,22 @@ impl Controller {
                         }
                     }
                 }
-                AudioEvent::Partial(text) if self.state.phase == Phase::Recording => {
+                AudioEvent::Partial(text)
+                    if self.state.phase == Phase::Recording
+                        && !self.gui_diagnostics.device_preview_ended =>
+                {
                     self.update_dictation_partial(generation, text);
                 }
                 AudioEvent::Status(text) if self.opening_microphone() => {
                     self.capture_preview_status = Some(text);
                 }
                 AudioEvent::Status(text) if self.state.phase == Phase::Recording => {
-                    self.preview_status = text
+                    // Speech can finish after sending a partial, including while a
+                    // second callback is still in flight. Keep the result and
+                    // delivery history intact but retire this round’s preview.
+                    self.gui_diagnostics.device_preview_ended = true;
+                    self.gui_diagnostics.overlay_live_preview = false;
+                    self.preview_status = text;
                 }
                 AudioEvent::Failed(message)
                     if self.state.phase == Phase::Recording && self.recorded_source.is_local() =>
@@ -5127,10 +5167,7 @@ pub(crate) mod stop_failure_regression {
             }
             if wechat_window {
                 assert_eq!(before.0, if empty_draft { "" } else { "A|B" });
-                let hint = snapshot.hint.unwrap();
-                assert_eq!(hint.text(), "已识别微信窗口，尚未确认具体输入框", "{case}");
-                assert_eq!(hint.compact(), "微信已识别，输入框未确认", "{case}");
-                assert!(hint.pins_top_center());
+                assert_eq!(snapshot.hint, Some(TargetHint::WeChatWindow), "{case}");
             } else {
                 let hint = match case {
                     _ if editor => TargetHint::Field,
@@ -7541,6 +7578,115 @@ pub(crate) mod tests {
             joiner: None,
         })
     }
+    #[test]
+    fn status_overlay_device_failure_retires_preview_until_next_capture() {
+        let mut c = Controller::new();
+        let begin = |c: &mut Controller| {
+            let (generation, _) = c
+                .prepare_start(SessionSource::ChatGpt, "zh".into(), false)
+                .unwrap();
+            c.begin_gui_receipt(generation, false);
+            c.capture_started(generation, true, None, None);
+            generation
+        };
+        let mut protected = Controller::new();
+        begin(&mut protected);
+        // The library test runs off the AppKit thread: prepare_start calls
+        // clear(), which records MainThread. Use an inert, unbound delivery
+        // for this isolated menu protection observation after startup.
+        protected.delivery = Delivery::new();
+        assert_eq!(protected.delivery.failure_stage(), None);
+        assert!(
+            protected
+                .overlay_preview(protected.overlay_snapshot())
+                .is_some()
+        );
+        protected
+            .delivery
+            .block_menu_delivery(crate::delivery::model::Failure::SecureInput);
+        assert_eq!(
+            protected.delivery.target_hint(false),
+            crate::status_overlay::TargetHint::Protected
+        );
+        assert_eq!(
+            protected.overlay_preview(protected.overlay_snapshot()),
+            None
+        );
+        let g = begin(&mut c);
+        let send = c.events_tx.clone();
+        send.send((g, AudioEvent::Partial("本轮".into()))).unwrap();
+        c.poll();
+        assert_eq!(c.overlay_preview(c.overlay_snapshot()), Some("本轮"));
+        assert_eq!(
+            c.overlay_preview(crate::status_overlay::Snapshot {
+                hint: Some(crate::status_overlay::TargetHint::PanelOnly),
+                ..c.overlay_snapshot()
+            }),
+            Some("本轮")
+        );
+        send.send((g, AudioEvent::Status("预览失败".into())))
+            .unwrap();
+        send.send((g, AudioEvent::Partial("迟到".into()))).unwrap();
+        c.poll();
+        assert_eq!(c.preview_status, "预览失败");
+        assert_eq!(c.transcript, "本轮");
+        assert_eq!(c.overlay_preview(c.overlay_snapshot()), None);
+        c.cancel();
+        let next = begin(&mut c);
+        send.send((g, AudioEvent::Status("旧轮".into()))).unwrap();
+        send.send((next, AudioEvent::Partial("新轮".into())))
+            .unwrap();
+        c.poll();
+        assert_eq!(c.overlay_preview(c.overlay_snapshot()), Some("新轮"));
+        send.send((next, AudioEvent::Status("预览已结束".into())))
+            .unwrap();
+        send.send((next, AudioEvent::Partial("迟到".into())))
+            .unwrap();
+        c.poll();
+        assert_eq!(c.state.phase, Phase::Recording);
+        assert_eq!(c.transcript, "新轮");
+        assert_eq!(c.overlay_preview(c.overlay_snapshot()), None);
+        c.cancel();
+        let (generation, _) = c
+            .prepare_start(SessionSource::ChatGpt, "zh".into(), false)
+            .unwrap();
+        c.begin_gui_receipt(generation, false);
+        c.capture_preview_status = Some("启动期间失败".into());
+        c.capture_started(generation, true, None, None);
+        assert_eq!(c.overlay_preview(c.overlay_snapshot()), None);
+    }
+
+    #[test]
+    fn status_overlay_preview_requires_live_source_and_current_partial() {
+        use crate::local_models::ModelKind;
+        for (kind, live) in [(ModelKind::Paraformer, true), (ModelKind::Whisper, false)] {
+            let mut c = Controller::new();
+            let SessionSource::Local(mut model) = local_source() else {
+                unreachable!()
+            };
+            model.kind = kind;
+            let (generation, _) = c
+                .prepare_start(SessionSource::Local(model), "zh".into(), false)
+                .unwrap();
+            c.begin_gui_receipt(generation, false);
+            c.capture_started(generation, false, None, None);
+            let snapshot = c.overlay_snapshot();
+            assert_eq!(c.overlay_preview(snapshot), live.then_some(""));
+            c.transcript = "previous".into();
+            c.visible_transcript = Some(VisibleTranscript::Preview(generation - 1));
+            assert_eq!(c.overlay_preview(snapshot), live.then_some(""));
+            c.update_dictation_partial(generation, "current".into());
+            assert_eq!(c.overlay_preview(snapshot), live.then_some("current"));
+            c.visible_transcript = Some(VisibleTranscript::Final(generation));
+            assert_eq!(c.overlay_preview(snapshot), live.then_some(""));
+            c.gui_diagnostics.overlay_focus_lost = true;
+            assert_eq!(c.overlay_preview(c.overlay_snapshot()), None);
+            c.gui_diagnostics.overlay_focus_lost = false;
+            c.cancel();
+            assert_eq!(c.overlay_preview(snapshot), None);
+        }
+    }
+
     #[test]
     fn recording_status_distinguishes_whisper_tiny_from_streaming_and_other_offline_models() {
         use crate::local_models::ModelKind;

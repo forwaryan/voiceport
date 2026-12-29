@@ -1,4 +1,4 @@
-//! Non-interactive AppKit HUD; no text, app name or device metadata crosses into it.
+//! Non-activating AppKit HUD for the original dictation target.
 use crate::{
     controller::Controller,
     delivery::OverlayFocus,
@@ -17,11 +17,11 @@ pub(super) mod fixture;
 use std::time::{Duration, Instant};
 use voiceport_control::trace::OverlayHideReason;
 
-const WIDTH: f64 = 180.;
+const WIDTH: f64 = 334.;
+const MIN_WIDTH: f64 = 180.;
 const HEIGHT: f64 = 36.;
+const EXPANDED_HEIGHT: f64 = HEIGHT + 44.;
 const MARGIN: f64 = 14.;
-const HINT_WIDTH: f64 = 334.;
-const HINT_HEIGHT: f64 = 59.;
 const SLIM_HEIGHT: f64 = 24.;
 const MARK_TIME: Duration = Duration::from_secs(2);
 const GEOMETRY_INTERVAL: Duration = Duration::from_millis(300);
@@ -51,16 +51,46 @@ pub(super) struct Overlay {
     panel: Option<Panel>,
     marker: Option<Retained<PassivePanel>>,
     marked_at: Option<Instant>,
-    edge: EdgeWarning,
     notice_pointer: Option<NSPoint>,
     presented: bool,
+    expanded: bool,
+    edge: EdgeWarning,
 }
 
 impl Overlay {
+    pub(super) fn preview_offer(&self, c: &Controller) -> Option<(u64, bool)> {
+        let snapshot = c.overlay_snapshot();
+        self.offer(snapshot, enabled() && c.overlay_preview(snapshot).is_some())
+    }
+
+    fn offer(&self, snapshot: Snapshot, supported: bool) -> Option<(u64, bool)> {
+        if !supported
+            || !self.presented
+            || self.generation != Some(snapshot.generation)
+            || !snapshot.stage.is_some_and(Stage::shows_level)
+            || snapshot.focus_guard
+        {
+            return None;
+        }
+        Some((snapshot.generation, self.expanded))
+    }
+
+    pub(super) fn toggle_preview(&mut self, c: &Controller, generation: u64) {
+        self.toggle_offer(self.preview_offer(c), generation);
+    }
+
+    fn toggle_offer(&mut self, offer: Option<(u64, bool)>, generation: u64) {
+        if offer.is_some_and(|(current, _)| current == generation) {
+            self.expanded = !self.expanded;
+        }
+    }
+
     pub(super) fn refresh(&mut self, mtm: MainThreadMarker, c: &Controller, enabled: bool) {
+        let snapshot = c.overlay_snapshot();
         if let Some(reason) = self.update_with_motion(
             mtm,
-            c.overlay_snapshot(),
+            snapshot,
+            c.overlay_preview(snapshot),
             enabled,
             || c.capture_level(),
             || NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion(),
@@ -73,6 +103,7 @@ impl Overlay {
         &mut self,
         mtm: MainThreadMarker,
         snapshot: Snapshot,
+        preview: Option<&str>,
         enabled: bool,
         capture_level: impl FnOnce() -> Option<u8>,
         reduce_motion: impl FnOnce() -> bool,
@@ -102,14 +133,15 @@ impl Overlay {
         if snapshot.stage != Some(stage) {
             return None;
         }
+        self.expanded &= stage.shows_level() && preview.is_some();
         if snapshot.hint == Some(TargetHint::NoTarget) {
             // A rejected press has no input identity. Choose a display once,
             // without requiring or adopting a replacement foreground app.
             let pointer = *self
                 .notice_pointer
                 .get_or_insert_with(NSEvent::mouseLocation);
-            let frame = panel_frame(&screens(mtm), Bounds::default(), pointer, snapshot.hint);
-            return self.present(mtm, frame, snapshot, None);
+            let frame = panel_frame(&screens(mtm), Bounds::default(), pointer, false);
+            return self.present(mtm, frame, snapshot, None, None, None);
         }
         if self.anchor.is_none() {
             let Some(pid) = snapshot.origin_pid else {
@@ -138,10 +170,6 @@ impl Overlay {
             return self.hide_for(OverlayHideReason::FocusGuard);
         }
         let anchor = self.anchor.as_ref().unwrap();
-        let mut hint = snapshot.hint;
-        if hint == Some(TargetHint::Field) && !anchor.matched {
-            hint = Some(TargetHint::Unconfirmed);
-        }
         let screens = screens(mtm);
         let marker = (marking && anchor.matched)
             .then(|| marker_frame(&screens, anchor.bounds.caret, anchor.bounds.field))
@@ -168,14 +196,18 @@ impl Overlay {
             &screens,
             bounds,
             anchor.mouse_at_start,
-            stage,
-            hint,
+            snapshot,
+            self.expanded,
             Instant::now(),
         );
-        let level = (frame.is_some() && stage.shows_level() && !reduce_motion())
-            .then(capture_level)
-            .flatten();
-        self.present(mtm, frame, Snapshot { hint, ..snapshot }, level)
+        self.expanded &= frame.is_some_and(|frame| frame.size.height == EXPANDED_HEIGHT);
+        let name = anchor
+            .application
+            .localizedName()
+            .filter(|name| name.length() > 0);
+        let level = visible_level(frame, stage, capture_level, reduce_motion);
+        let preview = preview.filter(|_| self.expanded);
+        self.present(mtm, frame, snapshot, level, name.as_deref(), preview)
     }
 
     fn present(
@@ -184,6 +216,8 @@ impl Overlay {
         frame: Option<NSRect>,
         snapshot: Snapshot,
         level: Option<u8>,
+        name: Option<&NSString>,
+        preview: Option<&str>,
     ) -> Option<OverlayHideReason> {
         let Some(frame) = frame else {
             if let Some(panel) = &self.panel {
@@ -200,7 +234,7 @@ impl Overlay {
         }
         self.panel
             .get_or_insert_with(|| Panel::new(mtm, size))
-            .show(frame, snapshot, level);
+            .show(frame, snapshot, level, name, preview);
         self.presented = true;
         None
     }
@@ -213,6 +247,7 @@ impl Overlay {
 
     fn hide(&mut self) {
         self.presented = false;
+        self.expanded = false;
         self.edge.end();
         self.anchor = None;
         if let Some(marker) = &self.marker
@@ -238,6 +273,17 @@ impl Overlay {
         self.generation = Some(snapshot.generation);
         self.presented = true;
     }
+}
+
+fn visible_level(
+    frame: Option<NSRect>,
+    stage: Stage,
+    capture_level: impl FnOnce() -> Option<u8>,
+    reduce_motion: impl FnOnce() -> bool,
+) -> Option<u8> {
+    (frame.is_some() && stage.shows_level() && !reduce_motion())
+        .then(capture_level)
+        .flatten()
 }
 
 #[derive(Clone, Copy)]
@@ -468,61 +514,66 @@ fn marker_frame(
         .find(|frame| screens.iter().any(|s| overlap(*frame, s.visible) == 100.))
 }
 
-#[cfg(test)]
-fn place(screens: &[Screen], bounds: Bounds, pointer: NSPoint) -> Option<NSRect> {
-    place_sized(screens, bounds, pointer, NSSize::new(WIDTH, HEIGHT))
-}
-
 fn panel_frame(
     screens: &[Screen],
     bounds: Bounds,
     pointer: NSPoint,
-    hint: Option<TargetHint>,
+    expanded: bool,
 ) -> Option<NSRect> {
-    if hint.is_some_and(TargetHint::pins_top_center) {
-        let screen = target_screen(screens, bounds, pointer)?;
-        return [
-            (HINT_WIDTH, HINT_HEIGHT),
-            (HINT_WIDTH, HEIGHT),
-            (HINT_WIDTH, SLIM_HEIGHT),
-            (WIDTH, HINT_HEIGHT),
-        ]
-        .into_iter()
-        .find_map(|(width, height)| top_center(screen.visible, NSSize::new(width, height)));
+    let visible = target_screen(screens, bounds, pointer)?.visible;
+    let avoid = [bounds.field, bounds.caret, bounds.marker].map(|area| area.map(padded));
+    let safe = |frame: &NSRect| {
+        avoid
+            .into_iter()
+            .flatten()
+            .all(|area| overlap(*frame, area) == 0.)
+    };
+    // Prefer a centered row even if the optional transcript would collide.
+    // Only move off-center when both row heights would cover the input.
+    for height in [EXPANDED_HEIGHT, HEIGHT, SLIM_HEIGHT] {
+        if height == EXPANDED_HEIGHT && !expanded {
+            continue;
+        }
+        if let Some(frame) = centered(visible, height).filter(safe) {
+            return Some(frame);
+        }
     }
-    if hint.is_none() {
-        return place_sized(screens, bounds, pointer, NSSize::new(WIDTH, HEIGHT));
+    for height in [HEIGHT, SLIM_HEIGHT] {
+        let Some(mut frame) = centered(visible, height) else {
+            continue;
+        };
+        let margin = top(visible) - top(frame);
+        let x = frame.origin.x;
+        for y in [frame.origin.y, visible.origin.y + margin] {
+            for left in [
+                x,
+                right(visible) - frame.size.width - margin,
+                visible.origin.x + margin,
+            ] {
+                frame.origin = NSPoint::new(left, y);
+                if safe(&frame) {
+                    return Some(frame);
+                }
+            }
+        }
     }
-    // Try a shorter row above a tall field, then a two-line side panel.
-    [
-        (HINT_WIDTH, HINT_HEIGHT),
-        (HINT_WIDTH, HEIGHT),
-        (HINT_WIDTH, SLIM_HEIGHT),
-        (WIDTH, HINT_HEIGHT),
-    ]
-    .into_iter()
-    .find_map(|(width, height)| place_sized(screens, bounds, pointer, NSSize::new(width, height)))
+    None
 }
 
-fn top_center(s: NSRect, size: NSSize) -> Option<NSRect> {
-    let margin = if size.height == SLIM_HEIGHT {
-        4.
-    } else {
-        MARGIN
-    };
-    if s.size.width < size.width + 2. * margin || s.size.height < size.height + 2. * margin {
+fn centered(visible: NSRect, height: f64) -> Option<NSRect> {
+    let margin = if height == SLIM_HEIGHT { 4. } else { MARGIN };
+    let width = (visible.size.width - 2. * margin).min(WIDTH);
+    if width < MIN_WIDTH || visible.size.height < height + 2. * margin {
         return None;
     }
     Some(rect(
-        s.origin.x + (s.size.width - size.width) / 2.,
-        top(s) - size.height - margin,
-        size.width,
-        size.height,
+        visible.origin.x + (visible.size.width - width) / 2.,
+        top(visible) - height - margin,
+        width,
+        height,
     ))
 }
 
-// At most one continuous edge warning per generation. The ordinary layouts
-// always take priority, including after a geometry change or expiry.
 #[derive(Default)]
 enum EdgeWarning {
     #[default]
@@ -543,23 +594,25 @@ impl EdgeWarning {
         screens: &[Screen],
         bounds: Bounds,
         pointer: NSPoint,
-        stage: Stage,
-        hint: Option<TargetHint>,
+        snapshot: Snapshot,
+        expanded: bool,
         now: Instant,
     ) -> Option<NSRect> {
-        let normal = panel_frame(screens, bounds, pointer, hint);
+        let normal = panel_frame(screens, bounds, pointer, expanded);
         if normal.is_some()
             || bounds.field.is_none()
-            || hint != Some(TargetHint::Unavailable)
+            || snapshot.hint != Some(TargetHint::Unavailable)
             || !matches!(
-                stage,
-                Stage::Preparing
-                    | Stage::Capture(
-                        CaptureStage::Opening
-                            | CaptureStage::Starting
-                            | CaptureStage::FirstFrame
-                            | CaptureStage::Recording
-                    )
+                snapshot.stage,
+                Some(
+                    Stage::Preparing
+                        | Stage::Capture(
+                            CaptureStage::Opening
+                                | CaptureStage::Starting
+                                | CaptureStage::FirstFrame
+                                | CaptureStage::Recording
+                        )
+                )
             )
         {
             self.end();
@@ -573,16 +626,26 @@ impl EdgeWarning {
             }
             _ => {}
         }
-        // Select the same screen before relaxing only the field exclusion.
-        let edge = target_screen(screens, bounds, pointer).and_then(|screen| {
-            place_on_screen(
-                screen.visible,
-                Bounds {
-                    field: None,
-                    ..bounds
-                },
-                NSSize::new(HINT_WIDTH, SLIM_HEIGHT),
-            )
+        // Relax only the field exclusion. The original display, caret and
+        // marker stay authoritative, including when the pointer has moved.
+        let screen = target_screen(screens, bounds, pointer)?;
+        let edge = centered(screen.visible, SLIM_HEIGHT).and_then(|mut frame| {
+            let x = frame.origin.x;
+            for left in [
+                x,
+                right(screen.visible) - frame.size.width - 4.,
+                screen.visible.origin.x + 4.,
+            ] {
+                frame.origin.x = left;
+                if [bounds.caret, bounds.marker]
+                    .into_iter()
+                    .flatten()
+                    .all(|area| overlap(frame, padded(area)) == 0.)
+                {
+                    return Some(frame);
+                }
+            }
+            None
         });
         if edge.is_none() {
             self.end();
@@ -600,16 +663,6 @@ fn padded(r: NSRect) -> NSRect {
         r.size.width.max(1.) + 16.,
         r.size.height + 16.,
     )
-}
-
-fn place_sized(
-    screens: &[Screen],
-    bounds: Bounds,
-    pointer: NSPoint,
-    size: NSSize,
-) -> Option<NSRect> {
-    let screen = target_screen(screens, bounds, pointer)?;
-    place_on_screen(screen.visible, bounds, size)
 }
 
 fn target_screen(screens: &[Screen], bounds: Bounds, pointer: NSPoint) -> Option<&Screen> {
@@ -640,39 +693,6 @@ fn target_screen(screens: &[Screen], bounds: Bounds, pointer: NSPoint) -> Option
         .or_else(|| screens.first())
 }
 
-fn place_on_screen(s: NSRect, bounds: Bounds, size: NSSize) -> Option<NSRect> {
-    let margin = if size.height == SLIM_HEIGHT {
-        4.
-    } else {
-        MARGIN
-    };
-    if s.size.width < size.width + 2. * margin || s.size.height < size.height + 2. * margin {
-        return None;
-    }
-    let left = s.origin.x + margin;
-    let right = right(s) - size.width - margin;
-    let center = s.origin.x + (s.size.width - size.width) / 2.;
-    let upper = top(s) - size.height - margin;
-    let lower = s.origin.y + margin;
-    let avoid = [bounds.field, bounds.caret, bounds.marker].map(|area| area.map(padded));
-    [
-        (center, upper),
-        (right, upper),
-        (left, upper),
-        (center, lower),
-        (right, lower),
-        (left, lower),
-    ]
-    .into_iter()
-    .map(|(x, y)| rect(x, y, size.width, size.height))
-    .find(|candidate| {
-        avoid
-            .iter()
-            .flatten()
-            .all(|&area| overlap(*candidate, area) == 0.)
-    })
-}
-
 define_class!(
     #[unsafe(super = NSPanel)]
     #[thread_kind = MainThreadOnly]
@@ -689,7 +709,8 @@ define_class!(
 
 struct Panel {
     window: Retained<PassivePanel>,
-    hint: Option<Retained<NSTextField>>,
+    target: Retained<NSTextField>,
+    preview: Option<Retained<NSTextField>>,
     label: Retained<NSTextField>,
     icon: Retained<NSImageView>,
     bars: [Retained<NSBox>; 4],
@@ -741,12 +762,7 @@ impl Panel {
     fn new(mtm: MainThreadMarker, size: NSSize) -> Self {
         let frame = NSRect::new(NSPoint::ZERO, size);
         let window = passive_window(mtm, frame);
-        let compact = size.width == HINT_WIDTH && size.height <= HEIGHT;
-        let offset = if compact {
-            (size.height - HEIGHT) / 2.
-        } else {
-            size.height - HEIGHT
-        };
+        let offset = size.height - (HEIGHT + size.height.min(HEIGHT)) / 2.;
         let radius = 12.;
         let content = super::material::backdrop(mtm, frame, NSVisualEffectMaterial::HUDWindow);
         content.setState(NSVisualEffectState::Active);
@@ -767,31 +783,33 @@ impl Panel {
         card.setFillColor(&super::material::floating_fill());
         card.setAccessibilityElement(false);
         content.addSubview(&card);
-        let hint = (size.width == HINT_WIDTH || size.height == HINT_HEIGHT).then(|| {
-            let hint = NSTextField::labelWithString(ns_string!(""), mtm);
-            hint.setFrame(if compact {
-                rect(145., 9. + offset, size.width - 185., 18.)
-            } else {
-                rect(12., 7., size.width - 24., 18.)
-            });
-            hint.setFont(Some(&NSFont::systemFontOfSize(12.)));
-            hint.setAccessibilityElement(true);
-            hint.setAccessibilityRole(Some(unsafe { NSAccessibilityStaticTextRole }));
-            content.addSubview(&hint);
-            hint
+        let target = NSTextField::labelWithString(ns_string!(""), mtm);
+        target.setFont(Some(&NSFont::systemFontOfSize(12.)));
+        target.setTextColor(Some(&NSColor::secondaryLabelColor()));
+        target.setMaximumNumberOfLines(1);
+        target.setUsesSingleLineMode(true);
+        target.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
+        target.setAccessibilityElement(true);
+        content.addSubview(&target);
+        let preview = (size.height == EXPANDED_HEIGHT).then(|| {
+            window.setSharingType(NSWindowSharingType::None);
+            let field = NSTextField::labelWithString(ns_string!(""), mtm);
+            field.setFrame(rect(12., 6., size.width - 24., 36.));
+            field.setFont(Some(&NSFont::systemFontOfSize(13.)));
+            field.setUsesSingleLineMode(false);
+            field.setMaximumNumberOfLines(2);
+            field.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
+            field.setAccessibilityElement(true);
+            content.addSubview(&field);
+            field
         });
         let icon =
             NSImageView::initWithFrame(NSImageView::alloc(mtm), rect(13., 10. + offset, 16., 16.));
         icon.setAccessibilityElement(false);
         content.addSubview(&icon);
         let label = NSTextField::labelWithString(ns_string!(""), mtm);
-        label.setFrame(rect(
-            37.,
-            9. + offset,
-            if compact { 106. } else { size.width - 75. },
-            18.,
-        ));
-        label.setFont(Some(&NSFont::systemFontOfSize(13.)));
+        label.setMaximumNumberOfLines(1);
+        label.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
         label.setAccessibilityElement(true);
         content.addSubview(&label);
         let bars = std::array::from_fn(|i| {
@@ -816,7 +834,8 @@ impl Panel {
         window.setContentView(Some(&content));
         Self {
             window,
-            hint,
+            target,
+            preview,
             label,
             icon,
             bars,
@@ -829,31 +848,15 @@ impl Panel {
         frame: NSRect,
         stage: Stage,
         level: Option<u8>,
-        hint: Option<TargetHint>,
+        name: Option<&NSString>,
         wait: Option<Wait>,
     ) {
-        if let (Some(label), Some(hint)) = (&self.hint, hint) {
-            let text = NSString::from_str(
-                if frame.size.height <= HEIGHT || frame.size.width == WIDTH {
-                    hint.compact()
-                } else {
-                    hint.text()
-                },
-            );
-            if *label.stringValue() != *text {
-                label.setStringValue(&text);
-                label.setAccessibilityLabel(Some(&text));
-                let warning = !matches!(
-                    hint,
-                    TargetHint::Field | TargetHint::Located | TargetHint::PanelOnly
-                );
-                let font = if warning {
-                    NSFont::boldSystemFontOfSize(12.)
-                } else {
-                    NSFont::systemFontOfSize(12.)
-                };
-                label.setFont(Some(&font));
-            }
+        let name = name
+            .filter(|value| value.length() > 0)
+            .unwrap_or(ns_string!("目标未确认"));
+        if *self.target.stringValue() != *name {
+            self.target.setStringValue(name);
+            self.target.setAccessibilityLabel(Some(name));
         }
         if self
             .last
@@ -891,31 +894,30 @@ impl Panel {
             };
             let elapsed = wait.map(Wait::text);
             let text = NSString::from_str(elapsed.as_deref().unwrap_or(text));
-            let small = wait.is_some()
-                || (stage == Stage::Capture(CaptureStage::FirstFrame)
-                    && (frame.size.width == WIDTH || frame.size.height <= HEIGHT));
-            if !stage.shows_level() && frame.size.width == WIDTH {
-                self.label.setFrame(rect(
-                    37.,
-                    9. + (frame.size.height - HEIGHT) / 2.,
-                    WIDTH - 47.,
-                    18.,
-                ));
-            } else if frame.size.width == WIDTH {
-                self.label.setFrame(rect(
-                    37.,
-                    9. + (frame.size.height - HEIGHT) / 2.,
-                    WIDTH - 75.,
-                    18.,
-                ));
-            }
-            self.label.setFont(Some(&NSFont::systemFontOfSize(if small {
-                11.
-            } else {
-                13.
-            })));
+            let width = frame.size.width;
+            let y = frame.size.height - frame.size.height.min(HEIGHT) / 2. - 9.;
+            let end = width - if stage.shows_level() { 42. } else { 12. };
+            self.label.setFont(Some(&NSFont::systemFontOfSize(
+                if width < 250. || wait.is_some() {
+                    11.
+                } else {
+                    13.
+                },
+            )));
             self.label.setStringValue(&text);
             self.label.setAccessibilityLabel(Some(&text));
+            let limit = end - 37. - 40.;
+            if self.label.fittingSize().width > limit
+                && let Some(wait) = wait
+            {
+                // Drop only the elapsed time; preparation and readback are
+                // distinct from active delivery. AX keeps the complete label.
+                self.label.setStringValue(&NSString::from_str(wait.reason));
+            }
+            let label_width = (self.label.fittingSize().width.ceil() + 4.).min(limit);
+            self.label.setFrame(rect(37., y, label_width, 18.));
+            self.target
+                .setFrame(rect(37. + label_width, y, end - 37. - label_width, 18.));
             let icon = NSImage::imageWithSystemSymbolName_accessibilityDescription(
                 &NSString::from_str(icon),
                 None,
@@ -936,6 +938,7 @@ impl Panel {
             };
             self.icon.setContentTintColor(Some(&tint));
         }
+        let level = level.filter(|_| stage.shows_level());
         if self.last != Some((stage, level, wait)) {
             for (i, bar) in self.bars.iter().enumerate() {
                 bar.setHidden(level.is_none_or(|level| i >= level as usize));
@@ -944,9 +947,30 @@ impl Panel {
         }
     }
 
-    fn show(&mut self, frame: NSRect, snapshot: Snapshot, level: Option<u8>) {
+    fn show(
+        &mut self,
+        frame: NSRect,
+        snapshot: Snapshot,
+        level: Option<u8>,
+        name: Option<&NSString>,
+        preview: Option<&str>,
+    ) {
         if let Some(stage) = snapshot.stage {
-            self.configure(frame, stage, level, snapshot.hint, snapshot.wait);
+            let guidance = snapshot.hint.and_then(TargetHint::guidance).map(|hint| {
+                if let Some(name) = name {
+                    NSString::from_str(&format!("{hint} · {name}"))
+                } else {
+                    NSString::from_str(&format!("{hint} · 目标未确认"))
+                }
+            });
+            self.configure(
+                frame,
+                stage,
+                level,
+                guidance.as_deref().or(name),
+                snapshot.wait,
+            );
+            self.set_preview(preview.filter(|_| stage.shows_level()));
         }
         if self.window.frame() != frame {
             self.window.setFrame_display_animate(frame, true, false);
@@ -956,9 +980,42 @@ impl Panel {
         }
     }
 
+    fn set_preview(&self, text: Option<&str>) {
+        if let Some(field) = &self.preview {
+            let text = text.map(preview_excerpt).unwrap_or_default();
+            let value = NSString::from_str(&text);
+            if *field.stringValue() != *value {
+                field.setStringValue(&value);
+                field.setAccessibilityLabel(Some(&value));
+            }
+        }
+    }
+
     fn hide(&self) {
+        self.set_preview(None);
         if self.window.isVisible() {
             self.window.orderOut(None);
         }
     }
+}
+
+// Bound the accessibility value as well as the visible text.
+fn preview_excerpt(text: &str) -> String {
+    use unicode_segmentation::UnicodeSegmentation;
+    let mut clusters = text.trim().graphemes(true);
+    let mut tail: Vec<_> = clusters.by_ref().rev().take(80).collect();
+    tail.reverse();
+    let mut result = if clusters.next().is_some() {
+        String::from("…")
+    } else {
+        String::new()
+    };
+    for cluster in tail {
+        if cluster.chars().any(char::is_control) {
+            result.push(' ');
+        } else {
+            result.push_str(cluster);
+        }
+    }
+    result
 }

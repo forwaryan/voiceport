@@ -232,6 +232,25 @@ fn reason_text(reason: Reason) -> &'static str {
     }
 }
 
+fn target_recovery(receipt: &GuiDictationReceipt) -> Option<&'static str> {
+    match receipt.failure_stage.as_deref()? {
+        "focus" | "application" => Some("未能确认原输入位置，请先检查原输入框再决定是否粘贴。"),
+        "writable" | "disabled" | "role" => Some("原控件无法写入，请选择可编辑的输入框。"),
+        "sensitive" | "secureInput" => Some("安全输入受保护，请在听写结果中查看文字。"),
+        "accessibility" => Some("请在系统设置中检查辅助功能权限。"),
+        _ => None,
+    }
+}
+
+fn writeback_guidance(receipt: &GuiDictationReceipt, progress: Option<DeliveryProgress>) -> String {
+    let counts = crate::writeback::writeback_counts(receipt.delivery, progress);
+    let advice = (!needs_inspection(receipt))
+        .then(|| target_recovery(receipt))
+        .flatten()
+        .unwrap_or("请先检查原输入框，再按需补写。");
+    format!("{counts}\n{advice}")
+}
+
 fn next_step(receipt: Option<&GuiDictationReceipt>) -> &'static str {
     let Some(receipt) = receipt else {
         return "用快捷键或本页按钮开始听写。";
@@ -259,11 +278,7 @@ fn next_step(receipt: Option<&GuiDictationReceipt>) -> &'static str {
     if receipt.transcription == TranscriptionState::Completed
         && receipt.delivery.state == DeliveryState::NotSent
     {
-        return if receipt.failure_stage.as_deref() == Some("focus") {
-            "原输入焦点不可用或已改变。完整文字可手动复制。"
-        } else {
-            "完整文字可手动复制。"
-        };
+        return target_recovery(receipt).unwrap_or("完整文字可手动复制。");
     }
     ""
 }
@@ -906,11 +921,9 @@ impl Page {
         };
         match recovery {
             _ if let Some(shown) = s.attempt.filter(|_| recovering_writeback) => {
-                let counts =
-                    crate::writeback::writeback_counts(shown.receipt.delivery, shown.progress);
                 set_label(
                     &self.guidance,
-                    &format!("{counts}\n请先检查原输入框，再按需补写。"),
+                    &writeback_guidance(shown.receipt, shown.progress),
                 );
             }
             _ if s.activity.playback_failed && self.playback.isEnabled() => {
@@ -1475,4 +1488,45 @@ impl Page {
         set_label(&self.feedback, feedback);
         origin.final_text.then_some((origin.generation, text))
     }
+}
+
+#[test]
+fn status_overlay_unlocated_result_keeps_receipt_and_inspection_guidance() {
+    let mut receipt = GuiDictationReceipt {
+        session: 1,
+        generation: 1,
+        automatic: true,
+        transcription: TranscriptionState::Completed,
+        delivery: Default::default(),
+        method: None,
+        failure_stage: Some("focus".into()),
+        block_reason: None,
+    };
+    assert!(next_step(Some(&receipt)).contains("未能确认原输入位置"));
+    assert_eq!(delivery_text(&receipt), "未写入");
+    receipt.delivery.stopped = true;
+    assert!(!needs_inspection(&receipt));
+    let progress = DeliveryProgress {
+        expected_utf16: Some(108),
+        submitted_utf16: 0,
+        confirmed_utf16: Some(0),
+        ..Default::default()
+    };
+    let guidance = writeback_guidance(&receipt, Some(progress));
+    assert!(guidance.contains("已确认 0 · 已提交但无法确认 0 · 尚未提交 108（UTF-16 单元）"));
+    assert!(guidance.contains("未能确认原输入位置"));
+    assert!(guidance.contains("先检查原输入框"));
+    receipt.delivery.state = DeliveryState::Submitted;
+    receipt.delivery.submitted_operations = 1;
+    assert!(next_step(Some(&receipt)).contains("先检查原输入框"));
+    assert_eq!(delivery_text(&receipt), "无法确认是否完整写入");
+    receipt.delivery.state = DeliveryState::Uncertain;
+    assert_eq!(delivery_text(&receipt), "无法确认是否完整写入");
+    for stage in ["focus", "writable", "accessibility"] {
+        receipt.failure_stage = Some(stage.into());
+        let guidance = writeback_guidance(&receipt, None);
+        assert!(guidance.starts_with("已确认 "));
+        assert!(guidance.contains("（UTF-16 单元）\n请先检查原输入框"));
+    }
+    assert!(needs_inspection(&receipt));
 }
