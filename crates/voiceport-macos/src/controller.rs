@@ -2183,7 +2183,7 @@ impl Controller {
                         self.workflows
                             .rules
                             .iter()
-                            .any(|rule| rule.bundle_id.as_deref() == Some(id))
+                            .any(|rule| !rule.paused && rule.bundle_id.as_deref() == Some(id))
                     });
                 (frontmost, frontmost.filter(|_| matched || scoped))
             }

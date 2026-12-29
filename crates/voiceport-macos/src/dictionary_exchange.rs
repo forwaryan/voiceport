@@ -24,6 +24,7 @@ use voiceport_control::DictionaryImportMode;
 const HEADER: &str = "input,output";
 const SCOPED_HEADER: &str = "input,output,bundle_id";
 const PHRASE_HEADER: &str = "input,output,bundle_id,match";
+const STATUS_HEADER: &str = "input,output,bundle_id,match,status";
 const MAX_BYTES: usize = 1024 * 1024;
 const FILE_ERROR: &str = "请选择可读取的 UTF-8 CSV 或 TXT 普通文件。";
 const SAVE_ERROR: &str = "无法导出词典。请选择一个新的 .csv 文件名。";
@@ -226,7 +227,7 @@ fn without_bom(text: &str) -> &str {
 pub(crate) fn is_csv_editor(text: &str) -> bool {
     matches!(
         without_bom(text).lines().next(),
-        Some(HEADER | SCOPED_HEADER | PHRASE_HEADER)
+        Some(HEADER | SCOPED_HEADER | PHRASE_HEADER | STATUS_HEADER)
     )
 }
 
@@ -253,7 +254,9 @@ pub(crate) fn format_editor(rules: &[Rule]) -> String {
 pub(crate) fn format_csv(rules: &[Rule]) -> String {
     let scoped = rules.iter().any(|rule| rule.bundle_id.is_some());
     let phrases = rules.iter().any(|rule| rule.whole_phrase);
-    let (header, columns) = if phrases {
+    let (header, columns) = if rules.iter().any(|rule| rule.paused) {
+        (STATUS_HEADER, 5)
+    } else if phrases {
         (PHRASE_HEADER, 4)
     } else if scoped {
         (SCOPED_HEADER, 3)
@@ -271,6 +274,7 @@ pub(crate) fn format_csv(rules: &[Rule]) -> String {
             } else {
                 "word"
             },
+            if rule.paused { "paused" } else { "enabled" },
         ];
         for (index, field) in fields.iter().take(columns).enumerate() {
             if index > 0 {
@@ -326,11 +330,12 @@ fn parse_csv(text: &str) -> Result<Vec<Rule>, String> {
         return Err("词典 CSV 最多可读取 1 MiB。".into());
     }
     let mut chars = without_bom(text).chars().peekable();
-    let header = csv_record(&mut chars, 4).unwrap_or_default();
+    let header = csv_record(&mut chars, 5).unwrap_or_default();
     let columns = match header.join(",").as_str() {
         HEADER if header.len() == 2 => 2,
         SCOPED_HEADER if header.len() == 3 => 3,
         PHRASE_HEADER if header.len() == 4 => 4,
+        STATUS_HEADER if header.len() == 5 => 5,
         _ => {
             return Err(format!(
                 "词典 CSV 的标题应为 {HEADER}、{SCOPED_HEADER} 或 {PHRASE_HEADER}。"
@@ -364,11 +369,22 @@ fn parse_csv(text: &str) -> Result<Vec<Rule>, String> {
                 ));
             }
         };
+        let paused = match fields.next().as_deref() {
+            None | Some("enabled") => false,
+            Some("paused") => true,
+            _ => {
+                return Err(format!(
+                    "CSV 第 {} 条规则的 status 须为 enabled 或 paused。",
+                    rules.len() + 1
+                ));
+            }
+        };
         rules.push(Rule {
             input,
             output,
             bundle_id,
             whole_phrase,
+            paused,
         });
     }
     Dictionary::compile(&rules)?;

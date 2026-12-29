@@ -125,8 +125,18 @@ impl OutputPipeline {
         original: &'a str,
         processed: Option<&'a str>,
     ) -> OutputStages<'a> {
+        self.process_matches(original, processed, |_| {})
+    }
+
+    pub(crate) fn process_matches<'a>(
+        &self,
+        original: &'a str,
+        processed: Option<&'a str>,
+        mut matched: impl FnMut(usize),
+    ) -> OutputStages<'a> {
         let body = self.without_stop_phrase(original);
-        if let Some(snippet) = self.dictionary.expand(body) {
+        if let Some((index, snippet)) = self.dictionary.expand_match(body) {
+            matched(index);
             return OutputStages {
                 original,
                 after_dictionary: Cow::Owned(snippet.to_owned()),
@@ -135,13 +145,18 @@ impl OutputPipeline {
             };
         }
         // Cloud output may be shortened or rephrased. Only the ASR body can trigger a snippet.
-        let mut stages = self.process(processed.unwrap_or(body));
+        let mut stages = self.process_words(processed.unwrap_or(body), matched);
         stages.original = original;
         stages
     }
 
+    #[cfg(test)]
     pub(crate) fn process<'a>(&self, original: &'a str) -> OutputStages<'a> {
-        let after_dictionary = self.dictionary.apply(original);
+        self.process_words(original, |_| {})
+    }
+
+    fn process_words<'a>(&self, original: &'a str, matched: impl FnMut(usize)) -> OutputStages<'a> {
+        let after_dictionary = self.dictionary.apply_matches(original, matched);
         let trimmed = if self.rules.trim_edges {
             after_dictionary.trim()
         } else {

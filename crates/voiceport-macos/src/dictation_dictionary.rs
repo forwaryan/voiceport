@@ -20,15 +20,22 @@ pub(crate) struct Rule {
     pub(crate) bundle_id: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) whole_phrase: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) paused: bool,
 }
 
 pub(crate) fn parse_rules(text: &str) -> Result<Vec<Rule>, String> {
     let mut rules = Vec::new();
     let mut bundle_id = None;
     let mut whole_phrase = false;
+    let mut paused = false;
     for (index, line) in text.lines().enumerate() {
         let line = line.trim();
         if line.is_empty() {
+            continue;
+        }
+        if line == "[暂停]" && !paused && !whole_phrase {
+            paused = true;
             continue;
         }
         if line == "[整句]" && !whole_phrase {
@@ -38,8 +45,8 @@ pub(crate) fn parse_rules(text: &str) -> Result<Vec<Rule>, String> {
         if let Some(id) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']'))
             && !id.contains('→')
         {
-            if whole_phrase {
-                return Err("[整句] 后须紧接一条原词 → 替换文字。".into());
+            if whole_phrase || paused {
+                return Err("[暂停] 或 [整句] 后须紧接一条规则。".into());
             }
             bundle_id = match id {
                 "全局" => None,
@@ -56,11 +63,13 @@ pub(crate) fn parse_rules(text: &str) -> Result<Vec<Rule>, String> {
             output: output.trim().into(),
             bundle_id: bundle_id.clone(),
             whole_phrase,
+            paused,
         });
+        paused = false;
         whole_phrase = false;
     }
-    if whole_phrase {
-        return Err("[整句] 后须紧接一条原词 → 替换文字。".into());
+    if whole_phrase || paused {
+        return Err("[暂停] 或 [整句] 后须紧接一条规则。".into());
     }
     Dictionary::compile(&rules)?;
     Ok(rules)
@@ -73,6 +82,9 @@ pub(crate) fn format_rules(rules: &[Rule]) -> String {
         if scope != rule.bundle_id.as_deref() {
             scope = rule.bundle_id.as_deref();
             lines.push(format!("[{}]", scope.unwrap_or("全局")));
+        }
+        if rule.paused {
+            lines.push("[暂停]".into());
         }
         if rule.whole_phrase {
             lines.push("[整句]".into());
@@ -103,8 +115,8 @@ struct Node {
 }
 
 enum Replacement {
-    Word(String),
-    WholePhrase(String),
+    Word(usize, String),
+    WholePhrase(usize, String),
 }
 
 fn canonical(grapheme: &str) -> Cow<'_, str> {
@@ -158,7 +170,7 @@ impl Dictionary {
             if !seen.insert((scope, parts)) {
                 return Err(format!("第 {} 条规则与同组的原词重复。", index + 1));
             }
-            if scope.is_some() && scope != target {
+            if rule.paused || scope.is_some() && scope != target {
                 continue;
             }
             let mut node = &mut dictionary.0;
@@ -171,9 +183,9 @@ impl Dictionary {
             // An exact local match wins regardless of the saved row order.
             if scope.is_some() || node.replacement.is_none() {
                 node.replacement = Some(if rule.whole_phrase {
-                    Replacement::WholePhrase(rule.output.clone())
+                    Replacement::WholePhrase(index, rule.output.clone())
                 } else {
-                    Replacement::Word(rule.output.clone())
+                    Replacement::Word(index, rule.output.clone())
                 });
             }
         }
@@ -185,17 +197,30 @@ impl Dictionary {
     }
 
     pub(crate) fn expand(&self, body: &str) -> Option<&str> {
+        self.expand_match(body).map(|(_, output)| output)
+    }
+
+    pub(crate) fn expand_match(&self, body: &str) -> Option<(usize, &str)> {
         let mut node = &self.0;
         for grapheme in body.graphemes(true) {
             node = node.edges.get(canonical(grapheme).as_ref())?;
         }
         match &node.replacement {
-            Some(Replacement::WholePhrase(output)) => Some(output),
+            Some(Replacement::WholePhrase(index, output)) => Some((*index, output)),
             _ => None,
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn apply<'a>(&self, original: &'a str) -> Cow<'a, str> {
+        self.apply_matches(original, |_| {})
+    }
+
+    pub(crate) fn apply_matches<'a>(
+        &self,
+        original: &'a str,
+        mut matched: impl FnMut(usize),
+    ) -> Cow<'a, str> {
         if self.is_empty() || original.is_empty() {
             return Cow::Borrowed(original);
         }
@@ -222,13 +247,14 @@ impl Dictionary {
                     break;
                 };
                 node = next;
-                if let Some(Replacement::Word(replacement)) = &node.replacement
+                if let Some(Replacement::Word(index, replacement)) = &node.replacement
                     && parts.get(end + 1).is_none_or(|part| part.2)
                 {
-                    best = Some((end + 1, replacement));
+                    best = Some((end + 1, *index, replacement));
                 }
             }
-            if let Some((end, replacement)) = best {
+            if let Some((end, index, replacement)) = best {
+                matched(index);
                 result.push_str(&original[copied..parts[start].0]);
                 result.push_str(replacement);
                 copied = parts.get(end).map_or(original.len(), |part| part.0);
@@ -300,6 +326,7 @@ mod tests {
                     output,
                     bundle_id: None,
                     whole_phrase: true,
+                    paused: false,
                 };
                 assert!(Dictionary::compile(&[rule]).is_err());
             }
