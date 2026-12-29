@@ -38,6 +38,7 @@ use diagnostics::{
 #[path = "audio_devices.rs"]
 pub(crate) mod devices;
 use devices::{FirstFrameStep, InitialInput, OpenError, OpenInput, PublishFirstFrame, Route};
+#[path = "audio/hold_mute.rs"]
 mod hold_mute;
 pub(crate) use hold_mute::{HoldMute, MuteState};
 #[path = "audio_level.rs"]
