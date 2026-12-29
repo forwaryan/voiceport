@@ -1279,6 +1279,8 @@ pub(in crate::app) struct Ivars {
     panel_monitor: RefCell<Option<Retained<AnyObject>>>,
     search: RefCell<Option<HistorySearch>>,
     clear_feedback: RefCell<Option<(u64, String)>>,
+    #[cfg(debug_assertions)]
+    fixture_clear_confirmation: Cell<Option<fn(&NSAlert) -> NSModalResponse>>,
     scroll_y: Cell<f64>,
 }
 
@@ -1296,13 +1298,19 @@ define_class!(
                 self.sync_filter_chrome();
                 self.layout_rows();
                 self.layout_panel_rows(false);
-                if let Some(index) = self.controls().rows.iter().position(|row| {
+                let rows = &self.controls().rows;
+                let selected = rows.iter().position(|row| {
                     !row.isHidden() && row.state() == NSControlStateValueOn
-                }) {
-                    if let Some(entry) = self.ivars().entries.borrow().get(index) {
-                        self.update_context(entry);
-                    }
-                    self.reveal_row(&self.controls().rows[index]);
+                });
+                if let Some(index) = selected
+                    && let Some(entry) = self.ivars().entries.borrow().get(index)
+                {
+                    self.update_context(entry);
+                }
+                // Tab can move focus without activating a different dictation.
+                let focused = rows.iter().find(|row| !row.isHidden() && self.has_focus(row));
+                if let Some(row) = focused.or_else(|| selected.map(|index| &rows[index])) {
+                    self.reveal_row(row);
                 }
             }
         }
@@ -1325,6 +1333,14 @@ define_class!(
 
         #[unsafe(method(clearWorkbenchDictations:))]
         fn clear(&self, sender: &NSMenuItem) {
+            #[cfg(debug_assertions)]
+            if let Some(confirm) = self.ivars().fixture_clear_confirmation.get() {
+                self.clear_with(sender, |alert| {
+                    self.ivars().fixture_clear_confirmation.set(None);
+                    confirm(alert)
+                });
+                return;
+            }
             self.clear_with(sender, NSAlert::runModal);
         }
 
@@ -1592,6 +1608,8 @@ impl HistoryPage {
             panel_monitor: RefCell::new(None),
             search: RefCell::new(None),
             clear_feedback: RefCell::new(None),
+            #[cfg(debug_assertions)]
+            fixture_clear_confirmation: Cell::new(None),
             scroll_y: Cell::new(0.),
         });
         let page: Retained<Self> = unsafe { msg_send![super(page), initWithFrame: frame] };

@@ -725,6 +725,34 @@ pub(in crate::app) fn capture_pages(mtm: MainThreadMarker, output: &Path) {
         }
     }
     assert_eq!(row_title(controls, 0), first_title);
+    window.setContentSize(NSSize::new(1080., 640.));
+    click(&controls.expand);
+    assert!(!controls.metadata.isHidden());
+    assert!(page.bounds().size.width >= SPLIT_WIDTH);
+    assert!(window.makeFirstResponder(Some(&controls.rows[1])));
+    assert!(page.has_focus(&controls.rows[1]));
+    window.setContentSize(window.contentMinSize());
+    content.layoutSubtreeIfNeeded();
+    assert!(page.bounds().size.width < SPLIT_WIDTH);
+    assert_eq!(controls.list.frame().size.height, ROW_PITCH);
+    assert!(page.has_focus(&controls.rows[1]));
+    let visible = controls.list.documentVisibleRect();
+    let focused = controls.rows[1].frame();
+    assert!(
+        visible.min().y <= focused.min().y && visible.max().y >= focused.max().y,
+        "focused row {focused:?} must stay visible after resizing into {visible:?}"
+    );
+    assert_eq!(*page.ivars().selection.borrow(), selected);
+    assert_eq!(controls.rows[0].state(), NSControlStateValueOn);
+    assert_eq!(controls.rows[1].state(), NSControlStateValueOff);
+    assert_eq!(controls.text.string().to_string(), body);
+    assert_eq!(NSText::selectedRange(&controls.text), range);
+    assert!(!controls.metadata.isHidden() && controls.copy.isEnabled());
+    window.setContentSize(original_size);
+    click(&controls.expand);
+    assert!(controls.metadata.isHidden() && controls.delivery_chip.isHidden());
+    assert_eq!(*page.ivars().selection.borrow(), selected);
+    page.scroll_list_to_top();
     std::mem::swap(
         owner.ivars().controller.borrow_mut().as_mut().unwrap(),
         &mut source.controller,
@@ -1420,14 +1448,22 @@ pub(in crate::app) fn capture_pages(mtm: MainThreadMarker, output: &Path) {
         controls.clear.action(),
         Some(sel!(clearWorkbenchDictations:))
     );
-    page.clear_with(&controls.clear, |alert| {
+    let menu = controls.more.menu().unwrap();
+    let clear_index = menu.indexOfItem(&controls.clear);
+    assert_eq!(clear_index, 1);
+    let target: &AnyObject = page;
+    assert_eq!(controls.clear.target().as_deref(), Some(target));
+    let confirm = &page.ivars().fixture_clear_confirmation;
+    confirm.set(Some(|alert| {
         let scope = alert.informativeText().to_string();
         assert!(scope.contains("所有页") && scope.contains("筛选条件以外"));
         let buttons = alert.buttons();
         assert_eq!(buttons.objectAtIndex(0).title().to_string(), "取消");
         assert_eq!(buttons.objectAtIndex(1).title().to_string(), "清空全部历史");
         NSAlertFirstButtonReturn
-    });
+    }));
+    menu.performActionForItemAtIndex(clear_index);
+    assert!(confirm.get().is_none());
     assert_eq!(controls.text.string().to_string(), selected_body);
     assert_eq!(
         controls.position.stringValue().to_string(),
@@ -1456,7 +1492,9 @@ pub(in crate::app) fn capture_pages(mtm: MainThreadMarker, output: &Path) {
             .len(),
         14
     );
-    page.clear_with(&controls.clear, |_| NSAlertSecondButtonReturn);
+    confirm.set(Some(|_| NSAlertSecondButtonReturn));
+    menu.performActionForItemAtIndex(clear_index);
+    assert!(confirm.get().is_none());
     assert_eq!(controls.position.stringValue().to_string(), "共 0 条");
     assert_eq!(
         controls.retention.stringValue().to_string(),
