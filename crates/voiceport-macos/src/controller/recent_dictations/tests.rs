@@ -1007,6 +1007,16 @@ fn submitted_terminal_history_blocks_repaste_and_keeps_uncertainty_after_copy() 
     store.flush([&row].into_iter(), &[]).unwrap();
     let mut c = Controller::new();
     c.recent_dictations = RecentDictations::open(Store::for_sources(&sources).unwrap());
+    let summary = c.recent_dictation_metadata(&id).unwrap();
+    assert_eq!(summary.delivery_filter(), HistoryDelivery::Uncertain);
+    assert_eq!(
+        crate::writeback::WritebackOutcome::settled(
+            summary.delivery,
+            summary.failure_stage.is_some()
+        )
+        .title(),
+        "已发送，写入未确认"
+    );
     let copied = c.copy_latest_with(|text| text == "合成终稿");
     assert_eq!(copied.data["write_risk"], "uncertain");
     assert_eq!(c.latest_output_notice(), Some("已复制 · 写入无法确认"));

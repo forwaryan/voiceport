@@ -945,7 +945,9 @@ impl Panel {
                 Stage::Capture(
                     CaptureStage::Recovering | CaptureStage::Muted | CaptureStage::MuteInterrupted,
                 )
-                | Stage::Result(Outcome::Partial | Outcome::Unconfirmed | Outcome::Failed)
+                | Stage::Result(
+                    Outcome::Partial | Outcome::Submitted | Outcome::Unconfirmed | Outcome::Failed,
+                )
                 | Stage::CaptureFailed(_)
                 | Stage::StartRejected => NSColor::systemOrangeColor(),
                 _ => NSColor::secondaryLabelColor(),

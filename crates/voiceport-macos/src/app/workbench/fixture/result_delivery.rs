@@ -139,7 +139,7 @@ pub(super) fn run(mtm: MainThreadMarker) {
             "confirmed" => ("已写入", "编辑临时副本"),
             "partial" => ("无法确认是否完整写入", "先检查原输入框"),
             "uncertain" => ("无法确认是否完整写入", "先检查原输入框"),
-            "submitted" => ("无法确认是否完整写入", "先检查原输入框"),
+            "submitted" => ("已发送，写入未确认", "先检查原输入框"),
             "retained" => ("未提交写入", "录音暂存 1 分钟"),
             _ => unreachable!(),
         };

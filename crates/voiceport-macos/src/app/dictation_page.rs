@@ -235,6 +235,7 @@ fn reason_text(reason: Reason) -> &'static str {
 fn target_recovery(receipt: &GuiDictationReceipt) -> Option<&'static str> {
     match receipt.failure_stage.as_deref()? {
         "focus" | "application" => Some("未能确认原输入位置，请先检查原输入框再决定是否粘贴。"),
+        "userInput" => Some("检测到其他输入，已停止自动输入。请先检查原输入框再决定是否粘贴。"),
         "writable" | "disabled" | "role" => Some("原控件无法写入，请选择可编辑的输入框。"),
         "sensitive" | "secureInput" => Some("安全输入受保护，请在听写结果中查看文字。"),
         "accessibility" => Some("请在系统设置中检查辅助功能权限。"),
@@ -1518,7 +1519,11 @@ fn status_overlay_unlocated_result_keeps_receipt_and_inspection_guidance() {
     assert!(guidance.contains("先检查原输入框"));
     receipt.delivery.state = DeliveryState::Submitted;
     receipt.delivery.submitted_operations = 1;
+    receipt.delivery.stopped = false;
+    receipt.failure_stage = None;
     assert!(next_step(Some(&receipt)).contains("先检查原输入框"));
+    assert_eq!(delivery_text(&receipt), "已发送，写入未确认");
+    receipt.delivery.stopped = true;
     assert_eq!(delivery_text(&receipt), "无法确认是否完整写入");
     receipt.delivery.state = DeliveryState::Uncertain;
     assert_eq!(delivery_text(&receipt), "无法确认是否完整写入");

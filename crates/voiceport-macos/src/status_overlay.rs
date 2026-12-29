@@ -59,6 +59,7 @@ pub(crate) enum Outcome {
     Written,
     Copy,
     Partial,
+    Submitted,
     Unconfirmed,
     Empty,
     Failed,
@@ -75,6 +76,7 @@ impl Outcome {
             TranscriptionState::Completed => match WritebackOutcome::for_gui(receipt) {
                 Some(WritebackOutcome::Written) => Some(Self::Written),
                 Some(WritebackOutcome::Partial) => Some(Self::Partial),
+                Some(WritebackOutcome::Submitted) => Some(Self::Submitted),
                 Some(WritebackOutcome::Uncertain) => Some(Self::Unconfirmed),
                 Some(WritebackOutcome::NotWritten) | None => Some(Self::Copy),
             },
@@ -87,6 +89,7 @@ impl Outcome {
             Self::Written => WritebackOutcome::Written.title(),
             Self::Copy => "待复制",
             Self::Partial => WritebackOutcome::Partial.title(),
+            Self::Submitted => WritebackOutcome::Submitted.title(),
             Self::Unconfirmed => "写入未确认",
             Self::Empty => "没有识别到语音",
             Self::Failed => "识别失败",
@@ -362,8 +365,34 @@ mod tests {
         snapshot.show_result(&receipt);
         assert_eq!(snapshot.stage, Some(Stage::Result(Outcome::Copy)));
         receipt.delivery.submitted_operations = 1;
+        receipt.delivery.state = DeliveryState::Submitted;
+        snapshot.show_result(&receipt);
+        assert_eq!(snapshot.stage, Some(Stage::Result(Outcome::Submitted)));
+        assert_eq!(Outcome::Submitted.title(), "已发送，写入未确认");
+        for mute in [
+            crate::audio::MuteState::Held,
+            crate::audio::MuteState::Interrupted,
+        ] {
+            let mut view = Visibility::default();
+            let mut capture = Snapshot {
+                stage: Some(Stage::Capture(CaptureStage::Recording)),
+                mute,
+                ..snapshot
+            };
+            assert_eq!(view.observe(capture, true), capture.stage);
+            assert!(!capture.display_stage().unwrap().shows_level());
+            let muted = capture;
+            capture.stage = Some(Stage::Delivering);
+            assert_eq!(view.observe(capture, true), capture.display_stage());
+            capture.show_result(&receipt);
+            assert_eq!(
+                capture.display_stage(),
+                Some(Stage::Result(Outcome::Submitted))
+            );
+            assert_eq!(view.observe(capture, true), capture.display_stage());
+            assert_eq!(view.observe(muted, true), capture.display_stage());
+        }
         for status in [
-            DeliveryState::Submitted,
             DeliveryState::Uncertain,
             DeliveryState::AwaitingConfirmation,
             DeliveryState::Confirmed,
