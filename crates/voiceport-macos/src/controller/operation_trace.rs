@@ -136,6 +136,73 @@ impl GuiTraces {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(debug_assertions)]
+    #[test]
+    fn copying_the_visible_result_preserves_delivery_failure_and_counts() {
+        use super::super::{
+            dictation_workflow_tests::trace_scope, recent_dictations::fixture::SyntheticDictations,
+        };
+        use voiceport_control::{
+            DeliveryReceipt, DeliveryState,
+            trace::{CopyKind, DeliveryGuard, DeliveryMethod, history},
+        };
+        for state in [
+            DeliveryState::Confirmed,
+            DeliveryState::Uncertain,
+            DeliveryState::PartiallySent,
+            DeliveryState::NotSent,
+        ] {
+            let (_dir, journal) = trace_scope();
+            let mut rig = SyntheticDictations::new();
+            rig.controller.gui_traces.bind(journal.clone());
+            let (generation, target) = rig.begin(true, false);
+            rig.finish(generation, "合成终稿");
+            let c = &mut rig.controller;
+            // The test thread cannot run AppKit delivery. Inject its settled
+            // observation, then use the same copy entry point as the panel.
+            let failed = state != DeliveryState::Confirmed;
+            let receipt = DeliveryReceipt {
+                state,
+                submitted_operations: if state == DeliveryState::Uncertain {
+                    2
+                } else {
+                    usize::from(state != DeliveryState::NotSent)
+                },
+                confirmed_operations: usize::from(state != DeliveryState::NotSent),
+                stopped: failed,
+            };
+            c.gui_receipt.as_mut().unwrap().delivery = receipt;
+            c.gui_traces.observe_delivery(
+                generation,
+                super::DeliveryObservation {
+                    receipt,
+                    method: Some(DeliveryMethod::KeyboardFinal),
+                    guard: failed.then_some(DeliveryGuard::FocusElementChanged),
+                    check: None,
+                    route: None,
+                    progress: None,
+                },
+                true,
+                None,
+            );
+            let id = c.trace_id(generation).unwrap();
+            let before = history::dictation(&journal.query(id).unwrap().events);
+            c.record_final_copy(generation, "合成终稿");
+            assert_eq!(target.borrow().writes, 0);
+            assert_eq!(c.gui_dictation_receipt().unwrap().delivery, receipt);
+            let after = history::dictation(&journal.query(id).unwrap().events);
+            assert_eq!(after[0].copied, Some(CopyKind::Final));
+            assert_eq!(after[0].failed, failed);
+            if failed {
+                assert_eq!(after[0].stage, "delivery");
+                assert_eq!(after[0].outcome, before[0].outcome);
+                assert_eq!(after[0].reason, Some("focus_element_changed"));
+            } else {
+                assert_eq!(after[0].stage, "copied");
+            }
+        }
+    }
+
     #[test]
     fn delivery_milestones_follow_the_live_generation_and_copy_follows_the_result() {
         use super::*;

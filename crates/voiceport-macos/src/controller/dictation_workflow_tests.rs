@@ -1,6 +1,19 @@
 //! Exercise production start admission and completion with a synthetic worker.
 use super::*;
 
+pub(super) fn trace_scope() -> (tempfile::TempDir, voiceport_control::trace::Journal) {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::Builder::new()
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir_in("/private/tmp")
+        .unwrap();
+    let journal = voiceport_control::trace::Journal::for_socket_in(
+        &dir.path().join("control.sock"),
+        &dir.path().join("diagnostics"),
+    );
+    (dir, journal)
+}
+
 fn complete(c: &mut Controller, generation: u64, original: &str) {
     complete_with_processing(c, generation, original, None);
 }
@@ -9,7 +22,7 @@ fn complete_with_processing(
     c: &mut Controller,
     generation: u64,
     original: &str,
-    processed: Option<Result<String, String>>,
+    processed: Option<Result<String, TextProcessingFailure>>,
 ) {
     let (jobs, _incoming) = mpsc::sync_channel(1);
     let (outgoing, results) = mpsc::channel();
@@ -47,7 +60,7 @@ fn text_processing_preserves_original_and_blocks_delivery_on_failure() {
         let processed = if success {
             Ok(" 整理后的文字。 ".into())
         } else {
-            Err("服务不可用。".into())
+            Err(TextProcessingFailure::Http { http_status: 503 })
         };
         complete_with_processing(&mut c, generation, " 原始文字 ", Some(processed));
         if success {
@@ -70,35 +83,124 @@ fn text_processing_preserves_original_and_blocks_delivery_on_failure() {
 fn text_processing_without_history_preserves_manual_recovery_and_skips_history() {
     use crate::controller::recent_dictations::fixture::SyntheticDictations;
 
-    let original = "原文。听写结束。";
-    for success in [true, false] {
-        let mut rig = SyntheticDictations::new();
-        rig.controller.workflows.output_rules.stop_phrase =
-            Some(crate::dictation_output::StopPhrase::Chinese);
-        let (generation, target) = rig.begin_without_history(false);
-        let c = &mut rig.controller;
-        let processed = if success {
-            Ok("整理结果。".into())
-        } else {
-            Err("服务不可用。".into())
-        };
-        complete_with_processing(c, generation, original, Some(processed));
-        assert!(c.gui_result_context.without_history);
-        assert_eq!(c.gui_result_context.text_issue.is_some(), !success);
-        assert_eq!(c.transcript, if success { "整理结果。" } else { original });
-        assert_eq!(c.raw_transcript.as_deref(), success.then_some(original));
-        assert!(c.has_unretrieved_dictation_text());
-        assert_eq!(c.has_unretrieved_raw_transcript(), success);
-        assert!(!c.has_latest_result());
-        assert!(!c.has_recent_dictations());
-        assert_eq!(target.borrow().writes, 0);
-        assert_eq!(
-            c.copy_latest_with(|_| unreachable!()).error.unwrap().code,
-            "not_found"
-        );
-        if success {
-            c.record_raw_copy(generation, original);
-            assert!(!c.has_unretrieved_raw_transcript());
+    use voiceport_control::trace::{CopyKind, Evidence, history};
+    let original = "synthetic-private-text。听写结束。";
+    for without_history in [true, false] {
+        for (failure, reason) in [
+            (None, None),
+            (
+                Some(TextProcessingFailure::Http { http_status: 503 }),
+                Some("http"),
+            ),
+            (Some(TextProcessingFailure::Timeout), Some("timeout")),
+            (Some(TextProcessingFailure::Refused), Some("refused")),
+        ] {
+            let success = failure.is_none();
+            let mut rig = SyntheticDictations::new();
+            rig.controller.workflows.output_rules.stop_phrase =
+                Some(crate::dictation_output::StopPhrase::Chinese);
+            let (_dir, journal) = trace_scope();
+            rig.controller.gui_traces.bind(journal.clone());
+            let (generation, target) = if without_history {
+                rig.begin_without_history(!success)
+            } else {
+                rig.begin(true, !success)
+            };
+            let c = &mut rig.controller;
+            let processed = failure.map_or_else(|| Ok("整理结果。".into()), Err);
+            complete_with_processing(c, generation, original, Some(processed));
+            assert_eq!(c.gui_result_context.without_history, without_history);
+            assert_eq!(c.gui_result_context.text_issue.is_some(), !success);
+            assert_eq!(c.transcript, if success { "整理结果。" } else { original });
+            assert_eq!(c.raw_transcript.as_deref(), success.then_some(original));
+            assert!(c.has_unretrieved_dictation_text());
+            assert_eq!(c.has_unretrieved_raw_transcript(), success);
+            if without_history {
+                assert!(!c.has_latest_result());
+                assert!(!c.has_recent_dictations());
+                assert_eq!(
+                    c.copy_latest_with(|_| unreachable!()).error.unwrap().code,
+                    "not_found"
+                );
+            }
+            let receipt = c.gui_dictation_receipt().unwrap();
+            assert_eq!(receipt.transcription, TranscriptionState::Completed);
+            assert_eq!(receipt.delivery.submitted_operations, 0);
+            assert_eq!(receipt.delivery.confirmed_operations, 0);
+            assert_eq!(target.borrow().writes, 0);
+            let id = c.trace_id(generation).unwrap();
+            let before = history::dictation(&journal.records().unwrap());
+            assert_eq!(before[0].failed, !success);
+            if success {
+                c.record_raw_copy(generation, original);
+                assert!(!c.has_unretrieved_raw_transcript());
+            } else {
+                c.record_final_copy(generation, original);
+                assert!(!c.has_unretrieved_dictation_text());
+            }
+            assert_eq!(
+                c.gui_dictation_receipt().unwrap().delivery,
+                receipt.delivery
+            );
+            assert_eq!(target.borrow().writes, 0);
+            let events = journal.query(id).unwrap().events;
+            assert!(events.iter().all(|row| row.generation == generation));
+            assert!(events.iter().any(|row| matches!(
+                row.evidence,
+                Evidence::Operation(TraceEvent::Transcription {
+                    state: TranscriptionState::Completed,
+                    failure: None,
+                    ..
+                })
+            )));
+            assert!(events.iter().any(|row| matches!(
+                row.evidence,
+                Evidence::Operation(TraceEvent::ResultReady {
+                    kind: ResultKind::Final
+                })
+            )));
+            let failures: Vec<_> = events
+                .iter()
+                .filter_map(|row| match row.evidence {
+                    Evidence::Operation(TraceEvent::TextProcessingFailed { failure }) => {
+                        Some(failure)
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(failures, failure.as_slice());
+            let entries = history::dictation(&events);
+            let row = &entries[0];
+            assert_eq!(row.failed, !success);
+            assert_eq!(
+                row.stage,
+                if success { "copied" } else { "text_processing" }
+            );
+            assert_eq!(
+                row.copied,
+                Some(if success {
+                    CopyKind::Raw
+                } else {
+                    CopyKind::Final
+                })
+            );
+            if !success {
+                assert_eq!(row.reason, reason);
+                assert_eq!(
+                    row.text_processing_http_status,
+                    (reason == Some("http")).then_some(503)
+                );
+            }
+            let saved = std::fs::read_to_string(journal.current_path()).unwrap();
+            for private in [
+                original,
+                "synthetic-private-text",
+                "整理结果",
+                "synthetic-key",
+                crate::text_processing::ENDPOINT,
+            ] {
+                assert!(!saved.contains(private));
+            }
         }
     }
 }
@@ -190,7 +292,7 @@ fn dictation_workflow_whitespace_preserves_asr_until_explicitly_trimmed() {
                 &mut c,
                 generation,
                 raw,
-                Some(Err("unexpected upload".into())),
+                Some(Err(TextProcessingFailure::Local)),
             );
             assert_eq!(c.transcript, if trim_edges { "" } else { raw });
             assert!(c.visible_transcript.is_none());

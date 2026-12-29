@@ -762,6 +762,7 @@ fn stage_label(entry: &Entry) -> String {
         "transcription_started" => "开始转写",
         "transcription" => "转写",
         "result_ready" => "结果就绪",
+        "text_processing" => "文字整理",
         "delivery_started" => "开始投递",
         "delivery" => "投递",
         "copied" => "复制",
@@ -829,8 +830,8 @@ fn stage_label(entry: &Entry) -> String {
         };
         return format!("听写 · 转写{phase}");
     }
-    if entry.failed && entry.stage == "delivery" && entry.copied.is_some() {
-        return format!("{kind} · {stage} · 已复制");
+    if entry.failed && entry.copied.is_some() {
+        return format!("{stage} · 已复制");
     }
     format!("{kind} · {stage}")
 }
@@ -852,6 +853,9 @@ fn result_label(entry: &Entry) -> String {
             Some(status) => format!("{reason} · HTTP {status}"),
             None => reason.into(),
         };
+    }
+    if let Some(status) = entry.text_processing_http_status {
+        return format!("失败 · HTTP {status}");
     }
     let outcome = match entry.outcome {
         "completed" => "完成",
@@ -955,6 +959,13 @@ fn reason_label(reason: &str) -> &str {
         "parse" => "解析失败",
         "cli" => "CLI 失败",
         "unknown" => "未知原因",
+        "transport" => "通信中断",
+        "refused" => "服务拒绝",
+        "invalid_response" => "响应无效",
+        "credentials" => "密钥不可用",
+        "input_limit" => "输入超限",
+        "capture_unconfirmed" => "录音未确认",
+        "local" => "本机处理",
         "worker_unavailable" => "后台不可用",
         "interrupted" => "已中断",
         "preparation" => "准备失败",
@@ -1543,6 +1554,7 @@ pub(in crate::app) fn isolated_regression(mtm: MainThreadMarker) {
         target: None,
         transcription_failure: None,
         copied: None,
+        text_processing_http_status: None,
     };
     let (a, b, c, d) = (
         entry(1, 300, false),
@@ -1774,6 +1786,7 @@ mod tests {
             target: None,
             transcription_failure: None,
             copied: None,
+            text_processing_http_status: None,
         }
     }
 
@@ -1817,7 +1830,7 @@ mod tests {
                 Some(reason),
             );
             row.copied = Some(voiceport_control::trace::CopyKind::Final);
-            assert_eq!(stage_label(&row), "听写 · 投递 · 已复制");
+            assert_eq!(stage_label(&row), "投递 · 已复制");
             assert!(result_label(&row).contains(reason_label(reason)));
             rows.push(row);
         }
@@ -1831,6 +1844,41 @@ mod tests {
         ));
         assert_eq!(select_rows(&rows, false).0.len(), 4);
         assert_eq!(select_rows(&rows, true).0, rows[..3]);
+    }
+
+    #[test]
+    fn text_processing_errors_are_filterable_after_copy() {
+        let mut entries = Vec::new();
+        for (reason, status, expected) in [
+            ("http", Some(503), "失败 · HTTP 503"),
+            ("timeout", None, "失败 · 超时"),
+            ("refused", None, "失败 · 服务拒绝"),
+        ] {
+            let mut row = sample_entry(
+                "dictation",
+                "dictation",
+                "text_processing",
+                "failed",
+                true,
+                Some(reason),
+            );
+            row.text_processing_http_status = status;
+            assert_eq!(stage_label(&row), "听写 · 文字整理");
+            assert_eq!(result_label(&row), expected);
+            row.copied = Some(voiceport_control::trace::CopyKind::Final);
+            assert_eq!(stage_label(&row), "文字整理 · 已复制");
+            assert_eq!(result_label(&row), expected);
+            entries.push(row);
+        }
+        entries.push(sample_entry(
+            "dictation",
+            "dictation",
+            "result_ready",
+            "final",
+            false,
+            None,
+        ));
+        assert_eq!(select_rows(&entries, true).0, entries[..3]);
     }
 
     #[test]
@@ -1887,6 +1935,7 @@ mod tests {
             target: None,
             transcription_failure: None,
             copied: None,
+            text_processing_http_status: None,
         }
     }
 
@@ -1900,6 +1949,7 @@ mod tests {
             "transcription_started",
             "transcription",
             "result_ready",
+            "text_processing",
             "delivery_started",
             "delivery",
             "copied",

@@ -1,8 +1,8 @@
 //! Compact, content-free summaries of retained trace journals for local viewers.
 use super::{
     CaptureEvent, CaptureFailure, CaptureStage, CopyKind, DeliveryCheck, DeliveryGuard,
-    DeliveryTarget, DictationBlockReason, Event, Evidence, Outcome, Record, ResultKind, TraceId,
-    TranscriptionFailure, TranscriptionState,
+    DeliveryTarget, DictationBlockReason, Event, Evidence, Outcome, Record, ResultKind,
+    TextProcessingFailure, TraceId, TranscriptionFailure, TranscriptionState,
     operations::{
         Event as OperationEvent, Outcome as OperationOutcome, Record as OperationRecord,
         Stage as OperationStage,
@@ -29,6 +29,7 @@ pub struct Entry {
     pub target: Option<&'static str>,
     pub transcription_failure: Option<TranscriptionFailure>,
     pub copied: Option<CopyKind>,
+    pub text_processing_http_status: Option<u16>,
 }
 
 impl Entry {
@@ -46,6 +47,7 @@ impl Entry {
             target: None,
             transcription_failure: None,
             copied: None,
+            text_processing_http_status: None,
         }
     }
 }
@@ -155,6 +157,10 @@ fn apply_dictation_event(entry: &mut Entry, event: Event) {
             reason: Some(DictationBlockReason::CaptureFailed),
             ..
         } if entry.stage == "capture_failure" => {}
+        Event::CaptureSealed {
+            outcome: Outcome::Completed,
+            ..
+        } if entry.stage == "text_processing" => {}
         Event::CaptureSealed { outcome, .. } => {
             entry.stage = "capture_sealed";
             entry.outcome = outcome_name(outcome);
@@ -198,6 +204,31 @@ fn apply_dictation_event(entry: &mut Entry, event: Event) {
             entry.failed = false;
             entry.reason = None;
         }
+        Event::TextProcessingFailed { failure } => {
+            entry.stage = "text_processing";
+            entry.outcome = "failed";
+            entry.failed = true;
+            entry.text_processing_http_status = None;
+            entry.reason = Some(match failure {
+                TextProcessingFailure::Http { http_status } => {
+                    entry.text_processing_http_status = Some(http_status);
+                    "http"
+                }
+                TextProcessingFailure::Timeout => "timeout",
+                TextProcessingFailure::Transport => "transport",
+                TextProcessingFailure::Refused => "refused",
+                TextProcessingFailure::InvalidResponse => "invalid_response",
+                TextProcessingFailure::Credentials => "credentials",
+                TextProcessingFailure::InputLimit => "input_limit",
+                TextProcessingFailure::CaptureUnconfirmed => "capture_unconfirmed",
+                TextProcessingFailure::Cancelled => "cancelled",
+                TextProcessingFailure::Local => "local",
+            });
+        }
+        // A zero-write receipt describes the fallback to the panel.
+        Event::Delivery { observation, .. }
+            if entry.stage == "text_processing"
+                && observation.receipt.submitted_operations == 0 => {}
         Event::DeliveryStarted => {
             entry.stage = "delivery_started";
             entry.outcome = "delivering";
@@ -223,7 +254,7 @@ fn apply_dictation_event(entry: &mut Entry, event: Event) {
         Event::Copied { kind, outcome } => {
             if outcome == Outcome::Completed {
                 entry.copied = Some(kind);
-                if entry.failed && entry.stage == "delivery" {
+                if entry.failed && matches!(entry.stage, "delivery" | "text_processing") {
                     return;
                 }
             }

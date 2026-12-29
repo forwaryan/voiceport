@@ -3,6 +3,7 @@ use crate::plugin_credentials::{Credentials, Secrets, TextKeychain};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, time::Duration};
+use voiceport_control::trace::TextProcessingFailure as Failure;
 use voiceport_core::CancellationToken;
 
 pub(crate) const ENDPOINT: &str = "https://api.openai.com/v1/chat/completions";
@@ -10,6 +11,34 @@ pub(crate) const MODEL: &str = "gpt-4o-mini";
 const LIMIT: usize = 1_000_000;
 const INVALID: &str = "文字处理设置无效，请在偏好设置中重新选择。";
 const FAILED: &str = "OpenAI 文字整理失败，请检查密钥、模型权限和网络。";
+
+pub(crate) fn failure_message(failure: Failure) -> &'static str {
+    match failure {
+        Failure::Credentials => "文字整理密钥已更改或不可用，请重新配置。",
+        Failure::InputLimit => "文字为空或超过大小限制。",
+        Failure::CaptureUnconfirmed => "未确认本轮完整录音，已停止文字整理。",
+        Failure::Cancelled => "已取消文字整理。",
+        _ => FAILED,
+    }
+}
+
+fn request_failure(error: reqwest::Error) -> Failure {
+    if error.is_timeout() {
+        Failure::Timeout
+    } else {
+        Failure::Transport
+    }
+}
+
+fn check_status(status: reqwest::StatusCode) -> Result<(), Failure> {
+    if status.is_success() {
+        Ok(())
+    } else {
+        Err(Failure::Http {
+            http_status: status.as_u16(),
+        })
+    }
+}
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
@@ -105,41 +134,41 @@ impl Pending {
         generation: u64,
         text: &str,
         cancel: &CancellationToken,
-    ) -> Result<String, String> {
+    ) -> Result<String, Failure> {
         self.process_with(generation, cancel, |snapshot| async move {
             snapshot.send(text, cancel, &TextKeychain).await
         })
     }
 
-    pub(crate) fn process_with<F: std::future::Future<Output = Result<String, String>>>(
+    pub(crate) fn process_with<F: std::future::Future<Output = Result<String, Failure>>>(
         self,
         generation: u64,
         cancel: &CancellationToken,
         transport: impl FnOnce(Snapshot) -> F,
-    ) -> Result<String, String> {
+    ) -> Result<String, Failure> {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
-            .map_err(|_| FAILED)?;
+            .map_err(|_| Failure::Local)?;
         runtime.block_on(after_capture(self.receipt, generation, cancel, || {
             transport(self.snapshot)
         }))
     }
 }
 
-pub(crate) async fn after_capture<F: std::future::Future<Output = Result<String, String>>>(
+pub(crate) async fn after_capture<F: std::future::Future<Output = Result<String, Failure>>>(
     receipt: tokio::sync::oneshot::Receiver<u64>,
     generation: u64,
     cancel: &CancellationToken,
     transport: impl FnOnce() -> F,
-) -> Result<String, String> {
+) -> Result<String, Failure> {
     let confirmed = tokio::select! {
         biased;
-        _ = cancel.cancelled() => return Err("已取消文字整理。".into()),
+        _ = cancel.cancelled() => return Err(Failure::Cancelled),
         result = receipt => result.ok(),
     };
     if confirmed != Some(generation) || cancel.is_cancelled() {
-        return Err("未确认本轮完整录音，已停止文字整理。".into());
+        return Err(Failure::CaptureUnconfirmed);
     }
     transport().await
 }
@@ -148,7 +177,7 @@ impl Snapshot {
     pub(crate) fn authorized_by(&self, policy: &Policy) -> bool {
         matches!(policy, Policy::OpenAi {reference} if reference == &self.reference)
     }
-    fn request(&self, client: &reqwest::Client, text: &str) -> Result<reqwest::Request, String> {
+    fn request(&self, client: &reqwest::Client, text: &str) -> Result<reqwest::Request, Failure> {
         let request = json!({
             "model": MODEL,
             "store": false,
@@ -157,9 +186,13 @@ impl Snapshot {
                 {"role":"user", "content":text}
             ]
         });
-        let key = self.secrets.values().remove("api_key").ok_or(FAILED)?;
+        let key = self
+            .secrets
+            .values()
+            .remove("api_key")
+            .ok_or(Failure::Credentials)?;
         if key.trim().is_empty() {
-            return Err(FAILED.into());
+            return Err(Failure::Credentials);
         }
         client
             .post(ENDPOINT)
@@ -167,7 +200,7 @@ impl Snapshot {
             .header("Content-Type", "application/json")
             .body(request.to_string())
             .build()
-            .map_err(|_| FAILED.into())
+            .map_err(|_| Failure::Local)
     }
 
     async fn send(
@@ -175,14 +208,14 @@ impl Snapshot {
         text: &str,
         cancel: &CancellationToken,
         credentials: &impl Credentials,
-    ) -> Result<String, String> {
-        crate::plugin_runtime::check(cancel)?;
+    ) -> Result<String, Failure> {
+        crate::plugin_runtime::check(cancel).map_err(|_| Failure::Cancelled)?;
         if text.trim().is_empty() || text.len() > LIMIT {
-            return Err("文字为空或超过大小限制。".into());
+            return Err(Failure::InputLimit);
         }
         self.secrets
             .check(credentials)
-            .map_err(|_| "文字整理密钥已更改或不可用，请重新配置。")?;
+            .map_err(|_| Failure::Credentials)?;
         let client = reqwest::Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
@@ -190,38 +223,41 @@ impl Snapshot {
             .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(45))
             .build()
-            .map_err(|_| FAILED)?;
+            .map_err(|_| Failure::Local)?;
         let request = self.request(&client, text)?;
         tokio::select! {
             biased;
-            _ = cancel.cancelled() => Err("已取消文字整理。".into()),
+            _ = cancel.cancelled() => Err(Failure::Cancelled),
             result = async {
-                let mut response = client.execute(request).await.map_err(|_| FAILED)?;
-                if !response.status().is_success() { return Err(FAILED.into()); }
+                let mut response = client.execute(request).await.map_err(request_failure)?;
+                check_status(response.status())?;
                 let mut bytes = Vec::new();
-                while let Some(chunk) = response.chunk().await.map_err(|_| FAILED)? {
-                    if chunk.len() > LIMIT - bytes.len() { return Err(FAILED.into()); }
+                while let Some(chunk) = response.chunk().await.map_err(request_failure)? {
+                    if chunk.len() > LIMIT - bytes.len() { return Err(Failure::InvalidResponse); }
                     bytes.extend_from_slice(&chunk);
                 }
                 let output = parse(&bytes)?;
-                if self.secrets.redact(&output) != output { return Err(FAILED.into()); }
+                if self.secrets.redact(&output) != output { return Err(Failure::InvalidResponse); }
                 Ok(output)
             } => result,
         }
     }
 }
 
-fn parse(bytes: &[u8]) -> Result<String, String> {
-    let response: Value = serde_json::from_slice(bytes).map_err(|_| FAILED)?;
+fn parse(bytes: &[u8]) -> Result<String, Failure> {
+    let response: Value = serde_json::from_slice(bytes).map_err(|_| Failure::InvalidResponse)?;
     let choice = &response["choices"][0];
-    if choice["finish_reason"] != "stop" || !choice["message"]["refusal"].is_null() {
-        return Err(FAILED.into());
+    if !choice["message"]["refusal"].is_null() || choice["finish_reason"] == "content_filter" {
+        return Err(Failure::Refused);
+    }
+    if choice["finish_reason"] != "stop" {
+        return Err(Failure::InvalidResponse);
     }
     choice["message"]["content"]
         .as_str()
         .filter(|text| !text.trim().is_empty())
         .map(str::to_owned)
-        .ok_or_else(|| FAILED.into())
+        .ok_or(Failure::InvalidResponse)
 }
 
 #[cfg(test)]
@@ -353,6 +389,21 @@ mod tests {
         );
         token.cancel();
         assert!(snapshot.send("样例", &token, &Fake("test")).await.is_err());
+    }
+
+    #[test]
+    fn service_status_and_refusal_are_classified_without_response_text() {
+        assert_eq!(
+            check_status(reqwest::StatusCode::SERVICE_UNAVAILABLE),
+            Err(Failure::Http { http_status: 503 })
+        );
+        assert_eq!(check_status(reqwest::StatusCode::OK), Ok(()));
+        let refusal = json!({"choices":[{"finish_reason":"stop", "message":{"refusal":"synthetic-private-response", "content":"synthetic-key"}}]});
+        assert_eq!(parse(refusal.to_string().as_bytes()), Err(Failure::Refused));
+        assert_eq!(
+            parse(b"synthetic-private-response"),
+            Err(Failure::InvalidResponse)
+        );
     }
 
     #[test]

@@ -101,6 +101,22 @@ pub enum CopyKind {
     Raw,
 }
 
+/// Only fixed reasons and an HTTP status may leave the text processor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "reason", rename_all = "snake_case")]
+pub enum TextProcessingFailure {
+    Http { http_status: u16 },
+    Timeout,
+    Transport,
+    Refused,
+    InvalidResponse,
+    Credentials,
+    InputLimit,
+    CaptureUnconfirmed,
+    Cancelled,
+    Local,
+}
+
 /// Evidence from one transcription attempt. Only fixed labels and an HTTP
 /// status can cross the journal boundary, even for third-party adapters.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -362,6 +378,10 @@ pub enum Event {
     },
     ResultReady {
         kind: ResultKind,
+    },
+    TextProcessingFailed {
+        #[serde(flatten)]
+        failure: TextProcessingFailure,
     },
     DeliveryStarted,
     Delivery {
