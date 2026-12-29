@@ -369,6 +369,7 @@ struct GuiDiagnostics {
     overlay_settled: Option<Instant>,
     overlay_focus_lost: bool,
     overlay_live_preview: bool,
+    device_preview_failed: bool,
 }
 
 impl GuiDiagnostics {
@@ -3500,8 +3501,11 @@ impl Controller {
             self.retained_gui_result = None;
             self.raw_transcript = None;
         }
+        self.gui_diagnostics.device_preview_failed = self.capture_preview_status.is_some();
         self.gui_diagnostics.overlay_live_preview = self.recorded_source.streaming()
-            || (preview && self.recorded_source.uses_system_speech());
+            || (preview
+                && !self.gui_diagnostics.device_preview_failed
+                && self.recorded_source.uses_system_speech());
         self.gui_traces
             .record(generation, TraceEvent::CaptureStarted);
         self.started = Some(Instant::now());
@@ -3947,14 +3951,22 @@ impl Controller {
                         }
                     }
                 }
-                AudioEvent::Partial(text) if self.state.phase == Phase::Recording => {
+                AudioEvent::Partial(text)
+                    if self.state.phase == Phase::Recording
+                        && !self.gui_diagnostics.device_preview_failed =>
+                {
                     self.update_dictation_partial(generation, text);
                 }
                 AudioEvent::Status(text) if self.opening_microphone() => {
                     self.capture_preview_status = Some(text);
                 }
                 AudioEvent::Status(text) if self.state.phase == Phase::Recording => {
-                    self.preview_status = text
+                    // Speech can fail after sending a partial, including while a
+                    // second callback is still in flight. Keep the result and
+                    // delivery history intact but retire this round’s preview.
+                    self.gui_diagnostics.device_preview_failed = true;
+                    self.gui_diagnostics.overlay_live_preview = false;
+                    self.preview_status = text;
                 }
                 AudioEvent::Failed(message)
                     if self.state.phase == Phase::Recording && self.recorded_source.is_local() =>
@@ -7565,6 +7577,49 @@ pub(crate) mod tests {
             joiner: None,
         })
     }
+    #[test]
+    fn status_overlay_device_failure_retires_preview_until_next_capture() {
+        let mut c = Controller::new();
+        let begin = |c: &mut Controller| {
+            let (generation, _) = c
+                .prepare_start(SessionSource::ChatGpt, "zh".into(), false)
+                .unwrap();
+            c.begin_gui_receipt(generation, false);
+            c.capture_started(generation, true, None, None);
+            generation
+        };
+        let g = begin(&mut c);
+        let send = c.events_tx.clone();
+        send.send((g, AudioEvent::Partial("本轮".into()))).unwrap();
+        c.poll();
+        assert_eq!(c.overlay_preview(c.overlay_snapshot()), Some("本轮"));
+        send.send((g, AudioEvent::Status("预览失败".into())))
+            .unwrap();
+        send.send((g, AudioEvent::Partial("迟到".into()))).unwrap();
+        c.poll();
+        assert_eq!(c.preview_status, "预览失败");
+        assert_eq!(c.transcript, "本轮");
+        assert_eq!(c.overlay_preview(c.overlay_snapshot()), None);
+        c.cancel();
+        let next = begin(&mut c);
+        send.send((g, AudioEvent::Status("旧轮".into()))).unwrap();
+        send.send((next, AudioEvent::Partial("新轮".into())))
+            .unwrap();
+        c.poll();
+        assert_eq!(c.overlay_preview(c.overlay_snapshot()), Some("新轮"));
+        c.delivery
+            .block_menu_delivery(crate::delivery::model::Failure::SecureInput);
+        assert_eq!(c.overlay_preview(c.overlay_snapshot()), None);
+        c.cancel();
+        let (generation, _) = c
+            .prepare_start(SessionSource::ChatGpt, "zh".into(), false)
+            .unwrap();
+        c.begin_gui_receipt(generation, false);
+        c.capture_preview_status = Some("启动期间失败".into());
+        c.capture_started(generation, true, None, None);
+        assert_eq!(c.overlay_preview(c.overlay_snapshot()), None);
+    }
+
     #[test]
     fn status_overlay_preview_requires_live_source_and_current_partial() {
         use crate::local_models::ModelKind;

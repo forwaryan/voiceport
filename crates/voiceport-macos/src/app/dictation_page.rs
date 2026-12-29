@@ -1499,12 +1499,12 @@ fn status_overlay_unlocated_result_keeps_receipt_and_inspection_guidance() {
         block_reason: None,
     };
     assert!(next_step(Some(&receipt)).contains("未能确认原输入位置"));
-    assert_eq!(delivery_text(&receipt), "未提交写入");
+    assert_eq!(delivery_text(&receipt), "未写入");
     receipt.delivery.state = DeliveryState::Submitted;
     receipt.delivery.submitted_operations = 1;
     assert!(next_step(Some(&receipt)).contains("先检查原输入框"));
-    assert_eq!(delivery_text(&receipt), "已提交，接收未验证");
+    assert_eq!(delivery_text(&receipt), "无法确认是否完整写入");
     receipt.delivery.state = DeliveryState::Uncertain;
-    assert_eq!(delivery_text(&receipt), "投递结果不明");
+    assert_eq!(delivery_text(&receipt), "无法确认是否完整写入");
     assert!(needs_inspection(&receipt));
 }

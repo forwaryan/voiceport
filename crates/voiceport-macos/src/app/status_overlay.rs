@@ -629,11 +629,23 @@ impl EdgeWarning {
         // Relax only the field exclusion. The original display, caret and
         // marker stay authoritative, including when the pointer has moved.
         let screen = target_screen(screens, bounds, pointer)?;
-        let edge = centered(screen.visible, SLIM_HEIGHT).filter(|frame| {
-            [bounds.caret, bounds.marker]
-                .into_iter()
-                .flatten()
-                .all(|area| overlap(*frame, padded(area)) == 0.)
+        let edge = centered(screen.visible, SLIM_HEIGHT).and_then(|mut frame| {
+            let x = frame.origin.x;
+            for left in [
+                x,
+                right(screen.visible) - frame.size.width - 4.,
+                screen.visible.origin.x + 4.,
+            ] {
+                frame.origin.x = left;
+                if [bounds.caret, bounds.marker]
+                    .into_iter()
+                    .flatten()
+                    .all(|area| overlap(frame, padded(area)) == 0.)
+                {
+                    return Some(frame);
+                }
+            }
+            None
         });
         if edge.is_none() {
             self.end();
@@ -894,7 +906,18 @@ impl Panel {
             )));
             self.label.setStringValue(&text);
             self.label.setAccessibilityLabel(Some(&text));
-            let label_width = (self.label.fittingSize().width.ceil() + 4.).min(end - 37. - 40.);
+            let limit = end - 37. - 40.;
+            if self.label.fittingSize().width > limit && wait.is_some() {
+                // Keep the phase readable on very narrow screens. The full
+                // elapsed time remains available to accessibility clients.
+                self.label
+                    .setStringValue(&NSString::from_str(if stage == Stage::Transcribing {
+                        "正在识别"
+                    } else {
+                        "正在写入目标应用"
+                    }));
+            }
+            let label_width = (self.label.fittingSize().width.ceil() + 4.).min(limit);
             self.label.setFrame(rect(37., y, label_width, 18.));
             self.target
                 .setFrame(rect(37. + label_width, y, end - 37. - label_width, 18.));
@@ -940,7 +963,7 @@ impl Panel {
                 if let Some(name) = name {
                     NSString::from_str(&format!("{hint} · {name}"))
                 } else {
-                    NSString::from_str(hint)
+                    NSString::from_str(&format!("{hint} · 目标未确认"))
                 }
             });
             self.configure(
@@ -966,6 +989,7 @@ impl Panel {
             let value = NSString::from_str(&text);
             if *field.stringValue() != *value {
                 field.setStringValue(&value);
+                field.setAccessibilityLabel(Some(&value));
             }
         }
     }

@@ -206,20 +206,8 @@ impl Delegate {
         self.update_context_recovery(self.current_recovery());
         self.apply_overlay_menu();
         let iv = self.ivars();
-        let mut offer = None;
-        self.with_controller(|c| {
-            if let Ok(overlay) = iv.overlay.try_borrow() {
-                offer = overlay.preview_offer(c);
-            }
-        });
-        iv.overlay_preview_generation
-            .set(offer.map(|(generation, _)| generation));
-        if let Some(item) = iv.overlay_preview_menu.get() {
-            item.setHidden(offer.is_none());
-            item.setState(status_overlay::checked(
-                offer.is_some_and(|(_, expanded)| expanded),
-            ));
-        }
+        iv.overlay_preview_generation.set(None);
+        self.with_controller(|c| self.apply_preview_menu(c, true));
         self.prepare_update_menu();
     }
 
@@ -277,6 +265,34 @@ impl Delegate {
                 page.open_details();
                 self.refresh();
             }
+        }
+    }
+
+    pub(super) fn apply_preview_menu(&self, c: &Controller, opening: bool) {
+        let iv = self.ivars();
+        let offer = iv
+            .overlay
+            .try_borrow()
+            .ok()
+            .and_then(|overlay| overlay.preview_offer(c));
+        self.apply_preview_offer(offer, opening);
+    }
+
+    fn apply_preview_offer(&self, offer: Option<(u64, bool)>, opening: bool) {
+        let iv = self.ivars();
+        let generation = offer.map(|(generation, _)| generation);
+        if opening {
+            iv.overlay_preview_generation.set(generation);
+        } else if generation != iv.overlay_preview_generation.get() {
+            // Do not bind a menu that is already tracking to a new round.
+            iv.overlay_preview_generation.set(None);
+        }
+        if let Some(item) = iv.overlay_preview_menu.get() {
+            let visible = iv.overlay_preview_generation.get().is_some();
+            item.setHidden(!visible);
+            item.setState(status_overlay::checked(
+                visible && offer.is_some_and(|(_, expanded)| expanded),
+            ));
         }
     }
 
@@ -409,6 +425,7 @@ pub(super) fn isolated_recovery_regression(mtm: MainThreadMarker) {
         sel!(copyText:),
         sel!(startSelectionReplacement:),
         sel!(toggleDictationOverlay:),
+        sel!(toggleDictationOverlayPreview:),
         sel!(updateVoicePort:),
         sel!(terminate:),
     ] {
@@ -417,6 +434,20 @@ pub(super) fn isolated_recovery_regression(mtm: MainThreadMarker) {
             "context menu is missing a core action"
         );
     }
+    let preview = d.ivars().overlay_preview_menu.get().unwrap();
+    assert!(preview.isHidden());
+    d.apply_preview_offer(Some((1, false)), true);
+    assert!(!preview.isHidden());
+    assert_eq!(preview.state(), NSControlStateValueOff);
+    d.apply_preview_offer(Some((1, true)), false);
+    assert_eq!(preview.state(), NSControlStateValueOn);
+    d.apply_preview_offer(None, false);
+    assert!(preview.isHidden());
+    assert_eq!(d.ivars().overlay_preview_generation.get(), None);
+    d.apply_preview_offer(Some((1, false)), true);
+    d.apply_preview_offer(Some((2, true)), false);
+    assert!(preview.isHidden());
+    assert_eq!(d.ivars().overlay_preview_generation.get(), None);
     let mut rig = SyntheticDictations::new();
     let (generation, target) = rig.begin(true, true);
     target.borrow_mut().confirm = false;

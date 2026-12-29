@@ -256,6 +256,15 @@ fn status_overlay_edge_warning_stops_after_two_seconds_and_recovers_safe_layout(
     assert!(frame(bounds, snapshot, now).is_none());
     let mut edge = EdgeWarning::default();
     snapshot.stage = Some(Stage::Preparing);
+    let top_caret = Bounds {
+        caret: Some(rect(720., 875., 0., 18.)),
+        ..bounds
+    };
+    let side = edge
+        .frame(&screens, top_caret, NSPoint::ZERO, snapshot, false, now)
+        .unwrap();
+    assert_eq!(side, rect(1102., 872., WIDTH, SLIM_HEIGHT));
+    assert_eq!(overlap(side, padded(top_caret.caret.unwrap())), 0.);
     let covered = Bounds {
         caret: Some(visible),
         ..bounds
@@ -283,6 +292,10 @@ fn status_overlay_expansion_requires_a_current_offer_and_resets_on_hide() {
     assert!(!overlay.expanded);
     assert_eq!(overlay.offer(snapshot, false), None);
     overlay.toggle_offer(overlay.offer(snapshot, true), 6);
+    assert!(!overlay.expanded);
+    overlay.toggle_offer(overlay.offer(snapshot, true), 7);
+    assert!(overlay.expanded);
+    overlay.toggle_offer(overlay.offer(snapshot, true), 7);
     assert!(!overlay.expanded);
     overlay.toggle_offer(overlay.offer(snapshot, true), 7);
     assert!(overlay.expanded);
@@ -686,6 +699,7 @@ impl Inspection {
                 assert_eq!(field.stringValue().to_string(), "本轮预览");
                 panel.hide();
                 assert_eq!(field.stringValue().length(), 0);
+                assert_eq!(field.accessibilityLabel().unwrap().length(), 0);
             }
             let name = ns_string!("很长的目标应用名称 · Very Long Application Name");
             panel.configure(frame, Stage::Preparing, None, None, None);
@@ -701,6 +715,38 @@ impl Inspection {
                 panel.target.accessibilityLabel().unwrap().to_string(),
                 "新应用"
             );
+            let mut wait = Snapshot {
+                generation: 1,
+                stage: Some(Stage::Delivering),
+                hint: None,
+                focus: None,
+                wait: None,
+                focus_guard: false,
+                origin_pid: Some(1),
+            };
+            wait.show_wait(
+                Duration::from_secs(123456),
+                false,
+                voiceport_control::DeliveryState::Waiting,
+            );
+            panel.configure(frame, Stage::Delivering, None, Some(name), wait.wait);
+            assert_eq!(
+                panel.label.accessibilityLabel().unwrap().to_string(),
+                wait.wait.unwrap().text()
+            );
+            assert!(panel.label.fittingSize().width <= panel.label.frame().size.width);
+            for outcome in [
+                Outcome::Written,
+                Outcome::Copy,
+                Outcome::Partial,
+                Outcome::Unconfirmed,
+                Outcome::Empty,
+                Outcome::Failed,
+            ] {
+                panel.configure(frame, Stage::Result(outcome), None, Some(name), None);
+                assert_eq!(panel.label.stringValue().to_string(), outcome.title());
+                assert!(panel.label.fittingSize().width <= panel.label.frame().size.width);
+            }
             for (stage, _, _, count) in STAGES {
                 panel.configure(
                     frame,

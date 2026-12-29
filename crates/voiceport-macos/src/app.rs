@@ -1457,6 +1457,7 @@ impl Delegate {
         }
         if self.ivars().context_menu_visible.get() {
             self.apply_overlay_menu();
+            self.apply_preview_menu(c, false);
         }
         let trusted = c.accessibility_trusted();
         let snapshot = self.refresh_menu_snapshot(c, trusted);
