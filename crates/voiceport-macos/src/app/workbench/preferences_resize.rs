@@ -50,6 +50,17 @@ pub(super) fn verify(mtm: MainThreadMarker) {
 
     let copy = owner.ivars().copy_current_control.get().unwrap();
     let feedback = owner.ivars().copy_current_feedback.get().unwrap();
+    let iv = owner.ivars();
+    let language_feedback = iv.language_feedback.get().unwrap();
+    let shortcut_feedback = iv.shortcut_feedback.get().unwrap();
+    use crate::shortcut::{COMMAND, CONTROL, OPTION, SHIFT, Shortcut};
+    language_feedback.setStringValue(&NSString::from_str(
+        crate::app::preferences::UNSUPPORTED_LANGUAGE,
+    ));
+    let key = Shortcut::new(121, CONTROL | OPTION | SHIFT | COMMAND).unwrap();
+    let error = crate::hotkey::RegistrationError::Handler(-9878);
+    let notice = crate::app::shortcut_editor::retained_shortcut_notice(&error.to_string(), key);
+    shortcut_feedback.setStringValue(&NSString::from_str(&notice));
     let check_copy_row = |size| {
         root.layoutSubtreeIfNeeded();
         let iv = owner.ivars();
@@ -63,14 +74,41 @@ pub(super) fn verify(mtm: MainThreadMarker) {
         assert!(feedback.frame().max().x < frame.origin.x);
         assert!(feedback.frame().max().y <= iv.shortcut_feedback.get().unwrap().frame().origin.y);
         assert!(feedback.frame().origin.y >= iv.language_feedback.get().unwrap().frame().max().y);
-        assert!(
-            feedback
+        // A cell measured in its own short frame can report only the visible line.
+        let section = unsafe { feedback.superview() }.unwrap();
+        let controls = section.subviews();
+        let mut fits = true;
+        for label in [language_feedback, shortcut_feedback, feedback] {
+            let bounds = label.bounds();
+            for other in controls.iter() {
+                if std::ptr::eq(&*other, &**label as &NSView)
+                    || other.downcast_ref::<NSBox>().is_some()
+                {
+                    continue;
+                }
+                assert!(
+                    !objc2_foundation::NSIntersectsRect(label.frame(), other.frame()),
+                    "{} {:?} intersects {:?}",
+                    label.stringValue(),
+                    label.frame(),
+                    other.frame()
+                );
+            }
+            assert!(label.frame().max().x < frame.origin.x);
+            let needed = label
                 .cell()
                 .unwrap()
-                .cellSizeForBounds(feedback.bounds())
-                .height
-                <= feedback.bounds().size.height
-        );
+                .cellSizeForBounds(rect(0., 0., bounds.size.width, 1000.))
+                .height;
+            println!(
+                "preferences_resize: {} width={} needed={needed} available={}",
+                label.stringValue(),
+                bounds.size.width,
+                bounds.size.height
+            );
+            fits &= needed <= bounds.size.height;
+        }
+        assert!(fits, "settings feedback clipped");
     };
     let large = NSSize::new(916., 800.);
     window.setContentSize(large);

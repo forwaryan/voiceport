@@ -4,6 +4,8 @@ use super::*;
 const HEADER_HEIGHT: f64 = 40.;
 const SECTION_GAP: f64 = 10.;
 const POPUP_WIDTH: f64 = 184.;
+pub(super) const UNSUPPORTED_LANGUAGE: &str =
+    "当前来源不支持已保存的语言。请选择可用语言，或在「转写来源」页改选来源。";
 
 use NSAutoresizingMaskOptions as Resize;
 
@@ -77,7 +79,7 @@ impl Delegate {
         page.addSubview(&scroll);
         let groups = [
             (
-                254.,
+                258.,
                 "听写与快捷键",
                 ns_string!("voiceport.settings.dictation"),
                 Self::build_dictation_preferences as fn(&Self, &NSView),
@@ -152,15 +154,15 @@ impl Delegate {
         let right = section.bounds().size.width - 16.;
         let popup_x = right - POPUP_WIDTH;
         let caption_width = popup_x - 28.;
-        self.label(section, "录音就绪提示音", rect(16., 194., 280., 20.), 13.);
+        self.label(section, "录音就绪提示音", rect(16., 206., 280., 20.), 13.);
         self.caption(
             section,
             "收到首个音频帧时播放系统提示音。",
-            rect(16., 177., 295., 17.),
+            rect(16., 189., 295., 17.),
         );
         let ready = NSSwitch::initWithFrame(
             NSSwitch::alloc(self.mtm()),
-            rect(right - 42., 181., 42., 28.),
+            rect(right - 42., 193., 42., 28.),
         );
         pin_right(&ready);
         ready.setState(status_overlay::checked(self.recording_ready_cue_enabled()));
@@ -174,18 +176,18 @@ impl Delegate {
         section.addSubview(&ready);
         let _ = self.ivars().recording_ready_cue_switch.set(ready);
 
-        self.label(section, "快捷键模式", rect(16., 153., 275., 20.), 13.);
+        self.label(section, "快捷键模式", rect(16., 168., 275., 20.), 13.);
         self.caption(
             section,
             "切换模式：录音中按空格结束。按住说话：松开结束。",
-            rect(16., 136., caption_width, 17.),
+            rect(16., 151., caption_width, 17.),
         )
         .setAutoresizingMask(Resize::ViewWidthSizable);
         let mode = self.popup(
             section,
             &["按一下切换（默认）", "按住说话"],
             sel!(selectShortcutMode:),
-            rect(popup_x, 139., POPUP_WIDTH, 30.),
+            rect(popup_x, 154., POPUP_WIDTH, 30.),
         );
         pin_right(&mode);
         mode.setAccessibilityLabel(Some(ns_string!("快捷键模式")));
@@ -193,13 +195,13 @@ impl Delegate {
         mode.selectItemAtIndex(self.ivars().shortcut_mode.get().index());
         let _ = self.ivars().shortcut_mode_control.set(mode);
 
-        self.label(section, "听写快捷键", rect(16., 110., 96., 20.), 13.);
+        self.label(section, "听写快捷键", rect(16., 119., 96., 20.), 13.);
         let help = self.button(
             section,
             "快捷键帮助…",
             sel!(showShortcutHelp:),
             108.,
-            104.,
+            119.,
             110.,
         );
         help.setAccessibilityIdentifier(Some(ns_string!("voiceport.settings.shortcut.help")));
@@ -207,7 +209,7 @@ impl Delegate {
         let feedback = self.caption(
             section,
             "选择预设，或点自定义后试按组合键。",
-            rect(16., 87., caption_width, 17.),
+            rect(16., 89., caption_width, 30.),
         );
         feedback.setAutoresizingMask(Resize::ViewWidthSizable);
         let _ = self.ivars().shortcut_feedback.set(feedback);
@@ -215,31 +217,31 @@ impl Delegate {
             section,
             &["⌃⌥空格", "⌃⇧空格", "自定义…"],
             sel!(cycleShortcut:),
-            rect(popup_x, 96., POPUP_WIDTH, 30.),
+            rect(popup_x, 106., POPUP_WIDTH, 30.),
         );
         pin_right(&shortcut);
         shortcut.setAccessibilityLabel(Some(ns_string!("听写快捷键")));
         shortcut.setAccessibilityIdentifier(Some(ns_string!("voiceport.settings.shortcut")));
         let _ = self.ivars().shortcut.set(shortcut);
 
-        self.label(section, "复制本轮文字", rect(16., 67., 170., 20.), 13.);
+        self.label(section, "复制本轮文字", rect(16., 68., 170., 20.), 13.);
         let copy = self.popup(
             section,
             &["未设置", "自定义…"],
             sel!(selectCopyCurrentShortcut:),
-            rect(popup_x, 54., POPUP_WIDTH, 30.),
+            rect(popup_x, 55., POPUP_WIDTH, 30.),
         );
         pin_right(&copy);
         copy.setAccessibilityLabel(Some(ns_string!("复制本轮文字快捷键")));
         copy.setAccessibilityIdentifier(Some(ns_string!("voiceport.settings.copyCurrentShortcut")));
         let _ = self.ivars().copy_current_control.set(copy);
-        let feedback = self.caption(section, "", rect(16., 49., caption_width, 17.));
+        let feedback = self.caption(section, "", rect(16., 51., caption_width, 17.));
         feedback.setAutoresizingMask(Resize::ViewWidthSizable);
         let _ = self.ivars().copy_current_feedback.set(feedback);
         self.refresh_copy_current_shortcut(false);
 
-        self.label(section, "识别语言", rect(16., 28., 275., 20.), 13.);
-        let language_feedback = self.caption(section, "", rect(16., 2., caption_width, 26.));
+        self.label(section, "识别语言", rect(16., 30., 275., 20.), 13.);
+        let language_feedback = self.caption(section, "", rect(16., 0., caption_width, 30.));
         language_feedback.setAutoresizingMask(Resize::ViewWidthSizable);
         language_feedback
             .setAccessibilityIdentifier(Some(ns_string!("voiceport.settings.languageStatus")));
@@ -296,7 +298,7 @@ impl Delegate {
         }
         let feedback = self.ivars().language_feedback.get().unwrap();
         let message = if !supports(&c.language) {
-            "当前来源不支持已保存的语言。请选择可用语言，或在「转写来源」页改选来源。"
+            UNSUPPORTED_LANGUAGE
         } else if self.ivars().legacy_language_invalid.get() {
             "旧语言设置无法识别。请重新选择识别语言以修复偏好。"
         } else if c.discovering() {

@@ -20,6 +20,10 @@ fn try_lock_settings(slot: &RefCell<Option<Controller>>, lock: &Cell<bool>) -> b
     true
 }
 
+pub(super) fn retained_shortcut_notice(error: &str, binding: Shortcut) -> String {
+    format!("{error} 保留 {}。", binding.label())
+}
+
 impl Delegate {
     pub(super) fn try_lock_settings(&self, lock: &Cell<bool>) -> bool {
         try_lock_settings(&self.ivars().controller, lock)
@@ -163,9 +167,9 @@ impl Delegate {
                     });
                 }
                 Err(error) => {
-                    *self.ivars().shortcut_notice.borrow_mut() = Some(format!(
-                        "{error} 保留 {}。",
-                        self.ivars().shortcut_binding.get().label()
+                    *self.ivars().shortcut_notice.borrow_mut() = Some(retained_shortcut_notice(
+                        &error,
+                        self.ivars().shortcut_binding.get(),
                     ));
                     self.with_controller(|c| c.message = format!("{error} 已保留原快捷键设置。"));
                     outcome = Err(error);

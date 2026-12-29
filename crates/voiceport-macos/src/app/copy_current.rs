@@ -255,7 +255,10 @@ fn copy_current_registration_is_opt_in_and_preserves_the_old_binding_on_conflict
 #[doc(hidden)]
 pub fn isolated_copy_current_regression(mtm: MainThreadMarker) {
     use crate::{
-        controller::recent_dictations::fixture::SyntheticDictations,
+        controller::recent_dictations::fixture::{
+            StopAfterFirst, SyntheticDictations, SyntheticTarget,
+        },
+        delivery::model::Failure,
         hotkey::{KeyPress, Stroke},
     };
     use objc2::AnyThread;
@@ -394,6 +397,59 @@ pub fn isolated_copy_current_regression(mtm: MainThreadMarker) {
     });
     assert!(press().contains("取消"));
     assert_eq!(copies.borrow().len(), 1);
+    // Stop after one confirmed keyboard chunk, leaving an untouched suffix.
+    let mut rig = SyntheticDictations::new();
+    let (generation, target) = rig.begin_without_history(true);
+    rig.delivery()
+        .begin_fixture_keyboard(Box::new(StopAfterFirst(SyntheticTarget(target.clone()))))
+        .unwrap();
+    let prefix = format!("{}🙂", "甲".repeat(18));
+    let remaining = "  e\u{301}补写内容  ";
+    let full = format!("{prefix}{remaining}");
+    rig.finish(generation, &full);
+    target.borrow_mut().failure = Some(Failure::FocusElementChanged);
+    rig.poll();
+    let c = &rig.controller;
+    let receipt = c.gui_dictation_receipt().unwrap();
+    let split = c.supplement().unwrap();
+    assert_eq!(
+        (split.confirmed, split.remaining),
+        (prefix.as_str(), remaining)
+    );
+    page.refresh(dictation_page::Snapshot {
+        original: &full,
+        ..workbench::snapshot(
+            dictation_page::ResultDetails {
+                receipt: &receipt,
+                progress: c.gui_delivery_progress(&receipt),
+                diagnostics: None,
+                source: None,
+                target: None,
+            },
+            None,
+        )
+    });
+    page.update_supplement(Some(split));
+    assert!(page.copy_remaining.isEnabled());
+    *iv.controller.borrow_mut() = Some(rig.controller);
+    copies.borrow_mut().clear();
+    for _ in 0..2 {
+        assert_eq!(press(), "已复制 · 已部分写入");
+        unsafe { page.copy_remaining.performClick(None) };
+        owner.with_controller(|c| {
+            assert_eq!(c.gui_dictation_receipt().unwrap(), receipt);
+            assert_eq!(c.supplement().unwrap().remaining, remaining);
+        });
+    }
+    assert_eq!(
+        copies.borrow().as_slice(),
+        [full.as_str(), remaining, full.as_str(), remaining]
+    );
+    assert_eq!(target.borrow().writes, 1);
+    assert_eq!(target.borrow().snapshot.text, format!("A{prefix}B"));
+    println!(
+        "copy_current: partial delivery, full and remaining alternated twice, original receipt and single target write preserved"
+    );
     assert!(!window.isVisible() && !app.isActive());
     println!(
         "copy_current: offscreen settings, shortcut listener, synthetic clipboard, original receipt and retained draft passed"
