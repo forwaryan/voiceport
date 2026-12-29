@@ -103,7 +103,7 @@ impl Delegate {
             return Err("听写结果或词典已变化，请重新确认。".into());
         }
         let mut preferences = c.workflows.clone();
-        preferences.rules = candidate;
+        preferences.replace_rules(candidate);
         page.show_feedback("");
         let defaults = self.workflow_defaults();
         save_correction(&mut c.workflows, preferences, &defaults, || {

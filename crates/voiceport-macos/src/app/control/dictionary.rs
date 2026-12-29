@@ -137,7 +137,7 @@ impl Delegate {
                 let count = proposed.plan.rules.len();
                 if changed {
                     let mut next = c.workflows.clone();
-                    next.rules = proposed.plan.rules.clone();
+                    next.replace_rules(proposed.plan.rules.clone());
                     if self.commit_workflows(c, next).is_err() {
                         return err("invalid_config", "Could not save dictionary settings.");
                     }

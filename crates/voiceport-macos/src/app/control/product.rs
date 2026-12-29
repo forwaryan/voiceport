@@ -424,7 +424,7 @@ impl Delegate {
                     );
                 };
                 let mut next = c.workflows.clone();
-                next.rules = rules;
+                next.replace_rules(rules);
                 next.dictionary_enabled = enabled;
                 if self.commit_workflows(c, next).is_err() {
                     return err("invalid_config", "Could not save dictionary settings.");
