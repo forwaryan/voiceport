@@ -537,6 +537,33 @@ fn editor() -> ApplicationTarget {
 }
 
 #[test]
+fn first_correction_uses_original_frontmost_app_without_rebinding_input() {
+    let mut c = Controller::new();
+    c.workflows = Default::default();
+    c.automatic = true;
+    let mut target = editor();
+    for expected in [Some("com.example.Editor"), None] {
+        let (generation, _) = c
+            .prepare_gui_start(
+                GuiStartOrigin::Frontmost,
+                expected.map(|_| &target),
+                |_, input, _| {
+                    assert!(input.is_none());
+                    Ok(())
+                },
+                |_| unreachable!(),
+            )
+            .unwrap();
+        c.capture_started(generation, false, None, None);
+        target.bundle = "com.example.Other".into();
+        assert!(c.state.transcribe());
+        complete(&mut c, generation, "北经");
+        assert_eq!(c.gui_result_context().target_bundle_id.as_deref(), expected);
+        assert_eq!(c.transcript, "北经");
+    }
+}
+
+#[test]
 fn scoped_dictionary_freezes_start_application_until_completion() {
     let mut c = Controller::new();
     c.automatic = false;
@@ -570,6 +597,12 @@ fn scoped_dictionary_freezes_start_application_until_completion() {
         assert!(c.state.transcribe());
         complete(&mut c, generation, "vp");
         assert_eq!(c.transcript, expected);
+        let bundle = match expected {
+            "chat" => Some("com.example.Chat"),
+            "editor" => Some("com.example.Editor"),
+            _ => None,
+        };
+        assert_eq!(c.gui_result_context().target_bundle_id.as_deref(), bundle);
     }
 }
 

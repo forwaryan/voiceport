@@ -26,6 +26,7 @@ pub use control::{
 };
 mod control_probes;
 mod diagnostics;
+mod dictation_correction;
 mod dictation_page;
 mod dictation_workflows;
 mod failed_retry;
@@ -469,7 +470,7 @@ define_class!(
             });
             self.refresh();
             if let Some(message) = feedback {
-                page.show_discard_feedback(message);
+                page.show_feedback(message);
             }
         }
         #[unsafe(method(showContextRecovery:))]
@@ -529,6 +530,10 @@ define_class!(
         fn edit_dictation_copy(&self, _sender: Option<&AnyObject>) {
             if let Some(page) = self.ivars().dictation_result.get() { page.toggle_edit(); }
             self.refresh();
+        }
+        #[unsafe(method(correctDictationWord:))]
+        fn correct_dictation_word(&self, _sender: Option<&AnyObject>) {
+            self.workflow_dialog(|| self.correct_selected_word());
         }
         #[unsafe(method(copyDictationResult:))]
         fn copy_dictation_result(&self, _sender: Option<&AnyObject>) {

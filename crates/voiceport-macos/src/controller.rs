@@ -1740,23 +1740,25 @@ impl Controller {
                 .map(|target| target.pid)
                 .or_else(|| frontmost.as_ref().map(|app| app.processIdentifier())),
         };
+        // The first correction also needs the original application, before any scoped rules exist.
         let panel_target = if matches!(
             start,
             GuiStartOrigin::Frontmost | GuiStartOrigin::FrontmostWithoutHistory
-        ) && self.workflows.needs_application_target()
-        {
+        ) {
             frontmost
                 .as_deref()
                 .and_then(crate::hotkey::application_target)
         } else {
             None
         };
+        let needs_history_target =
+            panel_target.is_none() || self.workflows.needs_application_target();
         let prepared =
             self.prepare_gui_start(start, panel_target.as_ref(), capture_target, |target| {
                 if fixture {
                     None
                 } else {
-                    Delivery::history_focus(target)
+                    Delivery::history_focus(target.filter(|_| needs_history_target))
                 }
             });
         if let Some((generation, use_speech)) = prepared {
@@ -2030,6 +2032,9 @@ impl Controller {
             local_preset.is_some(),
         );
         context.app_rule = label;
+        context.target_bundle_id = Self::target_bundle_id(target)
+            .filter(|id| crate::dictation_app_rules::valid_bundle_id(id))
+            .map(str::to_owned);
         Some(GuiProfile {
             source,
             app_assets,

@@ -355,7 +355,7 @@ fn details(
     text
 }
 
-fn rect(x: f64, y: f64, w: f64, h: f64) -> NSRect {
+pub(super) fn rect(x: f64, y: f64, w: f64, h: f64) -> NSRect {
     NSRect::new(NSPoint::new(x, y), NSSize::new(w, h))
 }
 
@@ -419,6 +419,7 @@ pub(super) struct Page {
     pub(super) diagnostic: Retained<NSTextView>,
     diagnostic_scroll: Retained<NSScrollView>,
     pub(super) disclosure: Retained<NSButton>,
+    pub(super) correction: Retained<NSButton>,
     pub(super) edit: Retained<NSButton>,
     pub(super) copy: Retained<NSButton>,
     pub(super) raw_original: Retained<NSButton>,
@@ -436,7 +437,7 @@ pub(super) struct Page {
     editing: Cell<bool>,
 }
 
-fn label(
+pub(super) fn label(
     mtm: MainThreadMarker,
     area: &NSView,
     text: &str,
@@ -698,7 +699,16 @@ impl Page {
             "投递详情（只读）",
         );
         diagnostic_scroll.setHidden(true);
-        let feedback = label(mtm, area, "", rect(2., 39., width - 4., 23.), 12.);
+        let feedback = label(mtm, area, "", rect(2., 39., width - 116., 23.), 12.);
+        let correction = make(
+            "选词纠错…",
+            sel!(correctDictationWord:),
+            "voiceport.dictation.correct-word",
+            width - 108.,
+            35.,
+            108.,
+        );
+        correction.setEnabled(false);
         let toggle = make(
             "开始听写",
             sel!(toggle:),
@@ -733,6 +743,7 @@ impl Page {
             diagnostic,
             diagnostic_scroll,
             disclosure,
+            correction,
             edit,
             copy,
             raw_original,
@@ -757,7 +768,7 @@ impl Page {
 
     // Link document views themselves, not the NSScrollView wrappers. Native
     // AppKit still decides which disabled/hidden views are valid key targets.
-    pub(super) fn key_views(&self) -> [&NSView; 13] {
+    pub(super) fn key_views(&self) -> [&NSView; 14] {
         [
             &self.open_file,
             &self.recovery,
@@ -770,6 +781,7 @@ impl Page {
             &self.copy,
             &self.result,
             &self.diagnostic,
+            &self.correction,
             &self.toggle,
             &self.cancel,
         ]
@@ -980,6 +992,7 @@ impl Page {
             self.result.setAccessibilityLabel(Some(&ax_name));
         }
         self.edit.setEnabled(can_edit);
+        self.update_correction(s.can_open_raw);
         self.copy.setEnabled(is_final || failed_preview);
         let raw_visible =
             s.raw_available && (!has_text || (is_final && !incomplete && text_receipt.is_some()));
@@ -1188,7 +1201,7 @@ impl Page {
         self.discard_generation.get()
     }
 
-    pub(super) fn show_discard_feedback(&self, message: &str) {
+    pub(super) fn show_feedback(&self, message: &str) {
         set_label(&self.feedback, message);
     }
 
@@ -1243,6 +1256,29 @@ impl Page {
             },
         );
         self.disclosure.setAccessibilityExpanded(open);
+    }
+
+    pub(super) fn correction_range(
+        &self,
+        generation: u64,
+        text: &str,
+    ) -> Option<objc2_foundation::NSRange> {
+        let origin = self.origin.get()?;
+        (self.edit.isEnabled()
+            && !self.editing.get()
+            && origin.generation == generation
+            && origin.final_text
+            && !origin.incomplete
+            && self.original.borrow().as_str() == text
+            && self.result.string().to_string() == text)
+            .then(|| NSText::selectedRange(&self.result))
+    }
+
+    fn update_correction(&self, idle: bool) {
+        let enabled = idle && self.edit.isEnabled() && !self.editing.get();
+        if self.correction.isEnabled() != enabled {
+            self.correction.setEnabled(enabled);
+        }
     }
 
     pub(super) fn toggle_edit(&self) {
