@@ -14,7 +14,7 @@ pub(super) fn trace_scope() -> (tempfile::TempDir, voiceport_control::trace::Jou
     (dir, journal)
 }
 
-fn complete(c: &mut Controller, generation: u64, original: &str) {
+pub(super) fn complete(c: &mut Controller, generation: u64, original: &str) {
     complete_with_processing(c, generation, original, None);
 }
 

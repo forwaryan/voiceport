@@ -70,9 +70,10 @@ microphone list/status/select/test-start/test-stop/open
 models recommend [--language CODE|auto] [--preview any|live|after-stop]
 models list/details/refresh/open/download/update/import/remove/install-engine/start/status/cancel
 dictionary show/set/preview/import/import-preview/import-apply/import-cancel/export (post-transcription replacements)
+   Use [整句] on its own line before an original → replacement pair for whole-phrase expansion.
 dictionary output show/set/preview
  dictionary output processing [local|openai --accept-text-upload]
-   OpenAI receives full GUI transcripts, including local dictation, after removal of one configured trailing stop phrase. Requires a separate key configured in Settings.
+   OpenAI receives full GUI transcripts, including local dictation, after removal of one configured trailing stop phrase, except for local whole-phrase matches. Requires a separate key configured in Settings.
 scenes list/add/remove/apply/preview/apply-plan
 app-rules list/enable/set/remove/match/preview/local-source
 history list/show/overview/clear/settings

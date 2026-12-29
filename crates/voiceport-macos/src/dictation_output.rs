@@ -198,9 +198,11 @@ mod tests {
     #[test]
     fn whole_phrase_preserves_literal_output_and_requires_the_full_recognition() {
         use super::{OutputPipeline, OutputRules, StopPhrase};
-        let rules = crate::dictionary_exchange::parse_editor(
-            "input,output,bundle_id,match\n评审清单,  vp → 复核  ,,whole_phrase\nvp,VoicePort,,word",
-        ).unwrap();
+        let mut rules = crate::dictation_dictionary::parse_rules(
+            "[整句]\n评审清单 → vp → 复核\nvp → VoicePort",
+        )
+        .unwrap();
+        rules[0].output = "  vp → 复核  ".into();
         let pipeline = OutputPipeline::compile(
             &rules,
             OutputRules {
