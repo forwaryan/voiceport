@@ -16,7 +16,7 @@ pub(in crate::app) fn verify_writeback(
     let mut result =
         Presentation::from_receipt(Phase::Ready, receipt.generation, true, receipt).unwrap();
     result.progress = progress;
-    panel.present_recovery(d, Some(result), true);
+    panel.present_recovery(d, Some(result), true, None);
     let visible = panel.recovery.visible.borrow();
     let card = visible.as_ref().unwrap();
     let detail = card.detail.stringValue().to_string();
@@ -31,6 +31,129 @@ pub(in crate::app) fn verify_writeback(
     assert!(card.copy.isEnabled() && !panel.popover.isShown());
     assert!(card.detail.frame().size.height >= label_height(&card.detail));
     assert!(card.detail.frame().max().y < card.next.frame().min().y);
+}
+
+pub(in crate::app) fn verify_supplement(d: &Delegate, page: &crate::app::dictation_page::Page) {
+    use crate::app::{dictation_page, workbench};
+    use crate::controller::recent_dictations::fixture::{StopAfterFirst, SyntheticTarget};
+    let panel = d.ivars().quick_panel.get_or_init(|| d.build_quick_panel());
+    let board = NSPasteboard::pasteboardWithUniqueName();
+    assert_ne!(&*board.name(), unsafe { NSPasteboardNameGeneral });
+    panel
+        .recovery
+        .fixture_pasteboard
+        .set(board.clone())
+        .unwrap();
+    let read = || {
+        board
+            .stringForType(unsafe { NSPasteboardTypeString })
+            .unwrap()
+            .to_string()
+    };
+    let mut rig = SyntheticDictations::new();
+    let (generation, field) = rig.begin_without_history(true);
+    rig.delivery()
+        .begin_fixture_keyboard(Box::new(StopAfterFirst(SyntheticTarget(field.clone()))))
+        .unwrap();
+    let prefix = format!("{}🙂", "甲".repeat(18));
+    let tail = "  e\u{301}补写内容  ";
+    let text = format!("{prefix}{tail}");
+    rig.finish(generation, &text);
+    assert!(rig.controller.supplement().is_none());
+    assert_eq!(
+        rig.controller
+            .gui_dictation_receipt()
+            .unwrap()
+            .delivery
+            .confirmed_operations,
+        1
+    );
+    field.borrow_mut().failure = Some(Failure::FocusElementChanged);
+    rig.poll();
+    let c = &rig.controller;
+    let split = c.supplement().unwrap();
+    assert_eq!((split.confirmed, split.remaining), (prefix.as_str(), tail));
+    let receipt = c.gui_dictation_receipt().unwrap();
+    let result = dictation_page::ResultDetails {
+        receipt: &receipt,
+        progress: c.gui_delivery_progress(&receipt),
+        diagnostics: None,
+        source: None,
+        target: None,
+    };
+    page.refresh(dictation_page::Snapshot {
+        original: &text,
+        ..workbench::snapshot(result, None)
+    });
+    page.update_supplement(Some(split));
+    assert!(page.copy_remaining.isEnabled() && page.copy.isEnabled());
+    assert_eq!(page.copy.title().to_string(), "复制全文");
+    assert!(page.copy_remaining.frame().max().y <= page.copy.frame().min().y);
+    assert!(
+        page.result.enclosingScrollView().unwrap().frame().max().y
+            < page.copy_remaining.frame().min().y
+    );
+    let initial = board.changeCount();
+    page.copy_remaining(&page.copy_remaining, generation, c.supplement(), |body| {
+        Delivery::copy_to_fixture_pasteboard(body, &board)
+    });
+    assert_eq!(read(), tail);
+    assert_eq!(board.changeCount(), initial + 1);
+    assert!(c.has_unretrieved_dictation_text());
+    d.ivars().controller.replace(Some(rig.controller));
+    d.with_controller(|c| super::super::fixture::render(panel, d, c));
+    let (remaining, full) = {
+        let visible = panel.recovery.visible.borrow();
+        let card = visible.as_ref().unwrap();
+        assert!(
+            card.next
+                .stringValue()
+                .to_string()
+                .contains("🙂」\n未提交「␣␣e\u{301}")
+        );
+        assert!(card.copy.frame().max().x < card.copy_remaining.frame().min().x);
+        assert!(card.copy_remaining.frame().max().x < card.show.frame().min().x);
+        assert!(card.copy_remaining.isEnabled() && card.copy.isEnabled());
+        (card.copy_remaining.clone(), card.copy.clone())
+    };
+    unsafe { remaining.performClick(None) };
+    assert_eq!(read(), tail);
+    assert!(!remaining.isEnabled() && full.isEnabled());
+    d.with_controller(|c| assert!(c.has_unretrieved_dictation_text()));
+    unsafe { full.performClick(None) };
+    assert_eq!(read(), text);
+    assert_eq!(field.borrow().writes, 1);
+    assert_eq!(field.borrow().snapshot.text, format!("A{prefix}B"));
+    rig.controller = d.ivars().controller.take().unwrap();
+    let (next, _) = rig.begin_without_history(false);
+    rig.finish(next, &text);
+    assert!(rig.controller.supplement().is_none());
+    page.copy_remaining(
+        &page.copy_remaining,
+        next,
+        rig.controller.supplement(),
+        |_| panic!("stale copy"),
+    );
+    page.update_supplement(None);
+    assert!(page.copy_remaining.isHidden());
+    d.ivars().controller.replace(Some(rig.controller));
+    d.with_controller(|c| super::super::fixture::render(panel, d, c));
+    let count = board.changeCount();
+    d.copy_quick_recovery(&remaining);
+    assert_eq!(board.changeCount(), count);
+    assert!(
+        panel
+            .recovery
+            .visible
+            .borrow()
+            .as_ref()
+            .unwrap()
+            .copy_remaining
+            .isHidden()
+    );
+    println!(
+        "supplement: confirmed prefix, private copies, no history and next-round isolation passed"
+    );
 }
 
 pub(super) fn check_layout(card: &Card, result: Presentation) {
@@ -64,7 +187,7 @@ pub(super) fn check_layout(card: &Card, result: Presentation) {
     });
     terminal.history_status = Some("已保存到最近听写");
     terminal.reason = Some("原输入框不可用或已改变。");
-    card.update(terminal, true, false);
+    card.update(terminal, true, false, None);
     let detail = card.detail.stringValue().to_string();
     assert!(detail.contains("已确认 未知 · 已提交但无法确认 20 · 尚未提交 88（UTF-16 单元）"));
     assert!(detail.contains("已保存到最近听写") && detail.contains("原输入框不可用"));
@@ -79,7 +202,7 @@ pub(super) fn check_layout(card: &Card, result: Presentation) {
     long.reason = Some(
         "系统暂时无法读取原输入框里的文字。请切回原应用检查光标处的内容，同时保留编辑器内已有的修改。",
     );
-    card.update(long, true, false);
+    card.update(long, true, false, None);
     let taller = card.view.frame().size.height;
     assert!(taller > short);
     assert!(card.next.frame().size.height > guidance.size.height);
@@ -91,7 +214,7 @@ pub(super) fn check_layout(card: &Card, result: Presentation) {
     assert!(card.detail.frame().max().y < card.next.frame().min().y);
     assert!(card.next.frame().max().y < card.delivery.frame().min().y);
     assert_eq!((card.copy.frame(), card.show.frame()), (copy, show));
-    card.update(result, true, false);
+    card.update(result, true, false, None);
     assert_eq!(card.next.stringValue().to_string(), result.next);
     assert_eq!(card.view.frame().size.height, short);
     assert!(!card.detail.isHidden() && card.detail.isAccessibilityElement());

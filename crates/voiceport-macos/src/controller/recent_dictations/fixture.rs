@@ -24,6 +24,28 @@ pub(crate) struct ReceiverState {
 
 pub(crate) struct SyntheticTarget(pub(crate) Rc<RefCell<ReceiverState>>);
 
+/// A keyboard target that loses focus between the first readback and the next post.
+pub(crate) struct StopAfterFirst(pub(crate) SyntheticTarget);
+
+impl Target for StopAfterFirst {
+    fn read(&mut self) -> Result<Snapshot, InputFailure> {
+        self.0.read()
+    }
+
+    fn replace(
+        &mut self,
+        range: TextRange,
+        text: &str,
+        expected: &Snapshot,
+    ) -> Result<(), ReplacementFailure> {
+        self.0.replace(range, text, expected)
+    }
+
+    fn ready(&mut self) -> Result<bool, InputFailure> {
+        Ok(self.0.0.borrow().writes == 0)
+    }
+}
+
 impl Target for SyntheticTarget {
     fn read(&mut self) -> Result<Snapshot, InputFailure> {
         let target = self.0.borrow();
