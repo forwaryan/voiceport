@@ -28,6 +28,7 @@ pub(crate) struct Field {
     pub(crate) snapshot: Snapshot,
     focused: bool,
     pub(crate) readback_failure: Option<Failure>,
+    next_failure: Option<model::ReplacementFailure>,
     ambiguous: bool,
     pub(crate) clipboard: Option<String>,
     pub(crate) writes: Vec<String>,
@@ -92,8 +93,13 @@ impl Target for Receiver {
         {
             return Err(model::ReplacementFailure::BeforeWrite(Failure::Ownership));
         }
-        self.0.borrow_mut().replace(range, text);
-        Ok(())
+        let mut field = self.0.borrow_mut();
+        let failure = field.next_failure.take();
+        if let Some(error @ model::ReplacementFailure::BeforeWrite(_)) = failure {
+            return Err(error);
+        }
+        field.replace(range, text);
+        failure.map_or(Ok(()), Err)
     }
 
     fn confirm(&mut self, expected: &Snapshot) -> Result<bool, Failure> {
@@ -165,6 +171,7 @@ impl Surface {
             },
             focused: true,
             readback_failure: None,
+            next_failure: None,
             ambiguous: false,
             clipboard: None,
             writes: Vec::new(),
@@ -194,6 +201,49 @@ impl Surface {
             Self::ClipboardFallback => native::Captured::ClipboardPaste(Box::new(receiver)),
         };
         (capture, field)
+    }
+}
+
+#[test]
+fn supplement_requires_a_confirmed_prefix_and_an_untouched_suffix() {
+    use model::ReplacementFailure::{BeforeWrite, Uncertain};
+    for (prefix, tail, allowed) in [
+        (format!("{}🙂", "中".repeat(18)), "  e\u{301}尾  ", true),
+        ("中".repeat(20), "\u{301}尾", false),
+        ("中".repeat(20), "\r\n尾", false),
+        ("中".repeat(20), "\n尾", false),
+        ("中".repeat(20), "\t尾", false),
+    ] {
+        let (mut delivery, field) = Surface::OrcaComposer.start();
+        let text = format!("{prefix}{tail}");
+        delivery.deliver_inner(&text, true);
+        assert!(delivery.supplement(&text).is_none());
+        field.borrow_mut().next_failure = Some(BeforeWrite(Failure::FocusElementChanged));
+        settle(&mut delivery);
+        assert_eq!(field.borrow().writes, [prefix.clone()]);
+        let split = delivery.supplement(&text);
+        assert_eq!(
+            split.map(|s| (s.confirmed, s.remaining)),
+            allowed.then_some((prefix.as_str(), tail))
+        );
+        assert!(delivery.supplement(&text.replace('中', "甲")).is_none());
+        send_duplicates(&mut delivery);
+        assert_eq!(delivery.supplement(&text), split);
+        let (fresh, _) = Surface::WebRichText.start();
+        assert!(fresh.supplement(&text).is_none());
+    }
+    let text = format!("{}尾", "中".repeat(20));
+    for failure in [Some(Uncertain(Failure::Event)), None] {
+        let (mut delivery, field) = Surface::OrcaComposer.start();
+        delivery.deliver_inner(&text, true);
+        field.borrow_mut().next_failure = failure;
+        delivery.poll_captured();
+        field.borrow_mut().focused = false;
+        settle(&mut delivery);
+        assert_eq!(field.borrow().writes.len(), 2);
+        assert_eq!(delivery.receipt().confirmed_operations, 1);
+        assert_eq!(delivery.receipt().state, DeliveryState::Uncertain);
+        assert!(delivery.supplement(&text).is_none());
     }
 }
 
