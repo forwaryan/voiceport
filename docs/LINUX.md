@@ -1,0 +1,44 @@
+# VoicePort Linux x86_64 本地听写预览
+
+这是 Linux 独立入口，采用浏览器作为本机听写面板，停止录音后使用 VoicePort 已有的 SenseVoiceSmall（中文推荐，INT8）或 Whisper Tiny (INT8) 模型识别。无须 ChatGPT 登录或 API Key，不调用 macOS 原生接口。暂不属于 macOS / Windows 正式发行包；主 Rust CLI 的 `transcribe-local` 不变。
+
+## 安装和运行
+
+需要 Python 3.11+、FFmpeg、curl、支持 MediaRecorder 的现代浏览器。推荐 GNU/Linux x86_64；验证环境为 Linux x86_64 云电脑。默认安装 SenseVoiceSmall（约 267 MB，包括引擎），资产固定版本并检查 SHA-256；以后离线转写，不自动下载。SenseVoiceSmall 使用 FunASR 模型开源协议 v1.1，见下方来源。也可单独安装 Whisper Tiny（约 132 MB）或同时安装两个模型（约 372 MB）。
+
+从仓库根目录执行：
+
+```sh
+python3 scripts/linux_voiceport/voiceport.py setup --model sensevoice
+# 可选：setup --model whisper 或 setup --model all
+python3 scripts/linux_voiceport/voiceport.py serve
+```
+
+在同一台 Linux 电脑的 Chromium 或 Chrome 中打开 `http://127.0.0.1:8765/`。点「开始录音」并授权麦克风，说完点「停止并转写」。也可选择 WAV、WebM、Ogg、M4A 或 MP3，点击「转写文件」。完成后可复制全文。选择已安装的本地模型，再选择自动、中文或英语；SenseVoice 可用时默认选中，未安装模型不可选，不会自动切换。
+
+录音最多约 29 秒（为编码器关闭预留时间）；导入每个文件音频最长 30 秒、最多 16 MiB。超过限制明确报错，不返回截断结果。没有可闻信号、模型未安装或校验失败时明确报错，不切换为云端来源。应用不保存历史、不自动写入其他应用。仅在本机回环地址提供服务，音频临时文件随转写结束清理。
+
+命令行同样可直接转写文件（输出 JSON）：
+
+```sh
+python3 scripts/linux_voiceport/voiceport.py transcribe recording.wav --language zh --model sensevoice
+```
+
+用 `--assets /absolute/path`（放在子命令前）可指定独立资产目录；默认 `~/.cache/voiceport-linux`。可用 Ctrl+C 结束本地服务。请勿把本机服务通过公网代理或隧道暴露出去。
+
+## 验证
+
+```sh
+# 需要 Playwright、Chromium、带 flite 的 FFmpeg 和 Whisper Tiny 模型
+# 可加 --chinese-wav /path/to/schedule.wav 测 SenseVoice（需安装该模型）
+python3 scripts/linux_voiceport/test_preview.py --assets ~/.cache/voiceport-linux --chromium /usr/bin/chromium
+```
+
+测试包括真实本地 ASR、静音与超长输入拒绝、浏览器文件转写、复制、清空、模拟麦克风和未授权请求拒绝。模拟麦克风是 Chromium 回放合成语音，并非物理麦克风。Linux 桌面全局快捷键、跨应用自动写入、真实麦克风权限、多模型、转写长音频和实时预览不在本次范围。
+
+## 来源与许可证
+
+- [sherpa-onnx v2.0.1](https://github.com/k2-fsa/sherpa-onnx/releases/tag/v2.0.1) Linux x64 shared archive，Apache-2.0；[ONNX Runtime](https://github.com/microsoft/onnxruntime) MIT。安装器从上游下载，不打包分发模型与引擎。
+- SenseVoiceSmall — Alibaba Group / FunAudioLLM，[原始模型](https://huggingface.co/FunAudioLLM/SenseVoiceSmall)，[固定 ONNX 转换](https://huggingface.co/csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17/tree/2365baeacb507f821a0c8120fcee3d484dba7a07)，FunASR Model Open Source License Agreement v1.1，[仓库保留的协议](../crates/voiceport-macos/src/model_library/SENSEVOICE_MODEL_LICENSE.txt)。
+- [Whisper Tiny](https://github.com/openai/whisper) MIT，使用 [固定 ONNX 转换版本](https://huggingface.co/csukuangfj/sherpa-onnx-whisper-tiny/tree/65176e2deb88badc814a94058666cadccc29b61c)，与现有 VoicePort 模型目录 `orca:whisper-tiny` 一致；[项目本地模型文档](LOCAL_MODELS.md) 包含许可证和来源。
+- 文件输入转换使用系统 FFmpeg；浏览器录音使用标准 MediaRecorder API。

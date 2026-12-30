@@ -34,7 +34,7 @@
 3. **Grant permissions.** Allow microphone access. Automatic insertion also needs Accessibility access; transcription-only mode skips it.
 4. **Try a sentence.** Focus a text field and press **Control + Option + Space**. Wait for “正在录音” (recording) before speaking. Press again to stop. Review or copy the text in Dictation Results.
 
-**Other platforms:** Intel Mac builds and runtime are unverified. [Windows x64](docs/WINDOWS.md) has a tray and global shortcut in source, with CI for compilation, linking, and offline tests. Desktop use, microphone capture, and cross-app insertion are unverified; no download is available.
+**Other platforms:** Intel Mac builds and runtime are unverified. [Windows x64](docs/WINDOWS.md) has a tray and global shortcut in source, with CI for compilation, linking, and offline tests. Desktop use, microphone capture, and cross-app insertion are unverified; no download is available. The [Linux x86_64 local dictation preview](docs/LINUX.md) supports browser recording, offline file recognition and copying results without API keys.
 
 ## Transcription sources
 

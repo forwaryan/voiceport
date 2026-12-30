@@ -1,0 +1,23 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="voiceport-token" content="SESSION_TOKEN">
+<title>VoicePort · Linux</title>
+<style>
+:root { color-scheme: light; font-family: system-ui,sans-serif; color:#172333; background:#edf1f4; }
+main { max-width:720px; margin:48px auto; padding:32px; border:1px solid #dce2e8; border-radius:20px; background:white; box-shadow:0 12px 32px #10263c12; }
+h1 { margin:0 0 8px; font-size:32px; } p { line-height:1.5; color:#526071; } .pill { display:inline-block; background:#e3f5ed; color:#146443; border-radius:99px; padding:6px 12px; font-size:13px; }
+.row { display:flex; flex-wrap:wrap; align-items:center; gap:12px; margin:18px 0; } button,select { font:inherit; padding:10px 18px; border-radius:9px; border:1px solid #cbd5df; background:#fff; color:#172333; }
+button.primary { background:#1265df; border-color:#1265df; color:white; } button:disabled { opacity:.45; cursor:not-allowed; }
+textarea { width:100%; box-sizing:border-box; min-height:180px; resize:vertical; border:1px solid #cbd5df; border-radius:12px; padding:14px; font:16px/1.5 system-ui,sans-serif; }
+#status { padding:12px; background:#f3f6f8; border-radius:8px; min-height:20px; } small { color:#546579; } @media(max-width:760px) { main {margin:12px;padding:20px;} }
+</style></head>
+<body><main><span class="pill">本地离线 · Linux x86_64 预览</span><h1>VoicePort 听写</h1><p>在浏览器录音，使用本机模型转写。也可以选已有录音。每轮最长 30 秒；不向云端上传、不保存历史、不自动粘贴。</p>
+<div class="row"><label for="model">本地模型</label><select id="model"><option value="sensevoice" SENSE_STATE>SenseVoice · 中文推荐</option><option value="whisper" WHISPER_STATE>Whisper Tiny</option></select></div>
+<label for="language">语言</label> <select id="language"><option value="auto">自动识别</option><option value="zh">中文</option><option value="en">English</option></select>
+<div class="row"><button id="record" class="primary">开始录音</button><button id="stop" disabled>停止并转写</button><span id="timer">00:00</span></div>
+<div class="row"><input id="file" type="file" accept="audio/*,.webm,.m4a,.mp3,.wav,.ogg"><button id="transcribe" disabled>转写文件</button></div>
+<div id="status" role="status">就绪：选择录音或文件</div>
+<h2>听写结果</h2><textarea id="result" readonly aria-label="听写结果"></textarea>
+<div class="row"><button id="copy" disabled>复制全文</button><button id="clear" disabled>清空</button></div>
+<small>引擎：sherpa-onnx 2.0.1 · 仅本地处理 · 停录后出字</small></main><script src="/app.js"></script></body>
+</html>
