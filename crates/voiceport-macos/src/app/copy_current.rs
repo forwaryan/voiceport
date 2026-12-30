@@ -1,4 +1,4 @@
-//! Optional global shortcuts for copying the current result and browsing saved dictations.
+//! Optional shortcuts for copying, browsing saved dictations and muting a recording.
 use super::*;
 use crate::{hotkey::GlobalHotKey, shortcut::Shortcut};
 use objc2::rc::Weak;
@@ -8,12 +8,14 @@ use std::time::Instant;
 pub(super) enum Action {
     Copy,
     Recent,
+    Mute,
 }
 
 impl Action {
     fn preference(self) -> &'static NSString {
         match self {
             Self::Copy => ns_string!("copyCurrentShortcut"),
+            Self::Mute => ns_string!("holdMuteShortcut"),
             Self::Recent => ns_string!("recentDictationsShortcut"),
         }
     }
@@ -22,6 +24,7 @@ impl Action {
         match self {
             Self::Copy => &iv.copy_current,
             Self::Recent => &iv.recent_shortcut,
+            Self::Mute => &iv.mute_shortcut,
         }
     }
 }
@@ -30,12 +33,16 @@ impl Action {
 pub(super) struct OptionalBindings {
     copy: Option<Shortcut>,
     recent: Option<Shortcut>,
+    mute: Option<Shortcut>,
 }
 
 impl OptionalBindings {
     pub(super) fn check_dictation(self, key: Shortcut) -> Result<(), String> {
         if self.copy == Some(key) {
             return Err("该组合已用于复制本轮文字。".into());
+        }
+        if self.mute == Some(key) {
+            return Err("该组合已用于临时静音。".into());
         }
         if self.recent == Some(key) {
             return Err("该组合已用于最近听写。".into());
@@ -49,6 +56,12 @@ impl OptionalBindings {
         }
         match action {
             Action::Copy => Self { copy: None, ..self },
+            Action::Mute => {
+                if key.key_code() == u32::from(crate::shortcut::SPACE_KEY) {
+                    return Err("空格用于结束录音，请为临时静音选择其他主键。".into());
+                }
+                Self { mute: None, ..self }
+            }
             Action::Recent => Self {
                 recent: None,
                 ..self
@@ -76,12 +89,12 @@ impl Binding {
         &mut self,
         candidate: Shortcut,
         check: impl FnOnce(Shortcut) -> Result<(), String>,
-        register: impl FnOnce(Shortcut) -> Result<GlobalHotKey, String>,
+        register: impl FnOnce(Shortcut) -> Result<Option<GlobalHotKey>, String>,
     ) -> Result<(), String> {
         check(candidate)?;
-        if self.binding != Some(candidate) || self.hotkey.is_none() {
+        if self.binding != Some(candidate) {
             let hotkey = register(candidate)?;
-            self.hotkey = Some(hotkey);
+            self.hotkey = hotkey;
             self.binding = Some(candidate);
         }
         Ok(())
@@ -92,7 +105,7 @@ impl Binding {
         defaults: &NSUserDefaults,
         action: Action,
         check: impl FnOnce(Shortcut) -> Result<(), String>,
-        register: impl FnOnce(Shortcut) -> Result<GlobalHotKey, String>,
+        register: impl FnOnce(Shortcut) -> Result<Option<GlobalHotKey>, String>,
     ) {
         let Some(saved) = defaults.stringForKey(action.preference()) else {
             return;
@@ -109,7 +122,7 @@ impl Binding {
         action: Action,
         key: Shortcut,
         check: impl FnOnce(Shortcut) -> Result<(), String>,
-        register: impl FnOnce(Shortcut) -> Result<GlobalHotKey, String>,
+        register: impl FnOnce(Shortcut) -> Result<Option<GlobalHotKey>, String>,
     ) {
         self.error = self.replace(key, check, register).err();
         if self.error.is_none() {
@@ -132,6 +145,7 @@ impl Delegate {
         OptionalBindings {
             copy: iv.copy_current.borrow().binding,
             recent: iv.recent_shortcut.borrow().binding,
+            mute: iv.mute_shortcut.borrow().binding,
         }
     }
 
@@ -144,6 +158,7 @@ impl Delegate {
                 match action {
                     Action::Copy => owner.copy_current_pressed(press.at),
                     Action::Recent => owner.show_recent_hotkey(press),
+                    Action::Mute => {}
                 }
             }
         })
@@ -173,21 +188,28 @@ impl Delegate {
         });
     }
 
-    fn register_optional(&self, action: Action, key: Shortcut) -> Result<GlobalHotKey, String> {
+    fn register_optional(
+        &self,
+        action: Action,
+        key: Shortcut,
+    ) -> Result<Option<GlobalHotKey>, String> {
         let mut hotkey = self.optional_hotkey(action);
         hotkey.register(key).map_err(|error| error.to_string())?;
-        Ok(hotkey)
+        Ok((!matches!(action, Action::Mute)).then_some(hotkey))
     }
 
     pub(super) fn restore_optional_shortcuts(&self, defaults: &NSUserDefaults) {
         let iv = self.ivars();
-        for action in [Action::Copy, Action::Recent] {
+        for action in [Action::Copy, Action::Recent, Action::Mute] {
             let bindings = self.optional_bindings();
             action.state(iv).borrow_mut().restore(
                 defaults,
                 action,
                 |key| bindings.check(action, key, iv.shortcut_binding.get()),
-                |key| self.register_optional(action, key),
+                |key| match action {
+                    Action::Mute => Ok(None),
+                    _ => self.register_optional(action, key),
+                },
             );
         }
     }
@@ -201,6 +223,7 @@ impl Delegate {
         let (control, title) = match action {
             Action::Copy => (&iv.copy_current_control, "编辑复制本轮文字快捷键"),
             Action::Recent => (&iv.recent_shortcut_control, "编辑最近听写快捷键"),
+            Action::Mute => (&iv.mute_shortcut_control, "编辑临时静音快捷键"),
         };
         let Some(control) = control.get() else {
             return;
@@ -250,6 +273,12 @@ impl Delegate {
             &iv.copy_current_control,
             &iv.copy_current_feedback,
             "听写结束后 1 分钟内复制本轮完整终稿。",
+            enabled,
+        );
+        iv.mute_shortcut.borrow().refresh(
+            &iv.mute_shortcut_control,
+            &iv.mute_shortcut_feedback,
+            "切换模式录音时按住静音，松开继续。",
             enabled,
         );
         iv.recent_shortcut.borrow().refresh(
@@ -307,6 +336,7 @@ fn recent_hotkey_conflicts_are_symmetric_and_prevent_registration() {
     let bindings = OptionalBindings {
         copy: Some(copy),
         recent: Some(recent),
+        mute: None,
     };
     for (action, key) in [(Action::Copy, recent), (Action::Recent, copy)] {
         assert!(bindings.check(action, key, Shortcut::DEFAULT).is_err());
@@ -315,7 +345,7 @@ fn recent_hotkey_conflicts_are_symmetric_and_prevent_registration() {
     let mut state = Binding::default();
     let check = |key| bindings.check(Action::Recent, key, Shortcut::DEFAULT);
     state
-        .replace(recent, check, |_| Ok(GlobalHotKey::on_press(|_| {})))
+        .replace(recent, check, |_| Ok(Some(GlobalHotKey::on_press(|_| {}))))
         .unwrap();
     for key in [Shortcut::DEFAULT, Shortcut::REPASTE, copy] {
         assert!(state.replace(key, check, |_| panic!("occupied")).is_err());
@@ -341,7 +371,9 @@ fn copy_current_registration_is_opt_in_and_preserves_the_old_binding_on_conflict
     let saved = serde_json::to_string(&key).unwrap();
     let restored = Shortcut::load_optional(&saved).unwrap();
     state
-        .replace(restored, check, |_| Ok(GlobalHotKey::on_press(|_| {})))
+        .replace(restored, check, |_| {
+            Ok(Some(GlobalHotKey::on_press(|_| {})))
+        })
         .unwrap();
     for occupied in [Shortcut::DEFAULT, Shortcut::REPASTE] {
         assert!(
@@ -410,11 +442,11 @@ pub fn isolated_copy_current_regression(mtm: MainThreadMarker) {
     iv.copy_current
         .borrow_mut()
         .save(&defaults, action, key, check, |_| {
-            Ok(owner.optional_hotkey(action))
+            Ok(Some(owner.optional_hotkey(action)))
         });
     let mut restored = Binding::default();
     restored.restore(&defaults, action, check, |_| {
-        Ok(owner.optional_hotkey(action))
+        Ok(Some(owner.optional_hotkey(action)))
     });
     assert_eq!(restored.binding, Some(key));
     let other = Shortcut::parse_binding("Control+Option+K").unwrap();
@@ -430,6 +462,20 @@ pub fn isolated_copy_current_regression(mtm: MainThreadMarker) {
     );
     restored.disable(&defaults, action);
     assert!(restored.hotkey.is_none() && defaults.objectForKey(action.preference()).is_none());
+    let mute = Action::Mute;
+    let check = |key| {
+        owner
+            .optional_bindings()
+            .check(mute, key, Shortcut::DEFAULT)
+    };
+    let mut saved = Binding::default();
+    saved.save(&defaults, mute, other, check, |_| Ok(None));
+    let mut restored = Binding::default();
+    restored.restore(&defaults, mute, check, |_| Ok(None));
+    assert_eq!(restored.binding, Some(other));
+    assert!(restored.hotkey.is_none());
+    restored.disable(&defaults, mute);
+    assert!(defaults.objectForKey(mute.preference()).is_none());
     defaults.removePersistentDomainForName(&suite);
     owner.refresh_optional_shortcuts(true);
     assert!(
@@ -567,4 +613,43 @@ pub fn isolated_copy_current_regression(mtm: MainThreadMarker) {
     println!(
         "copy_current: offscreen settings, shortcut listener, synthetic clipboard, original receipt and retained draft passed"
     );
+}
+
+#[test]
+fn mute_conflicts_are_symmetric_and_space_is_reserved() {
+    let mute = Shortcut::parse_binding("Control+Option+M").unwrap();
+    let copy = Shortcut::parse_binding("Control+Option+C").unwrap();
+    let recent = Shortcut::parse_binding("Control+Option+K").unwrap();
+    let bindings = OptionalBindings {
+        copy: Some(copy),
+        recent: Some(recent),
+        mute: Some(mute),
+    };
+    for key in [
+        Shortcut::DEFAULT,
+        Shortcut::REPASTE,
+        Shortcut::ALTERNATIVE,
+        copy,
+        recent,
+    ] {
+        assert!(
+            bindings
+                .check(Action::Mute, key, Shortcut::DEFAULT)
+                .is_err()
+        );
+    }
+    assert!(
+        bindings
+            .check(Action::Mute, mute, Shortcut::DEFAULT)
+            .is_ok()
+    );
+    let mut state = Binding::default();
+    let check = |key| bindings.check(Action::Mute, key, Shortcut::DEFAULT);
+    state.replace(mute, check, |_| Ok(None)).unwrap();
+    assert_eq!(state.binding, Some(mute));
+    assert!(state.hotkey.is_none());
+    assert!(bindings.check_dictation(mute).is_err());
+    for action in [Action::Copy, Action::Recent] {
+        assert!(bindings.check(action, mute, Shortcut::DEFAULT).is_err());
+    }
 }

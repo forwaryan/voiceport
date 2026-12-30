@@ -1,6 +1,8 @@
 //! A separate Carbon binding for the active Toggle recording. Never use the
 //! start/toggle queue for Space: a late stop must not start a new recording.
 use super::*;
+#[path = "hold_mute.rs"]
+pub(super) mod hold_mute;
 use crate::{
     hotkey,
     shortcut::{SPACE_KEY, ShortcutMode},
@@ -92,10 +94,40 @@ impl Delegate {
         Some(generation)
     }
 
+    pub(super) fn configured_mute_key(&self) -> Option<crate::shortcut::Shortcut> {
+        let iv = self.ivars();
+        if iv.shortcut_mode.get() != ShortcutMode::Toggle {
+            return None;
+        }
+        iv.mute_shortcut.borrow().binding
+    }
+
     /// Install after capture joins Recording. Drop on every exit, except for
     /// the physical stroke already consumed by the stop binding.
     pub(super) fn sync_space_stop(&self, c: &Controller) {
-        self.sync_current_space_stop(self.space_stop_generation(c));
+        let generation = self.space_stop_generation(c);
+        self.sync_current_space_stop(generation);
+        let key = self.configured_mute_key();
+        let mut slot = self.ivars().mute_listener.borrow_mut();
+        if let Some(active) = slot.as_ref() {
+            active.check(c, generation);
+            if generation == Some(active.generation()) && key.is_some() {
+                return;
+            }
+            slot.take();
+        }
+        if let (Some(generation), Some(key)) = (c.space_stop_generation(), key)
+            && let Some(gate) = c.hold_mute(generation)
+        {
+            // A press before registration has no matching native stroke.
+            if gate.state() != crate::audio::MuteState::Open
+                || self.space_stop_generation(c).is_none()
+            {
+                gate.interrupt();
+                return;
+            }
+            *slot = hold_mute::Registration::install(self, c, generation, key);
+        }
     }
 
     fn sync_current_space_stop(&self, generation: Option<u64>) {
@@ -161,6 +193,7 @@ impl Delegate {
     }
 
     pub(super) fn suspend_space_stop(&self) {
+        self.ivars().mute_listener.borrow_mut().take();
         self.sync_current_space_stop(None);
     }
 }
@@ -187,6 +220,10 @@ pub(super) fn isolated_regression(mtm: MainThreadMarker) {
         c.state.generation()
     };
 
+    assert_eq!(d.configured_mute_key(), None);
+    let key = crate::shortcut::Shortcut::parse_binding("Control+Option+M").unwrap();
+    d.ivars().mute_shortcut.borrow_mut().binding = Some(key);
+    assert_eq!(d.configured_mute_key(), Some(key));
     let first = start(&mut c);
     assert_eq!(d.space_stop_generation(&c), Some(first));
     d.sync_space_stop_with(Some(first), true, |_| {
@@ -256,6 +293,7 @@ pub(super) fn isolated_regression(mtm: MainThreadMarker) {
     d.sync_space_stop_with(Some(second), false, fake);
     assert!(!d.handle_space_stop(&mut c));
     d.ivars().shortcut_mode.set(ShortcutMode::Hold);
+    assert_eq!(d.configured_mute_key(), None);
     assert_eq!(d.space_stop_generation(&c), None);
     assert!(!d.handle_space_stop(&mut c));
     assert_eq!(c.state.phase, Phase::Recording);

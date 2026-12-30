@@ -173,6 +173,7 @@ impl<T> Inventory<T> {
 }
 
 pub(crate) struct Start {
+    pub mute_key: Option<crate::shortcut::Shortcut>,
     pub generation: u64,
     pub events: EventSender,
     pub speech: bool,
@@ -214,7 +215,10 @@ enum Command {
 // Stop immediately closes tap admission while preserving the admitted audio
 // for finalization. Cancel closes it without producing a usable recording.
 #[derive(Clone, Default)]
-pub(super) struct Activity(Arc<AtomicU8>);
+pub(super) struct Activity {
+    state: Arc<AtomicU8>,
+    pub(super) mute: super::HoldMute,
+}
 impl Activity {
     const ACCEPTING: u8 = 0;
     const STOPPING: u8 = 1;
@@ -222,7 +226,7 @@ impl Activity {
     const INTERRUPTED: u8 = 3;
 
     fn close_interrupted(&self) -> Result<(), String> {
-        self.0
+        self.state
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |state| {
                 (state != Self::CANCELLED).then_some(Self::INTERRUPTED)
             })
@@ -231,15 +235,15 @@ impl Activity {
     }
 
     pub fn accepting(&self) -> bool {
-        self.0.load(Ordering::Acquire) == Self::ACCEPTING
+        self.state.load(Ordering::Acquire) == Self::ACCEPTING
     }
 
     fn stopping(&self) -> bool {
-        self.0.load(Ordering::Acquire) == Self::STOPPING
+        self.state.load(Ordering::Acquire) == Self::STOPPING
     }
 
     fn cancelled(&self) -> bool {
-        self.0.load(Ordering::Acquire) == Self::CANCELLED
+        self.state.load(Ordering::Acquire) == Self::CANCELLED
     }
 }
 
@@ -266,6 +270,10 @@ impl Capture {
         let (commands, command_rx) = mpsc::sync_channel(1);
         let (reply_tx, replies) = mpsc::channel();
         let activity = Activity::default();
+        // The tap can run before the main thread observes Reply::Started.
+        if let Some(key) = start.mute_key {
+            activity.mute.arm(key);
+        }
         let pending_recording = Arc::new(Mutex::new(None));
         let checking = Arc::new(AtomicU64::new(0));
         let input_lost = Arc::new(AtomicBool::new(false));
@@ -315,7 +323,7 @@ impl Capture {
     pub fn abandon(&mut self) {
         self.abandon = true;
         self.activity
-            .0
+            .state
             .store(Activity::CANCELLED, Ordering::Release);
     }
 
@@ -334,7 +342,7 @@ impl Capture {
     }
 
     pub fn stop(&self) -> Result<(), String> {
-        match self.activity.0.compare_exchange(
+        match self.activity.state.compare_exchange(
             Activity::ACCEPTING,
             Activity::STOPPING,
             Ordering::AcqRel,
@@ -346,7 +354,9 @@ impl Capture {
         }
         match self.commands.try_send(Command::Stop) {
             Ok(()) => Ok(()),
-            Err(_) if self.activity.0.load(Ordering::Acquire) == Activity::INTERRUPTED => Ok(()),
+            Err(_) if self.activity.state.load(Ordering::Acquire) == Activity::INTERRUPTED => {
+                Ok(())
+            }
             Err(_) => Err("录音线程已结束，请重新开始。".into()),
         }
     }
@@ -383,7 +393,7 @@ impl Capture {
             // Revoke the session before reporting. Do not let a worker try to
             // recover a tap that the Controller just expired.
             self.activity
-                .0
+                .state
                 .store(Activity::CANCELLED, Ordering::Release);
             true
         } else {
@@ -397,8 +407,17 @@ impl Capture {
             .is_some_and(|frames| frames.take() && self.activity.accepting() && !self.input_lost())
     }
 
+    pub(crate) fn hold_mute(&self) -> Option<super::HoldMute> {
+        self.activity
+            .accepting()
+            .then(|| self.activity.mute.clone())
+    }
+
     pub fn level(&self) -> Option<u8> {
-        if !self.activity.accepting() || self.input_lost() {
+        if !self.activity.accepting()
+            || self.input_lost()
+            || self.activity.mute.state() != super::MuteState::Open
+        {
             return None;
         }
         self.meter.as_ref()?.read()
@@ -408,7 +427,7 @@ impl Capture {
 impl Drop for Capture {
     fn drop(&mut self) {
         self.activity
-            .0
+            .state
             .store(Activity::CANCELLED, Ordering::Release);
         let recording = self
             .pending_recording
@@ -644,6 +663,83 @@ impl Worker {
 #[cfg(all(test, debug_assertions))]
 mod tests {
     #[test]
+    fn mute_stop_during_device_check_rejects_late_release_and_queued_pcm() {
+        use super::*;
+        use crate::hotkey::Stroke;
+        let folder = tempfile::tempdir().unwrap();
+        let root = folder.path().canonicalize().unwrap();
+        let backend =
+            devices::fixture::Backend::new(crate::storage::Storage::at(root.join("capture")));
+        backend.set_samples(960, 0.01);
+        let lane = Lane {
+            fixture: Some(backend.clone()),
+            ..Lane::default()
+        };
+        let (local, incoming) = local_audio::channel();
+        let capture = Capture::begin(
+            &lane,
+            Trace::new(1, capture_trace::Origin::Other, None),
+            Start {
+                mute_key: Some(crate::shortcut::Shortcut::REPASTE),
+                generation: 1,
+                events: mpsc::channel().0,
+                speech: false,
+                language: "en".into(),
+                preferred_uid: None,
+                local: Some(local),
+            },
+        )
+        .unwrap();
+        assert!(capture.hold_mute().unwrap().is_armed());
+        assert!(matches!(
+            capture.replies.recv_timeout(WAIT).unwrap(),
+            Reply::Prepared
+        ));
+        capture.commit().unwrap();
+        assert!(matches!(
+            capture.replies.recv_timeout(WAIT).unwrap(),
+            Reply::Started { .. }
+        ));
+        let (resume, entered) = backend.block_next_matches();
+        entered.recv_timeout(WAIT).unwrap();
+        let mute = capture.hold_mute().unwrap();
+        let stroke = Stroke::fixture_stroke(1);
+        mute.simulate_keyboard_idle(f64::MAX);
+        mute.listener_ready();
+        backend.deliver_pcm(48_000., 960, 0.01);
+        mute.press(stroke);
+        backend.deliver_pcm(48_000., 960, 0.85);
+        capture.stop().unwrap();
+        assert!(capture.hold_mute().is_none());
+        mute.release(stroke);
+        backend.deliver_pcm(48_000., 960, 0.85);
+        resume.send(()).unwrap();
+        let Reply::Stopped {
+            result,
+            diagnostics,
+        } = capture.replies.recv_timeout(WAIT).unwrap()
+        else {
+            panic!("stop must finalize the same capture");
+        };
+        result.unwrap();
+        let frames = diagnostics.unwrap().observed_frames.unwrap();
+        let samples: Vec<_> = incoming
+            .receiver
+            .try_iter()
+            .flat_map(|packet| packet.samples)
+            .collect();
+        assert_eq!(samples.len() as u64, frames);
+        assert!(samples.len() >= 960);
+        assert!(samples.iter().all(|sample| sample.abs() < 0.05));
+        let recording = capture.take_finalized().unwrap();
+        super::super::read_pcm(recording.path(), |packet| {
+            assert!(packet.samples.iter().all(|sample| sample.abs() < 0.05));
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
     fn status_overlay_meter_follows_pcm_during_a_blocked_device_check() {
         use super::*;
 
@@ -659,6 +755,7 @@ mod tests {
             &lane,
             Trace::new(1, capture_trace::Origin::Other, None),
             Start {
+                mute_key: None,
                 generation: 1,
                 events: mpsc::channel().0,
                 speech: false,
@@ -691,9 +788,11 @@ mod tests {
         std::thread::sleep(Duration::from_millis(320));
         let no_frames = capture.level();
         let mut levels = Vec::new();
+        // Replay already captured blocks while the device check is blocked.
+        // The meter depends on sample counts, not 90 real-time capture waits.
         for rms in [0.0, 0.009, 0.018, 0.045, 0.22, 0.0] {
             for _ in 0..15 {
-                backend.deliver_pcm(48_000.0, 960, rms);
+                backend.deliver_pcm_at(48_000.0, 960, rms, devices::audio_host_time());
             }
             levels.push(capture.level());
         }
@@ -744,6 +843,7 @@ mod tests {
                 &lane,
                 Trace::new(1, capture_trace::Origin::Other, None),
                 Start {
+                    mute_key: None,
                     generation: 1,
                     events: mpsc::channel().0,
                     speech: false,
@@ -822,6 +922,7 @@ mod tests {
             &lane,
             trace.clone(),
             Start {
+                mute_key: None,
                 generation: 7,
                 events: mpsc::channel().0,
                 speech: false,
@@ -901,6 +1002,7 @@ mod tests {
             &lane,
             trace.clone(),
             Start {
+                mute_key: None,
                 generation: 7,
                 events: mpsc::channel().0,
                 speech: false,

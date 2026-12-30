@@ -244,6 +244,7 @@ fn status_overlay_edge_warning_stops_after_two_seconds_and_recovers_safe_layout(
         focus: None,
         wait: None,
         focus_guard: false,
+        mute: crate::audio::MuteState::Open,
         origin_pid: Some(1),
     };
     let mut frame =
@@ -286,6 +287,7 @@ fn status_overlay_expansion_requires_a_current_offer_and_resets_on_hide() {
         focus: None,
         wait: None,
         focus_guard: false,
+        mute: crate::audio::MuteState::Open,
         origin_pid: Some(1),
     };
     overlay.fixture_assume_presented(snapshot);
@@ -722,6 +724,7 @@ impl Inspection {
                 focus: None,
                 wait: None,
                 focus_guard: false,
+                mute: crate::audio::MuteState::Open,
                 origin_pid: Some(1),
             };
             use voiceport_control::DeliveryState;
@@ -801,6 +804,7 @@ impl Inspection {
                 },
                 focus: None,
                 focus_guard: false,
+                mute: crate::audio::MuteState::Open,
                 wait: None,
             },
             None,

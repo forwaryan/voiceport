@@ -82,11 +82,45 @@ unsafe extern "C" {
 #[link(name = "CoreGraphics", kind = "framework")]
 unsafe extern "C" {
     fn CGEventSourceKeyState(state: i32, key: u16) -> bool;
+    fn CGEventSourceFlagsState(state: i32) -> u64;
+    fn CGEventSourceSecondsSinceLastEventType(state: i32, event: u32) -> f64;
 }
 
 pub(crate) fn key_is_down(key: u16) -> bool {
     // Combined session state includes the key state seen by the session.
     unsafe { CGEventSourceKeyState(0, key) }
+}
+
+/// Read only the configured chord. The audio tap can run ahead of Carbon
+/// dispatch, so a physical press must close admission even before delivery.
+pub(crate) fn mute_chord_down(shortcut: Shortcut) -> bool {
+    let chord = shortcut.stop_chord();
+    [0, 1].into_iter().any(|source| unsafe {
+        CGEventSourceKeyState(source, chord.key_code)
+            && CGEventSourceFlagsState(source) & chord.modifiers == chord.modifiers
+    })
+}
+
+/// A completed keystroke can be invisible to both current key state and Carbon.
+/// Consult only aggregate keyboard timing, never the contents of other keys.
+pub(crate) fn keyboard_idle_seconds() -> f64 {
+    let mut idle = f64::MAX;
+    for source in [0, 1] {
+        // KeyDown, KeyUp, FlagsChanged. A modifier can complete a chord.
+        for event in [10, 11, 12] {
+            let age = unsafe { CGEventSourceSecondsSinceLastEventType(source, event) };
+            if !age.is_finite() || age < 0. {
+                return 0.;
+            }
+            idle = idle.min(age);
+        }
+    }
+    idle
+}
+
+pub(crate) fn mute_key_up(shortcut: Shortcut) -> bool {
+    let key = shortcut.key_code() as u16;
+    !key_is_down(key) && !unsafe { CGEventSourceKeyState(1, key) }
 }
 
 enum Listener {
@@ -392,6 +426,20 @@ impl GlobalHotKey {
         self.active_key_stroke(shortcut.key_code() as u16, |key| unsafe {
             CGEventSourceKeyState(1, key)
         })
+    }
+
+    /// A missing release is not evidence that the user wants to resume.
+    /// Never call active_stroke here: it synthesizes a release for hold-to-talk.
+    pub(crate) fn mute_listener_valid(&self, shortcut: Shortcut) -> bool {
+        if self.reference.is_null() || self.handler.is_null() {
+            return false;
+        }
+        let edges = self.context.edges.get();
+        if edges.active.is_some() {
+            !mute_key_up(shortcut)
+        } else {
+            !edges.wait_for_up && !mute_chord_down(shortcut)
+        }
     }
 
     pub(crate) fn reconcile_stop_space(&self, down: bool) {

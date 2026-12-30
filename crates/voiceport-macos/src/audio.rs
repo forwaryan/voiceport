@@ -38,6 +38,9 @@ use diagnostics::{
 #[path = "audio_devices.rs"]
 pub(crate) mod devices;
 use devices::{FirstFrameStep, InitialInput, OpenError, OpenInput, PublishFirstFrame, Route};
+#[path = "audio/hold_mute.rs"]
+mod hold_mute;
+pub(crate) use hold_mute::{HoldMute, MuteState};
 #[path = "audio_level.rs"]
 pub(crate) mod level;
 #[path = "audio_recovery_pcm.rs"]
@@ -294,6 +297,7 @@ impl Recorder {
             let diagnostics = CaptureObservation::new(capture_started);
             self.published_level = Some(diagnostics.published_level());
             let sink = Arc::new(Sink {
+                mute: activity.mute.clone(),
                 first_frame: Default::default(),
                 state: Mutex::new(SinkState {
                     format: format.clone(),
@@ -840,8 +844,8 @@ fn resolve_locale(language: &str, supported: &[String], preferred: &[String]) ->
     candidates.into_iter().next()
 }
 
-/// One accepted frame is reported independently of whether the ready cue played.
-/// Expiry competes with the sink's first accepted frame, not with cue consumption.
+/// The tap deadline tracks device liveness. Only a written frame can trigger
+/// the ready cue, even when a muted frame already proved the input is alive.
 pub(crate) struct InitialFrames {
     first_frame: Arc<AtomicU8>,
     tap: Weak<devices::TapGate>,
@@ -851,6 +855,7 @@ impl InitialFrames {
     const WAITING: u8 = 0;
     const RECEIVED: u8 = 1;
     const CUE_CONSUMED: u8 = 2;
+    const DEVICE_ACTIVE: u8 = 3;
 
     fn take(&self) -> bool {
         self.first_frame
@@ -867,7 +872,7 @@ impl InitialFrames {
     fn received(&self) -> bool {
         matches!(
             self.first_frame.load(Ordering::Acquire),
-            Self::RECEIVED | Self::CUE_CONSUMED
+            Self::RECEIVED | Self::CUE_CONSUMED | Self::DEVICE_ACTIVE
         )
     }
 
@@ -892,6 +897,7 @@ impl CaptureMeter {
 }
 
 struct Sink {
+    mute: HoldMute,
     first_frame: Arc<AtomicU8>,
     state: Mutex<SinkState>,
     events: Arc<Events>,
@@ -934,8 +940,10 @@ impl Sink {
             accepting,
             initial_recording,
             || {},
-            move |buffer, publish| {
-                if let Some(bridge) = &bridge {
+            move |buffer, publish, host_time| {
+                if !sink.mute.admits(host_time, buffer) {
+                    sink.observe_suppressed(buffer, publish);
+                } else if let Some(bridge) = &bridge {
                     sink.consume_replacement(bridge, buffer, publish);
                 } else {
                     sink.consume_pcm(buffer, true, publish);
@@ -947,6 +955,27 @@ impl Sink {
                 }
             },
         )
+    }
+
+    fn observe_suppressed(&self, buffer: &AVAudioPCMBuffer, publish: PublishFirstFrame<'_>) {
+        let Ok(mut state) = self.state.lock() else {
+            return;
+        };
+        state.diagnostics.clear_live_level();
+        // An empty, malformed or revoked callback cannot satisfy the device deadline.
+        if let Some(publish) = publish
+            && state.accepting
+            && unsafe {
+                buffer.format() == state.format
+                    && buffer.frameLength() > 0
+                    && buffer.frameLength() <= MAXIMUM_TAP_FRAMES
+                    && buffer.frameLength() <= buffer.frameCapacity()
+            }
+            && publish(FirstFrameStep::Publish)
+        {
+            self.first_frame
+                .store(InitialFrames::DEVICE_ACTIVE, Ordering::Release);
+        }
     }
 
     fn fail_route_conversion(&self, error: String) {
@@ -1038,12 +1067,8 @@ impl Sink {
                 Ok(false)
                     if previous_frames == 0 && state.frames > 0 && state.local_error.is_none() =>
                 {
-                    let _ = self.first_frame.compare_exchange(
-                        InitialFrames::WAITING,
-                        InitialFrames::RECEIVED,
-                        Ordering::AcqRel,
-                        Ordering::Acquire,
-                    );
+                    self.first_frame
+                        .store(InitialFrames::RECEIVED, Ordering::Release);
                     None
                 }
                 Ok(true) => Some(AudioEvent::LimitReached),
@@ -1813,6 +1838,7 @@ pub(crate) mod stop_failure_fixture {
             active: AtomicBool::new(true),
         });
         let sink = Arc::new(Sink {
+            mute: HoldMute::default(),
             first_frame: Default::default(),
             state: Mutex::new(SinkState {
                 format,
@@ -2042,6 +2068,7 @@ mod tests {
         recording.secure_audio_file().unwrap();
         let (sender, receiver) = std::sync::mpsc::channel();
         let sink = Arc::new(Sink {
+            mute: HoldMute::default(),
             first_frame: Default::default(),
             state: Mutex::new(SinkState {
                 format: format.clone(),
@@ -2212,6 +2239,251 @@ mod tests {
 
     #[cfg(debug_assertions)]
     #[test]
+    fn mute_delayed_complete_chord_never_reaches_local_or_aac() {
+        let (_dir, mut recorder, backend, mute, incoming) = mute_fixture(0);
+        mute.arm(crate::shortcut::Shortcut::parse_binding("Control+Option+M").unwrap());
+        mute.listener_ready();
+        mute.simulate_keyboard_idle(f64::MAX);
+        backend.deliver_pcm(48_000., 960, 0.01);
+        assert_eq!(incoming.receiver.try_recv().unwrap().samples.len(), 960);
+        let step = unsafe { objc2_avf_audio::AVAudioTime::hostTimeForSeconds(0.02) };
+        let start = devices::audio_host_time();
+        std::thread::sleep(std::time::Duration::from_millis(101));
+        // Both edges are pending, the physical key is up, and key-up occurred
+        // after the last recorded sample. Include the buffer crossing key-down.
+        mute.simulate_keyboard_idle(0.001);
+        for index in 0..5 {
+            backend.deliver_pcm_at(48_000., 960, 0.85, start + index * step);
+        }
+        assert!(incoming.receiver.try_recv().is_err());
+        let stroke = crate::hotkey::Stroke::fixture_stroke(1);
+        mute.press(stroke);
+        mute.release(stroke);
+        mute.simulate_keyboard_idle(f64::MAX);
+        backend.deliver_pcm_at(48_000., 960, 0.85, start + 4 * step);
+        backend.deliver_pcm(48_000., 960, 0.01);
+        assert_eq!(incoming.receiver.try_recv().unwrap().samples.len(), 960);
+        assert!(incoming.receiver.try_recv().is_err());
+        let recording = recorder.finalize_capture().unwrap();
+        let mut decoded = Vec::new();
+        read_pcm(recording.path(), |packet| {
+            decoded.extend(packet.samples);
+            Ok(())
+        })
+        .unwrap();
+        assert!(!decoded.is_empty());
+        assert!(decoded.iter().all(|sample| sample.abs() < 0.05));
+        devices::fixture::set_current(None);
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn mute_first_check_after_short_chord_or_other_key_requires_quiet_pcm() {
+        // The idle provider reports time since any keyboard event, with no
+        // key identity. A short chord and ordinary typing have the same
+        // evidence at the tap when both Carbon edges are missing.
+        for delayed_chord in [true, false] {
+            let (_dir, mut recorder, backend, mute, incoming) = mute_fixture(0);
+            mute.arm(crate::shortcut::Shortcut::REPASTE);
+            mute.listener_ready();
+            mute.simulate_keyboard_idle(0.);
+            let first = mute.next_sample();
+            std::thread::sleep(std::time::Duration::from_millis(21));
+            backend.deliver_pcm_at(48_000., 960, 0.85, first);
+            assert!(incoming.receiver.try_recv().is_err());
+            assert_eq!(
+                recorder.sink.as_ref().unwrap().state.lock().unwrap().frames,
+                0
+            );
+            assert!(!recorder.initial_frames().unwrap().take());
+            if delayed_chord {
+                let stroke = crate::hotkey::Stroke::fixture_stroke(1);
+                mute.press(stroke);
+                mute.release(stroke);
+            }
+            mute.simulate_keyboard_idle(f64::MAX);
+            backend.deliver_pcm(48_000., 960, 0.01);
+            assert_eq!(incoming.receiver.try_recv().unwrap().samples.len(), 960);
+            assert!(incoming.receiver.try_recv().is_err());
+            let recording = recorder.finalize_capture().unwrap();
+            let mut peak = 0_f32;
+            read_pcm(recording.path(), |packet| {
+                for sample in packet.samples {
+                    peak = peak.max(sample.abs());
+                }
+                Ok(())
+            })
+            .unwrap();
+            assert!(peak > 0. && peak < 0.05);
+            devices::fixture::set_current(None);
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn mute_first_frame_proves_device_liveness_without_writing_or_playing_the_cue() {
+        for input in [true, false] {
+            let (_dir, mut recorder, backend, mute, incoming) = mute_fixture(0);
+            let initial = recorder.initial_frames().unwrap();
+            let stroke = crate::hotkey::Stroke::fixture_stroke(1);
+            mute.press(stroke);
+            for _ in 0..250 {
+                backend.deliver_pcm_at(
+                    48_000.,
+                    if input { 960 } else { 0 },
+                    0.85,
+                    devices::audio_host_time(),
+                );
+            }
+            assert!(incoming.receiver.try_recv().is_err());
+            assert_eq!(initial.received(), input);
+            assert!(!initial.take());
+            assert_eq!(initial.expire(Instant::now() + worker::WAIT), !input);
+            mute.release(stroke);
+            backend.deliver_pcm(48_000., 960, 0.01);
+            if input {
+                assert!(initial.take());
+                assert!(!initial.take());
+                assert_eq!(incoming.receiver.try_recv().unwrap().samples.len(), 960);
+                let recording = recorder.finalize_capture().unwrap();
+                read_pcm(recording.path(), |packet| {
+                    assert!(packet.samples.iter().all(|sample| sample.abs() < 0.05));
+                    Ok(())
+                })
+                .unwrap();
+            } else {
+                assert!(!initial.received());
+                assert!(incoming.receiver.try_recv().is_err());
+            }
+            devices::fixture::set_current(None);
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    fn mute_fixture(
+        frames: u32,
+    ) -> (
+        tempfile::TempDir,
+        Recorder,
+        devices::fixture::Backend,
+        HoldMute,
+        crate::local_audio::Incoming,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let storage =
+            storage::Storage::at(dir.path().canonicalize().unwrap().join(storage::NAMESPACE));
+        let backend = devices::fixture::Backend::new(storage.clone());
+        backend.set_first_input_rate(48_000);
+        backend.set_samples(frames, 0.01);
+        devices::fixture::set_current(Some(backend.clone()));
+        let check = || Ok(());
+        let mut recorder = Recorder::new();
+        let activity = worker::Activity::default();
+        let mute = activity.mute.clone();
+        let (local, incoming) = crate::local_audio::channel();
+        let (events, _receiver) = std::sync::mpsc::channel();
+        recorder
+            .start_prepared(
+                PreparedCapture {
+                    input: Recorder::prepare_input(None, &check).unwrap(),
+                    started: StageTimer::start(Instant::now),
+                },
+                worker::Start {
+                    mute_key: None,
+                    generation: 1,
+                    events,
+                    speech: false,
+                    language: String::new(),
+                    preferred_uid: None,
+                    local: Some(local),
+                },
+                activity,
+                &check,
+                || Ok(()),
+                || {
+                    storage
+                        .create_recording()
+                        .map(Arc::new)
+                        .map_err(|e| e.to_string())
+                },
+            )
+            .unwrap();
+        (dir, recorder, backend, mute, incoming)
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn mute_filters_tap_before_writer_and_local_preview_across_device_recovery() {
+        use crate::hotkey::Stroke;
+        let (_dir, mut recorder, backend, mute, incoming) = mute_fixture(960);
+        let check = || Ok(());
+        let sink = recorder.sink.as_ref().unwrap().clone();
+        let frames = || sink.state.lock().unwrap().frames;
+        let stroke = Stroke::fixture_stroke(1);
+        for _ in 0..5 {
+            backend.deliver_pcm(48_000., 960, 0.01);
+        }
+        assert_eq!(frames(), 4800);
+        assert_eq!(
+            incoming
+                .receiver
+                .try_iter()
+                .map(|packet| packet.samples.len())
+                .sum::<usize>(),
+            4800
+        );
+        mute.press(stroke);
+        backend.deliver_pcm(48_000., 960, 0.85);
+        assert_eq!(recorder.live_level(), None);
+        backend.set_default(2);
+        backend.disconnect(1);
+        backend.notify_engine_configuration();
+        backend.set_samples(320, 0.85);
+        assert!(matches!(
+            recorder
+                .recover_input(None, &check, || Ok(()), || false)
+                .unwrap(),
+            Recovery::Recovered
+        ));
+        backend.deliver_pcm(16_000., 320, 0.85);
+        let during = devices::audio_host_time();
+        mute.release(stroke);
+        let tap = recorder.input.as_ref().unwrap().tap().upgrade().unwrap();
+        let (format, stale) = synthetic_buffer(16_000., 1, 1600);
+        tap.consume(&stale, &format, || Some(during));
+        assert_eq!(frames(), 4800);
+        assert!(incoming.receiver.try_recv().is_err());
+        assert_eq!(recorder.live_level(), None);
+        for _ in 0..5 {
+            backend.deliver_pcm(16_000., 320, 0.01);
+        }
+        let resumed = frames();
+        assert!(resumed > 4800);
+        let preview: Vec<_> = incoming
+            .receiver
+            .try_iter()
+            .flat_map(|packet| packet.samples)
+            .collect();
+        assert_eq!(preview.len() as u64, resumed - 4800);
+        assert!(preview.iter().all(|sample| sample.abs() < 0.05));
+        mute.press(Stroke::fixture_stroke(2));
+        backend.deliver_pcm(16_000., 320, 0.85);
+        let recording = recorder.finalize_capture().unwrap();
+        assert_eq!(frames(), resumed);
+        assert!(incoming.receiver.try_recv().is_err());
+        let mut decoded = Vec::new();
+        read_pcm(recording.path(), |packet| {
+            decoded.extend(packet.samples);
+            Ok(())
+        })
+        .unwrap();
+        assert!(!decoded.is_empty());
+        assert!(decoded.iter().all(|sample| sample.abs() < 0.05));
+        devices::fixture::set_current(None);
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
     fn status_overlay_meter_starts_fresh_on_replacement_input() {
         let dir = tempfile::tempdir().unwrap();
         let storage =
@@ -2232,6 +2504,7 @@ mod tests {
                         started: StageTimer::start(Instant::now),
                     },
                     worker::Start {
+                        mute_key: None,
                         generation: 1,
                         events,
                         speech: false,
@@ -2503,6 +2776,7 @@ mod tests {
         let (sender, receiver) = std::sync::mpsc::channel();
         let (local, incoming) = crate::local_audio::channel();
         let sink = Sink {
+            mute: HoldMute::default(),
             first_frame: Default::default(),
             state: Mutex::new(SinkState {
                 format,
@@ -2583,6 +2857,7 @@ mod tests {
         }
         let (sender, events) = std::sync::mpsc::channel();
         let sink = Sink {
+            mute: HoldMute::default(),
             first_frame: Default::default(),
             state: Mutex::new(SinkState {
                 format,
@@ -2635,6 +2910,7 @@ mod tests {
         writer.file = None; // Inject an unavailable native writer, no device required.
         let (sender, receiver) = std::sync::mpsc::channel();
         let sink = Sink {
+            mute: HoldMute::default(),
             first_frame: Default::default(),
             state: Mutex::new(SinkState {
                 format,

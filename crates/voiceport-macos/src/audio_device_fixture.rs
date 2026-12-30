@@ -330,6 +330,14 @@ impl Backend {
     }
 
     pub(crate) fn deliver_pcm(&self, rate: f64, frames: u32, sample: f32) {
+        // Model a fresh capture. A block delivered immediately after release
+        // must start after release, not be backdated into the hold.
+        let first = next_tick(audio_host_time());
+        std::thread::sleep(Duration::from_secs_f64(f64::from(frames) / rate));
+        self.deliver_pcm_at(rate, frames, sample, first);
+    }
+
+    pub(crate) fn deliver_pcm_at(&self, rate: f64, frames: u32, sample: f32, first: u64) {
         let tap = self.0.current_tap.lock().unwrap().upgrade().unwrap();
         let format = unsafe {
             AVAudioFormat::initStandardFormatWithSampleRate_channels(
@@ -340,7 +348,7 @@ impl Backend {
             .unwrap()
         };
         let pcm = fixture_pcm(&format, frames, sample);
-        tap.consume(&pcm, &format, || Some(audio_host_time()));
+        tap.consume(&pcm, &format, || Some(first));
     }
 
     pub(crate) fn set_authorized(&self, allowed: bool) {

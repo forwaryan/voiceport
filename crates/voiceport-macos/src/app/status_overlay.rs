@@ -67,7 +67,7 @@ impl Overlay {
         if !supported
             || !self.presented
             || self.generation != Some(snapshot.generation)
-            || !snapshot.stage.is_some_and(Stage::shows_level)
+            || !snapshot.display_stage().is_some_and(Stage::shows_level)
             || snapshot.focus_guard
         {
             return None;
@@ -133,6 +133,7 @@ impl Overlay {
         if snapshot.stage != Some(stage) {
             return None;
         }
+        let stage = snapshot.display_stage()?;
         self.expanded &= stage.shows_level() && preview.is_some();
         if snapshot.hint == Some(TargetHint::NoTarget) {
             // A rejected press has no input identity. Choose a display once,
@@ -873,7 +874,9 @@ impl Panel {
                         | CaptureStage::FirstFrame => "mic",
                         CaptureStage::Recording | CaptureStage::Resumed => "record.circle.fill",
                         CaptureStage::Recovering => "arrow.clockwise",
-                        CaptureStage::Disconnected => "mic.slash",
+                        CaptureStage::Muted
+                        | CaptureStage::MuteInterrupted
+                        | CaptureStage::Disconnected => "mic.slash",
                         CaptureStage::Finalizing => "stop.circle",
                     },
                 ),
@@ -906,7 +909,16 @@ impl Panel {
             )));
             self.label.setStringValue(&text);
             self.label.setAccessibilityLabel(Some(&text));
-            let limit = end - 37. - 40.;
+            let limit = end
+                - 37.
+                - if matches!(
+                    stage,
+                    Stage::Capture(CaptureStage::Muted | CaptureStage::MuteInterrupted)
+                ) {
+                    0.
+                } else {
+                    40.
+                };
             if self.label.fittingSize().width > limit
                 && let Some(wait) = wait
             {
@@ -930,7 +942,9 @@ impl Panel {
                 Stage::Capture(
                     CaptureStage::Recording | CaptureStage::Resumed | CaptureStage::Disconnected,
                 ) => NSColor::systemRedColor(),
-                Stage::Capture(CaptureStage::Recovering)
+                Stage::Capture(
+                    CaptureStage::Recovering | CaptureStage::Muted | CaptureStage::MuteInterrupted,
+                )
                 | Stage::Result(
                     Outcome::Partial | Outcome::Submitted | Outcome::Unconfirmed | Outcome::Failed,
                 )
@@ -957,7 +971,7 @@ impl Panel {
         name: Option<&NSString>,
         preview: Option<&str>,
     ) {
-        if let Some(stage) = snapshot.stage {
+        if let Some(stage) = snapshot.display_stage() {
             let guidance = snapshot.hint.and_then(TargetHint::guidance).map(|hint| {
                 if let Some(name) = name {
                     NSString::from_str(&format!("{hint} · {name}"))

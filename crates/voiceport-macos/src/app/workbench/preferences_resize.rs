@@ -51,6 +51,7 @@ pub(super) fn verify(mtm: MainThreadMarker) {
     let copy = owner.ivars().copy_current_control.get().unwrap();
     let feedback = owner.ivars().copy_current_feedback.get().unwrap();
     let iv = owner.ivars();
+    let mute = iv.mute_shortcut_control.get().unwrap();
     let recent = iv.recent_shortcut_control.get().unwrap();
     let recent_feedback = iv.recent_shortcut_feedback.get().unwrap();
     let language_feedback = iv.language_feedback.get().unwrap();
@@ -75,6 +76,10 @@ pub(super) fn verify(mtm: MainThreadMarker) {
         assert!(frame.max().y < above.origin.y && frame.origin.y > below.max().y);
         assert_eq!(recent.frame().origin.x, frame.origin.x);
         assert!(recent.frame().max().y < frame.origin.y && recent.frame().origin.y > below.max().y);
+        assert_eq!(mute.frame().origin.x, frame.origin.x);
+        assert!(
+            mute.frame().max().y < recent.frame().origin.y && mute.frame().origin.y > below.max().y
+        );
         assert!(feedback.frame().max().x < frame.origin.x);
         assert!(feedback.frame().max().y <= iv.shortcut_feedback.get().unwrap().frame().origin.y);
         assert!(feedback.frame().origin.y >= iv.language_feedback.get().unwrap().frame().max().y);
@@ -87,6 +92,7 @@ pub(super) fn verify(mtm: MainThreadMarker) {
             shortcut_feedback,
             feedback,
             recent_feedback,
+            iv.mute_shortcut_feedback.get().unwrap(),
         ] {
             let bounds = label.bounds();
             for other in controls.iter() {
@@ -181,6 +187,13 @@ pub(super) fn verify(mtm: MainThreadMarker) {
         document.convertRect_fromView(copy.bounds(), Some(copy)),
     ));
     println!("preferences_resize: copy shortcut row fits all three sizes and accepts focus");
+    assert!(window.makeFirstResponder(Some(mute)));
+    let mute_responder: &NSResponder = mute;
+    assert_eq!(window.firstResponder().as_deref(), Some(mute_responder));
+    assert!(objc2_foundation::NSContainsRect(
+        scroll.documentVisibleRect(),
+        document.convertRect_fromView(mute.bounds(), Some(mute)),
+    ));
     assert!(window.makeFirstResponder(Some(recent)));
     let recent_responder: &NSResponder = recent;
     assert_eq!(window.firstResponder().as_deref(), Some(recent_responder));

@@ -994,6 +994,9 @@ impl Controller {
             self.capture_stage(),
         );
         snapshot.focus_guard = focus_guard;
+        if let Some(mute) = self.hold_mute(snapshot.generation) {
+            snapshot.mute = mute.state();
+        }
         if attempt.is_some_and(|r| self.state.accepts(r.generation)) {
             if matches!(self.state.phase, Phase::Ready | Phase::Failed)
                 && self
@@ -1060,7 +1063,9 @@ impl Controller {
         if !self.gui_diagnostics.overlay_live_preview
             || !self.state.accepts(snapshot.generation)
             || self.state.phase != Phase::Recording
-            || !snapshot.stage.is_some_and(|stage| stage.shows_level())
+            || !snapshot
+                .display_stage()
+                .is_some_and(|stage| stage.shows_level())
             || snapshot.focus_guard
             || self.capture_suspends_preview()
             || self.first_run_trial().is_some()
@@ -1355,15 +1360,27 @@ impl Controller {
                     .is_some_and(|receipt| self.state.accepts(receipt.generation)))
     }
 
-    /// Only an active ordinary GUI attempt may temporarily own bare Space.
-    pub(crate) fn space_stop_generation(&self) -> Option<u64> {
+    fn ordinary_gui_generation(&self) -> Option<u64> {
         let generation = self.state.generation();
-        (self.state.phase == Phase::Recording
-            && self.acceptance.is_none()
+        (self.acceptance.is_none()
             && self.gui_receipt.as_ref().is_some_and(|receipt| {
                 receipt.session == generation && receipt.generation == generation
             }))
         .then_some(generation)
+    }
+
+    /// Only an active ordinary GUI attempt may temporarily own bare Space.
+    pub(crate) fn space_stop_generation(&self) -> Option<u64> {
+        self.ordinary_gui_generation()
+            .filter(|_| self.state.phase == Phase::Recording)
+    }
+
+    pub(crate) fn hold_mute(&self, generation: u64) -> Option<crate::audio::HoldMute> {
+        let capture = self.capture.as_ref()?;
+        if self.space_stop_generation() != Some(generation) || capture.generation != generation {
+            return None;
+        }
+        capture.hold_mute()
     }
 
     pub(crate) fn opening_microphone(&self) -> bool {
@@ -3433,7 +3450,16 @@ impl Controller {
         self.poll_with_start_gate(|_| true);
     }
 
+    #[cfg(any(test, debug_assertions))]
     pub(crate) fn poll_with_start_gate(&mut self, start_allowed: impl FnMut(u64) -> bool) {
+        self.poll_with_mute(start_allowed, None);
+    }
+
+    pub(crate) fn poll_with_mute(
+        &mut self,
+        start_allowed: impl FnMut(u64) -> bool,
+        mute_key: Option<crate::shortcut::Shortcut>,
+    ) {
         self.poll_inner(start_allowed, |c, speech, generation, local| {
             let trace = c.current_capture_trace().cloned().unwrap_or_else(|| {
                 AudioTrace::new(generation, Origin::Other, c.audio_capture_log.clone())
@@ -3443,6 +3469,7 @@ impl Controller {
                 &c.audio_lane,
                 trace,
                 audio::Start {
+                    mute_key: mute_key.filter(|_| c.ordinary_gui_generation() == Some(generation)),
                     generation,
                     events: c.events_tx.clone(),
                     speech: speech && c.recorded_source.uses_system_speech(),

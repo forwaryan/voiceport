@@ -362,7 +362,7 @@ impl LevelTest {
                     move || !accepting.cancelled(),
                     false,
                     || state.enter(Stage::CheckingInput, Some(summary)),
-                    move |buffer, _| callback.observe(buffer),
+                    move |buffer, _, _| callback.observe(buffer),
                 )
             })
             .map_err(|error| End::startup("admitting", error, startup_deadline))?;

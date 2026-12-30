@@ -214,6 +214,10 @@ struct Ivars {
     source_probe_panel: RefCell<Option<Retained<source_probes::Panel>>>,
     shortcut: OnceCell<Retained<NSPopUpButton>>,
     recent_panel: RefCell<Option<std::rc::Rc<recent_hotkey::Panel>>>,
+    mute_shortcut: RefCell<copy_current::Binding>,
+    mute_shortcut_control: OnceCell<Retained<NSPopUpButton>>,
+    mute_shortcut_feedback: OnceCell<Retained<NSTextField>>,
+    mute_listener: RefCell<Option<space_stop::hold_mute::Registration>>,
     recent_shortcut: RefCell<copy_current::Binding>,
     recent_shortcut_control: OnceCell<Retained<NSPopUpButton>>,
     recent_shortcut_feedback: OnceCell<Retained<NSTextField>>,
@@ -339,6 +343,7 @@ define_class!(
             self.ivars().quitting.set(true);
             self.close_recent_hotkey();
             self.with_controller(|c| c.stop_playback());
+            self.ivars().mute_listener.borrow_mut().take();
             self.ivars().space_stop.borrow_mut().take();
             self.cancel_first_run_practice("");
             self.close_quick_panel();
@@ -691,6 +696,10 @@ define_class!(
         #[unsafe(method(selectRecentShortcut:))]
         fn recent_shortcut_action(&self, _sender: Option<&AnyObject>) {
             self.change_optional_shortcut(copy_current::Action::Recent);
+        }
+        #[unsafe(method(selectMuteShortcut:))]
+        fn mute_shortcut_action(&self, _sender: Option<&AnyObject>) {
+            self.change_optional_shortcut(copy_current::Action::Mute);
         }
         #[unsafe(method(selectShortcutMode:))]
         fn shortcut_mode_action(&self, _sender: Option<&AnyObject>) {
@@ -1361,6 +1370,7 @@ impl Delegate {
                 iv.shortcut_help.get().unwrap(),
                 iv.copy_current_control.get().unwrap(),
                 iv.recent_shortcut_control.get().unwrap(),
+                iv.mute_shortcut_control.get().unwrap(),
                 iv.language.get().unwrap(),
                 iv.automatic.get().unwrap(),
                 iv.accessibility.get().unwrap(),

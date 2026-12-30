@@ -116,9 +116,11 @@ impl Delegate {
     pub(super) fn poll_dictation(&self, controller: &mut Controller) {
         self.sync_first_run_practice(controller);
         controller.observe_shortcut(status_overlay::enabled);
-        controller.poll_with_start_gate(|generation| {
-            self.hold_start_allowed(generation, || self.active_shortcut_stroke())
-        });
+        let mute_key = self.configured_mute_key();
+        controller.poll_with_mute(
+            |generation| self.hold_start_allowed(generation, || self.active_shortcut_stroke()),
+            mute_key,
+        );
         self.sync_first_run_practice(controller);
     }
 

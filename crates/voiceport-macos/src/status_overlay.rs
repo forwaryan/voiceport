@@ -19,6 +19,8 @@ pub(crate) enum CaptureStage {
     Starting,
     FirstFrame,
     Recording,
+    Muted,
+    MuteInterrupted,
     Recovering,
     Resumed,
     Disconnected,
@@ -32,6 +34,8 @@ impl CaptureStage {
             Self::Starting => "正在启动录音",
             Self::FirstFrame => "正在等待首个音频帧",
             Self::Recording | Self::Resumed => "正在录音",
+            Self::Muted => "已静音 · 松开恢复",
+            Self::MuteInterrupted => "已静音 · 空格结束",
             Self::Recovering => "正在恢复麦克风",
             Self::Disconnected => "麦克风已断开",
             Self::Finalizing => "正在停止麦克风",
@@ -143,6 +147,7 @@ impl TargetHint {
 
 #[derive(Clone, Copy)]
 pub(crate) struct Snapshot {
+    pub mute: crate::audio::MuteState,
     pub hint: Option<TargetHint>,
     pub focus: Option<crate::delivery::Geometry>,
     pub focus_guard: bool,
@@ -153,6 +158,33 @@ pub(crate) struct Snapshot {
 }
 
 impl Snapshot {
+    // Mute is reversible within a recording. Keep it out of the ordered
+    // lifecycle used to reject stale stage updates.
+    pub(crate) fn display_stage(self) -> Option<Stage> {
+        use crate::audio::MuteState;
+        match (self.stage, self.mute) {
+            (
+                Some(Stage::Capture(
+                    CaptureStage::Recording
+                    | CaptureStage::Resumed
+                    | CaptureStage::FirstFrame
+                    | CaptureStage::Recovering,
+                )),
+                MuteState::Held,
+            ) => Some(Stage::Capture(CaptureStage::Muted)),
+            (
+                Some(Stage::Capture(
+                    CaptureStage::Recording
+                    | CaptureStage::Resumed
+                    | CaptureStage::FirstFrame
+                    | CaptureStage::Recovering,
+                )),
+                MuteState::Interrupted,
+            ) => Some(Stage::Capture(CaptureStage::MuteInterrupted)),
+            _ => self.stage,
+        }
+    }
+
     pub(crate) fn show_result(&mut self, receipt: &GuiDictationReceipt) {
         if receipt.generation == self.generation {
             self.stage = Outcome::from_receipt(receipt).map(Stage::Result);
@@ -217,6 +249,7 @@ impl Snapshot {
             hint: None,
             focus: None,
             focus_guard: false,
+            mute: crate::audio::MuteState::Open,
         }
     }
 }
@@ -336,6 +369,29 @@ mod tests {
         snapshot.show_result(&receipt);
         assert_eq!(snapshot.stage, Some(Stage::Result(Outcome::Submitted)));
         assert_eq!(Outcome::Submitted.title(), "已发送，写入未确认");
+        for mute in [
+            crate::audio::MuteState::Held,
+            crate::audio::MuteState::Interrupted,
+        ] {
+            let mut view = Visibility::default();
+            let mut capture = Snapshot {
+                stage: Some(Stage::Capture(CaptureStage::Recording)),
+                mute,
+                ..snapshot
+            };
+            assert_eq!(view.observe(capture, true), capture.stage);
+            assert!(!capture.display_stage().unwrap().shows_level());
+            let muted = capture;
+            capture.stage = Some(Stage::Delivering);
+            assert_eq!(view.observe(capture, true), capture.display_stage());
+            capture.show_result(&receipt);
+            assert_eq!(
+                capture.display_stage(),
+                Some(Stage::Result(Outcome::Submitted))
+            );
+            assert_eq!(view.observe(capture, true), capture.display_stage());
+            assert_eq!(view.observe(muted, true), capture.display_stage());
+        }
         for status in [
             DeliveryState::Uncertain,
             DeliveryState::AwaitingConfirmation,
@@ -384,6 +440,42 @@ mod tests {
         new.show_result(&receipt);
         assert_eq!(view.observe(new, true), Some(Stage::Preparing));
         assert_eq!(view.observe(written, true), Some(Stage::Preparing));
+    }
+
+    #[test]
+    fn mute_display_is_reversible_without_rewinding_capture_stages() {
+        use super::*;
+        use crate::audio::MuteState;
+        let mut lifecycle = Lifecycle::default();
+        let generation = lifecycle.begin().unwrap();
+        assert!(lifecycle.permissions(generation, true));
+        let mut view = Visibility::default();
+        for stage in [CaptureStage::Recording, CaptureStage::Resumed] {
+            let mut snapshot = Snapshot::project(
+                &lifecycle,
+                Some((generation, TranscriptionState::Pending)),
+                false,
+                Some(7),
+                Some(stage),
+            );
+            for (mute, shown) in [
+                (MuteState::Held, CaptureStage::Muted),
+                (MuteState::Open, stage),
+                (MuteState::Interrupted, CaptureStage::MuteInterrupted),
+            ] {
+                snapshot.mute = mute;
+                assert_eq!(view.observe(snapshot, true), snapshot.stage);
+                assert_eq!(snapshot.display_stage(), Some(Stage::Capture(shown)));
+                assert_eq!(
+                    snapshot.display_stage().unwrap().shows_level(),
+                    mute == MuteState::Open
+                );
+            }
+            assert_eq!(CaptureStage::Muted.title(), "已静音 · 松开恢复");
+            assert_eq!(CaptureStage::MuteInterrupted.title(), "已静音 · 空格结束");
+            snapshot.stage = Some(Stage::Capture(CaptureStage::Finalizing));
+            assert_eq!(snapshot.display_stage(), snapshot.stage);
+        }
     }
 
     #[test]
