@@ -235,7 +235,10 @@ if scenario != "early":
 voiceport.input_device_args = lambda *_: ["-re", "-f", "lavfi", "-i", source]
 if scenario == "cap":
     import json
-    print(json.dumps(voiceport.record_interactive(Path(root), "pulse", "default", "en", "whisper", limit=4)))
+    stages = []
+    result = voiceport.record_interactive(Path(root), "pulse", "default", "en", "whisper", limit=4, on_stage=stages.append)
+    assert stages == ["capturing", "recognizing"], stages
+    print(json.dumps(result))
 else:
     if scenario in ("cancel", "eof", "early", "interrupt"):
         def forbidden(*args):

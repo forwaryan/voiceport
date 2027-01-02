@@ -44,6 +44,16 @@ python3 scripts/linux_voiceport/voiceport.py record --interactive --backend puls
 
 命令直接调用本机 FFmpeg 采集 16kHz 单声道 PCM，到达指定时长后转写，返回 JSON。当前支持 1–180 秒固定时长，或最长 180 秒的交互录音。交互模式的输入关闭、取消或 Ctrl+C 会终止采集并清理临时音频，不启动识别；明确按 Enter 停止才识别，达到最长时限也自动停止并识别。设备意外断开、固定时长未录够、超时均不返回成功的部分听写。云电脑上的合成设备验证不代表实体麦克风已测通。
 
+## 本机桌面面板（开发预览）
+
+在可访问图形桌面的 Linux 上安装 Python Tk（Debian/Ubuntu 包为 `python3-tk`），即可直接打开本机窗口，无需启动浏览器服务：
+
+```sh
+python3 scripts/linux_voiceport/voiceport.py desktop --backend pulse --device default --language zh
+```
+
+窗口提供模型、语言、后端和设备设置、开始/停止/取消、录音计时、可编辑结果和显式复制。取消/关闭窗口会等待采集清理；失败保留上一条文字并明确显示未转写成功。识别在后台线程运行，关闭等待临时音频清理。当前尚不是系统托盘，也没有全局快捷键或跨应用自动输入；Wayland 原生桌面能力、实际麦克风和剪贴板持久化随桌面环境而异。无可访问的图形显示时命令明确失败，可使用交互 CLI 或浏览器面板。
+
 用 `--assets /absolute/path`（放在子命令前）可指定独立资产目录；默认 `~/.cache/voiceport-linux`。服务启动时列出可用模型，每次转写前重新校验引擎和所选模型。安装新模型后请重启服务。按 Ctrl+C 后，服务会等待正在处理的音频清理完成再退出。解码和整轮分段识别分别有 20 秒和 120 秒超时；单段会重新载入模型，长音频耗时更高。请勿把本机服务通过公网代理或隧道暴露出去。
 
 ## 验证
@@ -54,6 +64,8 @@ python3 scripts/linux_voiceport/test_preview.py --offline
 # 完整测试需要 Playwright、Chromium、带 flite 的 FFmpeg 和 Whisper Tiny 模型；可加 --turbo 验证已安装的 Turbo
 # 可加 --chinese-wav /path/to/schedule.wav 测 SenseVoice（需安装该模型）
 python3 scripts/linux_voiceport/test_preview.py --assets ~/.cache/voiceport-linux --chromium /usr/bin/chromium
+# 原生窗口验证（需要 Tk、Xvfb、xauth；不代表 Wayland 或实体麦克风）
+xvfb-run -a python3 scripts/linux_voiceport/test_desktop.py --assets ~/.cache/voiceport-linux
 ```
 
 测试包括真实本地 ASR、静音与超长输入拒绝、浏览器文件转写、编辑并复制、清空、取消录音、模拟麦克风中断及重录和未授权请求拒绝。模拟麦克风是 Chromium 回放合成语音，并非物理麦克风。Linux 桌面全局快捷键、跨应用自动写入、真实麦克风权限、超过 180 秒的音频和实时预览不在本次范围。

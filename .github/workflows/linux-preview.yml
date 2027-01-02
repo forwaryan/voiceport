@@ -31,7 +31,7 @@ jobs:
       - name: Install test dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends ffmpeg
+          sudo apt-get install -y --no-install-recommends ffmpeg python3-tk xvfb xauth
           python3 -m venv "$RUNNER_TEMP/preview"
           source "$RUNNER_TEMP/preview/bin/activate"
           python -m pip install --only-binary=:all: playwright==1.61.0 greenlet==3.5.4 pyee==13.0.1 typing-extensions==4.16.0
@@ -45,3 +45,7 @@ jobs:
           source "$RUNNER_TEMP/preview/bin/activate"
           chromium=$(python -c 'from playwright.sync_api import sync_playwright; p = sync_playwright().start(); print(p.chromium.executable_path); p.stop()')
           python scripts/linux_voiceport/test_preview.py --assets "$HOME/.cache/voiceport-linux" --chromium "$chromium"
+      - name: Exercise the native desktop panel with a virtual display
+        run: |
+          source "$RUNNER_TEMP/preview/bin/activate"
+          xvfb-run -a python scripts/linux_voiceport/test_desktop.py --assets "$HOME/.cache/voiceport-linux"

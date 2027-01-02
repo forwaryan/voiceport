@@ -363,7 +363,7 @@ def record(root, backend, device, seconds, language, selected):
         return transcribe(root, raw, language, selected)
 
 
-def record_interactive(root, backend, device, language, selected, *, commands=None, limit=MAX_SECONDS):
+def record_interactive(root, backend, device, language, selected, *, commands=None, limit=MAX_SECONDS, on_stage=None):
     """Capture until explicit Enter/stop, cancel, or the bounded audio limit.
 
     FFmpeg owns the capture and WAV header. The parent owns its lifecycle:
@@ -384,6 +384,8 @@ def record_interactive(root, backend, device, language, selected, *, commands=No
         try:
             proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
                                     stderr=subprocess.DEVNULL, start_new_session=True)
+            if on_stage is not None:
+                on_stage("capturing")
             print("Recording: Enter/stop to transcribe; c + Enter to cancel (max %ds)." % limit,
                   file=sys.stderr, flush=True)
             deadline = time.monotonic() + limit + 10
@@ -443,6 +445,8 @@ def record_interactive(root, backend, device, language, selected, *, commands=No
                         proc.stdin.close()
                     except OSError:
                         pass
+        if on_stage is not None:
+            on_stage("recognizing")
         return transcribe(root, raw, language, selected)
 
 def serve(root, port):
@@ -593,6 +597,11 @@ def main():
     duration.add_argument("--interactive", action="store_true", help="Enter to stop, c + Enter to cancel")
     mic.add_argument("--language", choices=sorted(LANGUAGES), default="auto")
     mic.add_argument("--model", choices=MODELS, default="sensevoice")
+    desktop = commands.add_parser("desktop", help="Launch a native Linux dictation panel (requires Tk)")
+    desktop.add_argument("--backend", choices=["pulse", "alsa"], default="pulse")
+    desktop.add_argument("--device", default="default")
+    desktop.add_argument("--language", choices=sorted(LANGUAGES), default="auto")
+    desktop.add_argument("--model", choices=MODELS, default="sensevoice")
     args = parser.parse_args()
     root = args.assets.expanduser().resolve()
     try:
@@ -601,6 +610,12 @@ def main():
             print("Verified:", args.model)
         elif args.command == "serve":
             serve(root, args.port)
+        elif args.command == "desktop":
+            try:
+                from desktop import launch
+            except ImportError:
+                raise VoiceError("Install Python Tk (python3-tk) for the native desktop panel.") from None
+            launch(root, args.backend, args.device, args.language, args.model)
         elif args.command == "devices":
             print(json.dumps(list_inputs(args.backend, args.include_monitors), ensure_ascii=False))
         elif args.command == "record":
@@ -625,4 +640,5 @@ def main():
 
 
 if __name__ == "__main__":
+    sys.modules["voiceport"] = sys.modules[__name__]
     raise SystemExit(main())
