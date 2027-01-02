@@ -497,3 +497,45 @@ The script checks the extracted files, x64 imports and Authenticode status and
 runs `--help` and `--smoke-test` from the extracted directory. The workflow
 only uploads an Actions artifact. Desktop use requires an explicit `--run`.
 Transcription requires a Codex ChatGPT sign-in and network access.
+
+### Signing a separate Windows candidate
+
+The [signing entry point](../scripts/windows_sign.py) accepts the reviewed
+unsigned ZIP from [the Windows preview](https://github.com/forwaryan/voiceport/releases/tag/windows-v0.3.58-preview.1).
+It pins the entire archive to the SHA-256 recorded by [native Windows CI](https://github.com/forwaryan/voiceport/actions/runs/53297263444/job/165054830229).
+For a later preview, review and update the version, source, tree and unsigned
+archive digest together. The signing command works on a temporary copy and
+produces a separate local candidate. CI only runs verification tests.
+
+Use a trusted Windows x64 machine with Python 3.11 or later, PowerShell 7,
+the Windows SDK SignTool and LLVM at `%ProgramFiles%\LLVM\bin\llvm-readobj.exe`.
+The authorized public-trust code signing certificate must be available in
+`Cert:\CurrentUser\My` with its signing provider ready. Obtain the expected
+SHA-256 of the public leaf certificate independently from the approved issuer.
+Set `$SignTool` to the full path of the SDK executable and `$CertificateSHA256`
+to the 64 hexadecimal digits of that fingerprint. From the repository root,
+with the reviewed ZIP in the current folder, run
+
+```powershell
+python -I scripts/windows_sign.py .\VoicePort-windows-v0.3.58-preview.1-x64.zip `
+  .\windows-signed-candidate --signtool $SignTool --certificate-sha256 $CertificateSHA256
+```
+
+The command checks the source ZIP, internal SHA256SUMS, guide and unsigned
+status before signing. It selects the matching certificate and requests a
+SHA-256 Authenticode signature and a SHA-256 RFC 3161 timestamp from DigiCert.
+Both the staged and extracted executables must pass `signtool verify /pa /all
+/tw /v` with exit code zero and PowerShell must report a valid embedded
+signature, the expected signer and a timestamp certificate. The Windows trust
+store supplies the trust policy. A warning, including a missing timestamp,
+blocks output. The packager regenerates the guide and both checksum lists
+from the signed bytes, checks all extracted content and runs the existing PE,
+help and smoke checks. Only then does it move the `-signed.zip` and its
+`SHA256SUMS` into the new output directory. The command requires a fresh
+destination and performs no release operation.
+
+Run `python -I scripts/test_windows_sign.py -v` for the offline checks.
+On Windows, first build the debug executable as in Windows CI and set
+`$env:VOICEPORT_SIGNTOOL` to the SDK SignTool path. The native checks use a
+copy of the Microsoft tool as the signed reference and reject the unsigned
+VoicePort binary, a mismatched fingerprint and modified bytes.
