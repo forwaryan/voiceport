@@ -5,6 +5,8 @@ import array
 import hashlib
 import hmac
 import json
+import math
+import struct
 import os
 from pathlib import Path
 import platform
@@ -412,7 +414,55 @@ def record(root, backend, device, seconds, language, selected):
         return transcribe(root, raw, language, selected)
 
 
-def record_interactive(root, backend, device, language, selected, *, commands=None, limit=MAX_SECONDS, on_stage=None):
+def capture_level(path, previous_size):
+    """Read a bounded recent window of the actual FFmpeg PCM WAV.
+
+    The live RIFF size may be unknown until FFmpeg closes it. Only inspect
+    the format/data chunks and use the number of bytes actually written.
+    This is a read-only meter; it never modifies the audio or recognition.
+    """
+    try:
+        with path.open("rb") as capture:
+            size = os.fstat(capture.fileno()).st_size
+            if size <= previous_size:
+                return previous_size, None
+            header = capture.read(4096)
+            if header[:4] != b"RIFF" or header[8:12] != b"WAVE":
+                return previous_size, None
+            offset, valid_format, data_offset = 12, False, None
+            while offset + 8 <= len(header):
+                kind, length = struct.unpack_from("<4sI", header, offset)
+                body = offset + 8
+                if kind == b"fmt " and length >= 16 and body + 16 <= len(header):
+                    tag, channels, rate, _, _, bits = struct.unpack_from("<HHIIHH", header, body)
+                    valid_format = tag == 1 and channels == 1 and rate == RATE and bits == 16
+                elif kind == b"data":
+                    data_offset = body
+                    break
+                offset = body + length + length % 2
+            if not valid_format or data_offset is None:
+                return previous_size, None
+            end = size - (size - data_offset) % 2
+            length = min(end - data_offset, RATE // 10 * 2)
+            if length < 2:
+                return previous_size, None
+            capture.seek(end - length)
+            raw = capture.read(length)
+            if len(raw) != length:
+                return previous_size, None
+            samples = array.array("h")
+            samples.frombytes(raw)
+            if sys.byteorder != "little":
+                samples.byteswap()
+            rms = math.sqrt(sum(value * value for value in samples) / len(samples)) / 32768
+            # Visual scale in dBFS, silence -> 0; no pretend progress.
+            level = 0.0 if rms == 0 else max(0.0, min(1.0, (20 * math.log10(rms) + 60) / 54))
+            return size, level
+    except (OSError, ValueError, struct.error):
+        return previous_size, None
+
+
+def record_interactive(root, backend, device, language, selected, *, commands=None, limit=MAX_SECONDS, on_stage=None, on_level=None):
     """Capture until explicit Enter/stop, cancel, or the bounded audio limit.
 
     FFmpeg owns the capture and WAV header. The parent owns its lifecycle:
@@ -428,6 +478,8 @@ def record_interactive(root, backend, device, language, selected, *, commands=No
         path = Path(temp) / "recording.wav"
         cmd = ["ffmpeg", "-stdin", "-v", "error", "-xerror"] + input_device_args(backend, device) + [
             "-t", str(limit), "-ac", "1", "-ar", str(RATE), "-c:a", "pcm_s16le", "-f", "wav", str(path)]
+        if on_level is not None:
+            cmd[-1:-1] = ["-flush_packets", "1"]
         proc = None
         requested_stop = False
         try:
@@ -439,11 +491,21 @@ def record_interactive(root, backend, device, language, selected, *, commands=No
                   file=sys.stderr, flush=True)
             deadline = time.monotonic() + limit + 10
             pending = bytearray()
+            last_size, last_level_at, meter_active = 0, time.monotonic(), False
             while proc.poll() is None:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     raise VoiceError("Microphone capture timed out; no partial transcript returned.")
                 readable, _, _ = select.select([commands], [], [], min(0.1, remaining))
+                if on_level is not None:
+                    last_size, level = capture_level(path, last_size)
+                    now = time.monotonic()
+                    if level is not None:
+                        last_level_at, meter_active = now, True
+                        on_level(level)
+                    elif meter_active and now - last_level_at > 0.5:
+                        meter_active = False
+                        on_level(None)
                 if not readable:
                     continue
                 chunk = os.read(commands.fileno(), 1024)
@@ -494,6 +556,8 @@ def record_interactive(root, backend, device, language, selected, *, commands=No
                         proc.stdin.close()
                     except OSError:
                         pass
+        if on_level is not None:
+            on_level(None)
         if on_stage is not None:
             on_stage("recognizing")
         return transcribe(root, raw, language, selected)

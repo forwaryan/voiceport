@@ -73,8 +73,9 @@ def main():
             assert "已取消" in panel.status.get()
             panel.start_button.invoke()
             wait(window, lambda: panel.state == "capturing")
-            time.sleep(4)
+            wait(window, lambda: panel.level is not None and panel.level > 0.1, timeout=4)
             screenshot(window, args.screenshots, "recording")
+            wait(window, lambda: panel.started is not None and time.monotonic() - panel.started >= 4)
             panel.stop_button.invoke()
             wait(window, lambda: panel.state == "idle")
             assert recognize.call_count == 1

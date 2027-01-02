@@ -19,6 +19,7 @@ class DictationPanel:
         self.state = "idle"
         self.closing = self.discard = False
         self.started = None
+        self.level = None
         self.original = ""
         self.source_checking = False
         window.title("VoicePort · Linux")
@@ -112,6 +113,14 @@ class DictationPanel:
         ttk.Label(status_line, textvariable=self.state_text, style="Status.TLabel").pack(side="left")
         self.timer = tk.StringVar(value="00:00")
         ttk.Label(status_line, textvariable=self.timer, style="Timer.TLabel").pack(side="right")
+        self.meter = tk.Canvas(status_line, width=65, height=25, bg="#ffffff", highlightthickness=0)
+        self.meter.pack(side="right", padx=(8, 12))
+        self.bars = []
+        for index in range(8):
+            x, height = 3 + index * 8, 7 + index * 2
+            self.bars.append(self.meter.create_rectangle(x, 22-height, x+5, 22, fill="#d9e3ec", outline=""))
+        self.meter_note = tk.StringVar(value="音量")
+        ttk.Label(status_line, textvariable=self.meter_note, style="CardMuted.TLabel").pack(side="right")
         self.status = tk.StringVar(value="就绪 · 选择已安装模型和本机输入源")
         ttk.Label(card, textvariable=self.status, style="CardMuted.TLabel", wraplength=480).pack(anchor="w", pady=(7, 3))
         self.progress = ttk.Progressbar(card, mode="indeterminate", length=200)
@@ -238,6 +247,14 @@ class DictationPanel:
             self.result.edit_modified(False)
             self.controls()
 
+    def draw_level(self, level):
+        self.level = level
+        active = 0 if level is None else min(8, int(level * 8 + 0.5))
+        for index, bar in enumerate(self.bars):
+            color = "#d9e3ec" if index >= active else "#1e9c67" if index < 6 else "#e09a2c"
+            self.meter.itemconfigure(bar, fill=color)
+        self.meter_note.set("等待音频" if level is None and self.state == "capturing" else "输入音量")
+
     def controls(self):
         idle = self.state == "idle" and not self.closing
         capturing = self.state == "capturing" and not self.closing
@@ -268,6 +285,8 @@ class DictationPanel:
             title, color = "未转写成功", "#be3b47"
         self.state_text.set(title)
         self.indicator.itemconfigure(self.dot, fill=color)
+        if not capturing:
+            self.draw_level(None)
         if self.state in ("starting", "stopping", "recognizing"):
             if not self.progress.winfo_manager():
                 self.progress.pack(fill="x", pady=(6, 0))
@@ -330,7 +349,8 @@ class DictationPanel:
             try:
                 with reader:
                     data = voiceport.record_interactive(*args, commands=reader,
-                        on_stage=lambda stage: self.events.put(("stage", stage)))
+                        on_stage=lambda stage: self.events.put(("stage", stage)),
+                        on_level=lambda level: self.events.put(("meter", level)))
                 outcome = ("success", data)
             except voiceport.RecordingCancelled:
                 outcome = ("cancelled", None)
@@ -412,6 +432,8 @@ class DictationPanel:
                 self.settle(payload)
                 if self.closing:
                     return
+            elif kind == "meter" and self.state == "capturing":
+                self.draw_level(payload)
             elif kind == "sources":
                 backend, inputs, note = payload
                 self.source_checking = False
@@ -425,6 +447,7 @@ class DictationPanel:
                 self.state = "capturing"
                 self.started = time.monotonic()
                 self.status.set("正在录音…")
+                self.draw_level(None)
                 self.controls()
             elif kind == "stage" and payload == "recognizing":
                 self.state = "recognizing"

@@ -268,11 +268,34 @@ def device_checks():
     print("Local device enumeration: default mic, output-monitor exclusion, ALSA names, malformed data and missing tools passed", flush=True)
 
 
+def capture_meter_checks():
+    with tempfile.TemporaryDirectory() as temp:
+        path = Path(temp) / "meter.wav"
+        def write(value):
+            with wave.open(str(path), "wb") as out:
+                out.setparams((1, 2, voiceport.RATE, 0, "NONE", ""))
+                values = array.array("h", [value]) * (voiceport.RATE // 5)
+                if sys.byteorder != "little":
+                    values.byteswap()
+                out.writeframes(values.tobytes())
+        write(0)
+        size, level = voiceport.capture_level(path, 0)
+        assert size > 44 and level == 0, (size, level)
+        assert voiceport.capture_level(path, size) == (size, None)
+        write(8000)
+        _, level = voiceport.capture_level(path, 0)
+        assert 0.5 < level < 1.0, level
+        path.write_bytes(b"RIFF" + b"\x00" * 16)
+        assert voiceport.capture_level(path, 0) == (0, None)
+    print("Native meter uses actual bounded PCM; silence, stale and malformed audio checked", flush=True)
+
+
 def offline_checks():
     verification_cache_checks()
     device_checks()
     segment_checks()
     bounded_batch_checks()
+    capture_meter_checks()
     assert parse_result(b'{"text":"valid","tokens":["\xe5\x96"]}')["text"] == "valid"
     for raw in (b'{"text":"invalid\xe5\x96"}', br'{"text":"\ud800"}', b'{"text":"  "}'):
         try:
@@ -309,9 +332,11 @@ if scenario != "early":
 voiceport.input_device_args = lambda *_: ["-re", "-f", "lavfi", "-i", source]
 if scenario == "cap":
     import json
-    stages = []
-    result = voiceport.record_interactive(Path(root), "pulse", "default", "en", "whisper", limit=4, on_stage=stages.append)
+    stages, levels = [], []
+    result = voiceport.record_interactive(Path(root), "pulse", "default", "en", "whisper", limit=4, on_stage=stages.append, on_level=levels.append)
     assert stages == ["capturing", "recognizing"], stages
+    assert any(level is not None and level > 0.1 for level in levels), levels
+    assert any(level == 0 for level in levels) and levels[-1] is None, levels
     print(json.dumps(result))
 else:
     if scenario in ("cancel", "eof", "early", "interrupt"):
