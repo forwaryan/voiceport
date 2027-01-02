@@ -76,16 +76,27 @@ jobs:
         # Keep the native device and NTFS integration tests marked ignored.
         run: cargo test --locked --offline --target $env:WINDOWS_TARGET -p voiceport-windows --no-fail-fast -- --show-output
 
-      - name: Prepare the Windows preview packager
+      - name: Prepare the Windows preview tools
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.13.17'
+          architecture: x64
+
+      - name: Test Authenticode verification without signing credentials
+        run: |
+          $sdk = "${env:ProgramFiles(x86)}\Windows Kits\10\bin"
+          $tool = Get-Item "$sdk\10.*\x64\signtool.exe" | Sort-Object FullName -Descending | Select-Object -First 1
+          if (!$tool) { throw 'Windows SDK SignTool not found' }
+          $env:VOICEPORT_SIGNTOOL = $tool.FullName
+          python -I scripts/test_windows_sign.py -v
+
+      - name: Select the pinned unsigned Windows preview
         id: preview
         if: >-
           github.event_name == 'pull_request' && github.base_ref == 'main' &&
           github.event.pull_request.head.repo.full_name == github.repository &&
           github.head_ref == 'forwaryan/windows-x64-portable-preview'
-        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: '3.13.17'
-          architecture: x64
+        run: Write-Output 'Building the original unsigned preview'
 
       - name: Build the pinned preview and verify the extracted executable
         if: steps.preview.outcome == 'success'
