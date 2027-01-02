@@ -230,6 +230,23 @@ def main():
             cli = subprocess.run(base + ["transcribe", str(path), "--model", "whisper"], capture_output=True, text=True)
             assert cli.returncode != 0 and not cli.stdout and message in cli.stderr, cli
         print("CLI real ASR + silence and overlength rejected", flush=True)
+        assert voiceport.input_device_args("pulse", "default") == ["-f", "pulse", "-i", "default"]
+        assert voiceport.input_device_args("alsa", "hw:0,0") == ["-f", "alsa", "-i", "hw:0,0"]
+        # Only tests replace the capture input with FFmpeg's local synthetic
+        # speech source. The production CLI accepts Pulse/ALSA devices only.
+        synthetic = ["-f", "lavfi", "-i",
+                     "flite=text='Please save the testing record and check the version':voice=slt"]
+        with patch.object(voiceport, "input_device_args", return_value=synthetic):
+            try:
+                voiceport.record(args.assets.resolve(), "pulse", "default", 10, "en", "whisper")
+            except voiceport.VoiceError as error:
+                assert "stopped before" in str(error), error
+            else:
+                raise AssertionError("Short native capture accepted")
+        with patch.object(voiceport, "input_device_args", return_value=synthetic[:-1] + [synthetic[-1] + ",apad"]):
+            captured = voiceport.record(args.assets.resolve(), "pulse", "default", 4, "en", "whisper")
+            assert captured["duration_s"] == 4 and REFERENCE in captured["text"].lower(), captured
+        print("Native capture path: bounded synthetic input, speech ASR and premature-source rejection passed", flush=True)
         if args.turbo:
             turbo = subprocess.run(base + ["transcribe", str(spoken), "--language", "en", "--model", "turbo"],
                                    capture_output=True, text=True, check=True)

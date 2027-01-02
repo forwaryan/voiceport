@@ -267,6 +267,36 @@ def transcribe(root, raw, language, selected="sensevoice"):
                 "destination": "on_device", "delivery": "none"}
 
 
+
+def input_device_args(backend, device):
+    if backend not in {"pulse", "alsa"} or not device or device.startswith("-"):
+        raise VoiceError("Unsupported microphone backend or device.")
+    return ["-f", backend, "-i", device]
+
+
+def record(root, backend, device, seconds, language, selected):
+    """Record a bounded take directly from the desktop's audio backend."""
+    if not 1 <= seconds <= MAX_SECONDS:
+        raise VoiceError(f"Recording duration must be between 1 and {MAX_SECONDS} seconds.")
+    validate(root, selected)
+    import wave
+    with tempfile.TemporaryDirectory(prefix="voiceport-linux-") as temp:
+        path = Path(temp) / "recording.wav"
+        cmd = ["ffmpeg", "-nostdin", "-v", "error", "-xerror"] + input_device_args(backend, device) + [
+            "-t", str(seconds), "-ac", "1", "-ar", str(RATE), "-c:a", "pcm_s16le", "-f", "wav", str(path)]
+        try:
+            subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL, timeout=seconds + 10, check=True)
+            with wave.open(str(path), "rb") as capture:
+                if capture.getnframes() < (seconds * RATE - RATE // 10):
+                    raise VoiceError("Microphone stopped before the requested duration; no partial transcript returned.")
+            with path.open("rb") as audio:
+                raw = audio.read(MAX_BYTES + 1)
+        except (OSError, EOFError, wave.Error, subprocess.SubprocessError):
+            raise VoiceError("Could not complete microphone capture; no partial transcript returned.") from None
+        return transcribe(root, raw, language, selected)
+
+
 def serve(root, port):
     validate_engine(root)
     available = {name for name in MODELS if model_ready(root, name)}
@@ -397,6 +427,12 @@ def main():
     cli.add_argument("audio", type=Path)
     cli.add_argument("--language", choices=sorted(LANGUAGES), default="auto")
     cli.add_argument("--model", choices=MODELS, default="sensevoice")
+    mic = commands.add_parser("record", help="Record a fixed-duration take from a Linux audio device and transcribe locally")
+    mic.add_argument("--backend", choices=["pulse", "alsa"], default="pulse")
+    mic.add_argument("--device", default="default", help="PulseAudio/PipeWire Pulse or ALSA input device")
+    mic.add_argument("--seconds", type=int, required=True)
+    mic.add_argument("--language", choices=sorted(LANGUAGES), default="auto")
+    mic.add_argument("--model", choices=MODELS, default="sensevoice")
     args = parser.parse_args()
     root = args.assets.expanduser().resolve()
     try:
@@ -405,6 +441,8 @@ def main():
             print("Verified:", args.model)
         elif args.command == "serve":
             serve(root, args.port)
+        elif args.command == "record":
+            print(json.dumps(record(root, args.backend, args.device, args.seconds, args.language, args.model), ensure_ascii=False))
         else:
             with args.audio.open("rb") as source:
                 raw = source.read(MAX_BYTES + 1)
