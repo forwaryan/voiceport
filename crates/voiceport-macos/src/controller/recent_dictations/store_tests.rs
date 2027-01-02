@@ -228,6 +228,24 @@ fn snapshot_file(store: &Store, marker: &str, entries: &[&Entry]) -> Vec<u8> {
 }
 
 #[test]
+fn clear_releases_directory_lock_even_if_a_child_inherited_the_descriptor() {
+    let (_profile, store) = profile();
+    let epoch = store.begin_dictation().unwrap();
+    let row = entry(&epoch, "retained");
+    store.flush([&row].into_iter(), &[]).unwrap();
+    let dir = store.open_directory().unwrap();
+    let lock = DirectoryLock::acquire(&dir).unwrap();
+    // fork shares the open file description until the child execs or exits.
+    let inherited = dir.try_clone().unwrap();
+    assert_eq!(store.clear().unwrap_err().kind(), io::ErrorKind::WouldBlock);
+    drop(lock);
+    drop(dir);
+    assert_eq!(store.clear().unwrap(), 1);
+    drop(inherited);
+    assert!(store.load().unwrap().entries.is_empty());
+}
+
+#[test]
 fn downgrade_merge_is_idempotent_and_clear_fences_replayed_snapshots() {
     let (_profile, store) = profile();
     let epoch = store.begin_dictation().unwrap();

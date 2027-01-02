@@ -39,6 +39,8 @@ unsafe extern "C" {
     fn sqlite3_finalize(stmt: Handle) -> c_int;
     fn sqlite3_changes(db: Handle) -> c_int;
     fn sqlite3_extended_errcode(db: Handle) -> c_int;
+    fn sqlite3_system_errno(db: Handle) -> c_int;
+    fn sqlite3_busy_timeout(db: Handle, ms: c_int) -> c_int;
     #[cfg(test)]
     fn sqlite3_db_cacheflush(db: Handle) -> c_int;
 }
@@ -98,6 +100,32 @@ impl Database {
         check(code)
     }
 
+    pub(super) fn begin_clear(&self) -> io::Result<()> {
+        use std::time::{Duration, Instant};
+
+        let deadline = Instant::now() + Duration::from_millis(25);
+        loop {
+            let stmt = self.prepare(c"BEGIN IMMEDIATE")?;
+            let code = unsafe { sqlite3_step(stmt.0) };
+            if code == 101 {
+                break;
+            }
+            // macOS SQLite can use the first reader's read-only descriptor for
+            // the write lock. Retry only this failure, before any deletion.
+            let reader_lock = code == 10
+                && unsafe { sqlite3_extended_errcode(self.0) } == 3850 // SQLITE_IOERR_LOCK
+                && unsafe { sqlite3_system_errno(self.0) } == libc::EBADF;
+            if !reader_lock || Instant::now() >= deadline {
+                return self.check(code);
+            }
+            drop(stmt);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        // Keep the original wait budget for a reader still active at COMMIT.
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        check(unsafe { sqlite3_busy_timeout(self.0, remaining.as_millis() as c_int) })
+    }
+
     pub(super) fn run(&self, sql: &CStr, values: &[&str]) -> io::Result<usize> {
         self.execute(sql, values, |_| Ok(()))?;
         Ok(unsafe { sqlite3_changes(self.0) } as usize)
@@ -140,16 +168,21 @@ impl Database {
         Ok(result)
     }
 
+    fn prepare(&self, sql: &CStr) -> io::Result<Statement> {
+        let mut stmt = Statement(ptr::null_mut());
+        self.check(unsafe {
+            sqlite3_prepare_v2(self.0, sql.as_ptr(), -1, &mut stmt.0, ptr::null_mut())
+        })?;
+        Ok(stmt)
+    }
+
     fn execute(
         &self,
         sql: &CStr,
         values: &[&str],
         mut row: impl FnMut(&Statement) -> io::Result<()>,
     ) -> io::Result<()> {
-        let mut stmt = Statement(ptr::null_mut());
-        self.check(unsafe {
-            sqlite3_prepare_v2(self.0, sql.as_ptr(), -1, &mut stmt.0, ptr::null_mut())
-        })?;
+        let stmt = self.prepare(sql)?;
         for (index, value) in values.iter().enumerate() {
             let len = value
                 .len()
