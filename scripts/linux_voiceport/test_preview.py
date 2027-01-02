@@ -323,9 +323,12 @@ def main():
                 expect(page.locator("#status")).to_have_text(re.compile(r"^完成"), timeout=45000)
                 file_text = page.locator("#result").input_value()
                 assert REFERENCE in file_text.lower(), file_text
+                edited = file_text + " [reviewed]"
+                page.locator("#result").fill(edited)
                 page.locator("#copy").click()
                 expect(page.locator("#status")).to_have_text("已复制全文")
-                assert page.evaluate("navigator.clipboard.readText()") == file_text
+                assert page.evaluate("navigator.clipboard.readText()") == edited
+                print("Browser real file ASR, edit and clipboard passed", flush=True)
                 if args.chinese_wav:
                     page.locator("#model").select_option("sensevoice")
                     page.locator("#language").select_option("zh")
@@ -381,25 +384,80 @@ def main():
                 expect(page.locator("#status")).to_have_text("正在录音…", timeout=10000)
                 assert not page.locator("#result").input_value()
                 page.wait_for_timeout(6500 if args.chinese_wav else 4000)
+                hidden_requests = []
+                page.on("request", lambda req: hidden_requests.append(req.url) if "/transcribe/" in req.url else None)
                 model = page.locator("#model").input_value()
                 language = page.locator("#language").input_value()
                 endpoint = url + f"transcribe/{model}/{language}"
                 with page.expect_response(endpoint, timeout=45000) as pending:
                     page.evaluate('''() => {
-                        Object.defineProperty(document, "hidden", {value: true});
+                        Object.defineProperty(document, "hidden", {value: true, configurable: true});
                         document.dispatchEvent(new Event("visibilitychange"));
                     }''')
                     expect(page.locator("#stop")).to_be_disabled(timeout=2000)
-                    assert page.evaluate("stream === null")
+                    page.wait_for_function("stream === null", timeout=2000)
                 response = pending.value
                 assert response.request.method == "POST" and response.ok
                 data = response.json()
                 assert data["model"] == voiceport.MODELS[model][0] and data["text"].strip()
                 expect(page.locator("#status")).to_have_text(re.compile(r"^完成"))
                 expect(page.locator("#result")).to_have_value(data["text"])
-                print("Page hidden during capture stops microphone and returns fresh ASR text", flush=True)
+                assert hidden_requests == [endpoint], hidden_requests
+                print("Page hidden during capture stops microphone and returns exactly one fresh ASR result", flush=True)
                 page.locator("#clear").click()
                 assert page.locator("#result").input_value() == ""
+                page.evaluate("delete document.hidden")
+                requests = []
+                page.on("request", lambda req: requests.append(req.url) if "/transcribe/" in req.url else None)
+                page.locator("#record").click()
+                expect(page.locator("#status")).to_have_text("正在录音…", timeout=10000)
+                page.wait_for_timeout(1200)
+                page.evaluate("stream.getTracks().forEach(t => t.stop())")
+                expect(page.locator("#status")).to_have_text("录音意外中断，请重新录音", timeout=10000)
+                expect(page.locator("#copy")).to_be_disabled()
+                expect(page.locator("#record")).to_be_enabled()
+                expect(page.locator("#result")).to_be_empty()
+                page.wait_for_timeout(500)
+                assert not requests, requests
+                print("Browser source ending unexpectedly does not produce normal success", flush=True)
+                page.locator("#record").click()
+                expect(page.locator("#status")).to_have_text("正在录音…", timeout=10000)
+                expect(page.locator("#result")).to_have_attribute("readonly", "")
+                page.evaluate("window.cancelledTracks = stream.getTracks()")
+                page.locator("#cancel").click()
+                expect(page.locator("#status")).to_have_text("已取消录音，未转写")
+                expect(page.locator("#record")).to_be_enabled()
+                expect(page.locator("#cancel")).to_be_disabled()
+                expect(page.locator("#result")).to_be_empty()
+                page.wait_for_timeout(500)
+                assert not requests, requests
+                assert page.evaluate("stream === null && cancelledTracks.every(t => t.readyState === 'ended')"), "Microphone stream not released"
+                page.locator("#record").click()
+                expect(page.locator("#status")).to_have_text("正在录音…", timeout=10000)
+                page.wait_for_timeout(6500 if args.chinese_wav else 4000)
+                page.locator("#stop").click()
+                expect(page.locator("#status")).to_have_text(re.compile(r"^完成"), timeout=45000)
+                assert len(requests) == 1, requests
+                restarted_text = page.locator("#result").input_value()
+                if args.chinese_wav:
+                    assert "测试记录" in restarted_text, restarted_text
+                else:
+                    assert REFERENCE in restarted_text.lower(), restarted_text
+                edited_restart = restarted_text + " [reviewed after restart]"
+                page.locator("#result").fill(edited_restart)
+                page.locator("#copy").click()
+                expect(page.locator("#status")).to_have_text("已复制全文")
+                assert page.evaluate("navigator.clipboard.readText()") == edited_restart
+                print("Browser cancel ends tracks, suppresses ASR, restarts with exactly one request and copies edited result", flush=True)
+                # Exercise the 29-second timer's deliberate stop branch with a controlled clock offset.
+                page.locator("#record").click()
+                expect(page.locator("#status")).to_have_text("正在录音…", timeout=10000)
+                page.wait_for_timeout(6500 if args.chinese_wav else 4000)
+                page.evaluate("started = performance.now() - 29000")
+                expect(page.locator("#status")).to_have_text(re.compile(r"^完成"), timeout=45000)
+                assert len(requests) == 2, requests
+                assert page.evaluate("stream === null")
+                print("Timer-driven stop sends exactly one fresh request", flush=True)
                 browser.close()
         finally:
             if server.poll() is None:
