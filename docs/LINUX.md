@@ -52,7 +52,7 @@ python3 scripts/linux_voiceport/voiceport.py record --interactive --backend puls
 python3 scripts/linux_voiceport/voiceport.py desktop --backend pulse --device default --language zh
 ```
 
-窗口提供模型、语言、后端和设备设置、开始/停止/取消、录音计时、可编辑结果和显式复制。取消/关闭窗口会等待采集清理；失败保留上一条文字并明确显示未转写成功。识别在后台线程运行，关闭等待临时音频清理。当前尚不是系统托盘，也没有全局快捷键或跨应用自动输入；Wayland 原生桌面能力、实际麦克风和剪贴板持久化随桌面环境而异。无可访问的图形显示时命令明确失败，可使用交互 CLI 或浏览器面板。
+窗口采用与 Mac 工作台相近的「听写结果 / 转写来源」布局；显示本轮录音或识别状态、计时和正文，提供模型/语言/后端/设备设置、后台音源刷新、开始/停止/取消、文件转写、可编辑正文、复制识别原文和恢复原文。Ctrl+Shift+Space 切换录音（窗口内有效），Esc 取消录音。原文和编辑结果只留在本轮窗口内，清空同时移除原文和编辑撤销记录。取消/关闭窗口会等待采集清理；失败保留上一条文字并明确显示未转写成功。识别在后台线程运行，关闭等待临时音频清理。当前尚不是系统托盘，窗口内快捷键不是全局快捷键，也没有跨应用自动输入；Wayland 原生桌面能力、实际麦克风和剪贴板持久化随桌面环境而异。无可访问的图形显示时命令明确失败，可使用交互 CLI 或浏览器面板。
 
 用 `--assets /absolute/path`（放在子命令前）可指定独立资产目录；默认 `~/.cache/voiceport-linux`。服务启动时列出可用模型；每次转写复核引擎和模型的文件身份。进程内只缓存成功的 SHA-256 验证，文件身份（设备、inode、大小、mtime、ctime）变化时重新哈希，识别返回前再次核验；不持久保存验证缓存。安装新模型后请重启服务。按 Ctrl+C 后，服务会等待正在处理的音频清理完成再退出。解码和整轮分段识别分别有 20 秒和 120 秒超时；同一轮的非静音分段在一次识别进程中按顺序处理，仅加载一次模型；严格检查每段最终 JSON 结果数量和内容，任何缺段或错误均不返回部分正文。长音频耗时仍与音频长度和模型有关。请勿把本机服务通过公网代理或隧道暴露出去。
 
@@ -65,7 +65,8 @@ python3 scripts/linux_voiceport/test_preview.py --offline
 # 可加 --chinese-wav /path/to/schedule.wav 测 SenseVoice（需安装该模型）
 python3 scripts/linux_voiceport/test_preview.py --assets ~/.cache/voiceport-linux --chromium /usr/bin/chromium
 # 原生窗口验证（需要 Tk、Xvfb、xauth；不代表 Wayland 或实体麦克风）
-xvfb-run -a python3 scripts/linux_voiceport/test_desktop.py --assets ~/.cache/voiceport-linux
+xvfb-run -a -s "-screen 0 1280x900x24" python3 scripts/linux_voiceport/test_desktop.py --assets ~/.cache/voiceport-linux
+# 可选 --screenshots /tmp/voiceport-ui，用 FFmpeg/X11 抓取合成测试界面，CI 使用 Noto CJK 字体
 ```
 
 测试包括真实本地 ASR、静音与超长输入拒绝、浏览器文件转写、编辑并复制、清空、取消录音、模拟麦克风中断及重录和未授权请求拒绝。模拟麦克风是 Chromium 回放合成语音，并非物理麦克风。Linux 桌面全局快捷键、跨应用自动写入、真实麦克风权限、超过 180 秒的音频和实时预览不在本次范围。
