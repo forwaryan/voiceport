@@ -14,7 +14,7 @@ python3 scripts/linux_voiceport/voiceport.py setup --model sensevoice
 python3 scripts/linux_voiceport/voiceport.py serve
 ```
 
-在同一台 Linux 电脑的 Chromium 或 Chrome 中打开 `http://127.0.0.1:8765/`。点「开始录音」并授权麦克风，说完点「停止并转写」。也可选择 WAV、WebM、Ogg、M4A 或 MP3，点击「转写文件」。完成后可复制全文。选择已安装的本地模型，再选择自动、中文或英语；SenseVoice 可用时默认选中，未安装模型不可选，不会自动切换。
+在同一台 Linux 电脑的 Chromium 或 Chrome 中打开 `http://127.0.0.1:8765/`。点「开始录音」并授权麦克风，说完点「停止并转写」。也可选择 WAV、WebM、Ogg、M4A 或 MP3，点击「转写文件」。误录时点「取消录音」，丢弃当前录音并释放麦克风，不发送转写请求。麦克风意外中断时会提示重新录音，而不是将不完整的录音作为成功结果。完成后可编辑结果、复制全文。选择已安装的本地模型，再选择自动、中文或英语；SenseVoice 可用时默认选中，未安装模型不可选，不会自动切换。
 
 页面隐藏时自动停录并转写。前台录音约 29 秒时自动停止，为编码器关闭预留时间。浏览器暂停页面时，停录可能延迟。服务端按解码后的音频检查 30 秒上限，每次输入最多 16 MiB。超过限制明确报错，不返回截断结果。没有可闻信号、模型未安装或校验失败时明确报错，不切换为云端来源。应用不保存历史、不自动写入其他应用。仅在本机回环地址提供服务，音频临时文件随转写结束清理。
 
@@ -36,7 +36,7 @@ python3 scripts/linux_voiceport/test_preview.py --offline
 python3 scripts/linux_voiceport/test_preview.py --assets ~/.cache/voiceport-linux --chromium /usr/bin/chromium
 ```
 
-测试包括真实本地 ASR、静音与超长输入拒绝、浏览器文件转写、复制、清空、模拟麦克风和未授权请求拒绝。模拟麦克风是 Chromium 回放合成语音，并非物理麦克风。Linux 桌面全局快捷键、跨应用自动写入、真实麦克风权限、多模型、转写长音频和实时预览不在本次范围。
+测试包括真实本地 ASR、静音与超长输入拒绝、浏览器文件转写、编辑并复制、清空、取消录音、模拟麦克风中断及重录和未授权请求拒绝。模拟麦克风是 Chromium 回放合成语音，并非物理麦克风。Linux 桌面全局快捷键、跨应用自动写入、真实麦克风权限、多模型、转写长音频和实时预览不在本次范围。
 
 ## 来源与许可证
 
