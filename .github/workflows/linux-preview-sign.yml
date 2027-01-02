@@ -1,0 +1,69 @@
+name: Sign Linux preview
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  sign:
+    if: >-
+      github.repository == 'forwaryan/voiceport' && github.repository_id == '1445329392' &&
+      github.ref == 'refs/heads/main' && github.actor_id == '60338207' &&
+      github.triggering_actor == 'forwaryan'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      id-token: write
+    defaults:
+      run:
+        shell: bash
+    env:
+      TAG: linux-v0.1.0-preview.1
+      ARCHIVE: VoicePort-linux-v0.1.0-preview.1-x86_64.tar.gz
+      SUMS: SHA256SUMS-Linux.txt
+      IDENTITY: https://github.com/forwaryan/voiceport/.github/workflows/linux-preview-sign.yml@refs/heads/main
+    steps:
+      - name: Check the public release, tag and both original files
+        run: |
+          api=https://api.github.com/repos/forwaryan/voiceport
+          curl -fsSL "$api/git/ref/tags/$TAG" | jq -e '
+            .object.type == "commit" and .object.sha == "607049693d9e7e604a40190bcb4d7a83a42faf1a"'
+          curl -fsSL "$api/releases/tags/$TAG" | jq -e --arg tag "$TAG" '
+            .id == 507581491 and .tag_name == $tag and .prerelease and (.draft | not)'
+
+          url="https://github.com/forwaryan/voiceport/releases/download/$TAG"
+          curl -fsSL "$url/$ARCHIVE" -o "$ARCHIVE"
+          curl -fsSL "$url/$SUMS" -o "$SUMS"
+          sha256sum -c - <<EOF
+          c69b815a20789185bb51c7fa92654c0fa3cf715bb2b688a5322609fd881bf6cc  $ARCHIVE
+          720550017136f777aadbc17889a21fb06a2e83099303d724b3d10c3b17ed6e4d  $SUMS
+          EOF
+          sha256sum -c "$SUMS"
+
+      - name: Install pinned Cosign
+        run: |
+          curl -fsSL https://github.com/sigstore/cosign/releases/download/v3.1.7/cosign-linux-amd64 -o cosign
+          printf '%s\n' '51c91de4d1a42872db0067b48518175e8cb08f6c1d53c21bdc8cb1c552f53afe  cosign' | sha256sum -c -
+          chmod +x cosign
+
+      - name: Sign and verify each file with the main workflow identity
+        run: |
+          mkdir bundles
+          for file in "$ARCHIVE" "$SUMS"; do
+            bundle="bundles/$file.sigstore.json"
+            ./cosign sign-blob --yes --bundle "$bundle" "$file"
+            ./cosign verify-blob --bundle "$bundle" \
+              --certificate-identity "$IDENTITY" \
+              --certificate-oidc-issuer https://token.actions.githubusercontent.com "$file"
+          done
+
+      - name: Retain only the two verified bundles for manual publication
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: linux-preview-signatures-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            bundles/VoicePort-linux-v0.1.0-preview.1-x86_64.tar.gz.sigstore.json
+            bundles/SHA256SUMS-Linux.txt.sigstore.json
+          if-no-files-found: error
+          retention-days: 7
