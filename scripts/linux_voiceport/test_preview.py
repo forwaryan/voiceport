@@ -170,6 +170,39 @@ def segment_checks():
     print("Offline quiet split, one model load, full PCM coverage, and late failure rejection passed", flush=True)
 
 
+def bounded_batch_checks():
+    samples = array.array("h", [500]) * (131 * voiceport.RATE)
+    pcm = samples.tobytes()
+    count = len(list(voiceport.audio_segments(samples)))
+    assert count > 4
+    for model, fail in (("whisper", False), ("whisper", True), ("turbo", False)):
+        seen = []
+        groups = []
+        def run(cmd, **kwargs):
+            if cmd[0] == "ffmpeg":
+                return SimpleNamespace(stdout=pcm)
+            lines = []
+            for name in cmd:
+                if name.endswith(".wav"):
+                    with wave.open(name, "rb") as audio:
+                        seen.append(audio.readframes(audio.getnframes()))
+                    lines.append(json.dumps({"text": f"segment {len(seen)}"}).encode())
+            groups.append(len(lines))
+            if fail and len(groups) == 2:
+                raise subprocess.CalledProcessError(1, cmd, output=lines[0])
+            return SimpleNamespace(stdout=b"\n".join(lines))
+        with tempfile.TemporaryDirectory() as temp, patch.object(voiceport, "validate"), patch.object(subprocess, "run", side_effect=run):
+            try:
+                result = voiceport.transcribe(Path(temp), b"OggS", "en", model)
+            except voiceport.VoiceError as error:
+                assert fail and "no partial transcript" in str(error)
+            else:
+                assert not fail and result["text"] == " ".join(f"segment {n+1}" for n in range(count))
+            assert b"".join(seen) == pcm
+            assert groups == ([1] * count if model == "turbo" else [4, count - 4])
+    print("CPU batch caps and rejection after an earlier completed batch passed", flush=True)
+
+
 def verification_cache_checks():
     import hashlib
     with tempfile.TemporaryDirectory() as temp:
@@ -239,6 +272,7 @@ def offline_checks():
     verification_cache_checks()
     device_checks()
     segment_checks()
+    bounded_batch_checks()
     assert parse_result(b'{"text":"valid","tokens":["\xe5\x96"]}')["text"] == "valid"
     for raw in (b'{"text":"invalid\xe5\x96"}', br'{"text":"\ud800"}', b'{"text":"  "}'):
         try:

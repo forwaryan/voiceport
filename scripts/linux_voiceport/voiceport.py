@@ -60,6 +60,9 @@ RATE = 16000
 MAX_SECONDS = 180
 SEGMENT_SECONDS = 30
 MAX_RECOGNITION_SECONDS = 120
+# Bound simultaneous sherpa streams on CPU. Turbo's much larger model
+# retains single-stream decoding until multi-stream memory is measured.
+BATCH_LIMITS = {"whisper": 4, "sensevoice": 4, "turbo": 1}
 LANGUAGES = {"auto", "zh", "en"}
 HERE = Path(__file__).resolve().parent
 
@@ -285,15 +288,18 @@ def transcribe(root, raw, language, selected="sensevoice"):
                     output.setparams((1, 2, RATE, 0, "NONE", ""))
                     output.writeframes(pcm[start * 2:end * 2])
                 waves.append(str(wav))
-            if waves:
+            batch_limit = BATCH_LIMITS[selected]
+            for at in range(0, len(waves), batch_limit):
+                group = waves[at:at + batch_limit]
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     raise subprocess.TimeoutExpired(cmd, MAX_RECOGNITION_SECONDS)
-                # Pinned sherpa-onnx-offline supports multiple WAV inputs in one
-                # invocation, emitting ordered JSON lines. Load the model once.
-                result = subprocess.run(cmd + waves, env=env, capture_output=True, timeout=remaining, check=True)
+                # Pinned sherpa-onnx-offline accepts multiple WAV inputs and
+                # emits ordered JSON lines. Limit concurrent streams to avoid
+                # unbounded activation memory on long recordings.
+                result = subprocess.run(cmd + group, env=env, capture_output=True, timeout=remaining, check=True)
                 lines = [line for line in result.stdout.splitlines() if line.strip()]
-                if len(lines) != len(waves):
+                if len(lines) != len(group):
                     raise ValueError("incomplete or ambiguous segment output")
                 for line in lines:
                     output = parse_result(line)
@@ -301,6 +307,7 @@ def transcribe(root, raw, language, selected="sensevoice"):
                     lang = str(output.get("lang", "")).removeprefix("<|").removesuffix("|>")
                     if lang:
                         languages.add(lang)
+            if waves:
                 # Detect changes to pinned assets during recognition; cache hits
                 # still verify current file identity without a second full read.
                 validate(root, selected)
