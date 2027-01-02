@@ -488,7 +488,14 @@ def serve(root, port):
             draining = True
             raise KeyboardInterrupt
 
-    with ThreadingHTTPServer(("127.0.0.1", port), Handler) as server:
+    class LocalServer(ThreadingHTTPServer):
+        def handle_error(self, request, client_address):
+            # A client can disconnect during daemon-thread shutdown (including
+            # a stalled upload). Never write its traceback from a daemon
+            # thread while the interpreter is finalizing, or log request data.
+            pass
+
+    with LocalServer(("127.0.0.1", port), Handler) as server:
         previous = signal.signal(signal.SIGINT, interrupt)
         try:
             print(f"VoicePort Linux: http://127.0.0.1:{server.server_port}/", flush=True)
