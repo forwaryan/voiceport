@@ -10,6 +10,7 @@ from pathlib import Path
 import platform
 import secrets
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -310,20 +311,27 @@ def serve(root, port):
             finally:
                 lock.release()
 
+    # Raise only once, before unwinding serve_forever. Repeated Ctrl+C must
+    # not interrupt any part of shutdown, including the transition to waiting.
+    draining = False
+
+    def interrupt(signum, frame):
+        nonlocal draining
+        if not draining:
+            draining = True
+            raise KeyboardInterrupt
+
     with ThreadingHTTPServer(("127.0.0.1", port), Handler) as server:
-        print(f"VoicePort Linux: http://127.0.0.1:{server.server_port}/", flush=True)
+        previous = signal.signal(signal.SIGINT, interrupt)
         try:
+            print(f"VoicePort Linux: http://127.0.0.1:{server.server_port}/", flush=True)
             server.serve_forever()
         finally:
+            draining = True
             stopping.set()
-            # The decoder and recognizer have 20 s and 120 s timeouts. Let the
-            # active request leave TemporaryDirectory before the daemon exits.
-            while not idle.is_set():
-                try:
-                    idle.wait()
-                except KeyboardInterrupt:
-                    # A second Ctrl+C must not abandon the active directory.
-                    continue
+            # Wait until the active request has left TemporaryDirectory.
+            idle.wait()
+            signal.signal(signal.SIGINT, previous)
 
 
 def main():
