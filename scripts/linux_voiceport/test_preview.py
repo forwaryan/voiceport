@@ -22,7 +22,7 @@ from voiceport import parse_result
 HERE = Path(__file__).resolve().parent
 REFERENCE = "please save the testing record and check the version"
 
-def interrupt_check(fail):
+def interrupt_check(fail, boundary):
     # Exercise the CLI's real signal and server lifecycle with a gated engine.
     child = r'''
 import signal, sys, tempfile, time, voiceport
@@ -37,10 +37,6 @@ def run(cmd, **kwargs):
         return SimpleNamespace(stdout=b'\x20\x00' * 16000)
     (root / 'ready').touch()
     deadline = time.monotonic() + 3
-    while not (root / 'interrupted').exists() and time.monotonic() < deadline:
-        time.sleep(0.01)
-    assert (root / 'interrupted').exists()
-    (root / 'waiting').touch()
     while not (root / 'release').exists() and time.monotonic() < deadline:
         time.sleep(0.01)
     assert (root / 'release').exists()
@@ -49,15 +45,29 @@ def run(cmd, **kwargs):
         raise voiceport.subprocess.TimeoutExpired(cmd, 120)
     return SimpleNamespace(stdout=b'{"text":"test"}')
 voiceport.subprocess.run = run
-def interrupt(signum, frame):
-    (root / 'interrupted').touch()
-    raise KeyboardInterrupt
-signal.signal(signal.SIGINT, interrupt)
+# Inject a real SIGINT at the selected drain boundary, while the engine is
+# still gated. Only instrument the service events, never Python's thread internals.
+boundary = sys.argv[2]
+threading = voiceport.threading
+def repeat_at(point):
+    if point == boundary and (root / 'ready').exists():
+        (root / 'repeated').touch()
+        signal.raise_signal(signal.SIGINT)
+        (root / 'handled').touch()
+class DrainEvent(threading.Event):
+    def set(self):
+        if threading.current_thread() is threading.main_thread():
+            repeat_at('before_wait')
+        super().set()
+    def wait(self, timeout=None):
+        repeat_at('wait')
+        return super().wait(timeout)
+voiceport.threading = SimpleNamespace(Lock=threading.Lock, Event=DrainEvent)
 sys.argv = ['voiceport', '--assets', str(root), 'serve', '--port', '0']
 raise SystemExit(voiceport.main())
 '''
     with tempfile.TemporaryDirectory() as temp, subprocess.Popen(
-            [sys.executable, '-B', '-c', child, temp], cwd=HERE, stdout=subprocess.PIPE, text=True) as server:
+            [sys.executable, '-B', '-c', child, temp, boundary], cwd=HERE, stdout=subprocess.PIPE, text=True) as server:
         root = Path(temp)
         try:
             url = server.stdout.readline().strip().split()[-1]
@@ -82,7 +92,13 @@ raise SystemExit(voiceport.main())
             address = ('127.0.0.1', int(origin.split(':')[-1]))
             with socket.create_connection(address, timeout=3) as idle, socket.create_connection(address, timeout=3) as upload:
                 upload.sendall((f'POST /transcribe/whisper/en HTTP/1.1\r\nHost: 127.0.0.1:{address[1]}\r\n'
-                                f'Origin: {origin}\r\nX-VoicePort-Token: {token}\r\nContent-Length: 4\r\n\r\nOggS').encode())
+                                f'Origin: {origin}\r\nX-VoicePort-Token: {token}\r\nContent-Length: 4\r\n\r\n').encode())
+                if boundary == 'idle':
+                    server.send_signal(signal.SIGINT)
+                    assert server.wait(timeout=3) == 130
+                    assert not (root / 'ready').exists()
+                    return
+                upload.sendall(b'OggS')
                 deadline = time.monotonic() + 3
                 while not (root / 'ready').exists() and time.monotonic() < deadline:
                     time.sleep(0.01)
@@ -90,12 +106,10 @@ raise SystemExit(voiceport.main())
                 if fail:
                     (root / 'fail').touch()
                 server.send_signal(signal.SIGINT)
-                while not (root / 'waiting').exists() and time.monotonic() < deadline:
+                while not (root / 'handled').exists() and server.poll() is None and time.monotonic() < deadline:
                     time.sleep(0.01)
-                assert (root / 'waiting').exists()
-                server.send_signal(signal.SIGINT)
-                time.sleep(0.1)
-                assert server.poll() is None, 'Repeated Ctrl+C interrupted cleanup'
+                assert (root / 'repeated').exists(), f'Missed drain boundary: {boundary}'
+                assert server.poll() is None and (root / 'handled').exists(), f'Exited at {boundary}'
                 (root / 'release').touch()
                 assert server.wait(timeout=4) == 130
                 assert (root / 'finished').exists(), 'Exited before recognition finished'
@@ -122,8 +136,10 @@ def offline_checks():
         else:
             raise AssertionError("Missing model accepted")
         run.assert_not_called()
-    interrupt_check(fail=False)
-    interrupt_check(fail=True)
+    interrupt_check(False, 'idle')
+    for boundary in ('before_wait', 'wait'):
+        for fail in (False, True):
+            interrupt_check(fail, boundary)
     print("Offline checks passed", flush=True)
 
 
@@ -214,9 +230,6 @@ def main():
                 page.locator("#copy").click()
                 expect(page.locator("#status")).to_have_text("已复制全文")
                 assert page.evaluate("navigator.clipboard.readText()") == file_text
-                page.locator("#clear").click()
-                assert page.locator("#result").input_value() == ""
-                print("Browser real file ASR, clipboard and clear passed", flush=True)
                 if args.chinese_wav:
                     page.locator("#model").select_option("sensevoice")
                     page.locator("#language").select_option("zh")
@@ -225,12 +238,35 @@ def main():
                     expect(page.locator("#status")).to_have_text(re.compile(r"^完成.*orca:sensevoice"), timeout=45000)
                     assert "测试记录" in page.locator("#result").input_value()
                     print("Browser SenseVoice file ASR and model identity passed", flush=True)
+                previous_text = page.locator("#result").input_value()
+                # Reject just the next permission request, then use Chromium's fake device.
+                page.evaluate('''() => {
+                    const devices = navigator.mediaDevices;
+                    const original = devices.getUserMedia;
+                    devices.getUserMedia = async () => {
+                        devices.getUserMedia = original;
+                        throw new DOMException("Permission denied", "NotAllowedError");
+                    };
+                }''')
+                page.locator("#record").click()
+                expect(page.locator("#status")).to_have_text("无法开始录音：Permission denied")
+                expect(page.locator("#result")).to_have_value(previous_text)
+                expect(page.locator("#copy")).to_be_enabled()
+                page.evaluate("navigator.clipboard.writeText('')")
+                page.locator("#copy").click()
+                expect(page.locator("#status")).to_have_text("已复制全文")
+                assert page.evaluate("navigator.clipboard.readText()") == previous_text
+                print("Denied microphone permission preserves the previous result and clipboard action", flush=True)
                 page.locator("#record").click()
                 expect(page.locator("#status")).to_have_text("正在录音…", timeout=10000)
+                expect(page.locator("#result")).to_have_value("")
                 page.wait_for_timeout(6500 if args.chinese_wav else 4000)
-                page.locator("#stop").click()
+                with page.expect_response(re.compile(r"/transcribe/"), timeout=45000) as retry:
+                    page.locator("#stop").click()
+                assert retry.value.ok
                 expect(page.locator("#status")).to_have_text(re.compile(r"^完成"), timeout=45000)
                 mic_text = page.locator("#result").input_value()
+                assert mic_text == retry.value.json()["text"]
                 if args.chinese_wav:
                     assert "测试记录" in mic_text and "orca:sensevoice" in page.locator("#status").text_content(), mic_text
                 else:
@@ -266,6 +302,8 @@ def main():
                 expect(page.locator("#status")).to_have_text(re.compile(r"^完成"))
                 expect(page.locator("#result")).to_have_value(data["text"])
                 print("Page hidden during capture stops microphone and returns fresh ASR text", flush=True)
+                page.locator("#clear").click()
+                assert page.locator("#result").input_value() == ""
                 browser.close()
         finally:
             if server.poll() is None:

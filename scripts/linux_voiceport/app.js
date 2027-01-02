@@ -33,7 +33,7 @@ function endRecording() {
   if (recorder && recorder.state === "recording") recorder.stop();
 }
 $("record").onclick = async () => {
-  busy = true; clearResult(); controls();
+  busy = true; controls();
   try {
     if (!navigator.mediaDevices || !window.MediaRecorder) throw new Error("当前浏览器不支持麦克风录音");
     stream = await navigator.mediaDevices.getUserMedia({audio: true});
@@ -50,6 +50,7 @@ $("record").onclick = async () => {
       const blob = new Blob(chunks, {type: recorder.mimeType}); chunks = []; recognize(blob);
     };
     recorder.start(200); capturing = true; busy = false; started = performance.now();
+    clearResult();
     $("timer").textContent = "00:00"; status("正在录音…"); controls();
     timer = setInterval(() => {
       const t = Math.floor((performance.now() - started) / 1000);
