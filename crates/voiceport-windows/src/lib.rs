@@ -99,7 +99,13 @@ impl Job {
     pub async fn transcribe(&self, auth: PathBuf) -> voiceport_core::Result<String> {
         // Only this explicit call constructs the shared client; never on start,
         // help, smoke or controller construction. Core owns auth/network policy.
-        voiceport_core::TranscriptionClient::new(auth)?
+        // Proxy: explicit VOICEPORT_HTTPS_PROXY first, then the Windows system
+        // proxy, matching what the user's browser uses.
+        #[cfg(windows)]
+        let proxy = proxy::https_proxy();
+        #[cfg(not(windows))]
+        let proxy: Option<String> = None;
+        voiceport_core::TranscriptionClient::new_with_proxy(auth, proxy.as_deref())?
             .transcribe(self.path(), self.language(), &self.cancellation)
             .await
     }
@@ -241,8 +247,12 @@ pub fn automatic_delivery_supported() -> bool {
     false
 }
 pub mod actions;
+#[cfg(all(windows, feature = "service"))]
+mod proxy;
 #[cfg(windows)]
 pub mod shell;
+#[cfg(windows)]
+pub mod ui;
 
 pub mod executor;
 

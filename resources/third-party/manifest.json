@@ -263,7 +263,7 @@
     "crates/voiceport-control/Cargo.toml": "9a5c936d881673e69a8fa603231a51a52139a17482092a5593bc208bb627b50c",
     "crates/voiceport-core/Cargo.toml": "1c57e8973ff392e21970f70fcc63cd100132f16e4f4aa428c6102ffba15e9eaf",
     "crates/voiceport-macos/Cargo.toml": "db188f2488e63b5668d8bbabb2377d29a664d47c33f12bafc60ee77cbbc61f66",
-    "crates/voiceport-windows/Cargo.toml": "8516ee0aa54e0ef9f46af7d4134405bbc59dd504fd75b1f7536bc70a64204f5e"
+    "crates/voiceport-windows/Cargo.toml": "7b26584b9b2fda80fbad95cf98b2893a48f099234551c3b2d68b9924a984cb44"
   },
   "schema": 1,
   "target": "aarch64-apple-darwin",

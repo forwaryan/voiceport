@@ -186,7 +186,7 @@ impl Service for FakeService {
         );
         self.wav_bytes.store(wav.len(), Relaxed);
         if self.fail_next.swap(false, Relaxed) {
-            return Err(ServiceFailure);
+            return Err(ServiceFailure::default());
         }
         let gate = self.gate.lock().unwrap().take();
         if let Some(gate) = gate {

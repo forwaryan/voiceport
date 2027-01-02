@@ -8,7 +8,7 @@ use std::{
 use voiceport_windows::{
     Job, Recording,
     actions::{Action, Actions, ManualClipboard},
-    executor::{Executor, Service, ServiceFailure},
+    executor::{Executor, FailureKind, Service, ServiceFailure},
 };
 struct Sink {
     copies: Vec<String>,
@@ -55,6 +55,36 @@ fn user_copy_only_after_current_result_and_failed_copy_retains_it() {
     assert!(!ui.can_copy());
     ui.act(Action::Copy, &mut sink);
     assert_eq!(sink.copies.len(), 1);
+}
+#[test]
+fn failure_hint_follows_failure_kind_and_clears_on_new_work_success_or_cancel() {
+    let d = tempfile::tempdir().unwrap();
+    let mut sink = Sink {
+        copies: vec![],
+        fail: false,
+    };
+    let mut ui = Actions::default();
+    let recording = |name: &str| {
+        let path = d.path().join(name);
+        Recording::caller_owned(std::fs::File::create_new(&path).unwrap(), path, None)
+    };
+    assert_eq!(ui.failure_hint(), None);
+    let job = ui.admit_finalized(recording("auth.wav")).unwrap();
+    ui.complete_with(job, Err(FailureKind::InvalidCredentials));
+    assert!(ui.failure_hint().unwrap().contains("codex login"));
+    let job = ui.admit_finalized(recording("ok.wav")).unwrap();
+    assert_eq!(ui.failure_hint(), None);
+    ui.complete_with(job, Ok("ok".into()));
+    assert_eq!(ui.failure_hint(), None);
+    let job = ui.admit_finalized(recording("net.wav")).unwrap();
+    ui.complete_with(job, Err(FailureKind::Network));
+    assert!(ui.failure_hint().unwrap().contains("系统代理"));
+    ui.act(Action::Cancel, &mut sink);
+    assert_eq!(ui.failure_hint(), None);
+    let job = ui.admit_finalized(recording("large.wav")).unwrap();
+    ui.complete_with(job, Ok("x".repeat(1_000_001)));
+    assert!(ui.failure_hint().unwrap().contains("过长"));
+    assert!(!ui.can_copy());
 }
 #[test]
 fn exit_keeps_actions_responsive_until_ticket_drop_and_ignores_late_text() {
@@ -332,7 +362,7 @@ struct SequenceService {
 impl Service for SequenceService {
     fn run(&self, _: &Job) -> Result<String, ServiceFailure> {
         if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
-            Err(ServiceFailure)
+            Err(ServiceFailure::default())
         } else {
             Ok("retry text".into())
         }

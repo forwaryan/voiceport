@@ -12,8 +12,28 @@ use std::{
     thread::{self, JoinHandle},
 };
 static BUSY: AtomicBool = AtomicBool::new(false);
-#[derive(Debug, Clone, Copy)]
-pub struct ServiceFailure;
+/// UI-only classification of a failed transcription; carries no upstream text,
+/// credentials or URLs so it is safe to show in the quick panel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FailureKind {
+    #[default]
+    Other,
+    SignInRequired,
+    InvalidCredentials,
+    ExpiredCredentials,
+    InvalidAudio,
+    AudioTooLarge,
+    InvalidLanguage,
+    Service(u16),
+    InvalidResponse,
+    EmptyTranscript,
+    Network,
+    TimedOut,
+    Cancelled,
+    ResultTooLarge,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ServiceFailure(pub FailureKind);
 pub trait Service: Send + Sync + 'static {
     fn run(&self, job: &Job) -> Result<String, ServiceFailure>;
 }
@@ -111,18 +131,18 @@ fn reaper(spawner: &dyn Spawner) -> io::Result<&'static Reaper> {
                 work.spawner.spawn(Box::new(move || {
                     let answer = catch_unwind(AssertUnwindSafe(|| {
                         if job.cancelled() {
-                            Err(ServiceFailure)
+                            Err(ServiceFailure(FailureKind::Cancelled))
                         } else {
                             service.run(&job)
                         }
                     }))
-                    .unwrap_or(Err(ServiceFailure));
+                    .unwrap_or(Err(ServiceFailure::default()));
                     *output.result.lock().unwrap_or_else(|p| p.into_inner()) =
                         Some(answer.and_then(|text| {
                             if text.len() <= 1_000_000 {
                                 Ok(text)
                             } else {
-                                Err(ServiceFailure)
+                                Err(ServiceFailure(FailureKind::ResultTooLarge))
                             }
                         }));
                 }))
@@ -134,7 +154,7 @@ fn reaper(spawner: &dyn Spawner) -> io::Result<&'static Reaper> {
                         work.owner.safe = true;
                         if result.is_err() {
                             *shared.result.lock().unwrap_or_else(|p| p.into_inner()) =
-                                Some(Err(ServiceFailure));
+                                Some(Err(ServiceFailure::default()));
                         }
                         drop(result);
                     }));
@@ -172,7 +192,7 @@ impl Running {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .take()
-            .unwrap_or(Err(ServiceFailure));
+            .unwrap_or(Err(ServiceFailure::default()));
         let job =
             Arc::try_unwrap(self.job).unwrap_or_else(|_| panic!("worker ownership invariant"));
         (job, result)
@@ -293,20 +313,41 @@ impl Default for CoreService {
     }
 }
 #[cfg(feature = "service")]
+fn map_core_error(error: voiceport_core::Error) -> FailureKind {
+    use voiceport_core::Error as E;
+    match error {
+        E::SignInRequired => FailureKind::SignInRequired,
+        E::InvalidCredentials => FailureKind::InvalidCredentials,
+        E::ExpiredCredentials => FailureKind::ExpiredCredentials,
+        E::InvalidAudio => FailureKind::InvalidAudio,
+        E::AudioTooLarge => FailureKind::AudioTooLarge,
+        E::InvalidLanguage => FailureKind::InvalidLanguage,
+        E::Service(code) => FailureKind::Service(code),
+        E::InvalidResponse => FailureKind::InvalidResponse,
+        E::EmptyTranscript => FailureKind::EmptyTranscript,
+        E::Network => FailureKind::Network,
+        E::TimedOut => FailureKind::TimedOut,
+        E::Cancelled => FailureKind::Cancelled,
+    }
+}
+#[cfg(feature = "service")]
 impl Service for CoreService {
     fn run(&self, job: &Job) -> Result<String, ServiceFailure> {
         if job.cancelled() {
-            return Err(ServiceFailure);
+            return Err(ServiceFailure(FailureKind::Cancelled));
         }
-        let runtime = self.runtime.build().map_err(|_| ServiceFailure)?;
+        let runtime = self
+            .runtime
+            .build()
+            .map_err(|_| ServiceFailure::default())?;
         let auth = self
             .auth
             .clone()
             .map(Ok)
             .unwrap_or_else(voiceport_core::auth::default_path)
-            .map_err(|_| ServiceFailure)?;
+            .map_err(|_| ServiceFailure::default())?;
         runtime
             .block_on(job.transcribe(auth))
-            .map_err(|_| ServiceFailure)
+            .map_err(|error| ServiceFailure(map_core_error(error)))
     }
 }

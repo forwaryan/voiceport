@@ -3,6 +3,7 @@
 use crate::{
     actions::{Action, Actions, ManualClipboard},
     hotkey::Hotkey,
+    ui,
 };
 use std::{
     cell::Cell,
@@ -36,11 +37,14 @@ unsafe extern "system" fn callback(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
             0
         }
         TRAY => {
-            if l as u32 == WM_RBUTTONUP || l as u32 == WM_LBUTTONUP {
+            if l as u32 == WM_RBUTTONUP {
                 queue(SHOW_MENU);
+            } else if l as u32 == WM_LBUTTONUP {
+                queue(ui::OPEN_PANEL);
             }
             0
         }
+        ui::WAKE => 0,
         _ => unsafe { DefWindowProcW(hwnd, msg, w, l) },
     });
     match guarded {
@@ -107,17 +111,17 @@ fn menu(hwnd: HWND, actions: &Actions) -> u32 {
             return 0;
         }
         for (action, text, enabled) in [
-            (Action::Start, "Start dictation", actions.can_start()),
-            (Action::Stop, "Stop and transcribe", actions.can_stop()),
-            (Action::Cancel, "Cancel", true),
-            (Action::Copy, "Copy result manually", actions.can_copy()),
-            (Action::Retry, "Retry transcription", actions.can_retry()),
+            (Action::Start, "开始听写", actions.can_start()),
+            (Action::Stop, "停止并转写", actions.can_stop()),
+            (Action::Cancel, "取消", true),
+            (Action::Copy, "复制结果", actions.can_copy()),
+            (Action::Retry, "重试转写", actions.can_retry()),
             (
                 Action::RecoverCapture,
-                "Recover capture",
+                "恢复录音",
                 actions.can_recover_capture(),
             ),
-            (Action::Exit, "Exit", true),
+            (Action::Exit, "退出", true),
         ] {
             if AppendMenuW(
                 menu,
@@ -153,6 +157,7 @@ fn menu(hwnd: HWND, actions: &Actions) -> u32 {
 }
 /// Only explicit --run enters here. Help/smoke never register any native object.
 pub fn run() -> Result<(), String> {
+    ui::init();
     unsafe {
         let class = wide("VoicePort.Windows.v1");
         let instance = GetModuleHandleW(null());
@@ -186,6 +191,7 @@ pub fn run() -> Result<(), String> {
             UnregisterClassW(class.as_ptr(), instance);
             return Err("Native shell unavailable".into());
         }
+        ui::bind_main(hwnd);
         let mut notify: NOTIFYICONDATAW = std::mem::zeroed();
         notify.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
         notify.hWnd = hwnd;
@@ -224,6 +230,8 @@ pub fn run() -> Result<(), String> {
         };
         let hotkey_registered = hotkey.as_ref().is_some_and(Result::is_ok);
         let hotkey_conflict = hotkey.as_ref().is_some_and(Result::is_err);
+        let _ui = ui::Ui::new(instance)?;
+        ui::sync(&actions);
         let mut clipboard = Clipboard(hwnd);
         let mut message: MSG = std::mem::zeroed();
         loop {
@@ -249,7 +257,7 @@ pub fn run() -> Result<(), String> {
                 TranslateMessage(&message);
                 DispatchMessageW(&message);
             }
-            let mut pending = PENDING.replace(0);
+            let mut pending = PENDING.replace(0) | ui::take_queued();
             if pending & (1 << SHOW_MENU) != 0
                 && !Action::Exit.queued(pending)
                 && !Action::Cancel.queued(pending)
@@ -259,7 +267,15 @@ pub fn run() -> Result<(), String> {
                     queue(selected);
                 }
                 // TrackPopupMenu can dispatch window messages before returning.
-                pending |= PENDING.replace(0);
+                pending |= PENDING.replace(0) | ui::take_queued();
+            }
+            if pending & (1 << ui::VIEW_RESULT) != 0 && !Action::Exit.queued(pending) {
+                if let Some(text) = actions.result_text() {
+                    ui::show_result(text);
+                }
+            }
+            if pending & (1 << ui::OPEN_PANEL) != 0 && !Action::Exit.queued(pending) {
+                ui::toggle_panel(&actions);
             }
             let exit = actions.dispatch(pending, &mut clipboard);
             let status = if hotkey_conflict {
@@ -275,6 +291,7 @@ pub fn run() -> Result<(), String> {
             if exit {
                 break;
             }
+            ui::sync(&actions);
         }
         drop(hotkey);
         drop(window);
