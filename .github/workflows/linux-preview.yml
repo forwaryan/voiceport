@@ -37,7 +37,9 @@ jobs:
           python -m pip install --only-binary=:all: playwright==1.61.0 greenlet==3.5.4 pyee==13.0.1 typing-extensions==4.16.0
           python -m playwright install --with-deps chromium
       - name: Verify pinned engine and both models
-        run: python3 scripts/linux_voiceport/voiceport.py setup --model all
+        run: |
+          python3 scripts/linux_voiceport/voiceport.py setup --model sensevoice
+          python3 scripts/linux_voiceport/voiceport.py setup --model whisper
       - name: Run synthetic speech through CLI and Chromium
         run: |
           source "$RUNNER_TEMP/preview/bin/activate"

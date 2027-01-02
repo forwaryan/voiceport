@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Linux x86_64 local-only VoicePort preview: pinned Whisper Tiny / SenseVoice + browser recording."""
+"""Linux x86_64 local-only VoicePort preview: pinned SenseVoice / Whisper + browser recording."""
 import argparse
 import array
 import hashlib
@@ -40,9 +40,17 @@ SENSEVOICE = {
     "model.int8.onnx": "c71f0ce00bec95b07744e116345e33d8cbbe08cef896382cf907bf4b51a2cd51",
     "tokens.txt": "f449eb28dc567533d7fa59be34e2abca8784f771850c78a47fb731a31429a1dc",
 }
+TURBO_ID = "orca:whisper-large-v3-turbo"
+TURBO_URL = "https://huggingface.co/csukuangfj/sherpa-onnx-whisper-turbo/resolve/2ca6ff69fc878651b770880507669577ac41c2ff/"
+TURBO = {
+    "turbo-encoder.int8.onnx": "b02dcdf54f348741e93fe732b67d933c8dcb6735655f710640143081db38878b",
+    "turbo-decoder.int8.onnx": "20accd02388482eb3a46bd615631adfdc85e1eb2c7db9ea3f02a40ffe6b81547",
+    "turbo-tokens.txt": "b34b360dbb493e781e479794586d661700670d65564001f23024971d1f2fa126",
+}
 MODELS = {
     "whisper": (MODEL_ID, "model", MODEL_URL, MODEL),
     "sensevoice": (SENSEVOICE_ID, "sensevoice", SENSEVOICE_URL, SENSEVOICE),
+    "turbo": (TURBO_ID, "whisper-large-v3-turbo", TURBO_URL, TURBO),
 }
 MAX_BYTES = 16 * 1024 * 1024
 RATE = 16000
@@ -214,11 +222,13 @@ def transcribe(root, raw, language, selected="sensevoice"):
         engine = root / ENGINE
         model_id, directory, _, _ = MODELS[selected]
         model = root / directory
-        cmd = [str(engine / "bin/sherpa-onnx-offline"), f"--tokens={model / ('tiny-tokens.txt' if selected == 'whisper' else 'tokens.txt')}",
+        prefix = {"whisper": "tiny", "turbo": "turbo"}.get(selected)
+        tokens = f"{prefix}-tokens.txt" if prefix else "tokens.txt"
+        cmd = [str(engine / "bin/sherpa-onnx-offline"), f"--tokens={model / tokens}",
                "--num-threads=2", "--provider=cpu"]
-        if selected == "whisper":
-            cmd += [f"--whisper-encoder={model / 'tiny-encoder.int8.onnx'}",
-                    f"--whisper-decoder={model / 'tiny-decoder.int8.onnx'}",
+        if prefix:
+            cmd += [f"--whisper-encoder={model / (prefix + '-encoder.int8.onnx')}",
+                    f"--whisper-decoder={model / (prefix + '-decoder.int8.onnx')}",
                     "--whisper-task=transcribe", f"--whisper-language={'' if language == 'auto' else language}"]
         else:
             cmd += [f"--sense-voice-model={model / 'model.int8.onnx'}",
@@ -262,7 +272,7 @@ def serve(root, port):
     available = {name for name in MODELS if model_ready(root, name)}
     if not available:
         raise VoiceError("No verified model; run setup first.")
-    default = "sensevoice" if "sensevoice" in available else "whisper"
+    default = next(name for name in ("sensevoice", "whisper", "turbo") if name in available)
     token = secrets.token_hex(32)
     lock = threading.Lock()
     stopping = threading.Event()
@@ -304,6 +314,7 @@ def serve(root, port):
                 page = (HERE / "index.html").read_text(encoding="utf-8").replace("SESSION_TOKEN", token)
                 page = page.replace("WHISPER_STATE", ("selected" if default == "whisper" else "") if "whisper" in available else "disabled")
                 page = page.replace("SENSE_STATE", ("selected" if default == "sensevoice" else "") if "sensevoice" in available else "disabled")
+                page = page.replace("TURBO_STATE", ("selected" if default == "turbo" else "") if "turbo" in available else "disabled")
                 self.send_payload(200, page.encode(), "text/html; charset=utf-8")
             elif self.path == "/app.js":
                 self.send_payload(200, (HERE / "app.js").read_bytes(), "application/javascript; charset=utf-8")

@@ -187,6 +187,7 @@ def main():
     parser.add_argument("--assets", type=Path)
     parser.add_argument("--chromium", default="/usr/bin/chromium")
     parser.add_argument("--chinese-wav", type=Path, help="Optional Chinese fixture for real-language smoke")
+    parser.add_argument("--turbo", action="store_true", help="Test the optional installed Whisper Large v3 Turbo model")
     args = parser.parse_args()
     offline_checks()
     if args.offline:
@@ -229,6 +230,12 @@ def main():
             cli = subprocess.run(base + ["transcribe", str(path), "--model", "whisper"], capture_output=True, text=True)
             assert cli.returncode != 0 and not cli.stdout and message in cli.stderr, cli
         print("CLI real ASR + silence and overlength rejected", flush=True)
+        if args.turbo:
+            turbo = subprocess.run(base + ["transcribe", str(spoken), "--language", "en", "--model", "turbo"],
+                                   capture_output=True, text=True, check=True)
+            data = json.loads(turbo.stdout)
+            assert REFERENCE in data["text"].lower() and data["model"] == voiceport.TURBO_ID, data
+            print("Turbo CLI real ASR:", data["text"], flush=True)
         if args.chinese_wav:
             zh = subprocess.run(base + ["transcribe", str(args.chinese_wav.resolve()), "--language", "zh", "--model", "sensevoice"],
                                 capture_output=True, text=True, check=True)
@@ -266,6 +273,16 @@ def main():
                 denied("https://unrelated.example", token)
                 expected = "sensevoice" if voiceport.model_ready(args.assets, "sensevoice") else "whisper"
                 assert page.locator("#model").input_value() == expected
+                assert page.locator('#model option[value="turbo"]').is_disabled() == (not voiceport.model_ready(args.assets, "turbo"))
+                if args.turbo:
+                    page.locator("#model").select_option("turbo")
+                    page.locator("#language").select_option("en")
+                    page.locator("#file").set_input_files(str(spoken))
+                    page.locator("#transcribe").click()
+                    expect(page.locator("#status")).to_have_text(re.compile(r"^完成.*orca:whisper-large-v3-turbo"), timeout=120000)
+                    assert REFERENCE in page.locator("#result").input_value().lower()
+                    print("Turbo browser real ASR and model identity passed", flush=True)
+                    page.locator("#model").select_option(expected)
                 if expected == "sensevoice":
                     page.locator("#language").select_option("en")
                     page.locator("#file").set_input_files(str(spoken))

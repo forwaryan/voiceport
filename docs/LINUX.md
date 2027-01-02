@@ -1,16 +1,16 @@
 # VoicePort Linux x86_64 本地听写预览
 
-这是 Linux 独立入口，采用浏览器作为本机听写面板，停止录音后使用 VoicePort 已有的 SenseVoiceSmall（中文推荐，INT8）或 Whisper Tiny (INT8) 模型识别。无须 ChatGPT 登录或 API Key，不调用 macOS 原生接口。暂不属于 macOS / Windows 正式发行包；主 Rust CLI 的 `transcribe-local` 不变。
+这是 Linux 独立入口，采用浏览器作为本机听写面板，停止录音后使用 VoicePort 已有的 SenseVoiceSmall（中文推荐，INT8）、Whisper Tiny (INT8) 或可选 Whisper Large v3 Turbo (INT8) 模型识别。无须 ChatGPT 登录或 API Key，不调用 macOS 原生接口。暂不属于 macOS / Windows 正式发行包；主 Rust CLI 的 `transcribe-local` 不变。
 
 ## 安装和运行
 
-需要 Python 3.11+、FFmpeg、curl、支持 MediaRecorder 的现代浏览器。推荐 GNU/Linux x86_64；验证环境为 Linux x86_64 云电脑。默认安装 SenseVoiceSmall（约 267 MB，包括引擎），资产固定版本并检查 SHA-256；以后离线转写，不自动下载。SenseVoiceSmall 使用 FunASR 模型开源协议 v1.1，见下方来源。也可单独安装 Whisper Tiny（约 132 MB）或同时安装两个模型（约 372 MB）。
+需要 Python 3.11+、FFmpeg、curl、支持 MediaRecorder 的现代浏览器。推荐 GNU/Linux x86_64；验证环境为 Linux x86_64 云电脑。默认安装 SenseVoiceSmall（约 267 MB，包括引擎），资产固定版本并检查 SHA-256；以后离线转写，不自动下载。SenseVoiceSmall 使用 FunASR 模型开源协议 v1.1，见下方来源。也可单独安装 Whisper Tiny（约 132 MB）或可选安装 Whisper Large v3 Turbo（模型约 1.04 GB，CPU 及内存需求更高）。默认不下载 Turbo。
 
 从仓库根目录执行：
 
 ```sh
 python3 scripts/linux_voiceport/voiceport.py setup --model sensevoice
-# 可选：setup --model whisper 或 setup --model all
+# 可选：setup --model whisper、setup --model turbo 或 setup --model all（全部模型）
 python3 scripts/linux_voiceport/voiceport.py serve
 ```
 
@@ -31,7 +31,7 @@ python3 scripts/linux_voiceport/voiceport.py transcribe recording.wav --language
 ```sh
 # 仅用 Python 标准库测试请求校验、模型失效和中断清理
 python3 scripts/linux_voiceport/test_preview.py --offline
-# 完整测试需要 Playwright、Chromium、带 flite 的 FFmpeg 和 Whisper Tiny 模型
+# 完整测试需要 Playwright、Chromium、带 flite 的 FFmpeg 和 Whisper Tiny 模型；可加 --turbo 验证已安装的 Turbo
 # 可加 --chinese-wav /path/to/schedule.wav 测 SenseVoice（需安装该模型）
 python3 scripts/linux_voiceport/test_preview.py --assets ~/.cache/voiceport-linux --chromium /usr/bin/chromium
 ```
@@ -42,5 +42,5 @@ python3 scripts/linux_voiceport/test_preview.py --assets ~/.cache/voiceport-linu
 
 - [sherpa-onnx v2.0.1](https://github.com/k2-fsa/sherpa-onnx/releases/tag/v2.0.1) Linux x64 shared archive，Apache-2.0；[ONNX Runtime](https://github.com/microsoft/onnxruntime) MIT。安装器从上游下载，不打包分发模型与引擎。
 - SenseVoiceSmall — Alibaba Group / FunAudioLLM，[原始模型](https://huggingface.co/FunAudioLLM/SenseVoiceSmall)，[固定 ONNX 转换](https://huggingface.co/csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17/tree/2365baeacb507f821a0c8120fcee3d484dba7a07)，FunASR Model Open Source License Agreement v1.1，[仓库保留的协议](../crates/voiceport-macos/src/model_library/SENSEVOICE_MODEL_LICENSE.txt)。
-- [Whisper Tiny](https://github.com/openai/whisper) MIT，使用 [固定 ONNX 转换版本](https://huggingface.co/csukuangfj/sherpa-onnx-whisper-tiny/tree/65176e2deb88badc814a94058666cadccc29b61c)，与现有 VoicePort 模型目录 `orca:whisper-tiny` 一致；[项目本地模型文档](LOCAL_MODELS.md) 包含许可证和来源。
+- [Whisper Tiny / Large v3 Turbo](https://github.com/openai/whisper) MIT，使用 [固定 Tiny ONNX 转换版本](https://huggingface.co/csukuangfj/sherpa-onnx-whisper-tiny/tree/65176e2deb88badc814a94058666cadccc29b61c) 和 [固定 Large v3 Turbo ONNX 版本](https://huggingface.co/csukuangfj/sherpa-onnx-whisper-turbo/tree/2ca6ff69fc878651b770880507669577ac41c2ff)，与现有 VoicePort 模型目录 `orca:whisper-tiny` 和 `orca:whisper-large-v3-turbo` 一致；[项目本地模型文档](LOCAL_MODELS.md) 包含许可证和来源。
 - 文件输入转换使用系统 FFmpeg；浏览器录音使用标准 MediaRecorder API。
