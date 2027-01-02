@@ -1,5 +1,6 @@
 """Real local-engine smoke. Requires setup, FFmpeg with flite, Chromium and Playwright."""
 import argparse
+import array
 import os
 import json
 import re
@@ -14,6 +15,7 @@ import urllib.request
 import urllib.error
 import wave
 
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import voiceport
@@ -102,7 +104,7 @@ raise SystemExit(voiceport.main())
                 deadline = time.monotonic() + 3
                 while not (root / 'ready').exists() and time.monotonic() < deadline:
                     time.sleep(0.01)
-                assert list(root.glob('voiceport-linux-*/decoded.wav'))
+                assert list(root.glob('voiceport-linux-*/segment-*.wav'))
                 if fail:
                     (root / 'fail').touch()
                 server.send_signal(signal.SIGINT)
@@ -119,7 +121,181 @@ raise SystemExit(voiceport.main())
                 server.kill()
 
 
+def segment_checks():
+    rate = voiceport.RATE
+    # Unique quiet interval near the preferred boundary.
+    samples = array.array("h", [1000]) * (61 * rate)
+    samples[27 * rate:27 * rate + rate // 10] = array.array("h", [0]) * (rate // 10)
+    segments = list(voiceport.audio_segments(samples))
+    assert segments[0][1] == 27 * rate + rate // 20, segments
+    assert segments[0][0] == 0 and segments[-1][1] == len(samples)
+    assert all(0 < end - start <= 30 * rate for start, end in segments)
+    assert all(a[1] == b[0] for a, b in zip(segments, segments[1:]))
+    pcm = samples.tobytes()
+    for failure in (None, "timeout", "process", "partial", "malformed", "extra"):
+        seen = []
+        calls = []
+        def run(cmd, **kwargs):
+            if cmd[0] == "ffmpeg":
+                return SimpleNamespace(stdout=pcm)
+            calls.append(cmd)
+            for name in cmd:
+                if name.endswith(".wav"):
+                    with wave.open(name, "rb") as audio:
+                        seen.append(audio.readframes(audio.getnframes()))
+            lines = [json.dumps({"text": f"segment {n+1}", "lang": "en"}).encode()
+                     for n in range(len(seen))]
+            if failure == "timeout":
+                raise subprocess.TimeoutExpired(cmd, 1, output=lines[0])
+            if failure == "process":
+                raise subprocess.CalledProcessError(1, cmd, output=lines[0])
+            if failure == "partial":
+                lines.pop()
+            if failure == "malformed":
+                lines[-1] = b'{"text":""}'
+            if failure == "extra":
+                lines.append(lines[-1])
+            return SimpleNamespace(stdout=b"\n".join(lines))
+        with tempfile.TemporaryDirectory() as temp, patch.object(voiceport, "validate"), patch.object(subprocess, "run", side_effect=run):
+            try:
+                result = voiceport.transcribe(Path(temp), b"OggS", "en", "whisper")
+            except voiceport.VoiceError as error:
+                assert failure and "no partial transcript" in str(error), error
+            else:
+                assert failure is None, "Late segment failure returned a partial transcript"
+                assert result["text"] == " ".join(f"segment {n+1}" for n in range(len(segments)))
+                assert result["duration_s"] == 61 and result["lang"] == "en"
+            assert len(calls) == 1, "Reloaded model for each segment"
+            assert len(seen) == len(segments) and b"".join(seen) == pcm
+    print("Offline quiet split, one model load, full PCM coverage, and late failure rejection passed", flush=True)
+
+
+def bounded_batch_checks():
+    samples = array.array("h", [500]) * (131 * voiceport.RATE)
+    pcm = samples.tobytes()
+    count = len(list(voiceport.audio_segments(samples)))
+    assert count > 4
+    for model, fail in (("whisper", False), ("whisper", True), ("turbo", False)):
+        seen = []
+        groups = []
+        def run(cmd, **kwargs):
+            if cmd[0] == "ffmpeg":
+                return SimpleNamespace(stdout=pcm)
+            lines = []
+            for name in cmd:
+                if name.endswith(".wav"):
+                    with wave.open(name, "rb") as audio:
+                        seen.append(audio.readframes(audio.getnframes()))
+                    lines.append(json.dumps({"text": f"segment {len(seen)}"}).encode())
+            groups.append(len(lines))
+            if fail and len(groups) == 2:
+                raise subprocess.CalledProcessError(1, cmd, output=lines[0])
+            return SimpleNamespace(stdout=b"\n".join(lines))
+        with tempfile.TemporaryDirectory() as temp, patch.object(voiceport, "validate"), patch.object(subprocess, "run", side_effect=run):
+            try:
+                result = voiceport.transcribe(Path(temp), b"OggS", "en", model)
+            except voiceport.VoiceError as error:
+                assert fail and "no partial transcript" in str(error)
+            else:
+                assert not fail and result["text"] == " ".join(f"segment {n+1}" for n in range(count))
+            assert b"".join(seen) == pcm
+            assert groups == ([1] * count if model == "turbo" else [4, count - 4])
+    print("CPU batch caps and rejection after an earlier completed batch passed", flush=True)
+
+
+def verification_cache_checks():
+    import hashlib
+    with tempfile.TemporaryDirectory() as temp:
+        path = Path(temp) / "asset"
+        path.write_bytes(b"model-original")
+        expected = hashlib.sha256(b"model-original").hexdigest()
+        with patch.object(voiceport.hashlib, "file_digest", wraps=voiceport.hashlib.file_digest) as digest:
+            assert voiceport.checked(path, expected)
+            assert voiceport.checked(path, expected)
+            assert digest.call_count == 1, digest.call_count
+            before = path.stat()
+            path.write_bytes(b"model-modified")
+            os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+            assert not voiceport.checked(path, expected)
+            assert digest.call_count == 2
+            replacement = Path(temp) / "replacement"
+            replacement.write_bytes(b"model-original")
+            replacement.replace(path)
+            assert voiceport.checked(path, expected)
+            assert digest.call_count == 3
+            path.unlink()
+            assert not voiceport.checked(path, expected)
+    print("Verification cache invalidates same-size mutation, restored mtime, replacement and removal", flush=True)
+
+
+def device_checks():
+    pulse = [
+        {"name": "alsa_input.usb-mic", "description": "USB microphone", "monitor_of_sink": 4294967295},
+        {"name": "alsa_output.speaker.monitor", "description": "Speakers", "monitor_of_sink": 4},
+        {"name": "builtin-sink-copy", "description": "Loopback", "monitor_of_sink_name": "speaker"},
+        {"name": "alsa_input.builtin", "description": "Built-in microphone"},
+    ]
+    with patch.object(voiceport.shutil, "which", return_value="/bin/pactl"), \
+            patch.object(voiceport, "device_command", side_effect=[json.dumps(pulse), "alsa_input.usb-mic"]):
+        inputs = voiceport.list_inputs("pulse")["inputs"]
+        assert [x["device"] for x in inputs] == ["alsa_input.usb-mic", "alsa_input.builtin"], inputs
+        assert inputs[0]["default"] and not inputs[1]["default"], inputs
+    with patch.object(voiceport.shutil, "which", return_value="/bin/pactl"), \
+            patch.object(voiceport, "device_command", side_effect=[json.dumps(pulse), "alsa_output.speaker.monitor"]):
+        inputs = voiceport.list_inputs("pulse", True)["inputs"]
+        assert len(inputs) == 4 and inputs[1]["monitor"] and inputs[1]["default"] and inputs[2]["monitor"]
+    for invalid in ("not valid", "{}", "[1]"):
+        with patch.object(voiceport.shutil, "which", return_value="/bin/pactl"), \
+                patch.object(voiceport, "device_command", side_effect=[invalid, ""]):
+            try:
+                voiceport.list_inputs("pulse")
+            except voiceport.VoiceError:
+                pass
+            else:
+                raise AssertionError("Invalid source list accepted")
+    with patch.object(voiceport.shutil, "which", return_value="/bin/arecord"), \
+            patch.object(voiceport, "device_command", return_value="null\n    Discard\ndefault\n    Default input\nhw:CARD=USB,DEV=0\n    USB mic\n"):
+        inputs = voiceport.list_inputs("alsa")["inputs"]
+        assert [x["device"] for x in inputs] == ["default", "hw:CARD=USB,DEV=0"], inputs
+        assert inputs[0]["default"] and "USB mic" in inputs[1]["description"]
+    with patch.object(voiceport.shutil, "which", return_value=None):
+        try:
+            voiceport.list_inputs("pulse")
+        except voiceport.VoiceError as error:
+            assert "Install pactl" in str(error)
+        else:
+            raise AssertionError("Missing enumeration tool accepted")
+    print("Local device enumeration: default mic, output-monitor exclusion, ALSA names, malformed data and missing tools passed", flush=True)
+
+
+def capture_meter_checks():
+    with tempfile.TemporaryDirectory() as temp:
+        path = Path(temp) / "meter.wav"
+        def write(value):
+            with wave.open(str(path), "wb") as out:
+                out.setparams((1, 2, voiceport.RATE, 0, "NONE", ""))
+                values = array.array("h", [value]) * (voiceport.RATE // 5)
+                if sys.byteorder != "little":
+                    values.byteswap()
+                out.writeframes(values.tobytes())
+        write(0)
+        size, level = voiceport.capture_level(path, 0)
+        assert size > 44 and level == 0, (size, level)
+        assert voiceport.capture_level(path, size) == (size, None)
+        write(8000)
+        _, level = voiceport.capture_level(path, 0)
+        assert 0.5 < level < 1.0, level
+        path.write_bytes(b"RIFF" + b"\x00" * 16)
+        assert voiceport.capture_level(path, 0) == (0, None)
+    print("Native meter uses actual bounded PCM; silence, stale and malformed audio checked", flush=True)
+
+
 def offline_checks():
+    verification_cache_checks()
+    device_checks()
+    segment_checks()
+    bounded_batch_checks()
+    capture_meter_checks()
     assert parse_result(b'{"text":"valid","tokens":["\xe5\x96"]}')["text"] == "valid"
     for raw in (b'{"text":"invalid\xe5\x96"}', br'{"text":"\ud800"}', b'{"text":"  "}'):
         try:
@@ -143,12 +319,82 @@ def offline_checks():
     print("Offline checks passed", flush=True)
 
 
+def interactive_capture_checks(assets, root):
+    # Child runs the actual CLI with just the physical source replaced by
+    # FFmpeg's paced synthetic speech. stdout must remain a single JSON result.
+    child = r"""
+import sys, voiceport
+from pathlib import Path
+root, scenario = sys.argv[1:]
+source = "flite=text='Please save the testing record and check the version':voice=slt"
+if scenario != "early":
+    source += ",apad"
+voiceport.input_device_args = lambda *_: ["-re", "-f", "lavfi", "-i", source]
+if scenario == "cap":
+    import json
+    stages, levels = [], []
+    result = voiceport.record_interactive(Path(root), "pulse", "default", "en", "whisper", limit=4, on_stage=stages.append, on_level=levels.append)
+    assert stages == ["capturing", "recognizing"], stages
+    assert any(level is not None and level > 0.1 for level in levels), levels
+    assert any(level == 0 for level in levels) and levels[-1] is None, levels
+    print(json.dumps(result))
+else:
+    if scenario in ("cancel", "eof", "early", "interrupt"):
+        def forbidden(*args):
+            raise AssertionError("Recognition called after invalid capture")
+        voiceport.transcribe = forbidden
+    sys.argv = ["voiceport", "--assets", root, "record", "--interactive", "--language", "en", "--model", "whisper"]
+    raise SystemExit(voiceport.main())
+"""
+    for scenario in ("stop", "cancel", "eof", "early", "interrupt", "cap"):
+        with subprocess.Popen([sys.executable, "-B", "-c", child, str(assets), scenario],
+                              cwd=HERE, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, text=True, env={**os.environ, "TMPDIR": str(root)}) as proc:
+            try:
+                assert "Recording:" in proc.stderr.readline(), scenario
+                if scenario == "stop":
+                    time.sleep(4)
+                    proc.stdin.write("\n")
+                    proc.stdin.flush()
+                elif scenario == "cancel":
+                    time.sleep(0.5)
+                    proc.stdin.write("c\n")
+                    proc.stdin.flush()
+                elif scenario == "eof":
+                    proc.stdin.close()
+                    proc.stdin = None
+                elif scenario == "interrupt":
+                    time.sleep(0.5)
+                    proc.send_signal(signal.SIGINT)
+                # Keep stdin open for early EOF / cap, and for the intentional
+                # stop until completion. communicate() would close stdin early.
+                proc.wait(timeout=30)
+                stdout, stderr = proc.stdout.read(), proc.stderr.read()
+                if scenario in ("stop", "cap"):
+                    data = json.loads(stdout)
+                    assert proc.returncode == 0 and REFERENCE in data["text"].lower(), (scenario, stdout, stderr)
+                    assert 2.5 <= data["duration_s"] <= 5, data
+                    if scenario == "cap":
+                        assert data["duration_s"] == 4, data
+                else:
+                    assert not stdout and proc.returncode == (1 if scenario == "early" else 130), (scenario, stdout, stderr)
+                    if scenario == "early":
+                        assert "stopped unexpectedly" in stderr, stderr
+                assert not list(root.glob("voiceport-linux-*")), (scenario, "audio was retained")
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait()
+    print("Interactive native capture: manual stop, cancel, EOF, early source end, Ctrl+C, cap and cleanup passed", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--offline", action="store_true", help="Run only standard-library checks")
     parser.add_argument("--assets", type=Path)
     parser.add_argument("--chromium", default="/usr/bin/chromium")
     parser.add_argument("--chinese-wav", type=Path, help="Optional Chinese fixture for real-language smoke")
+    parser.add_argument("--turbo", action="store_true", help="Test the optional installed Whisper Large v3 Turbo model")
     args = parser.parse_args()
     offline_checks()
     if args.offline:
@@ -160,11 +406,31 @@ def main():
         root = Path(temp)
         spoken = root / "spoken.wav"
         silence = root / "silence.wav"
-        long = root / "long.wav"
+        long = root / "overlimit.wav"
+        long_spoken = root / "long-spoken.wav"
+        final_spoken = root / "final.wav"
+        long_mic = root / "long-mic.wav"
         subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i",
             "flite=text='Please save the testing record and check the version':voice=slt",
             "-ar", "16000", "-ac", "1", str(spoken)], check=True)
-        for path, seconds in [(silence, 2), (long, 31)]:
+        subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i",
+            "flite=text='Open the final report and save the changes':voice=slt",
+            "-ar", "16000", "-ac", "1", str(final_spoken)], check=True)
+        with wave.open(str(spoken), "rb") as first, wave.open(str(final_spoken), "rb") as last, wave.open(str(long_spoken), "wb") as output:
+            output.setparams((1, 2, 16000, 0, "NONE", ""))
+            output.writeframes(first.readframes(first.getnframes()))
+            output.writeframes(b"\0\0" * 16000 * 28)
+            output.writeframes(last.readframes(last.getnframes()))
+        # Include lead-in and a quiet tail, so browser startup and stop do
+        # not consume either spoken marker. The fake device is paced in
+        # real time; file upload alone would not test MediaRecorder.
+        with wave.open(str(long_spoken), "rb") as source, wave.open(str(long_mic), "wb") as output:
+            output.setparams((1, 2, 16000, 0, "NONE", ""))
+            output.writeframes(b"\0\0" * 16000)
+            output.writeframes(source.readframes(source.getnframes()))
+            output.writeframes(b"\0\0" * 16000 * 3)
+            long_mic_frames = output.getnframes()
+        for path, seconds in [(silence, 2), (long, 181)]:
             with wave.open(str(path), "wb") as wav:
                 wav.setparams((1, 2, 16000, 0, "NONE", ""))
                 wav.writeframes(b"\0\0" * 16000 * seconds)
@@ -172,10 +438,39 @@ def main():
         cli = subprocess.run(base + ["transcribe", str(spoken), "--language", "en", "--model", "whisper"],
                              capture_output=True, text=True, check=True)
         assert REFERENCE in json.loads(cli.stdout)["text"].lower(), cli.stdout
-        for path, message in [(silence, "No audible"), (long, "exceeds 30 seconds")]:
+        long_cli = subprocess.run(base + ["transcribe", str(long_spoken), "--language", "en", "--model", "whisper"],
+                                  capture_output=True, text=True, check=True)
+        full = json.loads(long_cli.stdout)
+        assert full["duration_s"] > 30 and REFERENCE in full["text"].lower() and "final report" in full["text"].lower(), full
+        print("Real long-file ASR preserves both markers:", full["text"], flush=True)
+        for path, message in [(silence, "No audible"), (long, "exceeds 180 seconds")]:
             cli = subprocess.run(base + ["transcribe", str(path), "--model", "whisper"], capture_output=True, text=True)
             assert cli.returncode != 0 and not cli.stdout and message in cli.stderr, cli
         print("CLI real ASR + silence and overlength rejected", flush=True)
+        assert voiceport.input_device_args("pulse", "default") == ["-f", "pulse", "-i", "default"]
+        assert voiceport.input_device_args("alsa", "hw:0,0") == ["-f", "alsa", "-i", "hw:0,0"]
+        # Only tests replace the capture input with FFmpeg's local synthetic
+        # speech source. The production CLI accepts Pulse/ALSA devices only.
+        synthetic = ["-f", "lavfi", "-i",
+                     "flite=text='Please save the testing record and check the version':voice=slt"]
+        with patch.object(voiceport, "input_device_args", return_value=synthetic):
+            try:
+                voiceport.record(args.assets.resolve(), "pulse", "default", 10, "en", "whisper")
+            except voiceport.VoiceError as error:
+                assert "stopped before" in str(error), error
+            else:
+                raise AssertionError("Short native capture accepted")
+        with patch.object(voiceport, "input_device_args", return_value=synthetic[:-1] + [synthetic[-1] + ",apad"]):
+            captured = voiceport.record(args.assets.resolve(), "pulse", "default", 4, "en", "whisper")
+            assert captured["duration_s"] == 4 and REFERENCE in captured["text"].lower(), captured
+        print("Native capture path: bounded synthetic input, speech ASR and premature-source rejection passed", flush=True)
+        interactive_capture_checks(args.assets.resolve(), root)
+        if args.turbo:
+            turbo = subprocess.run(base + ["transcribe", str(spoken), "--language", "en", "--model", "turbo"],
+                                   capture_output=True, text=True, check=True)
+            data = json.loads(turbo.stdout)
+            assert REFERENCE in data["text"].lower() and data["model"] == voiceport.TURBO_ID, data
+            print("Turbo CLI real ASR:", data["text"], flush=True)
         if args.chinese_wav:
             zh = subprocess.run(base + ["transcribe", str(args.chinese_wav.resolve()), "--language", "zh", "--model", "sensevoice"],
                                 capture_output=True, text=True, check=True)
@@ -213,6 +508,16 @@ def main():
                 denied("https://unrelated.example", token)
                 expected = "sensevoice" if voiceport.model_ready(args.assets, "sensevoice") else "whisper"
                 assert page.locator("#model").input_value() == expected
+                assert page.locator('#model option[value="turbo"]').is_disabled() == (not voiceport.model_ready(args.assets, "turbo"))
+                if args.turbo:
+                    page.locator("#model").select_option("turbo")
+                    page.locator("#language").select_option("en")
+                    page.locator("#file").set_input_files(str(spoken))
+                    page.locator("#transcribe").click()
+                    expect(page.locator("#status")).to_have_text(re.compile(r"^完成.*orca:whisper-large-v3-turbo"), timeout=120000)
+                    assert REFERENCE in page.locator("#result").input_value().lower()
+                    print("Turbo browser real ASR and model identity passed", flush=True)
+                    page.locator("#model").select_option(expected)
                 if expected == "sensevoice":
                     page.locator("#language").select_option("en")
                     page.locator("#file").set_input_files(str(spoken))
@@ -222,14 +527,26 @@ def main():
                     print("Browser default SenseVoice file ASR passed", flush=True)
                 page.locator("#model").select_option("whisper")
                 page.locator("#language").select_option("en")
+                page.locator("#file").set_input_files(str(long_spoken))
+                page.locator("#transcribe").click()
+                expect(page.locator("#status")).to_have_text(re.compile(r"^完成"), timeout=120000)
+                browser_long = page.locator("#result").input_value().lower()
+                assert REFERENCE in browser_long and "final report" in browser_long, browser_long
+                page.locator("#copy").click()
+                expect(page.locator("#status")).to_have_text("已复制全文")
+                assert page.evaluate("navigator.clipboard.readText()").lower() == browser_long
+                print("Browser long-file ASR and full clipboard passed", flush=True)
                 page.locator("#file").set_input_files(str(spoken))
                 page.locator("#transcribe").click()
                 expect(page.locator("#status")).to_have_text(re.compile(r"^完成"), timeout=45000)
                 file_text = page.locator("#result").input_value()
                 assert REFERENCE in file_text.lower(), file_text
+                edited = file_text + " [reviewed]"
+                page.locator("#result").fill(edited)
                 page.locator("#copy").click()
                 expect(page.locator("#status")).to_have_text("已复制全文")
-                assert page.evaluate("navigator.clipboard.readText()") == file_text
+                assert page.evaluate("navigator.clipboard.readText()") == edited
+                print("Browser real file ASR, edit and clipboard passed", flush=True)
                 if args.chinese_wav:
                     page.locator("#model").select_option("sensevoice")
                     page.locator("#language").select_option("zh")
@@ -285,25 +602,112 @@ def main():
                 expect(page.locator("#status")).to_have_text("正在录音…", timeout=10000)
                 assert not page.locator("#result").input_value()
                 page.wait_for_timeout(6500 if args.chinese_wav else 4000)
+                hidden_requests = []
+                page.on("request", lambda req: hidden_requests.append(req.url) if "/transcribe/" in req.url else None)
                 model = page.locator("#model").input_value()
                 language = page.locator("#language").input_value()
                 endpoint = url + f"transcribe/{model}/{language}"
                 with page.expect_response(endpoint, timeout=45000) as pending:
                     page.evaluate('''() => {
-                        Object.defineProperty(document, "hidden", {value: true});
+                        Object.defineProperty(document, "hidden", {value: true, configurable: true});
                         document.dispatchEvent(new Event("visibilitychange"));
                     }''')
                     expect(page.locator("#stop")).to_be_disabled(timeout=2000)
-                    assert page.evaluate("stream === null")
+                    page.wait_for_function("stream === null", timeout=2000)
                 response = pending.value
                 assert response.request.method == "POST" and response.ok
                 data = response.json()
                 assert data["model"] == voiceport.MODELS[model][0] and data["text"].strip()
                 expect(page.locator("#status")).to_have_text(re.compile(r"^完成"))
                 expect(page.locator("#result")).to_have_value(data["text"])
-                print("Page hidden during capture stops microphone and returns fresh ASR text", flush=True)
+                assert hidden_requests == [endpoint], hidden_requests
+                print("Page hidden during capture stops microphone and returns exactly one fresh ASR result", flush=True)
                 page.locator("#clear").click()
                 assert page.locator("#result").input_value() == ""
+                page.evaluate("delete document.hidden")
+                requests = []
+                page.on("request", lambda req: requests.append(req.url) if "/transcribe/" in req.url else None)
+                page.locator("#record").click()
+                expect(page.locator("#status")).to_have_text("正在录音…", timeout=10000)
+                page.wait_for_timeout(1200)
+                page.evaluate("stream.getTracks().forEach(t => t.stop())")
+                expect(page.locator("#status")).to_have_text("录音意外中断，请重新录音", timeout=10000)
+                expect(page.locator("#copy")).to_be_disabled()
+                expect(page.locator("#record")).to_be_enabled()
+                expect(page.locator("#result")).to_be_empty()
+                page.wait_for_timeout(500)
+                assert not requests, requests
+                print("Browser source ending unexpectedly does not produce normal success", flush=True)
+                page.locator("#record").click()
+                expect(page.locator("#status")).to_have_text("正在录音…", timeout=10000)
+                expect(page.locator("#result")).to_have_attribute("readonly", "")
+                page.evaluate("window.cancelledTracks = stream.getTracks()")
+                page.locator("#cancel").click()
+                expect(page.locator("#status")).to_have_text("已取消录音，未转写")
+                expect(page.locator("#record")).to_be_enabled()
+                expect(page.locator("#cancel")).to_be_disabled()
+                expect(page.locator("#result")).to_be_empty()
+                page.wait_for_timeout(500)
+                assert not requests, requests
+                assert page.evaluate("stream === null && cancelledTracks.every(t => t.readyState === 'ended')"), "Microphone stream not released"
+                page.locator("#record").click()
+                expect(page.locator("#status")).to_have_text("正在录音…", timeout=10000)
+                page.wait_for_timeout(6500 if args.chinese_wav else 4000)
+                page.locator("#stop").click()
+                expect(page.locator("#status")).to_have_text(re.compile(r"^完成"), timeout=45000)
+                assert len(requests) == 1, requests
+                restarted_text = page.locator("#result").input_value()
+                if args.chinese_wav:
+                    assert "测试记录" in restarted_text, restarted_text
+                else:
+                    assert REFERENCE in restarted_text.lower(), restarted_text
+                edited_restart = restarted_text + " [reviewed after restart]"
+                page.locator("#result").fill(edited_restart)
+                page.locator("#copy").click()
+                expect(page.locator("#status")).to_have_text("已复制全文")
+                assert page.evaluate("navigator.clipboard.readText()") == edited_restart
+                print("Browser cancel ends tracks, suppresses ASR, restarts with exactly one request and copies edited result", flush=True)
+                # Exercise minute formatting and timer's deliberate stop branch with a controlled clock offset.
+                page.locator("#record").click()
+                expect(page.locator("#status")).to_have_text("正在录音…", timeout=10000)
+                page.wait_for_timeout(6500 if args.chinese_wav else 4000)
+                page.evaluate("started = performance.now() - 65000")
+                expect(page.locator("#timer")).to_have_text("01:05", timeout=2000)
+                expect(page.locator("#stop")).to_be_enabled()
+                page.evaluate("started = performance.now() - 179000")
+                expect(page.locator("#status")).to_have_text(re.compile(r"^完成"), timeout=45000)
+                assert len(requests) == 2, requests
+                assert page.evaluate("stream === null")
+                print("Timer-driven stop sends exactly one fresh request", flush=True)
+                browser.close()
+                # Real elapsed capture, not a simulated timer or imported file.
+                browser = pw.chromium.launch(executable_path=args.chromium, headless=True, args=[
+                    "--use-fake-ui-for-media-stream", "--use-fake-device-for-media-stream",
+                    f"--use-file-for-fake-audio-capture={long_mic}"])
+                context = browser.new_context(permissions=["microphone", "clipboard-read", "clipboard-write"])
+                page = context.new_page()
+                page.goto(url)
+                page.locator("#model").select_option("whisper")
+                page.locator("#language").select_option("en")
+                long_requests = []
+                page.on("request", lambda req: long_requests.append(req.url) if "/transcribe/" in req.url else None)
+                page.locator("#record").click()
+                expect(page.locator("#status")).to_have_text("正在录音…", timeout=10000)
+                page.wait_for_timeout(int((long_mic_frames / voiceport.RATE - 1) * 1000))
+                expect(page.locator("#stop")).to_be_enabled()
+                assert not long_requests, long_requests
+                with page.expect_response(re.compile(r"/transcribe/"), timeout=120000) as pending:
+                    page.locator("#stop").click()
+                response = pending.value
+                assert response.ok, response.text()
+                result = response.json()
+                assert 30 < result["duration_s"] < 180, result
+                assert REFERENCE in result["text"].lower() and "final report" in result["text"].lower(), result
+                expect(page.locator("#result")).to_have_value(result["text"])
+                assert len(long_requests) == 1, long_requests
+                page.locator("#copy").click()
+                assert page.evaluate("navigator.clipboard.readText()") == result["text"]
+                print("Real elapsed browser microphone capture >30s preserves both markers and clipboard:", result["text"], flush=True)
                 browser.close()
         finally:
             if server.poll() is None:

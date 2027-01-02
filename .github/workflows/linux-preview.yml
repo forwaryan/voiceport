@@ -31,15 +31,29 @@ jobs:
       - name: Install test dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends ffmpeg
+          sudo apt-get install -y --no-install-recommends ffmpeg python3-tk xvfb xauth fonts-noto-cjk
           python3 -m venv "$RUNNER_TEMP/preview"
           source "$RUNNER_TEMP/preview/bin/activate"
           python -m pip install --only-binary=:all: playwright==1.61.0 greenlet==3.5.4 pyee==13.0.1 typing-extensions==4.16.0
           python -m playwright install --with-deps chromium
       - name: Verify pinned engine and both models
-        run: python3 scripts/linux_voiceport/voiceport.py setup --model all
+        run: |
+          python3 scripts/linux_voiceport/voiceport.py setup --model sensevoice
+          python3 scripts/linux_voiceport/voiceport.py setup --model whisper
       - name: Run synthetic speech through CLI and Chromium
         run: |
           source "$RUNNER_TEMP/preview/bin/activate"
           chromium=$(python -c 'from playwright.sync_api import sync_playwright; p = sync_playwright().start(); print(p.chromium.executable_path); p.stop()')
           python scripts/linux_voiceport/test_preview.py --assets "$HOME/.cache/voiceport-linux" --chromium "$chromium"
+      - name: Exercise the native desktop panel with a virtual display
+        run: |
+          source "$RUNNER_TEMP/preview/bin/activate"
+          xvfb-run -a -s "-screen 0 1280x900x24" python scripts/linux_voiceport/test_desktop.py --assets "$HOME/.cache/voiceport-linux" --screenshots "$RUNNER_TEMP/native-ui"
+      - name: Upload synthetic native UI screenshots
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: linux-native-ui-screenshots
+          path: ${{ runner.temp }}/native-ui/*.png
+          if-no-files-found: ignore
+          retention-days: 7
