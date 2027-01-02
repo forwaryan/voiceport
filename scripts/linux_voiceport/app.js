@@ -37,6 +37,7 @@ $("record").onclick = async () => {
   try {
     if (!navigator.mediaDevices || !window.MediaRecorder) throw new Error("当前浏览器不支持麦克风录音");
     stream = await navigator.mediaDevices.getUserMedia({audio: true});
+    if (document.hidden) throw new Error("请回到听写页面后重新录音");
     recorder = new MediaRecorder(stream);
     chunks = [];
     recorder.ondataavailable = e => { if (e.data.size) chunks.push(e.data); };
@@ -65,5 +66,8 @@ $("copy").onclick = async () => {
   catch (_) { $("result").focus(); $("result").select(); status("无法访问剪贴板，请手动复制选中文字"); }
 };
 $("clear").onclick = () => { clearResult(); status("已清空"); };
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden && capturing) endRecording();
+});
 window.addEventListener("pagehide", stopTracks);
 controls();

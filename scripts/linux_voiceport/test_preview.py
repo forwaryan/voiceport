@@ -3,6 +3,9 @@ import argparse
 import contextlib
 import json
 import re
+import signal
+import socket
+import time
 from pathlib import Path
 import subprocess
 import sys
@@ -11,25 +14,117 @@ import urllib.request
 import urllib.error
 import wave
 
-from playwright.sync_api import sync_playwright, expect
+from unittest.mock import patch
+
+import voiceport
 from voiceport import parse_result
 
 HERE = Path(__file__).resolve().parent
 REFERENCE = "please save the testing record and check the version"
 
+def interrupt_check():
+    # Exercise the CLI's real signal and server lifecycle with a gated engine.
+    child = r'''
+import signal, sys, tempfile, time, voiceport
+from pathlib import Path
+from types import SimpleNamespace
+root = Path(sys.argv[1])
+tempfile.tempdir = str(root)
+voiceport.validate_engine = lambda root: None
+voiceport.model_ready = lambda root, name: name == 'whisper' and not (root / 'invalid').exists()
+def run(cmd, **kwargs):
+    if cmd[0] == 'ffmpeg':
+        return SimpleNamespace(stdout=b'\x20\x00' * 16000)
+    (root / 'ready').touch()
+    deadline = time.monotonic() + 3
+    while not (root / 'interrupted').exists() and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert (root / 'interrupted').exists()
+    time.sleep(0.1)
+    (root / 'finished').touch()
+    return SimpleNamespace(stdout=b'{"text":"test"}')
+voiceport.subprocess.run = run
+def interrupt(signum, frame):
+    (root / 'interrupted').touch()
+    raise KeyboardInterrupt
+signal.signal(signal.SIGINT, interrupt)
+sys.argv = ['voiceport', '--assets', str(root), 'serve', '--port', '0']
+raise SystemExit(voiceport.main())
+'''
+    with tempfile.TemporaryDirectory() as temp, subprocess.Popen(
+            [sys.executable, '-B', '-c', child, temp], cwd=HERE, stdout=subprocess.PIPE, text=True) as server:
+        root = Path(temp)
+        try:
+            url = server.stdout.readline().strip().split()[-1]
+            with urllib.request.urlopen(url, timeout=3) as response:
+                html = response.read().decode()
+            assert 'value="sensevoice" disabled' in html and 'value="whisper" selected' in html
+            token = re.search(r'name="voiceport-token" content="([0-9a-f]+)"', html)[1]
+            origin = url.rstrip('/')
+            headers = {'Origin': origin, 'X-VoicePort-Token': token}
+            (root / 'invalid').touch()
+            for model, sent, code in [('whisper', {'Origin': origin}, 403), ('sensevoice', headers, 422),
+                                      ('whisper', headers, 422)]:
+                request = urllib.request.Request(url + f'transcribe/{model}/en', data=b'OggS', headers=sent)
+                try:
+                    urllib.request.urlopen(request, timeout=3)
+                except urllib.error.HTTPError as error:
+                    assert error.code == code
+                else:
+                    raise AssertionError('Unexpected upload accepted')
+            assert not (root / 'ready').exists()
+            (root / 'invalid').unlink()
+            address = ('127.0.0.1', int(origin.split(':')[-1]))
+            with socket.create_connection(address, timeout=3) as idle, socket.create_connection(address, timeout=3) as upload:
+                upload.sendall((f'POST /transcribe/whisper/en HTTP/1.1\r\nHost: 127.0.0.1:{address[1]}\r\n'
+                                f'Origin: {origin}\r\nX-VoicePort-Token: {token}\r\nContent-Length: 4\r\n\r\nOggS').encode())
+                deadline = time.monotonic() + 3
+                while not (root / 'ready').exists() and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                assert list(root.glob('voiceport-linux-*/decoded.wav'))
+                server.send_signal(signal.SIGINT)
+                assert server.wait(timeout=4) == 130
+                assert (root / 'finished').exists(), 'Exited before recognition finished'
+                assert not list(root.glob('voiceport-linux-*')), 'Audio left after Ctrl+C'
+        finally:
+            if server.poll() is None:
+                server.kill()
+
+
+def offline_checks():
+    assert parse_result(b'{"text":"valid","tokens":["\xe5\x96"]}')["text"] == "valid"
+    for raw in (b'{"text":"invalid\xe5\x96"}', br'{"text":"\ud800"}', b'{"text":"  "}'):
+        try:
+            parse_result(raw)
+        except ValueError:
+            continue
+        raise AssertionError("Malformed final text accepted")
+    with tempfile.TemporaryDirectory() as temp, patch.object(voiceport, "validate_engine"), \
+            patch.object(subprocess, "run") as run:
+        try:
+            voiceport.transcribe(Path(temp), b"OggS", "zh")
+        except voiceport.VoiceError as error:
+            assert "setup --model sensevoice" in str(error)
+        else:
+            raise AssertionError("Missing model accepted")
+        run.assert_not_called()
+    interrupt_check()
+    print("Offline checks passed", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--assets", type=Path, required=True)
+    parser.add_argument("--offline", action="store_true", help="Run only standard-library checks")
+    parser.add_argument("--assets", type=Path)
     parser.add_argument("--chromium", default="/usr/bin/chromium")
     parser.add_argument("--chinese-wav", type=Path, help="Optional Chinese fixture for real-language smoke")
     args = parser.parse_args()
-    assert parse_result(b'{"text":"valid","tokens":["\xe5\x96"]}')["text"] == "valid"
-    try:
-        parse_result(b'{"text":"invalid\xe5\x96","tokens":[]}')
-    except ValueError:
-        pass
-    else:
-        raise AssertionError("Malformed final UTF-8 accepted")
+    offline_checks()
+    if args.offline:
+        return
+    if not args.assets:
+        parser.error("--assets is required for the real-engine smoke test")
+    from playwright.sync_api import sync_playwright, expect
     with tempfile.TemporaryDirectory() as temp:
         root = Path(temp)
         spoken = root / "spoken.wav"
@@ -85,8 +180,15 @@ def main():
                 page.goto(url)
                 token = page.locator('meta[name="voiceport-token"]').get_attribute("content")
                 denied("https://unrelated.example", token)
-                if args.chinese_wav:
-                    assert page.locator("#model").input_value() == "sensevoice"
+                expected = "sensevoice" if voiceport.model_ready(args.assets, "sensevoice") else "whisper"
+                assert page.locator("#model").input_value() == expected
+                if expected == "sensevoice":
+                    page.locator("#language").select_option("en")
+                    page.locator("#file").set_input_files(str(spoken))
+                    page.locator("#transcribe").click()
+                    expect(page.locator("#status")).to_have_text(re.compile(r"^完成.*orca:sensevoice"), timeout=45000)
+                    assert page.locator("#result").input_value().strip()
+                    print("Browser default SenseVoice file ASR passed", flush=True)
                 page.locator("#model").select_option("whisper")
                 page.locator("#language").select_option("en")
                 page.locator("#file").set_input_files(str(spoken))
@@ -128,6 +230,15 @@ def main():
                 assert not page.locator("#result").input_value()
                 assert page.locator("#copy").is_disabled()
                 print("Browser failed transcription clears stale result; missing token and foreign origin blocked", flush=True)
+                page.locator("#record").click()
+                expect(page.locator("#status")).to_have_text("正在录音…", timeout=10000)
+                page.evaluate('''() => {
+                    Object.defineProperty(document, "hidden", {value: true});
+                    document.dispatchEvent(new Event("visibilitychange"));
+                }''')
+                expect(page.locator("#stop")).to_be_disabled(timeout=2000)
+                assert page.evaluate("stream === null")
+                print("Page hidden during capture stops microphone", flush=True)
                 browser.close()
         finally:
             server.terminate()

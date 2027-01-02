@@ -16,7 +16,7 @@ python3 scripts/linux_voiceport/voiceport.py serve
 
 在同一台 Linux 电脑的 Chromium 或 Chrome 中打开 `http://127.0.0.1:8765/`。点「开始录音」并授权麦克风，说完点「停止并转写」。也可选择 WAV、WebM、Ogg、M4A 或 MP3，点击「转写文件」。完成后可复制全文。选择已安装的本地模型，再选择自动、中文或英语；SenseVoice 可用时默认选中，未安装模型不可选，不会自动切换。
 
-录音最多约 29 秒（为编码器关闭预留时间）；导入每个文件音频最长 30 秒、最多 16 MiB。超过限制明确报错，不返回截断结果。没有可闻信号、模型未安装或校验失败时明确报错，不切换为云端来源。应用不保存历史、不自动写入其他应用。仅在本机回环地址提供服务，音频临时文件随转写结束清理。
+页面隐藏时自动停录并转写。前台录音约 29 秒时自动停止，为编码器关闭预留时间。浏览器暂停页面时，停录可能延迟。服务端按解码后的音频检查 30 秒上限，每次输入最多 16 MiB。超过限制明确报错，不返回截断结果。没有可闻信号、模型未安装或校验失败时明确报错，不切换为云端来源。应用不保存历史、不自动写入其他应用。仅在本机回环地址提供服务，音频临时文件随转写结束清理。
 
 命令行同样可直接转写文件（输出 JSON）：
 
@@ -24,12 +24,14 @@ python3 scripts/linux_voiceport/voiceport.py serve
 python3 scripts/linux_voiceport/voiceport.py transcribe recording.wav --language zh --model sensevoice
 ```
 
-用 `--assets /absolute/path`（放在子命令前）可指定独立资产目录；默认 `~/.cache/voiceport-linux`。可用 Ctrl+C 结束本地服务。请勿把本机服务通过公网代理或隧道暴露出去。
+用 `--assets /absolute/path`（放在子命令前）可指定独立资产目录；默认 `~/.cache/voiceport-linux`。服务启动时列出可用模型，每次转写前重新校验引擎和所选模型。安装新模型后请重启服务。按 Ctrl+C 后，服务会等待正在处理的音频清理完成再退出。解码和识别分别有 20 秒和 120 秒超时。请勿把本机服务通过公网代理或隧道暴露出去。
 
 ## 验证
 
 ```sh
-# 需要 Playwright、Chromium、带 flite 的 FFmpeg 和 Whisper Tiny 模型
+# 仅用 Python 标准库测试请求校验、模型失效和中断清理
+python3 scripts/linux_voiceport/test_preview.py --offline
+# 完整测试需要 Playwright、Chromium、带 flite 的 FFmpeg 和 Whisper Tiny 模型
 # 可加 --chinese-wav /path/to/schedule.wav 测 SenseVoice（需安装该模型）
 python3 scripts/linux_voiceport/test_preview.py --assets ~/.cache/voiceport-linux --chromium /usr/bin/chromium
 ```

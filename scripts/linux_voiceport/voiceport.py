@@ -148,6 +148,7 @@ def parse_result(raw):
     text = output["text"]
     if not isinstance(text, str) or not text.strip() or "\ufffd" in text:
         raise ValueError("empty or malformed final text")
+    text.encode("utf-8")  # Reject unpaired surrogates in JSON escape sequences.
     return output
 
 
@@ -157,6 +158,7 @@ def transcribe(root, raw, language, selected="sensevoice"):
     if not raw or len(raw) > MAX_BYTES:
         raise VoiceError("Audio is empty or larger than 16 MiB.")
     kind = detect(raw)
+    validate(root, selected)
     started = time.monotonic()
     with tempfile.TemporaryDirectory(prefix="voiceport-linux-") as temp:
         source = Path(temp) / "input"
@@ -223,6 +225,10 @@ def serve(root, port):
     default = "sensevoice" if "sensevoice" in available else "whisper"
     token = secrets.token_hex(32)
     lock = threading.Lock()
+    stopping = threading.Event()
+    idle = threading.Event()
+    idle.set()
+
     class Handler(BaseHTTPRequestHandler):
         def setup(self):
             self.request.settimeout(20)
@@ -288,7 +294,15 @@ def serve(root, port):
                 raw = self.rfile.read(size)
                 if len(raw) != size:
                     raise VoiceError("Incomplete upload.")
-                self.reply(200, transcribe(root, raw, language, selected))
+                # Only wait for work that may own audio files, never a stalled upload.
+                idle.clear()
+                try:
+                    if stopping.is_set():
+                        return
+                    result = transcribe(root, raw, language, selected)
+                finally:
+                    idle.set()
+                self.reply(200, result)
             except VoiceError as error:
                 self.reply(422, {"error": str(error)})
             except (OSError, socket.timeout):
@@ -298,7 +312,13 @@ def serve(root, port):
 
     with ThreadingHTTPServer(("127.0.0.1", port), Handler) as server:
         print(f"VoicePort Linux: http://127.0.0.1:{server.server_port}/", flush=True)
-        server.serve_forever()
+        try:
+            server.serve_forever()
+        finally:
+            stopping.set()
+            # The decoder and recognizer have 20 s and 120 s timeouts. Let the
+            # active request leave TemporaryDirectory before the daemon exits.
+            idle.wait()
 
 
 def main():
@@ -323,7 +343,6 @@ def main():
         elif args.command == "serve":
             serve(root, args.port)
         else:
-            validate(root, args.model)
             with args.audio.open("rb") as source:
                 raw = source.read(MAX_BYTES + 1)
             print(json.dumps(transcribe(root, raw, args.language, args.model), ensure_ascii=False))
