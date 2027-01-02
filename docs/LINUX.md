@@ -24,14 +24,16 @@ python3 scripts/linux_voiceport/voiceport.py serve
 python3 scripts/linux_voiceport/voiceport.py transcribe recording.wav --language zh --model sensevoice
 ```
 
-无需浏览器的固定时长麦克风录音入口（需要本机 PulseAudio / PipeWire 的 Pulse 兼容服务或 ALSA 设备；尚无系统级快捷键）：
+无需浏览器的固定时长或交互式麦克风录音入口（需要本机 PulseAudio / PipeWire 的 Pulse 兼容服务或 ALSA 设备；尚无系统级快捷键）：
 
 ```sh
 python3 scripts/linux_voiceport/voiceport.py record --backend pulse --device default --seconds 10 --language zh
+# 交互模式：按 Enter 转写；输入 c + Enter 或 Ctrl+C 取消
+python3 scripts/linux_voiceport/voiceport.py record --interactive --backend pulse --device default --language zh
 # ALSA：显式选择可访问的录音设备，例如 --backend alsa --device default
 ```
 
-命令直接调用本机 FFmpeg 采集 16kHz 单声道 PCM，到达指定时长后转写，返回 JSON。当前支持 1–180 秒固定时长；设备断开、录音少于指定时长、超时或 Ctrl+C 均不返回成功的部分听写。云电脑上的合成设备验证不代表实体麦克风已测通。
+命令直接调用本机 FFmpeg 采集 16kHz 单声道 PCM，到达指定时长后转写，返回 JSON。当前支持 1–180 秒固定时长，或最长 180 秒的交互录音。交互模式的输入关闭、取消或 Ctrl+C 会终止采集并清理临时音频，不启动识别；明确按 Enter 停止才识别，达到最长时限也自动停止并识别。设备意外断开、固定时长未录够、超时均不返回成功的部分听写。云电脑上的合成设备验证不代表实体麦克风已测通。
 
 用 `--assets /absolute/path`（放在子命令前）可指定独立资产目录；默认 `~/.cache/voiceport-linux`。服务启动时列出可用模型，每次转写前重新校验引擎和所选模型。安装新模型后请重启服务。按 Ctrl+C 后，服务会等待正在处理的音频清理完成再退出。解码和整轮分段识别分别有 20 秒和 120 秒超时；单段会重新载入模型，长音频耗时更高。请勿把本机服务通过公网代理或隧道暴露出去。
 

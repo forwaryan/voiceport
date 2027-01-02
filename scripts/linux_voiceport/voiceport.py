@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import platform
 import secrets
+import select
 import shutil
 import signal
 import socket
@@ -62,6 +63,10 @@ HERE = Path(__file__).resolve().parent
 
 
 class VoiceError(Exception):
+    pass
+
+
+class RecordingCancelled(VoiceError):
     pass
 
 
@@ -297,6 +302,88 @@ def record(root, backend, device, seconds, language, selected):
         return transcribe(root, raw, language, selected)
 
 
+def record_interactive(root, backend, device, language, selected, *, commands=None, limit=MAX_SECONDS):
+    """Capture until explicit Enter/stop, cancel, or the bounded audio limit.
+
+    FFmpeg owns the capture and WAV header. The parent owns its lifecycle:
+    cancel/EOF/interrupt never invoke recognition, and unexpected early EOF
+    is not success. Only the parent accepts commands from the terminal.
+    """
+    if not 1 <= limit <= MAX_SECONDS:
+        raise VoiceError("Invalid capture limit.")
+    validate(root, selected)
+    import wave
+    commands = sys.stdin if commands is None else commands
+    with tempfile.TemporaryDirectory(prefix="voiceport-linux-") as temp:
+        path = Path(temp) / "recording.wav"
+        cmd = ["ffmpeg", "-stdin", "-v", "error", "-xerror"] + input_device_args(backend, device) + [
+            "-t", str(limit), "-ac", "1", "-ar", str(RATE), "-c:a", "pcm_s16le", "-f", "wav", str(path)]
+        proc = None
+        requested_stop = False
+        try:
+            proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                                    stderr=subprocess.DEVNULL, start_new_session=True)
+            print("Recording: Enter/stop to transcribe; c + Enter to cancel (max %ds)." % limit,
+                  file=sys.stderr, flush=True)
+            deadline = time.monotonic() + limit + 10
+            pending = bytearray()
+            while proc.poll() is None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise VoiceError("Microphone capture timed out; no partial transcript returned.")
+                readable, _, _ = select.select([commands], [], [], min(0.1, remaining))
+                if not readable:
+                    continue
+                chunk = os.read(commands.fileno(), 1024)
+                if not chunk:
+                    raise RecordingCancelled("Recording cancelled (input closed).")
+                pending.extend(chunk)
+                if len(pending) > 4096:
+                    raise RecordingCancelled("Recording cancelled (invalid control input).")
+                while b"\n" in pending:
+                    line, _, rest = pending.partition(b"\n")
+                    pending = bytearray(rest)
+                    action = line.strip().lower()
+                    if action in (b"c", b"cancel"):
+                        raise RecordingCancelled("Recording cancelled; no transcription.")
+                    if action in (b"", b"s", b"stop"):
+                        # Do not convert an already-exited device into a manual stop.
+                        if proc.poll() is None:
+                            proc.stdin.write(b"q")
+                            proc.stdin.flush()
+                            requested_stop = True
+                        break
+                    print("Enter/stop to transcribe; c + Enter to cancel.", file=sys.stderr, flush=True)
+                if requested_stop:
+                    break
+            # q asks FFmpeg to finalize the WAV, unlike killing it. Do not
+            # accept audio from a failed process or a stop that never settles.
+            if proc.wait(timeout=5) != 0:
+                raise VoiceError("Microphone capture failed; no partial transcript returned.")
+            with wave.open(str(path), "rb") as capture:
+                frames = capture.getnframes()
+                if not requested_stop and frames < limit * RATE - RATE // 10:
+                    raise VoiceError("Microphone stopped unexpectedly; no partial transcript returned.")
+                if capture.getnchannels() != 1 or capture.getsampwidth() != 2 or capture.getframerate() != RATE:
+                    raise VoiceError("Invalid captured audio format.")
+                if frames < RATE // 10 or frames > limit * RATE:
+                    raise VoiceError("Captured audio is empty or outside the recording limit.")
+            with path.open("rb") as audio:
+                raw = audio.read(MAX_BYTES + 1)
+        except (OSError, EOFError, wave.Error, subprocess.SubprocessError):
+            raise VoiceError("Could not complete microphone capture; no partial transcript returned.") from None
+        finally:
+            if proc is not None:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait()
+                if proc.stdin is not None:
+                    try:
+                        proc.stdin.close()
+                    except OSError:
+                        pass
+        return transcribe(root, raw, language, selected)
+
 def serve(root, port):
     validate_engine(root)
     available = {name for name in MODELS if model_ready(root, name)}
@@ -427,10 +514,12 @@ def main():
     cli.add_argument("audio", type=Path)
     cli.add_argument("--language", choices=sorted(LANGUAGES), default="auto")
     cli.add_argument("--model", choices=MODELS, default="sensevoice")
-    mic = commands.add_parser("record", help="Record a fixed-duration take from a Linux audio device and transcribe locally")
+    mic = commands.add_parser("record", help="Record a fixed or interactive take from a Linux audio device and transcribe locally")
     mic.add_argument("--backend", choices=["pulse", "alsa"], default="pulse")
     mic.add_argument("--device", default="default", help="PulseAudio/PipeWire Pulse or ALSA input device")
-    mic.add_argument("--seconds", type=int, required=True)
+    duration = mic.add_mutually_exclusive_group(required=True)
+    duration.add_argument("--seconds", type=int)
+    duration.add_argument("--interactive", action="store_true", help="Enter to stop, c + Enter to cancel")
     mic.add_argument("--language", choices=sorted(LANGUAGES), default="auto")
     mic.add_argument("--model", choices=MODELS, default="sensevoice")
     args = parser.parse_args()
@@ -442,11 +531,18 @@ def main():
         elif args.command == "serve":
             serve(root, args.port)
         elif args.command == "record":
-            print(json.dumps(record(root, args.backend, args.device, args.seconds, args.language, args.model), ensure_ascii=False))
+            if args.interactive:
+                result = record_interactive(root, args.backend, args.device, args.language, args.model)
+            else:
+                result = record(root, args.backend, args.device, args.seconds, args.language, args.model)
+            print(json.dumps(result, ensure_ascii=False))
         else:
             with args.audio.open("rb") as source:
                 raw = source.read(MAX_BYTES + 1)
             print(json.dumps(transcribe(root, raw, args.language, args.model), ensure_ascii=False))
+    except RecordingCancelled as error:
+        print(f"VoicePort: {error}", file=sys.stderr)
+        return 130
     except (VoiceError, OSError, subprocess.SubprocessError, tarfile.TarError) as error:
         print(f"VoicePort: {error}", file=sys.stderr)
         return 1

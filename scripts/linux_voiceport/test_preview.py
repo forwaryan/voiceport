@@ -181,6 +181,70 @@ def offline_checks():
     print("Offline checks passed", flush=True)
 
 
+def interactive_capture_checks(assets, root):
+    # Child runs the actual CLI with just the physical source replaced by
+    # FFmpeg's paced synthetic speech. stdout must remain a single JSON result.
+    child = r"""
+import sys, voiceport
+from pathlib import Path
+root, scenario = sys.argv[1:]
+source = "flite=text='Please save the testing record and check the version':voice=slt"
+if scenario != "early":
+    source += ",apad"
+voiceport.input_device_args = lambda *_: ["-re", "-f", "lavfi", "-i", source]
+if scenario == "cap":
+    import json
+    print(json.dumps(voiceport.record_interactive(Path(root), "pulse", "default", "en", "whisper", limit=4)))
+else:
+    if scenario in ("cancel", "eof", "early", "interrupt"):
+        def forbidden(*args):
+            raise AssertionError("Recognition called after invalid capture")
+        voiceport.transcribe = forbidden
+    sys.argv = ["voiceport", "--assets", root, "record", "--interactive", "--language", "en", "--model", "whisper"]
+    raise SystemExit(voiceport.main())
+"""
+    for scenario in ("stop", "cancel", "eof", "early", "interrupt", "cap"):
+        with subprocess.Popen([sys.executable, "-B", "-c", child, str(assets), scenario],
+                              cwd=HERE, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, text=True, env={**os.environ, "TMPDIR": str(root)}) as proc:
+            try:
+                assert "Recording:" in proc.stderr.readline(), scenario
+                if scenario == "stop":
+                    time.sleep(4)
+                    proc.stdin.write("\n")
+                    proc.stdin.flush()
+                elif scenario == "cancel":
+                    time.sleep(0.5)
+                    proc.stdin.write("c\n")
+                    proc.stdin.flush()
+                elif scenario == "eof":
+                    proc.stdin.close()
+                    proc.stdin = None
+                elif scenario == "interrupt":
+                    time.sleep(0.5)
+                    proc.send_signal(signal.SIGINT)
+                # Keep stdin open for early EOF / cap, and for the intentional
+                # stop until completion. communicate() would close stdin early.
+                proc.wait(timeout=30)
+                stdout, stderr = proc.stdout.read(), proc.stderr.read()
+                if scenario in ("stop", "cap"):
+                    data = json.loads(stdout)
+                    assert proc.returncode == 0 and REFERENCE in data["text"].lower(), (scenario, stdout, stderr)
+                    assert 2.5 <= data["duration_s"] <= 5, data
+                    if scenario == "cap":
+                        assert data["duration_s"] == 4, data
+                else:
+                    assert not stdout and proc.returncode == (1 if scenario == "early" else 130), (scenario, stdout, stderr)
+                    if scenario == "early":
+                        assert "stopped unexpectedly" in stderr, stderr
+                assert not list(root.glob("voiceport-linux-*")), (scenario, "audio was retained")
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait()
+    print("Interactive native capture: manual stop, cancel, EOF, early source end, Ctrl+C, cap and cleanup passed", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--offline", action="store_true", help="Run only standard-library checks")
@@ -247,6 +311,7 @@ def main():
             captured = voiceport.record(args.assets.resolve(), "pulse", "default", 4, "en", "whisper")
             assert captured["duration_s"] == 4 and REFERENCE in captured["text"].lower(), captured
         print("Native capture path: bounded synthetic input, speech ASR and premature-source rejection passed", flush=True)
+        interactive_capture_checks(args.assets.resolve(), root)
         if args.turbo:
             turbo = subprocess.run(base + ["transcribe", str(spoken), "--language", "en", "--model", "turbo"],
                                    capture_output=True, text=True, check=True)
