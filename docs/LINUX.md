@@ -24,6 +24,15 @@ python3 scripts/linux_voiceport/voiceport.py serve
 python3 scripts/linux_voiceport/voiceport.py transcribe recording.wav --language zh --model sensevoice
 ```
 
+可在不录音的情况下列出本机输入源（Pulse/PipeWire 需安装 pactl，ALSA 需安装 arecord）：
+
+```sh
+python3 scripts/linux_voiceport/voiceport.py devices --backend pulse
+python3 scripts/linux_voiceport/voiceport.py devices --backend alsa
+```
+
+输出 JSON，包含设备标识、描述和默认源标记。Pulse 默认排除扬声器回环监视源；只有显式 `--include-monitors` 才列出。ALSA 列表不能可靠区分回环源，请在录音前确认设备。将 `device` 标识用作后续 `--device`。没有音频服务时明确报错，不伪造设备。
+
 无需浏览器的固定时长或交互式麦克风录音入口（需要本机 PulseAudio / PipeWire 的 Pulse 兼容服务或 ALSA 设备；尚无系统级快捷键）：
 
 ```sh

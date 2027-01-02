@@ -156,7 +156,48 @@ def segment_checks():
     print("Offline quiet split, full PCM coverage, and late failure rejection passed", flush=True)
 
 
+def device_checks():
+    pulse = [
+        {"name": "alsa_input.usb-mic", "description": "USB microphone", "monitor_of_sink": 4294967295},
+        {"name": "alsa_output.speaker.monitor", "description": "Speakers", "monitor_of_sink": 4},
+        {"name": "builtin-sink-copy", "description": "Loopback", "monitor_of_sink_name": "speaker"},
+        {"name": "alsa_input.builtin", "description": "Built-in microphone"},
+    ]
+    with patch.object(voiceport.shutil, "which", return_value="/bin/pactl"), \
+            patch.object(voiceport, "device_command", side_effect=[json.dumps(pulse), "alsa_input.usb-mic"]):
+        inputs = voiceport.list_inputs("pulse")["inputs"]
+        assert [x["device"] for x in inputs] == ["alsa_input.usb-mic", "alsa_input.builtin"], inputs
+        assert inputs[0]["default"] and not inputs[1]["default"], inputs
+    with patch.object(voiceport.shutil, "which", return_value="/bin/pactl"), \
+            patch.object(voiceport, "device_command", side_effect=[json.dumps(pulse), "alsa_output.speaker.monitor"]):
+        inputs = voiceport.list_inputs("pulse", True)["inputs"]
+        assert len(inputs) == 4 and inputs[1]["monitor"] and inputs[1]["default"] and inputs[2]["monitor"]
+    for invalid in ("not valid", "{}", "[1]"):
+        with patch.object(voiceport.shutil, "which", return_value="/bin/pactl"), \
+                patch.object(voiceport, "device_command", side_effect=[invalid, ""]):
+            try:
+                voiceport.list_inputs("pulse")
+            except voiceport.VoiceError:
+                pass
+            else:
+                raise AssertionError("Invalid source list accepted")
+    with patch.object(voiceport.shutil, "which", return_value="/bin/arecord"), \
+            patch.object(voiceport, "device_command", return_value="null\n    Discard\ndefault\n    Default input\nhw:CARD=USB,DEV=0\n    USB mic\n"):
+        inputs = voiceport.list_inputs("alsa")["inputs"]
+        assert [x["device"] for x in inputs] == ["default", "hw:CARD=USB,DEV=0"], inputs
+        assert inputs[0]["default"] and "USB mic" in inputs[1]["description"]
+    with patch.object(voiceport.shutil, "which", return_value=None):
+        try:
+            voiceport.list_inputs("pulse")
+        except voiceport.VoiceError as error:
+            assert "Install pactl" in str(error)
+        else:
+            raise AssertionError("Missing enumeration tool accepted")
+    print("Local device enumeration: default mic, output-monitor exclusion, ALSA names, malformed data and missing tools passed", flush=True)
+
+
 def offline_checks():
+    device_checks()
     segment_checks()
     assert parse_result(b'{"text":"valid","tokens":["\xe5\x96"]}')["text"] == "valid"
     for raw in (b'{"text":"invalid\xe5\x96"}', br'{"text":"\ud800"}', b'{"text":"  "}'):

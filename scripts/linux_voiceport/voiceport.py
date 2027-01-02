@@ -279,6 +279,67 @@ def input_device_args(backend, device):
     return ["-f", backend, "-i", device]
 
 
+def device_command(cmd):
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=5, check=True).stdout
+    except (OSError, subprocess.SubprocessError):
+        raise VoiceError(f"Could not enumerate inputs using {cmd[0]}; check your audio service and permissions.") from None
+
+
+def list_inputs(backend, include_monitors=False):
+    """List local source identifiers without recording or opening a device."""
+    if backend == "pulse":
+        if not shutil.which("pactl"):
+            raise VoiceError("Install pactl (PulseAudio utilities) to enumerate Pulse/PipeWire inputs.")
+        try:
+            sources = json.loads(device_command(["pactl", "--format=json", "list", "sources"]))
+        except (ValueError, TypeError):
+            raise VoiceError("Could not parse PulseAudio input list.") from None
+        if not isinstance(sources, list):
+            raise VoiceError("Could not parse PulseAudio input list.")
+        try:
+            default = device_command(["pactl", "get-default-source"]).strip()
+        except VoiceError:
+            default = ""
+        result = []
+        for source in sources:
+            if not isinstance(source, dict):
+                raise VoiceError("Invalid PulseAudio input record.")
+            name = source.get("name")
+            if not isinstance(name, str) or not name or name.startswith("-"):
+                continue
+            monitor_of_sink = source.get("monitor_of_sink")
+            monitor = (monitor_of_sink not in (None, "", 4294967295, "4294967295", "n/a", -1)
+                       or source.get("monitor_of_sink_name") not in (None, "", "n/a") or name.endswith(".monitor"))
+            if monitor and not include_monitors:
+                continue
+            description = source.get("description")
+            result.append({"device": name, "description": description if isinstance(description, str) and description else name,
+                           "default": name == default, "monitor": monitor})
+        return {"backend": backend, "inputs": result}
+    if backend == "alsa":
+        if not shutil.which("arecord"):
+            raise VoiceError("Install arecord (ALSA utilities) to enumerate ALSA inputs.")
+        result = []
+        current = None
+        for line in device_command(["arecord", "-L"]).splitlines():
+            if not line.strip():
+                continue
+            if line[0].isspace():
+                if current is not None:
+                    current["description"] += " " + line.strip()
+                continue
+            name = line.strip()
+            if name.startswith("-") or name == "null":
+                current = None
+                continue
+            current = {"device": name, "description": name, "default": name == "default", "monitor": None}
+            result.append(current)
+        return {"backend": backend, "inputs": result}
+    raise VoiceError("Unsupported microphone backend.")
+
+
+
 def record(root, backend, device, seconds, language, selected):
     """Record a bounded take directly from the desktop's audio backend."""
     if not 1 <= seconds <= MAX_SECONDS:
@@ -521,6 +582,9 @@ def main():
     cli.add_argument("audio", type=Path)
     cli.add_argument("--language", choices=sorted(LANGUAGES), default="auto")
     cli.add_argument("--model", choices=MODELS, default="sensevoice")
+    sources = commands.add_parser("devices", help="List local audio input device identifiers without recording")
+    sources.add_argument("--backend", choices=["pulse", "alsa"], default="pulse")
+    sources.add_argument("--include-monitors", action="store_true", help="Include Pulse output monitor sources")
     mic = commands.add_parser("record", help="Record a fixed or interactive take from a Linux audio device and transcribe locally")
     mic.add_argument("--backend", choices=["pulse", "alsa"], default="pulse")
     mic.add_argument("--device", default="default", help="PulseAudio/PipeWire Pulse or ALSA input device")
@@ -537,6 +601,8 @@ def main():
             print("Verified:", args.model)
         elif args.command == "serve":
             serve(root, args.port)
+        elif args.command == "devices":
+            print(json.dumps(list_inputs(args.backend, args.include_monitors), ensure_ascii=False))
         elif args.command == "record":
             if args.interactive:
                 result = record_interactive(root, args.backend, args.device, args.language, args.model)
