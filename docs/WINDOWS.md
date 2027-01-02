@@ -498,6 +498,28 @@ runs `--help` and `--smoke-test` from the extracted directory. The workflow
 only uploads an Actions artifact. Desktop use requires an explicit `--run`.
 Transcription requires a Codex ChatGPT sign-in and network access.
 
+### Unsigned build for future signing review
+
+[Windows CI](../.github/workflows/windows-ci.yml) runs the [unsigned build](../scripts/windows_unsigned.py)
+on a GitHub-hosted Windows runner after native tests. The script uses the pinned
+Rust toolchain, locked offline dependencies, static MSVC CRT and the runner's
+Windows SDK resource compiler. It links a `VERSIONINFO` resource into the
+release executable only. `ProductName` is `VoicePort`; `ProductVersion` and
+`FileVersion` come from the workspace version. It checks these fields, the
+numeric product version and original filename using Windows `VersionInfo`.
+
+Two fresh Cargo target directories must produce byte-identical executables
+on that runner. This does not establish reproducibility across SDK or runner
+images. CI checks `NotSigned`, x64 imports, help and offline smoke output.
+Only a push to `main` retains the single unsigned EXE as an Actions artifact
+named `windows-unsigned-<commit>-<attempt>`. No signing request is made.
+
+This is a new build from the CI checkout, not the original preview. The
+published ZIP, its source pin and the local certificate signing entry point
+below are unchanged. A future hosted signing integration needs its own
+approved artifact policy, a manual release approval and post-signing checks
+before packaging. The unsigned artifact is not a release.
+
 ### Signing a separate Windows candidate
 
 The [signing entry point](../scripts/windows_sign.py) accepts the reviewed
