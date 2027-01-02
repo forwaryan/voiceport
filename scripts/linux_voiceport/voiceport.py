@@ -13,6 +13,8 @@ import select
 import shutil
 import signal
 import socket
+import stat
+from collections import OrderedDict
 import subprocess
 import sys
 import tarfile
@@ -70,11 +72,40 @@ class RecordingCancelled(VoiceError):
     pass
 
 
+# Cache only successful in-process checks, never trust a persisted cache.
+# Device/inode/size/mtime/ctime identity changes force a complete rehash.
+_VERIFIED = OrderedDict()
+_VERIFIED_LOCK = threading.Lock()
+
+
+def file_identity(info):
+    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
 def checked(path, expected):
-    if not path.is_file():
+    try:
+        if not path.is_file():
+            return False
+        with path.open("rb") as file:
+            before = os.fstat(file.fileno())
+            if not stat.S_ISREG(before.st_mode):
+                return False
+            key = (file_identity(before), expected)
+            with _VERIFIED_LOCK:
+                cached = key in _VERIFIED
+            if not cached and not hmac.compare_digest(hashlib.file_digest(file, "sha256").hexdigest(), expected):
+                return False
+            # Do not accept a replaced or modified path during verification.
+            if key[0] != file_identity(os.fstat(file.fileno())) or key[0] != file_identity(path.stat()):
+                return False
+            with _VERIFIED_LOCK:
+                _VERIFIED[key] = None
+                _VERIFIED.move_to_end(key)
+                while len(_VERIFIED) > 32:
+                    _VERIFIED.popitem(last=False)
+            return True
+    except OSError:
         return False
-    with path.open("rb") as file:
-        return hmac.compare_digest(hashlib.file_digest(file, "sha256").hexdigest(), expected)
 
 
 def download(url, target, sha):
@@ -223,7 +254,6 @@ def transcribe(root, raw, language, selected="sensevoice"):
         if max(map(abs, samples)) < 16:
             raise VoiceError("No audible signal detected.")
         import wave
-        wav = Path(temp) / "decoded.wav"
         engine = root / ENGINE
         model_id, directory, _, _ = MODELS[selected]
         model = root / directory
@@ -238,30 +268,42 @@ def transcribe(root, raw, language, selected="sensevoice"):
         else:
             cmd += [f"--sense-voice-model={model / 'model.int8.onnx'}",
                     f"--sense-voice-language={language}", "--sense-voice-use-itn=true"]
-        cmd.append(str(wav))
         env = os.environ.copy()
         env.pop("LD_PRELOAD", None)
         env["LD_LIBRARY_PATH"] = str(engine / "lib")
         texts, languages = [], set()
         deadline = time.monotonic() + MAX_RECOGNITION_SECONDS
         try:
+            waves = []
             for start, end in audio_segments(samples):
                 # A wholly silent chunk has no speech to recognize. Never skip an
                 # audible chunk on error, or return only the already decoded prefix.
                 if max(map(abs, samples[start:end])) < 16:
                     continue
+                wav = Path(temp) / f"segment-{len(waves):03d}.wav"
                 with wave.open(str(wav), "wb") as output:
                     output.setparams((1, 2, RATE, 0, "NONE", ""))
                     output.writeframes(pcm[start * 2:end * 2])
+                waves.append(str(wav))
+            if waves:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     raise subprocess.TimeoutExpired(cmd, MAX_RECOGNITION_SECONDS)
-                result = subprocess.run(cmd, env=env, capture_output=True, timeout=remaining, check=True)
-                output = parse_result(result.stdout)
-                texts.append(output["text"].strip())
-                lang = str(output.get("lang", "")).removeprefix("<|").removesuffix("|>")
-                if lang:
-                    languages.add(lang)
+                # Pinned sherpa-onnx-offline supports multiple WAV inputs in one
+                # invocation, emitting ordered JSON lines. Load the model once.
+                result = subprocess.run(cmd + waves, env=env, capture_output=True, timeout=remaining, check=True)
+                lines = [line for line in result.stdout.splitlines() if line.strip()]
+                if len(lines) != len(waves):
+                    raise ValueError("incomplete or ambiguous segment output")
+                for line in lines:
+                    output = parse_result(line)
+                    texts.append(output["text"].strip())
+                    lang = str(output.get("lang", "")).removeprefix("<|").removesuffix("|>")
+                    if lang:
+                        languages.add(lang)
+                # Detect changes to pinned assets during recognition; cache hits
+                # still verify current file identity without a second full read.
+                validate(root, selected)
         except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
             raise VoiceError("Local recognition failed or returned no text; no partial transcript returned.") from None
         if not texts:

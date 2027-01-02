@@ -104,7 +104,7 @@ raise SystemExit(voiceport.main())
                 deadline = time.monotonic() + 3
                 while not (root / 'ready').exists() and time.monotonic() < deadline:
                     time.sleep(0.01)
-                assert list(root.glob('voiceport-linux-*/decoded.wav'))
+                assert list(root.glob('voiceport-linux-*/segment-*.wav'))
                 if fail:
                     (root / 'fail').touch()
                 server.send_signal(signal.SIGINT)
@@ -132,28 +132,67 @@ def segment_checks():
     assert all(0 < end - start <= 30 * rate for start, end in segments)
     assert all(a[1] == b[0] for a, b in zip(segments, segments[1:]))
     pcm = samples.tobytes()
-    for fail in (False, True):
+    for failure in (None, "timeout", "process", "partial", "malformed", "extra"):
         seen = []
+        calls = []
         def run(cmd, **kwargs):
             if cmd[0] == "ffmpeg":
                 return SimpleNamespace(stdout=pcm)
-            with wave.open(cmd[-1], "rb") as audio:
-                seen.append(audio.readframes(audio.getnframes()))
-            if fail and len(seen) == 2:
-                raise subprocess.TimeoutExpired(cmd, 1)
-            return SimpleNamespace(stdout=json.dumps({"text": f"segment {len(seen)}", "lang": "en"}).encode())
+            calls.append(cmd)
+            for name in cmd:
+                if name.endswith(".wav"):
+                    with wave.open(name, "rb") as audio:
+                        seen.append(audio.readframes(audio.getnframes()))
+            lines = [json.dumps({"text": f"segment {n+1}", "lang": "en"}).encode()
+                     for n in range(len(seen))]
+            if failure == "timeout":
+                raise subprocess.TimeoutExpired(cmd, 1, output=lines[0])
+            if failure == "process":
+                raise subprocess.CalledProcessError(1, cmd, output=lines[0])
+            if failure == "partial":
+                lines.pop()
+            if failure == "malformed":
+                lines[-1] = b'{"text":""}'
+            if failure == "extra":
+                lines.append(lines[-1])
+            return SimpleNamespace(stdout=b"\n".join(lines))
         with tempfile.TemporaryDirectory() as temp, patch.object(voiceport, "validate"), patch.object(subprocess, "run", side_effect=run):
             try:
                 result = voiceport.transcribe(Path(temp), b"OggS", "en", "whisper")
             except voiceport.VoiceError as error:
-                assert fail and "no partial transcript" in str(error), error
+                assert failure and "no partial transcript" in str(error), error
             else:
-                assert not fail, "Late segment failure returned a partial transcript"
+                assert failure is None, "Late segment failure returned a partial transcript"
                 assert result["text"] == " ".join(f"segment {n+1}" for n in range(len(segments)))
-                assert b"".join(seen) == pcm
                 assert result["duration_s"] == 61 and result["lang"] == "en"
-            assert len(seen) == (2 if fail else len(segments))
-    print("Offline quiet split, full PCM coverage, and late failure rejection passed", flush=True)
+            assert len(calls) == 1, "Reloaded model for each segment"
+            assert len(seen) == len(segments) and b"".join(seen) == pcm
+    print("Offline quiet split, one model load, full PCM coverage, and late failure rejection passed", flush=True)
+
+
+def verification_cache_checks():
+    import hashlib
+    with tempfile.TemporaryDirectory() as temp:
+        path = Path(temp) / "asset"
+        path.write_bytes(b"model-original")
+        expected = hashlib.sha256(b"model-original").hexdigest()
+        with patch.object(voiceport.hashlib, "file_digest", wraps=voiceport.hashlib.file_digest) as digest:
+            assert voiceport.checked(path, expected)
+            assert voiceport.checked(path, expected)
+            assert digest.call_count == 1, digest.call_count
+            before = path.stat()
+            path.write_bytes(b"model-modified")
+            os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+            assert not voiceport.checked(path, expected)
+            assert digest.call_count == 2
+            replacement = Path(temp) / "replacement"
+            replacement.write_bytes(b"model-original")
+            replacement.replace(path)
+            assert voiceport.checked(path, expected)
+            assert digest.call_count == 3
+            path.unlink()
+            assert not voiceport.checked(path, expected)
+    print("Verification cache invalidates same-size mutation, restored mtime, replacement and removal", flush=True)
 
 
 def device_checks():
@@ -197,6 +236,7 @@ def device_checks():
 
 
 def offline_checks():
+    verification_cache_checks()
     device_checks()
     segment_checks()
     assert parse_result(b'{"text":"valid","tokens":["\xe5\x96"]}')["text"] == "valid"
