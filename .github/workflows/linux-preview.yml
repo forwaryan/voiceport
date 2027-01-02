@@ -1,0 +1,45 @@
+name: Linux preview
+
+on:
+  pull_request:
+    paths:
+      - scripts/linux_voiceport/**
+      - docs/LINUX.md
+      - .github/workflows/linux-preview.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: linux-preview-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  preview:
+    name: Linux x64 local dictation
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Record the checkout commit, parents and tree
+        run: git show --no-patch --format='checkout=%H%nparents=%P%ntree=%T' HEAD
+      - name: Check local service and shutdown
+        run: python3 scripts/linux_voiceport/test_preview.py --offline
+      - name: Install test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ffmpeg
+          python3 -m venv "$RUNNER_TEMP/preview"
+          source "$RUNNER_TEMP/preview/bin/activate"
+          python -m pip install --only-binary=:all: playwright==1.61.0 greenlet==3.5.4 pyee==13.0.1 typing-extensions==4.16.0
+          python -m playwright install --with-deps chromium
+      - name: Verify pinned engine and both models
+        run: python3 scripts/linux_voiceport/voiceport.py setup --model all
+      - name: Run synthetic speech through CLI and Chromium
+        run: |
+          source "$RUNNER_TEMP/preview/bin/activate"
+          chromium=$(python -c 'from playwright.sync_api import sync_playwright; p = sync_playwright().start(); print(p.chromium.executable_path); p.stop()')
+          python scripts/linux_voiceport/test_preview.py --assets "$HOME/.cache/voiceport-linux" --chromium "$chromium"

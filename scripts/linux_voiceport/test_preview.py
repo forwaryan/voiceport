@@ -1,0 +1,282 @@
+"""Real local-engine smoke. Requires setup, FFmpeg with flite, Chromium and Playwright."""
+import argparse
+import os
+import json
+import re
+import signal
+import socket
+import time
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import urllib.request
+import urllib.error
+import wave
+
+from unittest.mock import patch
+
+import voiceport
+from voiceport import parse_result
+
+HERE = Path(__file__).resolve().parent
+REFERENCE = "please save the testing record and check the version"
+
+def interrupt_check(fail):
+    # Exercise the CLI's real signal and server lifecycle with a gated engine.
+    child = r'''
+import signal, sys, tempfile, time, voiceport
+from pathlib import Path
+from types import SimpleNamespace
+root = Path(sys.argv[1])
+tempfile.tempdir = str(root)
+voiceport.validate_engine = lambda root: None
+voiceport.model_ready = lambda root, name: name == 'whisper' and not (root / 'invalid').exists()
+def run(cmd, **kwargs):
+    if cmd[0] == 'ffmpeg':
+        return SimpleNamespace(stdout=b'\x20\x00' * 16000)
+    (root / 'ready').touch()
+    deadline = time.monotonic() + 3
+    while not (root / 'interrupted').exists() and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert (root / 'interrupted').exists()
+    (root / 'waiting').touch()
+    while not (root / 'release').exists() and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert (root / 'release').exists()
+    (root / 'finished').touch()
+    if (root / 'fail').exists():
+        raise voiceport.subprocess.TimeoutExpired(cmd, 120)
+    return SimpleNamespace(stdout=b'{"text":"test"}')
+voiceport.subprocess.run = run
+def interrupt(signum, frame):
+    (root / 'interrupted').touch()
+    raise KeyboardInterrupt
+signal.signal(signal.SIGINT, interrupt)
+sys.argv = ['voiceport', '--assets', str(root), 'serve', '--port', '0']
+raise SystemExit(voiceport.main())
+'''
+    with tempfile.TemporaryDirectory() as temp, subprocess.Popen(
+            [sys.executable, '-B', '-c', child, temp], cwd=HERE, stdout=subprocess.PIPE, text=True) as server:
+        root = Path(temp)
+        try:
+            url = server.stdout.readline().strip().split()[-1]
+            with urllib.request.urlopen(url, timeout=3) as response:
+                html = response.read().decode()
+            assert 'value="sensevoice" disabled' in html and 'value="whisper" selected' in html
+            token = re.search(r'name="voiceport-token" content="([0-9a-f]+)"', html)[1]
+            origin = url.rstrip('/')
+            headers = {'Origin': origin, 'X-VoicePort-Token': token}
+            (root / 'invalid').touch()
+            for model, sent, code in [('whisper', {'Origin': origin}, 403), ('sensevoice', headers, 422),
+                                      ('whisper', headers, 422)]:
+                request = urllib.request.Request(url + f'transcribe/{model}/en', data=b'OggS', headers=sent)
+                try:
+                    urllib.request.urlopen(request, timeout=3)
+                except urllib.error.HTTPError as error:
+                    assert error.code == code
+                else:
+                    raise AssertionError('Unexpected upload accepted')
+            assert not (root / 'ready').exists()
+            (root / 'invalid').unlink()
+            address = ('127.0.0.1', int(origin.split(':')[-1]))
+            with socket.create_connection(address, timeout=3) as idle, socket.create_connection(address, timeout=3) as upload:
+                upload.sendall((f'POST /transcribe/whisper/en HTTP/1.1\r\nHost: 127.0.0.1:{address[1]}\r\n'
+                                f'Origin: {origin}\r\nX-VoicePort-Token: {token}\r\nContent-Length: 4\r\n\r\nOggS').encode())
+                deadline = time.monotonic() + 3
+                while not (root / 'ready').exists() and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                assert list(root.glob('voiceport-linux-*/decoded.wav'))
+                if fail:
+                    (root / 'fail').touch()
+                server.send_signal(signal.SIGINT)
+                while not (root / 'waiting').exists() and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                assert (root / 'waiting').exists()
+                server.send_signal(signal.SIGINT)
+                time.sleep(0.1)
+                assert server.poll() is None, 'Repeated Ctrl+C interrupted cleanup'
+                (root / 'release').touch()
+                assert server.wait(timeout=4) == 130
+                assert (root / 'finished').exists(), 'Exited before recognition finished'
+                assert not list(root.glob('voiceport-linux-*')), 'Audio left after Ctrl+C'
+        finally:
+            if server.poll() is None:
+                server.kill()
+
+
+def offline_checks():
+    assert parse_result(b'{"text":"valid","tokens":["\xe5\x96"]}')["text"] == "valid"
+    for raw in (b'{"text":"invalid\xe5\x96"}', br'{"text":"\ud800"}', b'{"text":"  "}'):
+        try:
+            parse_result(raw)
+        except ValueError:
+            continue
+        raise AssertionError("Malformed final text accepted")
+    with tempfile.TemporaryDirectory() as temp, patch.object(voiceport, "validate_engine"), \
+            patch.object(subprocess, "run") as run:
+        try:
+            voiceport.transcribe(Path(temp), b"OggS", "zh")
+        except voiceport.VoiceError as error:
+            assert "setup --model sensevoice" in str(error)
+        else:
+            raise AssertionError("Missing model accepted")
+        run.assert_not_called()
+    interrupt_check(fail=False)
+    interrupt_check(fail=True)
+    print("Offline checks passed", flush=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--offline", action="store_true", help="Run only standard-library checks")
+    parser.add_argument("--assets", type=Path)
+    parser.add_argument("--chromium", default="/usr/bin/chromium")
+    parser.add_argument("--chinese-wav", type=Path, help="Optional Chinese fixture for real-language smoke")
+    args = parser.parse_args()
+    offline_checks()
+    if args.offline:
+        return
+    if not args.assets:
+        parser.error("--assets is required for the real-engine smoke test")
+    from playwright.sync_api import sync_playwright, expect
+    with tempfile.TemporaryDirectory() as temp:
+        root = Path(temp)
+        spoken = root / "spoken.wav"
+        silence = root / "silence.wav"
+        long = root / "long.wav"
+        subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i",
+            "flite=text='Please save the testing record and check the version':voice=slt",
+            "-ar", "16000", "-ac", "1", str(spoken)], check=True)
+        for path, seconds in [(silence, 2), (long, 31)]:
+            with wave.open(str(path), "wb") as wav:
+                wav.setparams((1, 2, 16000, 0, "NONE", ""))
+                wav.writeframes(b"\0\0" * 16000 * seconds)
+        base = [sys.executable, str(HERE / "voiceport.py"), "--assets", str(args.assets.resolve())]
+        cli = subprocess.run(base + ["transcribe", str(spoken), "--language", "en", "--model", "whisper"],
+                             capture_output=True, text=True, check=True)
+        assert REFERENCE in json.loads(cli.stdout)["text"].lower(), cli.stdout
+        for path, message in [(silence, "No audible"), (long, "exceeds 30 seconds")]:
+            cli = subprocess.run(base + ["transcribe", str(path), "--model", "whisper"], capture_output=True, text=True)
+            assert cli.returncode != 0 and not cli.stdout and message in cli.stderr, cli
+        print("CLI real ASR + silence and overlength rejected", flush=True)
+        if args.chinese_wav:
+            zh = subprocess.run(base + ["transcribe", str(args.chinese_wav.resolve()), "--language", "zh", "--model", "sensevoice"],
+                                capture_output=True, text=True, check=True)
+            data = json.loads(zh.stdout)
+            assert "测试记录" in data["text"] and data["lang"] == "zh" and data["model"] == "orca:sensevoice", zh.stdout
+            print("Chinese real ASR (wiring, not accuracy):", data["text"], flush=True)
+        server = subprocess.Popen(base + ["serve", "--port", "0"], stdout=subprocess.PIPE,
+                                  text=True, env={**os.environ, "TMPDIR": temp})
+        try:
+            url = server.stdout.readline().strip().split()[-1]
+            assert url.startswith("http://127.0.0.1:"), url
+            def denied(origin, token):
+                req = urllib.request.Request(url + "transcribe/whisper/en", data=spoken.read_bytes(),
+                    headers={"Origin": origin, "X-VoicePort-Token": token})
+                try:
+                    urllib.request.urlopen(req, timeout=5)
+                except urllib.error.HTTPError as e:
+                    assert e.code == 403, e.code
+                else:
+                    raise AssertionError("Unauthorized upload accepted")
+            denied(url.rstrip("/"), "bad")
+            mic_input = spoken
+            if args.chinese_wav:
+                mic_input = root / "chinese16.wav"
+                subprocess.run(["ffmpeg", "-v", "error", "-i", str(args.chinese_wav.resolve()),
+                                "-ar", "16000", "-ac", "1", str(mic_input)], check=True)
+            with sync_playwright() as pw:
+                browser = pw.chromium.launch(executable_path=args.chromium, headless=True, args=[
+                    "--use-fake-ui-for-media-stream", "--use-fake-device-for-media-stream",
+                    f"--use-file-for-fake-audio-capture={mic_input}"])
+                context = browser.new_context(permissions=["microphone", "clipboard-read", "clipboard-write"], viewport={"width":1000,"height":820})
+                page = context.new_page()
+                page.goto(url)
+                token = page.locator('meta[name="voiceport-token"]').get_attribute("content")
+                denied("https://unrelated.example", token)
+                expected = "sensevoice" if voiceport.model_ready(args.assets, "sensevoice") else "whisper"
+                assert page.locator("#model").input_value() == expected
+                if expected == "sensevoice":
+                    page.locator("#language").select_option("en")
+                    page.locator("#file").set_input_files(str(spoken))
+                    page.locator("#transcribe").click()
+                    expect(page.locator("#status")).to_have_text(re.compile(r"^完成.*orca:sensevoice"), timeout=45000)
+                    assert page.locator("#result").input_value().strip()
+                    print("Browser default SenseVoice file ASR passed", flush=True)
+                page.locator("#model").select_option("whisper")
+                page.locator("#language").select_option("en")
+                page.locator("#file").set_input_files(str(spoken))
+                page.locator("#transcribe").click()
+                expect(page.locator("#status")).to_have_text(re.compile(r"^完成"), timeout=45000)
+                file_text = page.locator("#result").input_value()
+                assert REFERENCE in file_text.lower(), file_text
+                page.locator("#copy").click()
+                expect(page.locator("#status")).to_have_text("已复制全文")
+                assert page.evaluate("navigator.clipboard.readText()") == file_text
+                page.locator("#clear").click()
+                assert page.locator("#result").input_value() == ""
+                print("Browser real file ASR, clipboard and clear passed", flush=True)
+                if args.chinese_wav:
+                    page.locator("#model").select_option("sensevoice")
+                    page.locator("#language").select_option("zh")
+                    page.locator("#file").set_input_files(str(args.chinese_wav.resolve()))
+                    page.locator("#transcribe").click()
+                    expect(page.locator("#status")).to_have_text(re.compile(r"^完成.*orca:sensevoice"), timeout=45000)
+                    assert "测试记录" in page.locator("#result").input_value()
+                    print("Browser SenseVoice file ASR and model identity passed", flush=True)
+                page.locator("#record").click()
+                expect(page.locator("#status")).to_have_text("正在录音…", timeout=10000)
+                page.wait_for_timeout(6500 if args.chinese_wav else 4000)
+                page.locator("#stop").click()
+                expect(page.locator("#status")).to_have_text(re.compile(r"^完成"), timeout=45000)
+                mic_text = page.locator("#result").input_value()
+                if args.chinese_wav:
+                    assert "测试记录" in mic_text and "orca:sensevoice" in page.locator("#status").text_content(), mic_text
+                else:
+                    assert REFERENCE in mic_text.lower(), mic_text
+                page.locator("#copy").click()
+                expect(page.locator("#status")).to_have_text("已复制全文")
+                assert page.evaluate("navigator.clipboard.readText()") == mic_text
+                print("Browser fake microphone → stop → real ASR:", mic_text, flush=True)
+                page.locator("#file").set_input_files(str(silence))
+                page.locator("#transcribe").click()
+                expect(page.locator("#status")).to_have_text(re.compile(r"^未转写成功"), timeout=30000)
+                assert not page.locator("#result").input_value()
+                assert page.locator("#copy").is_disabled()
+                print("Browser failed transcription clears stale result; missing token and foreign origin blocked", flush=True)
+                page.locator("#record").click()
+                expect(page.locator("#status")).to_have_text("正在录音…", timeout=10000)
+                assert not page.locator("#result").input_value()
+                page.wait_for_timeout(6500 if args.chinese_wav else 4000)
+                model = page.locator("#model").input_value()
+                language = page.locator("#language").input_value()
+                endpoint = url + f"transcribe/{model}/{language}"
+                with page.expect_response(endpoint, timeout=45000) as pending:
+                    page.evaluate('''() => {
+                        Object.defineProperty(document, "hidden", {value: true});
+                        document.dispatchEvent(new Event("visibilitychange"));
+                    }''')
+                    expect(page.locator("#stop")).to_be_disabled(timeout=2000)
+                    assert page.evaluate("stream === null")
+                response = pending.value
+                assert response.request.method == "POST" and response.ok
+                data = response.json()
+                assert data["model"] == voiceport.MODELS[model][0] and data["text"].strip()
+                expect(page.locator("#status")).to_have_text(re.compile(r"^完成"))
+                expect(page.locator("#result")).to_have_value(data["text"])
+                print("Page hidden during capture stops microphone and returns fresh ASR text", flush=True)
+                browser.close()
+        finally:
+            if server.poll() is None:
+                server.send_signal(signal.SIGINT)
+            try:
+                assert server.wait(timeout=150) == 130
+            except subprocess.TimeoutExpired:
+                server.kill()
+                server.wait()
+                raise
+            assert not list(root.glob("voiceport-linux-*")), "Audio left after shutdown"
+
+if __name__ == "__main__":
+    main()

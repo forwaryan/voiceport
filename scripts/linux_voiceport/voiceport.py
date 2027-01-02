@@ -1,0 +1,363 @@
+#!/usr/bin/env python3
+"""Linux x86_64 local-only VoicePort preview: pinned Whisper Tiny / SenseVoice + browser recording."""
+import argparse
+import array
+import hashlib
+import hmac
+import json
+import os
+from pathlib import Path
+import platform
+import secrets
+import shutil
+import socket
+import subprocess
+import sys
+import tarfile
+import tempfile
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+ENGINE = "sherpa-onnx-v2.0.1-linux-x64-shared"
+ARCHIVE_URL = f"https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.1/{ENGINE}.tar.bz2"
+ARCHIVE_SHA = "2e823376987c3b6960d50726b6560155e2ad92da0b8b3886325773225ec6bdec"
+ENGINE_FILES = {
+    "bin/sherpa-onnx-offline": "1dc6b2842f521538a2d73d0bb1002f7c6b1acd1bc0fbf10fbb6a823c8c1a1c60",
+    "lib/libonnxruntime.so": "4b3607aebd1784b26b6f9b20e4bd974c7ab8287043e4d095cb7d2cb40b5e566e",
+}
+MODEL_ID = "orca:whisper-tiny"
+MODEL_URL = "https://huggingface.co/csukuangfj/sherpa-onnx-whisper-tiny/resolve/65176e2deb88badc814a94058666cadccc29b61c/"
+MODEL = {
+    "tiny-encoder.int8.onnx": "d24fb083ae3b1041fc24e97971d60e280c9342201fbb67b0ab428a8b4a51a434",
+    "tiny-decoder.int8.onnx": "d2fece8dd42771f1df975c6c0445770d0c292bf7547c2cae04a6c0cc57540925",
+    "tiny-tokens.txt": "b34b360dbb493e781e479794586d661700670d65564001f23024971d1f2fa126",
+}
+SENSEVOICE_ID = "orca:sensevoice"
+SENSEVOICE_URL = "https://huggingface.co/csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17/resolve/2365baeacb507f821a0c8120fcee3d484dba7a07/"
+SENSEVOICE = {
+    "model.int8.onnx": "c71f0ce00bec95b07744e116345e33d8cbbe08cef896382cf907bf4b51a2cd51",
+    "tokens.txt": "f449eb28dc567533d7fa59be34e2abca8784f771850c78a47fb731a31429a1dc",
+}
+MODELS = {
+    "whisper": (MODEL_ID, "model", MODEL_URL, MODEL),
+    "sensevoice": (SENSEVOICE_ID, "sensevoice", SENSEVOICE_URL, SENSEVOICE),
+}
+MAX_BYTES = 16 * 1024 * 1024
+RATE = 16000
+MAX_SECONDS = 30
+LANGUAGES = {"auto", "zh", "en"}
+HERE = Path(__file__).resolve().parent
+
+
+class VoiceError(Exception):
+    pass
+
+
+def checked(path, expected):
+    if not path.is_file():
+        return False
+    with path.open("rb") as file:
+        return hmac.compare_digest(hashlib.file_digest(file, "sha256").hexdigest(), expected)
+
+
+def download(url, target, sha):
+    if checked(target, sha):
+        return
+    target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    with tempfile.TemporaryDirectory(dir=target.parent) as temp:
+        part = Path(temp) / "download"
+        subprocess.run(["curl", "--fail", "--location", "--proto", "=https",
+                        "--retry", "2", "--max-time", "300", "-o", str(part), url],
+                       check=True)
+        if not checked(part, sha):
+            raise VoiceError(f"Checksum mismatch: {target.name}")
+        part.replace(target)
+
+
+def setup(root, selected="sensevoice"):
+    if platform.system() != "Linux" or platform.machine() != "x86_64":
+        raise VoiceError("This preview supports Linux x86_64 only.")
+    root.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if not all(checked(root / ENGINE / f, sha) for f, sha in ENGINE_FILES.items()):
+        with tempfile.TemporaryDirectory(dir=root) as temp:
+            archive = Path(temp) / "engine.tar.bz2"
+            download(ARCHIVE_URL, archive, ARCHIVE_SHA)
+            with tarfile.open(archive, "r:bz2") as tar:
+                for name, sha in ENGINE_FILES.items():
+                    member = tar.getmember(f"{ENGINE}/{name}")
+                    if not member.isfile():
+                        raise VoiceError("Unexpected engine archive member")
+                    stream = tar.extractfile(member)
+                    partial = Path(temp) / Path(name).name
+                    with stream, partial.open("wb") as out:
+                        shutil.copyfileobj(stream, out)
+                    if not checked(partial, sha):
+                        raise VoiceError("Engine member checksum mismatch")
+                    destination = root / ENGINE / name
+                    destination.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+                    partial.chmod(0o700 if name.startswith("bin/") else 0o600)
+                    partial.replace(destination)
+    choices = MODELS if selected == "all" else [selected]
+    for choice in choices:
+        _, directory, url, assets = MODELS[choice]
+        for name, sha in assets.items():
+            download(url + name, root / directory / name, sha)
+        validate(root, choice)
+
+
+def validate_engine(root):
+    if platform.system() != "Linux" or platform.machine() != "x86_64":
+        raise VoiceError("This preview supports Linux x86_64 only.")
+    for name, sha in ENGINE_FILES.items():
+        if not checked(root / ENGINE / name, sha):
+            raise VoiceError("Engine missing or invalid; run setup first.")
+    if not shutil.which("ffmpeg"):
+        raise VoiceError("Install FFmpeg before using the preview.")
+
+
+def model_ready(root, selected):
+    _, directory, _, assets = MODELS[selected]
+    return all(checked(root / directory / name, sha) for name, sha in assets.items())
+
+
+def validate(root, selected="sensevoice"):
+    validate_engine(root)
+    if not model_ready(root, selected):
+        raise VoiceError(f"Model missing or invalid; run setup --model {selected} first.")
+
+
+def detect(raw):
+    if raw[:4] == b"RIFF" and raw[8:12] == b"WAVE":
+        return "wav"
+    if raw[:4] == b"\x1a\x45\xdf\xa3":
+        return "matroska"
+    if raw[:4] == b"OggS":
+        return "ogg"
+    if raw[4:8] == b"ftyp":
+        return "mov"
+    if raw[:3] == b"ID3" or (len(raw) >= 2 and raw[0] == 0xff and raw[1] & 0xe0 == 0xe0):
+        return "mp3"
+    raise VoiceError("Unsupported audio: choose WAV, WebM, Ogg, M4A or MP3.")
+
+
+def parse_result(raw):
+    # sherpa-onnx may emit split UTF-8 byte fragments in diagnostic tokens.
+    # Accept the final text only if it is intact.
+    output = json.loads(raw.decode("utf-8", errors="replace"))
+    text = output["text"]
+    if not isinstance(text, str) or not text.strip() or "\ufffd" in text:
+        raise ValueError("empty or malformed final text")
+    text.encode("utf-8")  # Reject unpaired surrogates in JSON escape sequences.
+    return output
+
+
+def transcribe(root, raw, language, selected="sensevoice"):
+    if language not in LANGUAGES:
+        raise VoiceError("Unsupported language.")
+    if not raw or len(raw) > MAX_BYTES:
+        raise VoiceError("Audio is empty or larger than 16 MiB.")
+    kind = detect(raw)
+    validate(root, selected)
+    started = time.monotonic()
+    with tempfile.TemporaryDirectory(prefix="voiceport-linux-") as temp:
+        source = Path(temp) / "input"
+        source.write_bytes(raw)
+        # Decode only recognized audio containers, disallow network protocols,
+        # cap decoded output and reject anything longer rather than truncating.
+        try:
+            proc = subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-xerror",
+                "-protocol_whitelist", "file,pipe", "-f", kind, "-i", str(source),
+                "-map", "0:a:0", "-vn", "-sn", "-dn", "-ac", "1", "-ar", str(RATE),
+                "-t", str(MAX_SECONDS + 0.1), "-f", "s16le", "pipe:1"],
+                capture_output=True, timeout=20, check=True)
+        except (subprocess.SubprocessError, OSError):
+            raise VoiceError("Could not decode audio.") from None
+        pcm = proc.stdout
+        frames = len(pcm) // 2
+        if frames < RATE // 10:
+            raise VoiceError("Audio is too short or empty.")
+        if frames > MAX_SECONDS * RATE:
+            raise VoiceError("Audio exceeds 30 seconds; no partial transcript returned.")
+        samples = array.array("h")
+        samples.frombytes(pcm)
+        if sys.byteorder != "little":
+            samples.byteswap()
+        if max(map(abs, samples)) < 16:
+            raise VoiceError("No audible signal detected.")
+        import wave
+        wav = Path(temp) / "decoded.wav"
+        with wave.open(str(wav), "wb") as output:
+            output.setparams((1, 2, RATE, 0, "NONE", ""))
+            output.writeframes(pcm)
+        engine = root / ENGINE
+        model_id, directory, _, _ = MODELS[selected]
+        model = root / directory
+        cmd = [str(engine / "bin/sherpa-onnx-offline"), f"--tokens={model / ('tiny-tokens.txt' if selected == 'whisper' else 'tokens.txt')}",
+               "--num-threads=2", "--provider=cpu"]
+        if selected == "whisper":
+            cmd += [f"--whisper-encoder={model / 'tiny-encoder.int8.onnx'}",
+                    f"--whisper-decoder={model / 'tiny-decoder.int8.onnx'}",
+                    "--whisper-task=transcribe", f"--whisper-language={'' if language == 'auto' else language}"]
+        else:
+            cmd += [f"--sense-voice-model={model / 'model.int8.onnx'}",
+                    f"--sense-voice-language={language}", "--sense-voice-use-itn=true"]
+        cmd.append(str(wav))
+        env = os.environ.copy()
+        env.pop("LD_PRELOAD", None)
+        env["LD_LIBRARY_PATH"] = str(engine / "lib")
+        try:
+            result = subprocess.run(cmd, env=env, capture_output=True, timeout=120, check=True)
+            output = parse_result(result.stdout)
+            text = output["text"]
+        except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
+            raise VoiceError("Local recognition failed or returned no text.") from None
+        return {"text": text.strip(), "model": model_id, "lang": str(output.get("lang", "")).removeprefix("<|").removesuffix("|>"),
+                "duration_s": round(frames / RATE, 3), "elapsed_s": round(time.monotonic() - started, 3),
+                "destination": "on_device", "delivery": "none"}
+
+
+def serve(root, port):
+    validate_engine(root)
+    available = {name for name in MODELS if model_ready(root, name)}
+    if not available:
+        raise VoiceError("No verified model; run setup first.")
+    default = "sensevoice" if "sensevoice" in available else "whisper"
+    token = secrets.token_hex(32)
+    lock = threading.Lock()
+    stopping = threading.Event()
+    idle = threading.Event()
+    idle.set()
+
+    class Handler(BaseHTTPRequestHandler):
+        def setup(self):
+            self.request.settimeout(20)
+            super().setup()
+
+        def log_message(self, *_):
+            pass  # Never record audio, filenames or transcripts.
+
+        def send_payload(self, status, data, content_type):
+            self.send_response(status)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Referrer-Policy", "no-referrer")
+            self.send_header("X-Frame-Options", "DENY")
+            self.send_header("Content-Security-Policy",
+                "default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; "
+                "connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
+            self.end_headers()
+            self.wfile.write(data)
+
+        def reply(self, status, data):
+            self.send_payload(status, json.dumps(data, ensure_ascii=False).encode(), "application/json; charset=utf-8")
+
+        def allowed_host(self):
+            return self.headers.get("Host") == f"127.0.0.1:{self.server.server_port}"
+
+        def do_GET(self):
+            if not self.allowed_host():
+                self.reply(403, {"error": "Invalid host"}); return
+            if self.path == "/":
+                page = (HERE / "index.html").read_text(encoding="utf-8").replace("SESSION_TOKEN", token)
+                page = page.replace("WHISPER_STATE", ("selected" if default == "whisper" else "") if "whisper" in available else "disabled")
+                page = page.replace("SENSE_STATE", ("selected" if default == "sensevoice" else "") if "sensevoice" in available else "disabled")
+                self.send_payload(200, page.encode(), "text/html; charset=utf-8")
+            elif self.path == "/app.js":
+                self.send_payload(200, (HERE / "app.js").read_bytes(), "application/javascript; charset=utf-8")
+            else:
+                self.reply(404, {"error": "Not found"})
+
+        def do_POST(self):
+            origin = f"http://127.0.0.1:{self.server.server_port}"
+            supplied = self.headers.get("X-VoicePort-Token", "")
+            if (not self.allowed_host() or self.headers.get("Origin") != origin
+                    or not hmac.compare_digest(supplied, token)):
+                self.reply(403, {"error": "Invalid origin or token"}); return
+            parts = self.path.split("/")
+            if len(parts) != 4 or parts[1] != "transcribe" or parts[2] not in MODELS or parts[3] not in LANGUAGES:
+                self.reply(404, {"error": "Not found"}); return
+            selected, language = parts[2:]
+            if selected not in available:
+                self.reply(422, {"error": "Selected model unavailable; no fallback performed."}); return
+            try:
+                size = int(self.headers.get("Content-Length", "0"))
+            except ValueError:
+                size = 0
+            if not 0 < size <= MAX_BYTES or self.headers.get("Transfer-Encoding"):
+                self.reply(413, {"error": "Invalid audio size"}); return
+            if not lock.acquire(blocking=False):
+                self.reply(409, {"error": "A transcription is already running"}); return
+            try:
+                raw = self.rfile.read(size)
+                if len(raw) != size:
+                    raise VoiceError("Incomplete upload.")
+                # Only wait for work that may own audio files, never a stalled upload.
+                idle.clear()
+                try:
+                    if stopping.is_set():
+                        return
+                    result = transcribe(root, raw, language, selected)
+                finally:
+                    idle.set()
+                self.reply(200, result)
+            except VoiceError as error:
+                self.reply(422, {"error": str(error)})
+            except (OSError, socket.timeout):
+                self.close_connection = True
+            finally:
+                lock.release()
+
+    with ThreadingHTTPServer(("127.0.0.1", port), Handler) as server:
+        print(f"VoicePort Linux: http://127.0.0.1:{server.server_port}/", flush=True)
+        try:
+            server.serve_forever()
+        finally:
+            stopping.set()
+            # The decoder and recognizer have 20 s and 120 s timeouts. Let the
+            # active request leave TemporaryDirectory before the daemon exits.
+            while not idle.is_set():
+                try:
+                    idle.wait()
+                except KeyboardInterrupt:
+                    # A second Ctrl+C must not abandon the active directory.
+                    continue
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--assets", type=Path, default=Path.home() / ".cache" / "voiceport-linux")
+    commands = parser.add_subparsers(dest="command", required=True)
+    install = commands.add_parser("setup", help="Download and verify pinned public engine and model")
+    install.add_argument("--model", choices=[*MODELS, "all"], default="sensevoice",
+                         help="sensevoice: Alibaba/FunASR model license; see README")
+    web = commands.add_parser("serve", help="Launch local browser panel")
+    web.add_argument("--port", type=int, default=8765)
+    cli = commands.add_parser("transcribe", help="Recognize one local audio file")
+    cli.add_argument("audio", type=Path)
+    cli.add_argument("--language", choices=sorted(LANGUAGES), default="auto")
+    cli.add_argument("--model", choices=MODELS, default="sensevoice")
+    args = parser.parse_args()
+    root = args.assets.expanduser().resolve()
+    try:
+        if args.command == "setup":
+            setup(root, args.model)
+            print("Verified:", args.model)
+        elif args.command == "serve":
+            serve(root, args.port)
+        else:
+            with args.audio.open("rb") as source:
+                raw = source.read(MAX_BYTES + 1)
+            print(json.dumps(transcribe(root, raw, args.language, args.model), ensure_ascii=False))
+    except (VoiceError, OSError, subprocess.SubprocessError, tarfile.TarError) as error:
+        print(f"VoicePort: {error}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        return 130
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
