@@ -266,6 +266,7 @@ def main():
         long = root / "overlimit.wav"
         long_spoken = root / "long-spoken.wav"
         final_spoken = root / "final.wav"
+        long_mic = root / "long-mic.wav"
         subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i",
             "flite=text='Please save the testing record and check the version':voice=slt",
             "-ar", "16000", "-ac", "1", str(spoken)], check=True)
@@ -277,6 +278,15 @@ def main():
             output.writeframes(first.readframes(first.getnframes()))
             output.writeframes(b"\0\0" * 16000 * 28)
             output.writeframes(last.readframes(last.getnframes()))
+        # Include lead-in and a quiet tail, so browser startup and stop do
+        # not consume either spoken marker. The fake device is paced in
+        # real time; file upload alone would not test MediaRecorder.
+        with wave.open(str(long_spoken), "rb") as source, wave.open(str(long_mic), "wb") as output:
+            output.setparams((1, 2, 16000, 0, "NONE", ""))
+            output.writeframes(b"\0\0" * 16000)
+            output.writeframes(source.readframes(source.getnframes()))
+            output.writeframes(b"\0\0" * 16000 * 3)
+            long_mic_frames = output.getnframes()
         for path, seconds in [(silence, 2), (long, 181)]:
             with wave.open(str(path), "wb") as wav:
                 wav.setparams((1, 2, 16000, 0, "NONE", ""))
@@ -514,15 +524,47 @@ def main():
                 expect(page.locator("#status")).to_have_text("已复制全文")
                 assert page.evaluate("navigator.clipboard.readText()") == edited_restart
                 print("Browser cancel ends tracks, suppresses ASR, restarts with exactly one request and copies edited result", flush=True)
-                # Exercise the 29-second timer's deliberate stop branch with a controlled clock offset.
+                # Exercise minute formatting and timer's deliberate stop branch with a controlled clock offset.
                 page.locator("#record").click()
                 expect(page.locator("#status")).to_have_text("正在录音…", timeout=10000)
                 page.wait_for_timeout(6500 if args.chinese_wav else 4000)
-                page.evaluate("started = performance.now() - 29000")
+                page.evaluate("started = performance.now() - 65000")
+                expect(page.locator("#timer")).to_have_text("01:05", timeout=2000)
+                expect(page.locator("#stop")).to_be_enabled()
+                page.evaluate("started = performance.now() - 179000")
                 expect(page.locator("#status")).to_have_text(re.compile(r"^完成"), timeout=45000)
                 assert len(requests) == 2, requests
                 assert page.evaluate("stream === null")
                 print("Timer-driven stop sends exactly one fresh request", flush=True)
+                browser.close()
+                # Real elapsed capture, not a simulated timer or imported file.
+                browser = pw.chromium.launch(executable_path=args.chromium, headless=True, args=[
+                    "--use-fake-ui-for-media-stream", "--use-fake-device-for-media-stream",
+                    f"--use-file-for-fake-audio-capture={long_mic}"])
+                context = browser.new_context(permissions=["microphone", "clipboard-read", "clipboard-write"])
+                page = context.new_page()
+                page.goto(url)
+                page.locator("#model").select_option("whisper")
+                page.locator("#language").select_option("en")
+                long_requests = []
+                page.on("request", lambda req: long_requests.append(req.url) if "/transcribe/" in req.url else None)
+                page.locator("#record").click()
+                expect(page.locator("#status")).to_have_text("正在录音…", timeout=10000)
+                page.wait_for_timeout(int((long_mic_frames / voiceport.RATE - 1) * 1000))
+                expect(page.locator("#stop")).to_be_enabled()
+                assert not long_requests, long_requests
+                with page.expect_response(re.compile(r"/transcribe/"), timeout=120000) as pending:
+                    page.locator("#stop").click()
+                response = pending.value
+                assert response.ok, response.text()
+                result = response.json()
+                assert 30 < result["duration_s"] < 180, result
+                assert REFERENCE in result["text"].lower() and "final report" in result["text"].lower(), result
+                expect(page.locator("#result")).to_have_value(result["text"])
+                assert len(long_requests) == 1, long_requests
+                page.locator("#copy").click()
+                assert page.evaluate("navigator.clipboard.readText()") == result["text"]
+                print("Real elapsed browser microphone capture >30s preserves both markers and clipboard:", result["text"], flush=True)
                 browser.close()
         finally:
             if server.poll() is None:

@@ -1,5 +1,6 @@
 "use strict";
 const $ = id => document.getElementById(id);
+const RECORDING_LIMIT_SECONDS = 179; // one second of encoder shutdown margin under server cap
 const token = document.querySelector('meta[name="voiceport-token"]').content;
 let recorder, stream, chunks = [], timer, started, busy = false, capturing = false, stopReason = null;
 function status(value) { $("status").textContent = value; }
@@ -69,8 +70,9 @@ $("record").onclick = async () => {
     $("timer").textContent = "00:00"; status("正在录音…"); controls();
     timer = setInterval(() => {
       const t = Math.floor((performance.now() - started) / 1000);
-      $("timer").textContent = "00:" + String(t).padStart(2, "0");
-      if (t >= 29) endRecording(); // leave margin for browser encoder shutdown
+      const shown = Math.min(t, RECORDING_LIMIT_SECONDS);
+      $("timer").textContent = String(Math.floor(shown / 60)).padStart(2, "0") + ":" + String(shown % 60).padStart(2, "0");
+      if (t >= RECORDING_LIMIT_SECONDS) endRecording();
     }, 100);
   } catch (err) { stopTracks(); busy = capturing = false; status("无法开始录音：" + err.message); controls(); }
 };
