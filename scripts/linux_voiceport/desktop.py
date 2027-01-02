@@ -9,6 +9,9 @@ from pathlib import Path
 
 import voiceport
 
+MODEL_LABELS = {"sensevoice": "SenseVoice · 中文推荐", "whisper": "Whisper Tiny · 轻量", "turbo": "Whisper Turbo · 大模型"}
+LANGUAGE_LABELS = {"auto": "自动检测", "zh": "中文", "en": "英语"}
+BACKEND_LABELS = {"pulse": "PulseAudio / PipeWire", "alsa": "ALSA"}
 
 class DictationPanel:
     def __init__(self, window, assets, backend="pulse", device="default", language="auto", model="sensevoice"):
@@ -21,6 +24,8 @@ class DictationPanel:
         self.started = None
         self.level = None
         self.original = ""
+        self.last_outcome = "idle"
+        self.take_kind = "recording"
         self.source_checking = False
         window.title("VoicePort · Linux")
         window.geometry("940x650")
@@ -52,8 +57,16 @@ class DictationPanel:
         style.configure("Nav.TButton", anchor="w", padding=(12, 9))
         style.configure("NavActive.TButton", anchor="w", padding=(12, 9), background="#dceaff", foreground="#0759b5",
                         font=(family, 10, "bold"))
-        style.configure("TCombobox", padding=5)
+        style.configure("TCombobox", padding=5, fieldbackground="#ffffff", background="#e8eff7",
+                        bordercolor="#ccd8e6", lightcolor="#ccd8e6", darkcolor="#ccd8e6",
+                        arrowcolor="#52667b", foreground="#182334")
+        style.map("TCombobox", fieldbackground=[("disabled", "#f1f4f8"), ("readonly", "#ffffff")],
+                  foreground=[("disabled", "#9ba8b7"), ("readonly", "#182334")],
+                  selectbackground=[("readonly", "#e4eefb")], selectforeground=[("readonly", "#182334")])
         style.configure("TEntry", padding=5)
+        style.configure("Vertical.TScrollbar", troughcolor="#f1f5f9", background="#cbd8e6",
+                        bordercolor="#f1f5f9", arrowcolor="#637991", lightcolor="#cbd8e6", darkcolor="#cbd8e6",
+                        width=12)
 
         shell = ttk.Frame(window, padding=14)
         shell.pack(fill="both", expand=True)
@@ -167,15 +180,24 @@ class DictationPanel:
         ttk.Label(options, text="音源与模型", style="Status.TLabel").pack(anchor="w", pady=(0, 12))
         self.selectors = []
         for title, variable, choices in (
-            ("音频后端", self.backend, ("pulse", "alsa")),
+            ("音频后端", self.backend, BACKEND_LABELS),
             ("设备标识", self.device, None),
-            ("本机模型", self.model, tuple(voiceport.MODELS)),
-            ("听写语言", self.language, ("auto", "zh", "en")),
+            ("本机模型", self.model, MODEL_LABELS),
+            ("听写语言", self.language, LANGUAGE_LABELS),
         ):
             row = ttk.Frame(options, style="Card.TFrame")
             row.pack(fill="x", pady=4)
             ttk.Label(row, text=title, width=12, style="Card.TLabel").pack(side="left")
-            field = ttk.Combobox(row, textvariable=variable, values=choices or (), state="readonly" if choices else "normal")
+            if choices:
+                visible = tk.StringVar(value=choices.get(variable.get(), variable.get()))
+                reverse = {label: value for value, label in choices.items()}
+                field = ttk.Combobox(row, textvariable=visible, values=tuple(choices.values()), state="readonly")
+                field.bind("<<ComboboxSelected>>", lambda _event, actual=variable, label=visible, mapping=reverse:
+                           actual.set(mapping[label.get()]))
+                variable.trace_add("write", lambda *_, actual=variable, label=visible, mapping=choices:
+                                   label.set(mapping.get(actual.get(), actual.get())))
+            else:
+                field = ttk.Combobox(row, textvariable=variable, state="normal")
             field.pack(side="left", fill="x", expand=True)
             if variable is self.device:
                 self.device_field = field
@@ -204,10 +226,8 @@ class DictationPanel:
         self.source_nav.configure(style="NavActive.TButton" if name == "source" else "Nav.TButton")
 
     def update_summary(self):
-        labels = {"sensevoice": "SenseVoice", "whisper": "Whisper Tiny", "turbo": "Whisper Turbo"}
-        languages = {"auto": "自动检测", "zh": "中文", "en": "英语"}
-        self.summary.set(f'来源：{labels.get(self.model.get(), self.model.get())} · '
-                         f'{languages.get(self.language.get(), self.language.get())} · {self.device.get()} · 本地离线')
+        self.summary.set(f'下轮来源：{MODEL_LABELS.get(self.model.get(), self.model.get())} · '
+                         f'{LANGUAGE_LABELS.get(self.language.get(), self.language.get())} · {self.device.get()} · 本地离线')
 
     def local_toggle(self, _event):
         if self.state == "idle":
@@ -233,7 +253,7 @@ class DictationPanel:
             try:
                 voiceport.validate_engine(self.assets)
                 available = [name for name in voiceport.MODELS if voiceport.model_ready(self.assets, name)]
-                model_note = "模型：" + ("、".join(available) or "暂无可用模型")
+                model_note = "已校验模型：" + ("、".join(MODEL_LABELS[name] for name in available) or "暂无可用模型")
             except voiceport.VoiceError as error:
                 model_note = str(error)
             self.events.put(("sources", (backend, inputs, input_note + " · " + model_note)))
@@ -279,10 +299,13 @@ class DictationPanel:
             "stopping": ("正在结束录音", "#f59e0b"),
             "recognizing": ("正在本地转写", "#0878ee"),
         }[self.state]
-        if idle and self.status.get().startswith("完成"):
-            title, color = "本轮转写完成", "#1e9c67"
-        elif idle and self.status.get().startswith("未转写"):
-            title, color = "未转写成功", "#be3b47"
+        if idle:
+            if self.last_outcome == "success":
+                title, color = "本轮转写完成", "#1e9c67"
+            elif self.last_outcome == "failed":
+                title, color = "未转写成功", "#be3b47"
+            elif self.last_outcome == "cancelled":
+                title, color = "本轮已取消", "#8796a8"
         self.state_text.set(title)
         self.indicator.itemconfigure(self.dot, fill=color)
         if not capturing:
@@ -308,6 +331,7 @@ class DictationPanel:
             return
         language, model = self.language.get(), self.model.get()
         self.state, self.discard = "recognizing", False
+        self.take_kind = "file"
         self.started = None
         self.timer.set("00:00")
         self.status.set("正在本地转写音频文件…")
@@ -339,6 +363,7 @@ class DictationPanel:
         reader = os.fdopen(reader_fd, "rb", buffering=0)
         self.writer = os.fdopen(writer_fd, "wb", buffering=0)
         self.state = "starting"
+        self.take_kind = "recording"
         self.discard = False
         self.started = None
         self.timer.set("00:00")
@@ -409,16 +434,23 @@ class DictationPanel:
             self.window.destroy()
             return
         if self.discard or kind == "cancelled":
+            self.last_outcome = "cancelled"
             self.status.set("已取消本轮，未保留新结果")
         elif kind == "error":
+            self.last_outcome = "failed"
             self.status.set("未转写成功（保留上一条结果）： " + data)
         else:
+            self.last_outcome = "success"
             self.original = data["text"]
             self.result.configure(state="normal")
             self.result.delete("1.0", "end")
             self.result.insert("1.0", self.original)
             self.result.edit_reset()
-            self.status.set(f'完成 · {data["duration_s"]} 秒录音 · {data["model"]}')
+            seconds = round(data["duration_s"])
+            self.timer.set(f"{seconds // 60:02d}:{seconds % 60:02d}")
+            kind = "文件音频" if self.take_kind == "file" else "录音"
+            label = next((MODEL_LABELS[key] for key, values in voiceport.MODELS.items() if values[0] == data["model"]), data["model"])
+            self.status.set(f'完成 · {data["duration_s"]:.1f} 秒{kind} · 识别 {data["elapsed_s"]:.1f}s · {label}')
         self.started = None
         self.controls()
 
@@ -488,6 +520,8 @@ class DictationPanel:
     def clear(self):
         if self.state == "idle":
             self.original = ""
+            self.last_outcome = "idle"
+            self.timer.set("00:00")
             self.result.delete("1.0", "end")
             self.result.edit_reset()
             self.status.set("已清空")

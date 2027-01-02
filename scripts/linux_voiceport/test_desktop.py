@@ -60,7 +60,7 @@ def main():
                 panel.refresh_button.invoke()
                 wait(window, lambda: not panel.source_checking)
             assert "demo-mic" in panel.device_field.cget("values")
-            assert "whisper" in panel.source_status.get()
+            assert "Whisper Tiny" in panel.source_status.get()
             screenshot(window, args.screenshots, "sources")
             panel.result_nav.invoke()
             panel.start_button.invoke()
@@ -106,6 +106,7 @@ def main():
             wait(window, lambda: panel.state == "idle")
             assert recognize.call_count == 2 and "final report" in panel.text().lower(), panel.text()
             assert panel.original == panel.text()
+            assert "文件音频" in panel.status.get() and panel.timer.get() != "00:00"
             screenshot(window, args.screenshots, "result")
             panel.clear_button.invoke()
             assert not panel.text() and panel.copy_button.instate(["disabled"])
