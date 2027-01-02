@@ -318,7 +318,12 @@ def serve(root, port):
             stopping.set()
             # The decoder and recognizer have 20 s and 120 s timeouts. Let the
             # active request leave TemporaryDirectory before the daemon exits.
-            idle.wait()
+            while not idle.is_set():
+                try:
+                    idle.wait()
+                except KeyboardInterrupt:
+                    # A second Ctrl+C must not abandon the active directory.
+                    continue
 
 
 def main():

@@ -1,6 +1,6 @@
 """Real local-engine smoke. Requires setup, FFmpeg with flite, Chromium and Playwright."""
 import argparse
-import contextlib
+import os
 import json
 import re
 import signal
@@ -22,7 +22,7 @@ from voiceport import parse_result
 HERE = Path(__file__).resolve().parent
 REFERENCE = "please save the testing record and check the version"
 
-def interrupt_check():
+def interrupt_check(fail):
     # Exercise the CLI's real signal and server lifecycle with a gated engine.
     child = r'''
 import signal, sys, tempfile, time, voiceport
@@ -40,8 +40,13 @@ def run(cmd, **kwargs):
     while not (root / 'interrupted').exists() and time.monotonic() < deadline:
         time.sleep(0.01)
     assert (root / 'interrupted').exists()
-    time.sleep(0.1)
+    (root / 'waiting').touch()
+    while not (root / 'release').exists() and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert (root / 'release').exists()
     (root / 'finished').touch()
+    if (root / 'fail').exists():
+        raise voiceport.subprocess.TimeoutExpired(cmd, 120)
     return SimpleNamespace(stdout=b'{"text":"test"}')
 voiceport.subprocess.run = run
 def interrupt(signum, frame):
@@ -82,7 +87,16 @@ raise SystemExit(voiceport.main())
                 while not (root / 'ready').exists() and time.monotonic() < deadline:
                     time.sleep(0.01)
                 assert list(root.glob('voiceport-linux-*/decoded.wav'))
+                if fail:
+                    (root / 'fail').touch()
                 server.send_signal(signal.SIGINT)
+                while not (root / 'waiting').exists() and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                assert (root / 'waiting').exists()
+                server.send_signal(signal.SIGINT)
+                time.sleep(0.1)
+                assert server.poll() is None, 'Repeated Ctrl+C interrupted cleanup'
+                (root / 'release').touch()
                 assert server.wait(timeout=4) == 130
                 assert (root / 'finished').exists(), 'Exited before recognition finished'
                 assert not list(root.glob('voiceport-linux-*')), 'Audio left after Ctrl+C'
@@ -108,7 +122,8 @@ def offline_checks():
         else:
             raise AssertionError("Missing model accepted")
         run.assert_not_called()
-    interrupt_check()
+    interrupt_check(fail=False)
+    interrupt_check(fail=True)
     print("Offline checks passed", flush=True)
 
 
@@ -152,7 +167,7 @@ def main():
             assert "测试记录" in data["text"] and data["lang"] == "zh" and data["model"] == "orca:sensevoice", zh.stdout
             print("Chinese real ASR (wiring, not accuracy):", data["text"], flush=True)
         server = subprocess.Popen(base + ["serve", "--port", "0"], stdout=subprocess.PIPE,
-                                  text=True)
+                                  text=True, env={**os.environ, "TMPDIR": temp})
         try:
             url = server.stdout.readline().strip().split()[-1]
             assert url.startswith("http://127.0.0.1:"), url
@@ -174,7 +189,7 @@ def main():
             with sync_playwright() as pw:
                 browser = pw.chromium.launch(executable_path=args.chromium, headless=True, args=[
                     "--use-fake-ui-for-media-stream", "--use-fake-device-for-media-stream",
-                    f"--use-file-for-fake-audio-capture={mic_input}%noloop"])
+                    f"--use-file-for-fake-audio-capture={mic_input}"])
                 context = browser.new_context(permissions=["microphone", "clipboard-read", "clipboard-write"], viewport={"width":1000,"height":820})
                 page = context.new_page()
                 page.goto(url)
@@ -232,20 +247,36 @@ def main():
                 print("Browser failed transcription clears stale result; missing token and foreign origin blocked", flush=True)
                 page.locator("#record").click()
                 expect(page.locator("#status")).to_have_text("正在录音…", timeout=10000)
-                page.evaluate('''() => {
-                    Object.defineProperty(document, "hidden", {value: true});
-                    document.dispatchEvent(new Event("visibilitychange"));
-                }''')
-                expect(page.locator("#stop")).to_be_disabled(timeout=2000)
-                assert page.evaluate("stream === null")
-                print("Page hidden during capture stops microphone", flush=True)
+                assert not page.locator("#result").input_value()
+                page.wait_for_timeout(6500 if args.chinese_wav else 4000)
+                model = page.locator("#model").input_value()
+                language = page.locator("#language").input_value()
+                endpoint = url + f"transcribe/{model}/{language}"
+                with page.expect_response(endpoint, timeout=45000) as pending:
+                    page.evaluate('''() => {
+                        Object.defineProperty(document, "hidden", {value: true});
+                        document.dispatchEvent(new Event("visibilitychange"));
+                    }''')
+                    expect(page.locator("#stop")).to_be_disabled(timeout=2000)
+                    assert page.evaluate("stream === null")
+                response = pending.value
+                assert response.request.method == "POST" and response.ok
+                data = response.json()
+                assert data["model"] == voiceport.MODELS[model][0] and data["text"].strip()
+                expect(page.locator("#status")).to_have_text(re.compile(r"^完成"))
+                expect(page.locator("#result")).to_have_value(data["text"])
+                print("Page hidden during capture stops microphone and returns fresh ASR text", flush=True)
                 browser.close()
         finally:
-            server.terminate()
-            with contextlib.suppress(subprocess.TimeoutExpired):
-                server.wait(timeout=5)
             if server.poll() is None:
+                server.send_signal(signal.SIGINT)
+            try:
+                assert server.wait(timeout=150) == 130
+            except subprocess.TimeoutExpired:
                 server.kill()
+                server.wait()
+                raise
+            assert not list(root.glob("voiceport-linux-*")), "Audio left after shutdown"
 
 if __name__ == "__main__":
     main()
