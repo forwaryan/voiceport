@@ -32,7 +32,7 @@ impl Service for Held {
             .unwrap()
             .recv()
             .unwrap()
-            .map_err(|_| ServiceFailure)
+            .map_err(|_| ServiceFailure::default())
     }
 }
 fn rec(d: &std::path::Path, n: &str) -> Recording {

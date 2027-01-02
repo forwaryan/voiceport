@@ -111,17 +111,17 @@ fn menu(hwnd: HWND, actions: &Actions) -> u32 {
             return 0;
         }
         for (action, text, enabled) in [
-            (Action::Start, "Start dictation", actions.can_start()),
-            (Action::Stop, "Stop and transcribe", actions.can_stop()),
-            (Action::Cancel, "Cancel", true),
-            (Action::Copy, "Copy result manually", actions.can_copy()),
-            (Action::Retry, "Retry transcription", actions.can_retry()),
+            (Action::Start, "开始听写", actions.can_start()),
+            (Action::Stop, "停止并转写", actions.can_stop()),
+            (Action::Cancel, "取消", true),
+            (Action::Copy, "复制结果", actions.can_copy()),
+            (Action::Retry, "重试转写", actions.can_retry()),
             (
                 Action::RecoverCapture,
-                "Recover capture",
+                "恢复录音",
                 actions.can_recover_capture(),
             ),
-            (Action::Exit, "Exit", true),
+            (Action::Exit, "退出", true),
         ] {
             if AppendMenuW(
                 menu,

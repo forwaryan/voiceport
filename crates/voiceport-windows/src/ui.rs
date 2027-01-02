@@ -157,9 +157,20 @@ struct Model {
     can_retry: bool,
     can_recover: bool,
     preview: String,
+    hint: &'static str,
     drawn: Option<Drawn>,
 }
-type Drawn = (Stage, u8, bool, bool, bool, bool, bool, String);
+type Drawn = (
+    Stage,
+    u8,
+    bool,
+    bool,
+    bool,
+    bool,
+    bool,
+    String,
+    &'static str,
+);
 impl Model {
     fn new() -> Self {
         Self {
@@ -184,6 +195,7 @@ impl Model {
             can_retry: false,
             can_recover: false,
             preview: String::new(),
+            hint: "",
             drawn: None,
         }
     }
@@ -306,6 +318,7 @@ fn apply(m: &mut Model, actions: &Actions) {
     if preview != m.preview {
         m.preview = preview;
     }
+    m.hint = actions.failure_hint().unwrap_or("");
 }
 fn panel_status(stage: Stage) -> (&'static str, COLORREF) {
     match stage {
@@ -346,12 +359,15 @@ struct PanelLayout {
     card: Option<RECT>,
     footer_y: i32,
 }
+fn hint_height(m: &Model) -> i32 {
+    if m.hint.is_empty() { 0 } else { s(36) }
+}
 fn panel_layout(m: &Model) -> PanelLayout {
     let pad = s(20);
     let width = s(380);
     let btn_h = s(34);
     let gap = s(8);
-    let mut y = s(174);
+    let mut y = s(174) + hint_height(m);
     let card = if m.preview.is_empty() {
         None
     } else {
@@ -635,6 +651,18 @@ unsafe fn paint_panel(hdc: HDC, m: &Model) {
             SECOND,
             DT_LEFT | DT_SINGLELINE | DT_VCENTER,
         );
+        // Actionable failure hint (auth, network, retry), wrapped in place.
+        let hint_h = hint_height(m);
+        if hint_h > 0 {
+            text(
+                hdc,
+                m.hint,
+                rect(pad, s(166), w - pad, s(166) + hint_h - s(4)),
+                g.small,
+                RED,
+                DT_LEFT | DT_TOP | DT_WORDBREAK | DT_NOPREFIX,
+            );
+        }
 
         // Latest result card.
         if let Some(card) = layout.card {
@@ -963,6 +991,7 @@ pub fn sync(actions: &Actions) {
             m.can_retry,
             m.can_recover,
             m.preview.clone(),
+            m.hint,
         );
         let changed = m.drawn.as_ref() != Some(&sig);
         let toggled = show != m.overlay_visible;

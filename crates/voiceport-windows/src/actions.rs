@@ -5,7 +5,7 @@ use crate::{
         self,
         owner::{CaptureOwner, Factory, Status},
     },
-    executor::Executor,
+    executor::{Executor, FailureKind},
 };
 use voiceport_control::trace::operations::{
     self, CopyRoute, Operation as OperationKind, Outcome as OperationOutcome,
@@ -70,6 +70,7 @@ pub struct Actions {
     last_trace_id: Option<operations::TraceId>,
     last_capture_status: Option<Status>,
     recovering: bool,
+    failure: Option<FailureKind>,
 }
 impl Default for Actions {
     fn default() -> Self {
@@ -86,7 +87,33 @@ impl Default for Actions {
             last_trace_id: None,
             last_capture_status: None,
             recovering: false,
+            failure: None,
         }
+    }
+}
+/// UI-only Chinese hint for a transcription failure. Never logged or persisted.
+fn failure_hint(kind: FailureKind) -> &'static str {
+    use FailureKind::*;
+    match kind {
+        SignInRequired => "未找到 ChatGPT 登录，请先运行 codex login",
+        InvalidCredentials => {
+            "当前不是 ChatGPT 文件登录（如 API Key 模式），请运行 codex login 重新登录"
+        }
+        ExpiredCredentials => "Codex 登录已到期，请重新登录后重试",
+        Service(401) => "转写服务认证失败（401），请重新登录 Codex",
+        Service(403) => "账号或服务拒绝了转写（403），请确认听写权限",
+        Service(429) => "转写请求受限（429），请稍后重试",
+        Service(_) => "转写服务返回异常，请稍后重试",
+        InvalidResponse => "转写服务响应异常，请稍后重试",
+        EmptyTranscript => "没有识别到文字，请确认麦克风和录音内容",
+        InvalidAudio => "录音文件无法识别，请重新录音",
+        AudioTooLarge => "录音文件过大，请缩短录音后重试",
+        InvalidLanguage => "识别语言设置无效",
+        Network => "无法连接转写服务，请检查网络或系统代理",
+        TimedOut => "转写请求超时，请重试",
+        Cancelled => "转写已取消",
+        ResultTooLarge => "转写结果过长，无法显示",
+        Other => "录音已保留，可点击重试转写",
     }
 }
 fn capture_reason(error: capture::Error) -> OperationReason {
@@ -234,6 +261,7 @@ impl Actions {
                 capture.generation = Some(generation);
                 capture.stop_requested = false;
                 self.result = None;
+                self.failure = None;
                 self.status = "Starting microphone".into();
             }
             Err(error) => {
@@ -401,6 +429,7 @@ impl Actions {
         Ok(())
     }
     fn enqueue(&mut self, job: Job) {
+        self.failure = None;
         let submitted = match &mut self.executor {
             Some(executor) => executor.submit(job),
             None => Err(job),
@@ -415,7 +444,7 @@ impl Actions {
     }
     fn drain(&mut self) {
         if let Some(done) = self.executor.as_mut().and_then(|e| e.poll()) {
-            self.complete(done.0, done.1.map_err(|_| ()));
+            self.complete_with(done.0, done.1.map_err(|failure| failure.0));
         }
     }
     pub fn can_retry(&self) -> bool {
@@ -446,8 +475,13 @@ impl Actions {
         Ok(job)
     }
     pub fn complete(&mut self, job: Job, result: Result<String, ()>) {
-        match self.controller.complete(job, result) {
+        self.complete_with(job, result.map_err(|_| FailureKind::Other));
+    }
+    pub fn complete_with(&mut self, job: Job, result: Result<String, FailureKind>) {
+        let failure = result.as_ref().err().copied();
+        match self.controller.complete(job, result.map_err(|_| ())) {
             Outcome::Result { text, .. } => {
+                self.failure = None;
                 if text.len() <= 1_000_000 {
                     self.trace_stage(OperationStage::Ready);
                     self.finish_trace(OperationOutcome::Completed, None);
@@ -459,6 +493,7 @@ impl Actions {
                         Some(OperationReason::ResultTooLarge),
                     );
                     self.result = None;
+                    self.failure = Some(FailureKind::ResultTooLarge);
                     self.status = "Result too large".into();
                 }
             }
@@ -468,9 +503,23 @@ impl Actions {
                     Some(OperationReason::TranscriptionFailed),
                 );
                 self.result = None;
+                self.failure = Some(failure.unwrap_or_default());
                 self.status = "Transcription failed; recording retained".into();
             }
             Outcome::Ignored => {}
+        }
+    }
+    /// UI-only explanation of the latest failed transcription, if any.
+    pub fn failure_hint(&self) -> Option<&'static str> {
+        if self.closing {
+            return None;
+        }
+        match self.controller.phase() {
+            Phase::Failed => Some(failure_hint(self.failure.unwrap_or_default())),
+            Phase::Ready if self.failure == Some(FailureKind::ResultTooLarge) => {
+                Some(failure_hint(FailureKind::ResultTooLarge))
+            }
+            _ => None,
         }
     }
     /// Invalidation precedes result consumption, even if a timer or Stop was queued.
@@ -650,6 +699,7 @@ impl Actions {
                     self.trace_stage(OperationStage::Cancelling);
                 }
                 self.result = None;
+                self.failure = None;
                 self.invalidate_capture();
                 if self.closing {
                     self.controller.shutdown();
