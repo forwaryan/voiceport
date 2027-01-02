@@ -6,9 +6,41 @@ use std::{
     fmt,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
     },
 };
+/// UI-only input level hint (0..=4 bars). Never retained or persisted.
+static LEVEL: AtomicU8 = AtomicU8::new(0);
+pub fn level() -> u8 {
+    LEVEL.load(Ordering::Relaxed).min(4)
+}
+fn set_level(level: u8) {
+    LEVEL.store(level.min(4), Ordering::Relaxed);
+}
+fn frame_level(samples: &[i16]) -> u8 {
+    if samples.is_empty() {
+        return 0;
+    }
+    let sum: u64 = samples
+        .iter()
+        .map(|&s| {
+            let v = s as i64;
+            (v * v) as u64
+        })
+        .sum();
+    let rms = ((sum as f64) / (samples.len() as f64)).sqrt() / 32768.0;
+    if rms < 0.004 {
+        0
+    } else if rms < 0.015 {
+        1
+    } else if rms < 0.05 {
+        2
+    } else if rms < 0.12 {
+        3
+    } else {
+        4
+    }
+}
 pub const FRAME_SAMPLES: usize = 4096;
 pub const MAX_DRAIN_PACKETS: usize = MAX_SAMPLES.div_ceil(FRAME_SAMPLES) + 8;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -325,6 +357,7 @@ impl<B: Backend, O: Output> Session<B, O> {
         if o.phase == Phase::Running {
             o.phase = Phase::Stopping;
             o.keep = true;
+            set_level(0);
         } else if o.phase == Phase::Prepared {
             o.fail(Error::Empty);
         }
@@ -335,6 +368,7 @@ impl<B: Backend, O: Output> Session<B, O> {
         o.keep = false; // invalidate before any stop/reset or queued data
         if o.phase != Phase::Released {
             o.phase = Phase::Stopping;
+            set_level(0);
         }
         self.result = None;
         self.poll()
@@ -516,6 +550,7 @@ impl<B: Backend, O: Output> Owner<B, O> {
         self.error.get_or_insert(e);
         self.keep = false;
         self.phase = Phase::Stopping;
+        set_level(0);
     }
     fn accept_frame(&mut self) -> Result<()> {
         let f = &self.frame;
@@ -544,6 +579,9 @@ impl<B: Backend, O: Output> Owner<B, O> {
                     .append(&f.samples[..n])
             })
             .map_err(|_| Error::Write)?;
+        }
+        if self.phase == Phase::Running && self.error.is_none() {
+            set_level(frame_level(&f.samples[..n]));
         }
         Ok(())
     }

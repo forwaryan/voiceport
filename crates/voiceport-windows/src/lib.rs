@@ -243,6 +243,8 @@ pub fn automatic_delivery_supported() -> bool {
 pub mod actions;
 #[cfg(windows)]
 pub mod shell;
+#[cfg(windows)]
+pub mod ui;
 
 pub mod executor;
 

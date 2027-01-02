@@ -29,6 +29,21 @@ impl Action {
         bits & (1 << self as u32) != 0
     }
 }
+/// Coarse presentation stage derived from existing action state for the native
+/// quick panel and dictation overlay. Never persisted; Trace remains authoritative.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stage {
+    Idle,
+    Opening,
+    Recording,
+    Finishing,
+    Transcribing,
+    Result,
+    Failed,
+    Stopping,
+    CaptureFailed,
+    Unavailable,
+}
 
 type StartCapture = Box<dyn Fn(&mut CaptureOwner) -> capture::Result<u64> + Send + Sync>;
 
@@ -488,6 +503,51 @@ impl Actions {
     }
     pub fn can_copy(&self) -> bool {
         !self.closing && self.controller.phase() == Phase::Ready && self.result.is_some()
+    }
+    /// Result text available for manual copy, if any.
+    pub fn result_text(&self) -> Option<&str> {
+        self.result.as_deref()
+    }
+    /// Read-only presentation stage for the native UI.
+    pub fn stage(&self) -> Stage {
+        if self.closing {
+            return Stage::Stopping;
+        }
+        if self.capture.is_none() {
+            return Stage::Unavailable;
+        }
+        let stop_requested = self
+            .capture
+            .as_ref()
+            .is_some_and(|capture| capture.stop_requested);
+        match self.capture_status() {
+            Status::Starting => return Stage::Opening,
+            Status::Running if !stop_requested => return Stage::Recording,
+            Status::Running | Status::Stopping | Status::Joining | Status::Ready => {
+                return Stage::Finishing;
+            }
+            Status::RecoveryRequired | Status::Interrupted | Status::Unavailable => {
+                return Stage::CaptureFailed;
+            }
+            Status::Idle | Status::Stopped => {}
+        }
+        match self.controller.phase() {
+            Phase::Working => Stage::Transcribing,
+            Phase::Ready => Stage::Result,
+            Phase::Failed => Stage::Failed,
+            Phase::Stopping => Stage::Stopping,
+            _ => {
+                if self
+                    .capture
+                    .as_ref()
+                    .is_some_and(|capture| capture.start_error.is_some())
+                {
+                    Stage::CaptureFailed
+                } else {
+                    Stage::Idle
+                }
+            }
+        }
     }
     fn invalidate_capture(&mut self) {
         if let Some(capture) = &mut self.capture {
