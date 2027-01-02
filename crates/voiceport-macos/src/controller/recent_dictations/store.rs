@@ -45,6 +45,23 @@ pub(super) struct Index {
     pub(super) legacy_pending: bool,
 }
 
+struct DirectoryLock<'a>(&'a File);
+
+impl<'a> DirectoryLock<'a> {
+    fn acquire(dir: &'a File) -> io::Result<Self> {
+        dir.try_lock()?;
+        Ok(Self(dir))
+    }
+}
+
+impl Drop for DirectoryLock<'_> {
+    fn drop(&mut self) {
+        // A concurrent fork can keep the open file description alive until
+        // exec, even with close-on-exec. Release the flock before closing it.
+        let _ = self.0.unlock();
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct Store {
     parent: PathBuf,
@@ -138,7 +155,7 @@ impl Store {
 
     fn import(&self) -> io::Result<()> {
         let dir = self.open_directory()?;
-        dir.try_lock()?;
+        let _lock = DirectoryLock::acquire(&dir)?;
         if !self.has_legacy() {
             return Ok(());
         }
@@ -521,7 +538,7 @@ impl Store {
         action: impl FnOnce(&Database) -> io::Result<T>,
     ) -> io::Result<T> {
         let dir = self.open_directory()?;
-        dir.try_lock()?;
+        let _lock = DirectoryLock::acquire(&dir)?;
         self.write_locked(&dir, action)
     }
 
@@ -532,6 +549,14 @@ impl Store {
     ) -> io::Result<T> {
         let db = self.database(true)?;
         db.run(c"BEGIN IMMEDIATE", &[])?;
+        self.finish_write(db, action)
+    }
+
+    fn finish_write<T>(
+        &self,
+        db: Database,
+        action: impl FnOnce(&Database) -> io::Result<T>,
+    ) -> io::Result<T> {
         let value = action(&db)?;
         self.open_directory()?;
         db.run(c"COMMIT", &[])?;
@@ -567,7 +592,7 @@ impl Store {
 
     pub(super) fn clear_with_visible(&self, visible: Option<&str>) -> io::Result<(usize, bool)> {
         let dir = self.open_directory()?;
-        dir.try_lock()?;
+        let _lock = DirectoryLock::acquire(&dir)?;
         let legacy = if self.has_legacy() {
             Some(self.private_file(LEGACY)?)
         } else {
@@ -589,11 +614,9 @@ impl Store {
             Err(e) => return Err(e),
             Ok(_) => {}
         }
-        let result = self.write_locked(&dir, |db| {
-            // A concurrent overview may still be finishing an index or body
-            // read. Give COMMIT a short window to acquire its exclusive lock.
-            // The dedicated connection closes on return, including rollback.
-            db.run(c"PRAGMA busy_timeout=25", &[])?;
+        let db = self.database(true)?;
+        db.begin_clear()?;
+        let result = self.finish_write(db, |db| {
             db.run(LEGACY_SCHEMA, &[])?;
             db.run(c"DELETE FROM legacy_import", &[])?;
             db.run(c"UPDATE state SET clear_id=?", &[&new_id()])?;
