@@ -479,3 +479,21 @@ The job leaves the existing ignored device and NTFS integration tests out of
 execution. The tray and global shortcut, microphone and driver, private NTFS
 storage, real transcription, protected input delivery, signing and release
 packaging require separate validation.
+
+## Windows x64 portable preview
+
+For `windows-v0.3.58-preview.1`, Windows CI packages a candidate only on the
+same-repository `forwaryan/windows-x64-portable-preview` pull request into
+`main`. After the native tests, [the packager](../scripts/windows_preview.py)
+checks the merge parents, the allowed diff and the original source tree. It
+builds the default service executable from `607049693d9e7e604a40190bcb4d7a83a42faf1a`
+in a separate checkout with the locked dependencies offline and static MSVC CRT.
+
+The Actions artifact for that run and attempt contains the unsigned ZIP and
+`SHA256SUMS` for the ZIP. Inside are the executable, a Chinese guide, the
+project and GPT Voice notices, and the Windows normal/build dependency list
+with license materials. The internal `SHA256SUMS` covers the other ZIP members.
+The script checks the extracted files, x64 imports and Authenticode status and
+runs `--help` and `--smoke-test` from the extracted directory. The workflow
+only uploads an Actions artifact. Desktop use requires an explicit `--run`.
+Transcription requires a Codex ChatGPT sign-in and network access.

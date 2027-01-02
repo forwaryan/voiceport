@@ -76,6 +76,33 @@ jobs:
         # Keep the native device and NTFS integration tests marked ignored.
         run: cargo test --locked --offline --target $env:WINDOWS_TARGET -p voiceport-windows --no-fail-fast -- --show-output
 
+      - name: Prepare the Windows preview packager
+        id: preview
+        if: >-
+          github.event_name == 'pull_request' && github.base_ref == 'main' &&
+          github.event.pull_request.head.repo.full_name == github.repository &&
+          github.head_ref == 'forwaryan/windows-x64-portable-preview'
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.13.17'
+          architecture: x64
+
+      - name: Build the pinned preview and verify the extracted executable
+        if: steps.preview.outcome == 'success'
+        run: python -I scripts/windows_preview.py
+
+      - name: Upload the verified Windows preview and SHA256SUMS
+        if: steps.preview.outcome == 'success'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-v0.3.58-preview.1-x64-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/windows-preview/VoicePort-windows-v0.3.58-preview.1-x64.zip
+            ${{ runner.temp }}/windows-preview/SHA256SUMS
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
+
       - name: Remove workspace artifacts before saving the dependency cache
         if: steps.rust-dependencies.outputs.cache-hit != 'true'
         run: cargo clean --locked --offline --target $env:WINDOWS_TARGET -p voiceport-windows -p voiceport-core
