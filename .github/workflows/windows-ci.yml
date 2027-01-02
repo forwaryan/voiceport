@@ -90,6 +90,23 @@ jobs:
           $env:VOICEPORT_SIGNTOOL = $tool.FullName
           python -I scripts/test_windows_sign.py -v
 
+      - name: Compare fresh unsigned release builds and check PE metadata
+        run: |
+          $sdk = "${env:ProgramFiles(x86)}\Windows Kits\10\bin"
+          $compiler = Get-Item "$sdk\10.*\x64\rc.exe" | Sort-Object FullName -Descending | Select-Object -First 1
+          if (!$compiler) { throw 'Windows SDK resource compiler not found' }
+          $env:VOICEPORT_RC = $compiler.FullName
+          python -I scripts/windows_unsigned.py
+
+      - name: Retain the unsigned executable from main for review
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-unsigned-${{ github.sha }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/windows-unsigned/voiceport-windows.exe
+          if-no-files-found: error
+          retention-days: 14
+
       - name: Select the pinned unsigned Windows preview
         id: preview
         if: >-
