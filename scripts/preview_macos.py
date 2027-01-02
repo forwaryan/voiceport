@@ -37,7 +37,7 @@ HOST_PATH = re.compile(rb'/(?:Users|home)/[A-Za-z0-9_.-]+/|/(?:private/)?var/fol
 
 
 def source_inventory(directory):
-    return {'inventory_sha256': inventory(directory)['sha256'],
+    return {'inventory_sha256': inventory(directory, macos=True)['sha256'],
             'cargo_configs': {name: artifacts.read_file(directory / name) for name in CARGO_CONFIGS
                               if os.path.lexists(directory / name)}}
 

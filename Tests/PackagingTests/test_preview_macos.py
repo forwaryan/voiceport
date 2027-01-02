@@ -15,7 +15,7 @@ import zipfile
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'scripts'))
 import preview_macos as preview
-from product_inventory import FILES, FOLDERS
+from product_inventory import FILES, FOLDERS, inventory
 
 IDENTITY = 'A' * 40
 
@@ -206,6 +206,41 @@ class PreviewTests(unittest.TestCase):
             with self.subTest(name=name), self.assertRaisesRegex(ValueError, 'host path'):
                 scan(data)
             (directory / name).write_bytes(original)
+
+    def test_linux_changes_preserve_only_the_mac_preview_pin(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            for name in FOLDERS:
+                (root / name).mkdir()
+            for name in FILES:
+                (root / name).touch()
+            readme = root / 'README.md'
+            readme.write_text('Mac download\n')
+            pin = preview.source_inventory(root)
+            full = inventory(root)
+            linux = root / 'scripts/linux_voiceport'
+            linux.mkdir()
+            (linux / 'voiceport.py').write_text('preview')
+            (root / 'docs/LINUX.md').write_text('Linux setup')
+            readme.write_text('Mac download\n<!-- linux-preview --> [Linux](docs/LINUX.md)\n')
+            preview.check_frozen(root, pin)
+            self.assertNotEqual(inventory(root), full)
+            readme.write_text('Mac download\n<!-- linux-preview --> [Linux](docs/LINUX.md) revised\n')
+            (linux / 'voiceport.py').chmod(0o755)
+            (linux / 'app.js').touch()
+            preview.check_frozen(root, pin)
+
+            for name in ('README.md', 'Cargo.lock', 'docs/TRANSCRIPTION_PLUGINS.md',
+                         'scripts/qq_bridge/diagnose.py', 'scripts/linux_voiceport_extra.py',
+                         'resources/Info.plist', 'crates/shared.rs', 'skills/new.md', '.cargo/config.toml'):
+                with self.subTest(name=name):
+                    path = root / name
+                    path.parent.mkdir(exist_ok=True)
+                    before = preview.source_inventory(root)
+                    with path.open('ab') as stream:
+                        stream.write(b'Mac change\n')
+                    with self.assertRaisesRegex(ValueError, 'frozen source changed'):
+                        preview.check_frozen(root, before)
 
     def test_both_zip_checks_use_frozen_verifier_and_adjacent_dependency(self):
         with tempfile.TemporaryDirectory() as temp:

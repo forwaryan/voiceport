@@ -47,6 +47,24 @@ fn compares_the_bundle_to_the_actual_github_tag() {
 }
 
 #[test]
+#[cfg(target_arch = "aarch64")]
+fn linux_assets_never_supply_a_mac_update() {
+    let mut release = latest("v0.3.58", "VoicePort-v0.3.58-linux-x64.zip");
+    assert!(matches!(
+        select(&release, "0.3.57"),
+        Ok(Check::Incompatible { .. })
+    ));
+    let mut mac = release["assets"][0].clone();
+    mac["id"] = json!(125);
+    mac["name"] = json!("VoicePort-v0.3.58-macos-arm64.zip");
+    release["assets"].as_array_mut().unwrap().push(mac);
+    assert!(matches!(
+        select(&release, "0.3.57"),
+        Ok(Check::Available(update)) if update.id == 125
+    ));
+}
+
+#[test]
 fn invalid_or_unstable_responses_are_query_failures() {
     use voiceport_control::trace::update::LookupFailure;
     for key in ["draft", "prerelease"] {
