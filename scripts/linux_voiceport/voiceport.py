@@ -46,7 +46,9 @@ MODELS = {
 }
 MAX_BYTES = 16 * 1024 * 1024
 RATE = 16000
-MAX_SECONDS = 30
+MAX_SECONDS = 180
+SEGMENT_SECONDS = 30
+MAX_RECOGNITION_SECONDS = 120
 LANGUAGES = {"auto", "zh", "en"}
 HERE = Path(__file__).resolve().parent
 
@@ -153,6 +155,27 @@ def parse_result(raw):
     return output
 
 
+def quiet_split(samples):
+    """Match macOS local_audio::quiet_split's 100 ms energy window."""
+    limit = SEGMENT_SECONDS * RATE
+    if len(samples) <= limit:
+        return len(samples)
+    window = RATE // 10
+    index = min(range(limit - 5 * RATE, limit - window + 1, window // 2),
+                key=lambda start: sum(value * value for value in samples[start:start + window]))
+    return index + window // 2
+
+
+def audio_segments(samples):
+    """Yield contiguous, non-overlapping boundaries including the final tail."""
+    start = 0
+    view = memoryview(samples)
+    while start < len(samples):
+        end = start + quiet_split(view[start:])
+        yield start, end
+        start = end
+
+
 def transcribe(root, raw, language, selected="sensevoice"):
     if language not in LANGUAGES:
         raise VoiceError("Unsupported language.")
@@ -179,7 +202,7 @@ def transcribe(root, raw, language, selected="sensevoice"):
         if frames < RATE // 10:
             raise VoiceError("Audio is too short or empty.")
         if frames > MAX_SECONDS * RATE:
-            raise VoiceError("Audio exceeds 30 seconds; no partial transcript returned.")
+            raise VoiceError(f"Audio exceeds {MAX_SECONDS} seconds; no partial transcript returned.")
         samples = array.array("h")
         samples.frombytes(pcm)
         if sys.byteorder != "little":
@@ -188,9 +211,6 @@ def transcribe(root, raw, language, selected="sensevoice"):
             raise VoiceError("No audible signal detected.")
         import wave
         wav = Path(temp) / "decoded.wav"
-        with wave.open(str(wav), "wb") as output:
-            output.setparams((1, 2, RATE, 0, "NONE", ""))
-            output.writeframes(pcm)
         engine = root / ENGINE
         model_id, directory, _, _ = MODELS[selected]
         model = root / directory
@@ -207,13 +227,32 @@ def transcribe(root, raw, language, selected="sensevoice"):
         env = os.environ.copy()
         env.pop("LD_PRELOAD", None)
         env["LD_LIBRARY_PATH"] = str(engine / "lib")
+        texts, languages = [], set()
+        deadline = time.monotonic() + MAX_RECOGNITION_SECONDS
         try:
-            result = subprocess.run(cmd, env=env, capture_output=True, timeout=120, check=True)
-            output = parse_result(result.stdout)
-            text = output["text"]
+            for start, end in audio_segments(samples):
+                # A wholly silent chunk has no speech to recognize. Never skip an
+                # audible chunk on error, or return only the already decoded prefix.
+                if max(map(abs, samples[start:end])) < 16:
+                    continue
+                with wave.open(str(wav), "wb") as output:
+                    output.setparams((1, 2, RATE, 0, "NONE", ""))
+                    output.writeframes(pcm[start * 2:end * 2])
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise subprocess.TimeoutExpired(cmd, MAX_RECOGNITION_SECONDS)
+                result = subprocess.run(cmd, env=env, capture_output=True, timeout=remaining, check=True)
+                output = parse_result(result.stdout)
+                texts.append(output["text"].strip())
+                lang = str(output.get("lang", "")).removeprefix("<|").removesuffix("|>")
+                if lang:
+                    languages.add(lang)
         except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
-            raise VoiceError("Local recognition failed or returned no text.") from None
-        return {"text": text.strip(), "model": model_id, "lang": str(output.get("lang", "")).removeprefix("<|").removesuffix("|>"),
+            raise VoiceError("Local recognition failed or returned no text; no partial transcript returned.") from None
+        if not texts:
+            raise VoiceError("No audible signal detected.")
+        detected = next(iter(languages)) if len(languages) == 1 else "mixed" if languages else ""
+        return {"text": " ".join(texts), "model": model_id, "lang": detected,
                 "duration_s": round(frames / RATE, 3), "elapsed_s": round(time.monotonic() - started, 3),
                 "destination": "on_device", "delivery": "none"}
 

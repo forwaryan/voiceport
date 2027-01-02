@@ -1,5 +1,6 @@
 """Real local-engine smoke. Requires setup, FFmpeg with flite, Chromium and Playwright."""
 import argparse
+import array
 import os
 import json
 import re
@@ -14,6 +15,7 @@ import urllib.request
 import urllib.error
 import wave
 
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import voiceport
@@ -119,7 +121,43 @@ raise SystemExit(voiceport.main())
                 server.kill()
 
 
+def segment_checks():
+    rate = voiceport.RATE
+    # Unique quiet interval near the preferred boundary.
+    samples = array.array("h", [1000]) * (61 * rate)
+    samples[27 * rate:27 * rate + rate // 10] = array.array("h", [0]) * (rate // 10)
+    segments = list(voiceport.audio_segments(samples))
+    assert segments[0][1] == 27 * rate + rate // 20, segments
+    assert segments[0][0] == 0 and segments[-1][1] == len(samples)
+    assert all(0 < end - start <= 30 * rate for start, end in segments)
+    assert all(a[1] == b[0] for a, b in zip(segments, segments[1:]))
+    pcm = samples.tobytes()
+    for fail in (False, True):
+        seen = []
+        def run(cmd, **kwargs):
+            if cmd[0] == "ffmpeg":
+                return SimpleNamespace(stdout=pcm)
+            with wave.open(cmd[-1], "rb") as audio:
+                seen.append(audio.readframes(audio.getnframes()))
+            if fail and len(seen) == 2:
+                raise subprocess.TimeoutExpired(cmd, 1)
+            return SimpleNamespace(stdout=json.dumps({"text": f"segment {len(seen)}", "lang": "en"}).encode())
+        with tempfile.TemporaryDirectory() as temp, patch.object(voiceport, "validate"), patch.object(subprocess, "run", side_effect=run):
+            try:
+                result = voiceport.transcribe(Path(temp), b"OggS", "en", "whisper")
+            except voiceport.VoiceError as error:
+                assert fail and "no partial transcript" in str(error), error
+            else:
+                assert not fail, "Late segment failure returned a partial transcript"
+                assert result["text"] == " ".join(f"segment {n+1}" for n in range(len(segments)))
+                assert b"".join(seen) == pcm
+                assert result["duration_s"] == 61 and result["lang"] == "en"
+            assert len(seen) == (2 if fail else len(segments))
+    print("Offline quiet split, full PCM coverage, and late failure rejection passed", flush=True)
+
+
 def offline_checks():
+    segment_checks()
     assert parse_result(b'{"text":"valid","tokens":["\xe5\x96"]}')["text"] == "valid"
     for raw in (b'{"text":"invalid\xe5\x96"}', br'{"text":"\ud800"}', b'{"text":"  "}'):
         try:
@@ -160,11 +198,21 @@ def main():
         root = Path(temp)
         spoken = root / "spoken.wav"
         silence = root / "silence.wav"
-        long = root / "long.wav"
+        long = root / "overlimit.wav"
+        long_spoken = root / "long-spoken.wav"
+        final_spoken = root / "final.wav"
         subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i",
             "flite=text='Please save the testing record and check the version':voice=slt",
             "-ar", "16000", "-ac", "1", str(spoken)], check=True)
-        for path, seconds in [(silence, 2), (long, 31)]:
+        subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i",
+            "flite=text='Open the final report and save the changes':voice=slt",
+            "-ar", "16000", "-ac", "1", str(final_spoken)], check=True)
+        with wave.open(str(spoken), "rb") as first, wave.open(str(final_spoken), "rb") as last, wave.open(str(long_spoken), "wb") as output:
+            output.setparams((1, 2, 16000, 0, "NONE", ""))
+            output.writeframes(first.readframes(first.getnframes()))
+            output.writeframes(b"\0\0" * 16000 * 28)
+            output.writeframes(last.readframes(last.getnframes()))
+        for path, seconds in [(silence, 2), (long, 181)]:
             with wave.open(str(path), "wb") as wav:
                 wav.setparams((1, 2, 16000, 0, "NONE", ""))
                 wav.writeframes(b"\0\0" * 16000 * seconds)
@@ -172,7 +220,12 @@ def main():
         cli = subprocess.run(base + ["transcribe", str(spoken), "--language", "en", "--model", "whisper"],
                              capture_output=True, text=True, check=True)
         assert REFERENCE in json.loads(cli.stdout)["text"].lower(), cli.stdout
-        for path, message in [(silence, "No audible"), (long, "exceeds 30 seconds")]:
+        long_cli = subprocess.run(base + ["transcribe", str(long_spoken), "--language", "en", "--model", "whisper"],
+                                  capture_output=True, text=True, check=True)
+        full = json.loads(long_cli.stdout)
+        assert full["duration_s"] > 30 and REFERENCE in full["text"].lower() and "final report" in full["text"].lower(), full
+        print("Real long-file ASR preserves both markers:", full["text"], flush=True)
+        for path, message in [(silence, "No audible"), (long, "exceeds 180 seconds")]:
             cli = subprocess.run(base + ["transcribe", str(path), "--model", "whisper"], capture_output=True, text=True)
             assert cli.returncode != 0 and not cli.stdout and message in cli.stderr, cli
         print("CLI real ASR + silence and overlength rejected", flush=True)
@@ -222,6 +275,15 @@ def main():
                     print("Browser default SenseVoice file ASR passed", flush=True)
                 page.locator("#model").select_option("whisper")
                 page.locator("#language").select_option("en")
+                page.locator("#file").set_input_files(str(long_spoken))
+                page.locator("#transcribe").click()
+                expect(page.locator("#status")).to_have_text(re.compile(r"^完成"), timeout=120000)
+                browser_long = page.locator("#result").input_value().lower()
+                assert REFERENCE in browser_long and "final report" in browser_long, browser_long
+                page.locator("#copy").click()
+                expect(page.locator("#status")).to_have_text("已复制全文")
+                assert page.evaluate("navigator.clipboard.readText()").lower() == browser_long
+                print("Browser long-file ASR and full clipboard passed", flush=True)
                 page.locator("#file").set_input_files(str(spoken))
                 page.locator("#transcribe").click()
                 expect(page.locator("#status")).to_have_text(re.compile(r"^完成"), timeout=45000)
