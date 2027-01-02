@@ -84,7 +84,7 @@ fn failure_hint_follows_failure_kind_and_clears_on_new_work_success_or_cancel() 
     let job = ui.admit_finalized(recording("large.wav")).unwrap();
     ui.complete_with(job, Ok("x".repeat(1_000_001)));
     assert!(ui.failure_hint().unwrap().contains("过长"));
-    assert_eq!(ui.can_copy(), false);
+    assert!(!ui.can_copy());
 }
 #[test]
 fn exit_keeps_actions_responsive_until_ticket_drop_and_ignores_late_text() {
